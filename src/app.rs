@@ -57,6 +57,7 @@ pub const WM_LOGIN: u32 = WM_APP + 3;
 pub const WM_UPDATE: u32 = WM_APP + 4;
 /// Dikirim thread ekstensi saat unduhannya selesai.
 pub const WM_EXT: u32 = WM_APP + 5;
+pub const WM_TRANSLATE: u32 = WM_APP + 6;
 type Painted = (String, i32, i32, Vec<u32>);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -64,7 +65,7 @@ pub enum Cmd {
     NewTab, CloseTab, Reopen, NextTab, PrevTab, TabN(usize), FocusUrl, Reload, Back, Forward, Home,
     Star, History, Bookmarks, Downloads, Settings, Memory, Private, ToggleBar, Fullscreen, Print,
     ZoomIn, ZoomOut, ZoomReset, Quit, Burn, Unfull,
-    Pip, SideTabs, Extensions, Reader,
+    Pip, SideTabs, Extensions, Reader, Translate,
 }
 
 pub enum ExtEv {
@@ -168,6 +169,12 @@ pub enum Ev {
     Import(PathBuf),
     Ext(ExtEv),
     ExtMsg,
+    TrReq(u64, String),
+    TrMsg,
+    TrPage,
+    TrRestore,
+    TrQuick,
+    TrLang(String),
 }
 
 pub enum Modal {
@@ -179,6 +186,7 @@ pub enum Modal {
     ImportMenu,
     RowMenu(usize),
     ExtMenu,
+    TranslateMenu,
     /// Menu klik-kanan satu ikon ekstensi di toolbar.
     ExtOne(usize),
     AskExt(String, crate::crx::Info),
@@ -196,7 +204,7 @@ pub enum Modal {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Hit {
-    Tab(u64), TabClose(u64), TabAudio(u64), NewTab, Back, Forward, Reload, Home, Star, Menu, Omni,
+    Tab(u64), TabClose(u64), TabAudio(u64), NewTab, Back, Forward, Reload, Home, Star, Translate, Menu, Omni,
     Mark(usize), Wall, Row(usize), RowDel(usize), ClearHistory, AddMark,
     Close, Max, Min, Meter, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8),
     Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
@@ -259,6 +267,8 @@ struct Tab {
     pinned: bool,
     /// Grup warna, 0 = tanpa grup, 1..=6 = warna.
     group: u8,
+    translated: bool,
+    translating: bool,
 }
 
 impl Tab {
@@ -413,6 +423,8 @@ pub struct App {
     ext_asked: Option<Instant>,
     ext_tx: std::sync::mpsc::Sender<crate::crx::Msg>,
     ext_rx: std::sync::mpsc::Receiver<crate::crx::Msg>,
+    tr_tx: std::sync::mpsc::Sender<(u64, String)>,
+    tr_rx: std::sync::mpsc::Receiver<(u64, String)>,
 }
 
 pub fn post(ev: Ev) {
@@ -486,6 +498,7 @@ fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
             VK_HOME => Home,
             VK_D => FocusUrl,
             VK_P => Pip,
+            VK_T => Translate,
             _ => return None,
         },
         (false, false, false) => match v {
@@ -512,6 +525,7 @@ impl App {
         });
         let tog = [set.adblock, set.bookmark_bar, set.restore, set.live_wall, set.updates, set.side_tabs].map(|b| b as u8 as f32);
         let (ext_tx, ext_rx) = std::sync::mpsc::channel();
+        let (tr_tx, tr_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             hwnd, edit, popup, private, set, marks,
             history: if private { vec![] } else { load(&dir, "riwayat.json").unwrap_or_default() },
@@ -588,8 +602,12 @@ impl App {
             ext_asked: None,
             ext_tx,
             ext_rx,
+            tr_tx,
+            tr_rx,
         };
         lang::set(app.set.lang);
+        app.set.tr_lang = crate::translate::valid_target(&app.set.tr_lang).into();
+        engine::set_translate_cfg(&app.set.tr_lang, app.set.tr_quick);
         app.load_dls();
         app.load_exts();
         app.load_icons();
@@ -645,8 +663,10 @@ impl App {
             EDIT_COLORS.set((cr(self.col().text), cr(self.col().field), self.edit_brush));
             let _ = DeleteObject(old.into());
             engine::LOOK.set((self.dark, self.col().page));
+            engine::set_translate_cfg(&self.set.tr_lang, self.set.tr_quick);
             for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
                 v.scheme();
+                v.translate_cfg(&self.set.tr_lang, self.set.tr_quick, self.dark);
             }
             crate::frame_mode(self.hwnd, self.dark, self.col().bar);
             let _ = SetWindowTheme(self.edit, if self.dark { w!("DarkMode_Explorer") } else { w!("Explorer") }, None);
@@ -654,6 +674,13 @@ impl App {
         }
     }
     /// Memori seluruh proses, dalam MB.
+    fn sync_translate_cfg(&self) {
+        engine::set_translate_cfg(&self.set.tr_lang, self.set.tr_quick);
+        for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
+            v.translate_cfg(&self.set.tr_lang, self.set.tr_quick, self.dark);
+        }
+    }
+
     fn mem_total(&self) -> u64 {
         self.mem.iter().map(|m| m.1).sum::<u64>() / 1_048_576
     }
@@ -753,6 +780,7 @@ impl App {
             icon: self.icons.get(host_of(url)).cloned(),
             view: None, creating: false, shown: false, err: None, loading: false, back: false, fwd: false,
             audio: false, muted: false, downloads: 0, seen: Instant::now(), pip: false, burn: None, pinned: false, group: 0,
+            translated: false, translating: false,
         });
         self.tabs.len() - 1
     }
@@ -1158,6 +1186,8 @@ impl App {
                         t.loading = false;
                         t.downloads = 0;
                         t.audio = false;
+                        t.translated = false;
+                        t.translating = false;
                     }
                     self.page_full = false;
                     let again = self.last_death.is_some_and(|d| d.elapsed() < Duration::from_secs(20));
@@ -1187,7 +1217,10 @@ impl App {
                         self.tabs[i].icon = self.icons.get(host_of(&url)).cloned();
                     }
                     self.tabs[i].url = url;
-                    if !new_doc {
+                    if new_doc {
+                        self.tabs[i].translated = false;
+                        self.tabs[i].translating = false;
+                    } else {
                         self.visit(i);
                     }
                 }
@@ -1197,6 +1230,8 @@ impl App {
                     self.tabs[i].loading = true;
                     self.tabs[i].err = None;
                     self.tabs[i].pip = false;
+                    self.tabs[i].translated = false;
+                    self.tabs[i].translating = false;
                 }
             }
             Ev::Loaded(engine::POP_ID, ..) => self.ext_loaded(),
@@ -1447,6 +1482,63 @@ impl App {
             Ev::Import(f) => self.import(&f),
             Ev::Ext(e) => self.ext_event(e),
             Ev::ExtMsg => self.ext_msg(),
+            Ev::TrReq(id, raw) => {
+                let is_state = serde_json::from_str::<serde_json::Value>(&raw).ok().filter(|v| v.get("kind").and_then(|k| k.as_str()) == Some("state"));
+                if let Some(v) = is_state {
+                    if let Some(i) = self.index(id) {
+                        self.tabs[i].translated = v.get("on").and_then(|b| b.as_bool()).unwrap_or(false);
+                        self.tabs[i].translating = v.get("busy").and_then(|b| b.as_bool()).unwrap_or(false);
+                    }
+                } else {
+                    let tx = self.tr_tx.clone();
+                    let hwnd = self.hwnd.0 as isize;
+                    std::thread::spawn(move || {
+                        if let Some(reply) = crate::translate::handle_req(&raw) {
+                            let _ = tx.send((id, reply));
+                            let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_TRANSLATE, WPARAM(0), LPARAM(0)) };
+                        }
+                    });
+                    paint = false;
+                }
+            }
+            Ev::TrMsg => {
+                while let Ok((id, reply)) = self.tr_rx.try_recv() {
+                    if let Some(v) = self.index(id).and_then(|i| self.tabs[i].view.as_ref()) {
+                        v.post_msg(&reply);
+                    }
+                }
+                paint = false;
+            }
+            Ev::TrPage => {
+                let tl = self.set.tr_lang.clone();
+                let t = self.cur();
+                match (t.page, &t.view) {
+                    (Page::Web, Some(v)) => v.translate_page(&tl),
+                    _ => self.modals.push(Modal::Msg(tr("Buka halaman web dulu untuk memakai fitur ini.").into())),
+                }
+            }
+            Ev::TrRestore => {
+                if let Some(v) = self.cur().view.as_ref() {
+                    v.translate_restore();
+                }
+            }
+            Ev::TrQuick => {
+                self.set.tr_quick = !self.set.tr_quick;
+                self.save_settings();
+                self.sync_translate_cfg();
+            }
+            Ev::TrLang(code) => {
+                let tl = crate::translate::valid_target(&code).to_string();
+                self.set.tr_lang = tl.clone();
+                self.save_settings();
+                self.sync_translate_cfg();
+                let t = self.cur();
+                if t.page == Page::Web {
+                    if let Some(v) = &t.view {
+                        v.translate_page(&tl);
+                    }
+                }
+            }
             Ev::Wheel(d) if self.over_side() => self.side_scroll -= d * self.s(74) / 120,
             Ev::Wheel(d) => self.scroll = (self.scroll - d * self.s(90) / 120).clamp(0, self.scroll_max),
             Ev::UrlTyped => {
@@ -1785,6 +1877,15 @@ impl App {
                 self.set.side_tabs = !self.set.side_tabs;
                 self.save_settings();
             }
+            Cmd::Translate => {
+                let tl = self.set.tr_lang.clone();
+                let t = self.cur();
+                match (t.page, &t.view) {
+                    (Page::Web, Some(v)) if t.translated => v.translate_restore(),
+                    (Page::Web, Some(v)) => v.translate_page(&tl),
+                    _ => self.modals.push(Modal::Msg(tr("Buka halaman web dulu untuk memakai fitur ini.").into())),
+                }
+            }
             Cmd::Pip | Cmd::Reader | Cmd::Print | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset => {
                 let dark = self.dark;
                 let t = self.cur();
@@ -1977,7 +2078,8 @@ impl App {
         }
         let o = self.omni_rect(r.right);
         let h = self.s(19);
-        let (x, w) = (o.left + self.s(34), o.right - o.left - self.s(72) - self.offer_w);
+        let reserve = if self.cur().page == Page::Web && !self.private { self.s(102) } else { self.s(72) };
+        let (x, w) = (o.left + self.s(34), o.right - o.left - reserve - self.offer_w);
         unsafe {
             let _ = SetWindowPos(self.edit, None, x, o.top + (o.bottom - o.top - h) / 2, w.max(0), h, SWP_NOZORDER | SWP_NOACTIVATE);
             let want = !self.bar_hidden();
@@ -2128,6 +2230,7 @@ impl App {
             Hit::Reload => self.command(Cmd::Reload),
             Hit::Home => self.command(Cmd::Home),
             Hit::Star => self.command(Cmd::Star),
+            Hit::Translate => self.modals.push(Modal::TranslateMenu),
             Hit::Menu => self.modals.push(Modal::MainMenu),
             Hit::Wall => self.modals.push(Modal::WallMenu),
             Hit::ClearHistory => self.modals.push(Modal::ConfirmClearHistory),
@@ -2311,6 +2414,7 @@ mod tests {
         assert_eq!(map_key(VK_T.0, true, true, false), Some(Cmd::Reopen));
         assert_eq!(map_key(VK_E.0, true, true, false), Some(Cmd::Burn));
         assert_eq!(map_key(VK_P.0, false, false, true), Some(Cmd::Pip));
+        assert_eq!(map_key(VK_T.0, false, false, true), Some(Cmd::Translate));
         assert_eq!(map_key(0x39, true, false, false), Some(Cmd::TabN(8)));
         assert_eq!(map_key(VK_T.0, false, false, false), None);
         // AltGr (Ctrl+Alt) dipakai untuk mengetik, bukan pintasan.

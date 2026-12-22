@@ -10,6 +10,7 @@ mod lang;
 mod scene;
 mod shell;
 mod store;
+mod translate;
 mod update;
 
 use app::{dispatch, drain, key_to_cmd, App, Ev, APP, MAIN, SETTING_TEXT, WM_DRAIN};
@@ -261,6 +262,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         app::WM_SCENE => dispatch(Ev::SceneReady),
         app::WM_LOGIN => dispatch(Ev::LoginDone),
         app::WM_EXT => dispatch(Ev::ExtMsg),
+        app::WM_TRANSLATE => dispatch(Ev::TrMsg),
         app::WM_UPDATE => dispatch(Ev::Update),
         WM_KEYDOWN => dispatch(Ev::Key(wp.0 as u16)),
         WM_PAINT => {

@@ -18,8 +18,13 @@ thread_local! {
     pub static ADBLOCK: Cell<bool> = const { Cell::new(true) };
     /// Tema gelap, dan warna latar sebelum halaman pertama tampil.
     pub static LOOK: Cell<(bool, u32)> = const { Cell::new((true, 0)) };
+    static TR_CFG: std::cell::RefCell<(String, bool)> = const { std::cell::RefCell::new((String::new(), true)) };
     static DNS_ON: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     pub static BLOCK_COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+pub fn set_translate_cfg(lang: &str, quick: bool) {
+    TR_CFG.with(|c| *c.borrow_mut() = (crate::translate::valid_target(lang).into(), quick));
 }
 
 /// Nomor tab untuk jendela kecil ekstensi, yang bukan tab.
@@ -176,7 +181,7 @@ impl View {
         let web = unsafe { ctl.CoreWebView2()? };
         let v = Self { ctl, web, suspended: false };
         v.hook(env, id)?;
-        let _ = v.identity();
+        let _ = v.identity(id);
         v.scheme();
         v.paper(LOOK.get().1);
         Ok(v)
@@ -398,13 +403,26 @@ impl View {
                 })),
                 t,
             )?;
+            if id != POP_ID {
+                web.add_WebMessageReceived(
+                    &WebMessageReceivedEventHandler::create(Box::new(move |_, a| {
+                        let Some(a) = a else { return Ok(()) };
+                        let msg = read(|p| a.WebMessageAsJson(p));
+                        if msg.contains("\"__madify_tr\"") {
+                            post(Ev::TrReq(id, msg));
+                        }
+                        Ok(())
+                    })),
+                    t,
+                )?;
+            }
         }
         Ok(())
     }
 
     /// Madify memperkenalkan diri sebagai Madify, bukan Edge: tanda Edg/ dibuang dari user agent
     /// dan daftar merek (Sec-CH-UA, navigator.userAgentData) diganti.
-    fn identity(&self) -> Res<()> {
+    fn identity(&self, id: u64) -> Res<()> {
         unsafe {
             let set: ICoreWebView2Settings2 = self.web.Settings()?.cast()?;
             set.SetIsBuiltInErrorPageEnabled(false)?; // diganti halaman galat Madify
@@ -434,6 +452,15 @@ impl View {
             if ADBLOCK.get() {
                 let d2 = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
                 self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(ADCLEAN), &d2)?;
+            }
+            if id != POP_ID {
+                let (tl, quick) = TR_CFG.with(|c| {
+                    let b = c.borrow();
+                    (if b.0.is_empty() { "vi".to_string() } else { b.0.clone() }, b.1)
+                });
+                let tr_js = crate::translate::init_js(&tl, quick, LOOK.get().0);
+                let d4 = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
+                self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(tr_js), &d4)?;
             }
             let meta = serde_json::json!({
                 "userAgent": ua,
@@ -628,6 +655,20 @@ impl View {
         let ask = serde_json::json!({ "expression": js, "userGesture": true, "returnByValue": true });
         let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
         let _ = unsafe { self.web.CallDevToolsProtocolMethod(windows::core::w!("Runtime.evaluate"), &HSTRING::from(ask.to_string()), &done) };
+    }
+    pub fn post_msg(&self, json: &str) {
+        let _ = unsafe { self.web.PostWebMessageAsJson(&HSTRING::from(json)) };
+    }
+    pub fn translate_page(&self, target: &str) {
+        let msg = serde_json::json!({ "__madify_tr": true, "cmd": "translate", "tl": crate::translate::valid_target(target) });
+        self.post_msg(&msg.to_string());
+    }
+    pub fn translate_restore(&self) {
+        self.post_msg(r#"{"__madify_tr":true,"cmd":"restore"}"#);
+    }
+    pub fn translate_cfg(&self, target: &str, quick: bool, dark: bool) {
+        let msg = serde_json::json!({ "__madify_tr": true, "cmd": "config", "tl": crate::translate::valid_target(target), "quick": quick, "dark": dark });
+        self.post_msg(&msg.to_string());
     }
     pub fn zoom_now(&self) -> f64 {
         let mut z = 1.0;
