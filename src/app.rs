@@ -68,6 +68,8 @@ pub enum Cmd {
 }
 
 pub enum ExtEv {
+    /// Unduh ekstensi dari Chrome Web Store lalu tampilkan dialog konfirmasi.
+    Fetch(String),
     /// Pengguna setuju memasang ekstensi yang sudah disiapkan.
     Install(String),
     /// Mesin selesai memuatnya, atau menolaknya.

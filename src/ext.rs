@@ -133,8 +133,29 @@ impl App {
         }
     }
 
+    fn fetch_ext(&mut self, id: String) {
+        if self.private {
+            return self.modals.push(Modal::Msg(tr("Ekstensi tidak berjalan di jendela privat.").into()));
+        }
+        if self.live_exts().any(|(_, e)| e.id == id) {
+            return self.open_page(Page::Extensions);
+        }
+        if self.ext_busy.is_some() {
+            return;
+        }
+        self.ext_busy = Some(id.clone());
+        let dir = self.dir.clone();
+        self.ext_job(move || {
+            Some(match crx::fetch(&dir, &id) {
+                Ok(i) => crx::Msg::Ready(id, i),
+                Err(e) => crx::Msg::Failed(e),
+            })
+        });
+    }
+
     pub(super) fn ext_event(&mut self, ev: ExtEv) {
         match ev {
+            ExtEv::Fetch(id) => self.fetch_ext(id),
             ExtEv::Install(id) => {
                 let (dir, key) = (self.dir.clone(), id.clone());
                 if let Err(e) = crx::swap(&dir, &key) {
@@ -203,20 +224,7 @@ impl App {
         match what {
             INSTALL => {
                 let Some(id) = crx::store_id(&self.cur().url).map(String::from) else { return };
-                if self.live_exts().any(|(_, e)| e.id == id) {
-                    return self.open_page(Page::Extensions);
-                }
-                if self.ext_busy.is_some() {
-                    return;
-                }
-                self.ext_busy = Some(id.clone());
-                let dir = self.dir.clone();
-                self.ext_job(move || {
-                    Some(match crx::fetch(&dir, &id) {
-                        Ok(i) => crx::Msg::Ready(id, i),
-                        Err(e) => crx::Msg::Failed(e),
-                    })
-                });
+                self.fetch_ext(id);
             }
             SHOP => self.open_new(crx::STORE),
             PUZZLE => self.modals.push(Modal::ExtMenu),

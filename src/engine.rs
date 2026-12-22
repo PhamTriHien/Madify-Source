@@ -293,9 +293,21 @@ impl View {
             }
             if let Ok(w4) = web.cast::<ICoreWebView2_4>() {
                 w4.add_DownloadStarting(
-                    &DownloadStartingEventHandler::create(Box::new(move |_, a| {
+                    &DownloadStartingEventHandler::create(Box::new(move |w, a| {
                         let Some(a) = a else { return Ok(()) };
                         let op = a.DownloadOperation()?;
+                        let url = read(|p| op.Uri(p));
+                        let mut file = read(|p| a.ResultFilePath(p));
+                        if file.is_empty() {
+                            file = read(|p| op.ResultFilePath(p));
+                        }
+                        let src = w.as_ref().map(|w| read(|p| w.Source(p))).unwrap_or_default();
+                        if let Some(ext_id) = crate::crx::download_id(&src, &url, &file) {
+                            let _ = a.SetCancel(true);
+                            let _ = a.SetHandled(true);
+                            post(Ev::Ext(ExtEv::Fetch(ext_id)));
+                            return Ok(());
+                        }
                         a.SetHandled(true)?; // panel bawaan diganti halaman Unduhan
                         post(Ev::Download(id, 1));
                         post(Ev::DlNew(id, op.clone()));
@@ -722,7 +734,7 @@ P.getHighEntropyValues=function(x){return h.call(this,x).then(w)};P.toJSON=funct
 /// alamat, jadi semua rayuan itu disembunyikan agar halaman toko bersih dan identitas tetap Madify.
 const STOREFIX: &str = r#"(()=>{try{
 if(!/(^|\.)chromewebstore\.google\.com$/.test(location.hostname))return;
-const BAD=['switch to chrome','add to chrome','get chrome','choose chrome','download chrome','install chrome',"available on chrome",'to add this extension'];
+const BAD=['switch to chrome','get chrome','choose chrome','download chrome','install chrome','available on chrome','to add this extension','chuyển sang chrome','tải chrome','cài đặt chrome','beralih ke chrome','unduh chrome','cambiar a chrome','descargar chrome','切换到 chrome','下载 chrome'];
 const bad=s=>{s=(s||'').toLowerCase();return BAD.some(b=>s.includes(b))};
 const scrub=()=>{
   for(const d of document.querySelectorAll('[role=dialog],[role=alertdialog]')){ if(bad(d.innerText)) d.remove(); }
@@ -732,7 +744,7 @@ const scrub=()=>{
   }
   for(const el of document.querySelectorAll('div[role=alert],section,div')){
     const t=(el.innerText||'').trim();
-    if(t && t.length<90 && /^switch to chrome/i.test(t)) el.style.display='none';
+    if(t && t.length<90 && /^(switch to chrome|chuyển sang chrome|beralih ke chrome|cambiar a chrome|切换到\s*chrome)/i.test(t)) el.style.display='none';
   }
 };
 const go=()=>{try{scrub()}catch(e){}};

@@ -34,9 +34,36 @@ fn valid(id: &str) -> bool {
 
 /// Id ekstensi bila alamat ini halaman ekstensi di Chrome Web Store.
 pub fn store_id(url: &str) -> Option<&str> {
-    let path = url.strip_prefix("https://chromewebstore.google.com/")?;
+    let path = url
+        .strip_prefix("https://chromewebstore.google.com/")
+        .or_else(|| url.strip_prefix("https://chrome.google.com/webstore/"))?;
     let path = path.split(['?', '#']).next()?;
-    path.starts_with("detail/").then(|| path.split('/').find(|p| valid(p)))?
+    path.split('/').any(|p| p == "detail").then(|| path.split('/').find(|p| valid(p)))?
+}
+
+pub fn download_id(src: &str, url: &str, file: &str) -> Option<String> {
+    let file_low = file.to_ascii_lowercase();
+    let url_low = url.to_ascii_lowercase();
+    let is_crx = file_low.ends_with(".crx")
+        || url_low.contains("/service/update2/crx")
+        || url_low.ends_with(".crx")
+        || (store_id(src).is_some() && url_low.starts_with("https://permanently-removed.invalid"));
+    if !is_crx {
+        return None;
+    }
+    if let Some(id) = store_id(src) {
+        return Some(id.into());
+    }
+    let from_store = src.starts_with("https://chromewebstore.google.com/")
+        || src.starts_with("https://chrome.google.com/webstore/")
+        || url_low.starts_with("https://permanently-removed.invalid")
+        || url_low.starts_with("https://clients2.google.com/")
+        || url_low.starts_with("https://clients2.googleusercontent.com/");
+    if !from_store {
+        return None;
+    }
+    let stem = Path::new(file).file_stem()?.to_str()?.to_ascii_lowercase();
+    stem.split(['_', '-', '.']).find(|p| valid(p)).map(String::from)
 }
 
 pub fn folder(dir: &Path, id: &str) -> PathBuf {
@@ -305,8 +332,55 @@ mod tests {
         let id = "ddkjiahejlhfcafbddmgiahcphecmpfh";
         assert_eq!(store_id(&format!("https://chromewebstore.google.com/detail/ublock-origin-lite/{id}?hl=en")), Some(id));
         assert_eq!(store_id(&format!("https://chromewebstore.google.com/detail/{id}")), Some(id));
+        assert_eq!(store_id(&format!("https://chromewebstore.google.com/u/0/detail/ublock-origin-lite/{id}")), Some(id));
+        assert_eq!(store_id(&format!("https://chrome.google.com/webstore/detail/ublock-origin-lite/{id}")), Some(id));
         assert_eq!(store_id("https://chromewebstore.google.com/category/extensions"), None);
         assert_eq!(store_id(&format!("https://palsu.com/detail/x/{id}")), None);
+    }
+
+    #[test]
+    fn unduhan_toko() {
+        let id = "aapbdbdomjkkjkaonfhkkikfgjllcleb";
+        assert_eq!(
+            download_id(
+                &format!("https://chromewebstore.google.com/detail/google-translate/{id}"),
+                "https://permanently-removed.invalid/",
+                &format!(r"C:\Users\x\Downloads\{id}_37877.crx"),
+            ),
+            Some(id.into())
+        );
+        assert_eq!(
+            download_id(
+                "https://chromewebstore.google.com/category/extensions",
+                "https://permanently-removed.invalid/",
+                &format!("{id}_37877.crx"),
+            ),
+            Some(id.into())
+        );
+        assert_eq!(
+            download_id(
+                &format!("https://chromewebstore.google.com/detail/google-translate/{id}"),
+                "https://permanently-removed.invalid/",
+                "",
+            ),
+            Some(id.into())
+        );
+        assert_eq!(
+            download_id(
+                "https://example.com/files",
+                &format!("https://example.com/{id}.crx"),
+                &format!("{id}.crx"),
+            ),
+            None
+        );
+        assert_eq!(
+            download_id(
+                &format!("https://chromewebstore.google.com/detail/google-translate/{id}"),
+                "https://example.com/file.zip",
+                "file.zip",
+            ),
+            None
+        );
     }
 
     #[test]
