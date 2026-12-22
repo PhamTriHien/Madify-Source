@@ -295,6 +295,59 @@ impl View {
                     })),
                     t,
                 )?;
+                if id != POP_ID {
+                    w2.add_WebResourceResponseReceived(
+                        &WebResourceResponseReceivedEventHandler::create(Box::new(move |_, a| {
+                            let Some(a) = a else { return Ok(()) };
+                            let Ok(req) = a.Request() else { return Ok(()) };
+                            let Ok(res) = a.Response() else { return Ok(()) };
+                            let url = read(|p| req.Uri(p));
+                            if ADBLOCK.get() && is_blocked(&url) {
+                                return Ok(());
+                            }
+                            let mut status = 0i32;
+                            let _ = res.StatusCode(&mut status);
+                            let rh = |hdrs: &ICoreWebView2HttpResponseHeaders, name: &str| -> String {
+                                let mut pw = windows::core::PWSTR::null();
+                                if hdrs.GetHeader(&HSTRING::from(name), &mut pw).is_ok() && !pw.is_null() {
+                                    let s = pw.to_string().unwrap_or_default();
+                                    windows::Win32::System::Com::CoTaskMemFree(Some(pw.0 as _));
+                                    s
+                                } else {
+                                    String::new()
+                                }
+                            };
+                            let qh = |hdrs: &ICoreWebView2HttpRequestHeaders, name: &str| -> String {
+                                let mut pw = windows::core::PWSTR::null();
+                                if hdrs.GetHeader(&HSTRING::from(name), &mut pw).is_ok() && !pw.is_null() {
+                                    let s = pw.to_string().unwrap_or_default();
+                                    windows::Win32::System::Com::CoTaskMemFree(Some(pw.0 as _));
+                                    s
+                                } else {
+                                    String::new()
+                                }
+                            };
+                            let (ct, cl, cr, cd) = match res.Headers() {
+                                Ok(h) => (
+                                    rh(&h, "content-type"),
+                                    rh(&h, "content-length"),
+                                    rh(&h, "content-range"),
+                                    rh(&h, "content-disposition"),
+                                ),
+                                Err(_) => return Ok(()),
+                            };
+                            let (rf, og, ua) = match req.Headers() {
+                                Ok(h) => (qh(&h, "Referer"), qh(&h, "Origin"), qh(&h, "User-Agent")),
+                                Err(_) => (String::new(), String::new(), String::new()),
+                            };
+                            if let Some(item) = crate::media::classify_response(&url, status, &ct, &cl, &cr, &cd, &rf, &og, &ua) {
+                                post(Ev::MediaFound(id, item));
+                            }
+                            Ok(())
+                        })),
+                        t,
+                    )?;
+                }
             }
             if let Ok(w4) = web.cast::<ICoreWebView2_4>() {
                 w4.add_DownloadStarting(
@@ -422,6 +475,8 @@ impl View {
                         let msg = read(|p| a.WebMessageAsJson(p));
                         if msg.contains("\"__madify_tr\"") {
                             post(Ev::TrReq(id, msg));
+                        } else if msg.contains("\"__madify_media\"") {
+                            post(Ev::MediaDom(id, msg));
                         }
                         Ok(())
                     })),
@@ -473,6 +528,8 @@ impl View {
                 let tr_js = crate::translate::init_js(&tl, quick, LOOK.get().0);
                 let d4 = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
                 self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(tr_js), &d4)?;
+                let d5 = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
+                self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(crate::media::MEDIA_JS), &d5)?;
             }
             let meta = serde_json::json!({
                 "userAgent": ua,
@@ -580,9 +637,9 @@ impl View {
             let _ = unsafe { w.ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER) };
         }
     }
-    /// Samakan ekstensi yang dimuat mesin dengan daftar (id, folder, nyala, dihapus).
+    /// Samakan ekstensi yang dimuat mesin dengan daftar (id, folder, nyala, dihapus, muat ulang).
     /// Ekstensi yang tidak ada di daftar tidak disentuh: itu bawaan mesin.
-    pub fn sync_exts(&self, want: Vec<(String, PathBuf, bool, bool)>) {
+    pub fn sync_exts(&self, want: Vec<(String, PathBuf, bool, bool, bool)>) {
         let Ok(p) = self.web.cast::<ICoreWebView2_13>().and_then(|w| unsafe { w.Profile() }).and_then(|p| p.cast::<ICoreWebView2Profile7>()) else {
             return;
         };
@@ -593,10 +650,10 @@ impl View {
             let mut n = 0;
             unsafe { list.Count(&mut n)? };
             let have: Vec<_> = (0..n).filter_map(|i| unsafe { list.GetValueAtIndex(i) }.ok()).map(|e| (read(|p| unsafe { e.Id(p) }), e)).collect();
-            for (id, dir, on, gone) in want {
+            for (id, dir, on, gone, reload) in want {
                 let old = have.iter().find(|h| h.0 == id).map(|h| h.1.clone());
-                match (old, gone) {
-                    (Some(e), true) => {
+                match (old, gone, reload) {
+                    (Some(e), true, _) => {
                         let done = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |hr| {
                             if hr.is_ok() {
                                 post(Ev::Ext(ExtEv::Gone(id)));
@@ -605,26 +662,54 @@ impl View {
                         }));
                         let _ = unsafe { e.Remove(&done) };
                     }
-                    (None, true) => post(Ev::Ext(ExtEv::Gone(id))),
-                    (Some(e), false) => {
+                    (None, true, _) => post(Ev::Ext(ExtEv::Gone(id))),
+                    (Some(e), false, true) => {
+                        let q2 = q.clone();
+                        let key = id.clone();
+                        let done = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |hr| {
+                            if let Err(err) = hr {
+                                post(Ev::Ext(ExtEv::Reloaded(key, Err(err))));
+                                return Ok(());
+                            }
+                            let key2 = key.clone();
+                            let added = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext| {
+                                let r = hr.and_then(|_| ext.ok_or_else(|| E_POINTER.into())).map(|ext| {
+                                    let real_id = read(|p| unsafe { ext.Id(p) });
+                                    if !on {
+                                        let _ = unsafe { ext.Enable(false, &BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())))) };
+                                    }
+                                    (real_id, on)
+                                });
+                                post(Ev::Ext(ExtEv::Reloaded(key, r)));
+                                Ok(())
+                            }));
+                            if let Err(err) = unsafe { q2.AddBrowserExtension(&HSTRING::from(dir.as_path()), &added) } {
+                                post(Ev::Ext(ExtEv::Reloaded(key2, Err(err))));
+                            }
+                            Ok(())
+                        }));
+                        let _ = unsafe { e.Remove(&done) };
+                    }
+                    (Some(e), false, false) => {
                         if flag(|p| unsafe { e.IsEnabled(p) }) != on {
                             let _ = unsafe { e.Enable(on, &BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())))) };
                         }
                     }
-                    (None, false) => {
+                    (None, false, reload) => {
                         let key = id.clone();
                         let done = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, e| {
                             let r = hr.and_then(|_| e.ok_or_else(|| E_POINTER.into())).map(|e| {
+                                let real_id = read(|p| unsafe { e.Id(p) });
                                 if !on {
                                     let _ = unsafe { e.Enable(false, &BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())))) };
                                 }
-                                on
+                                (real_id, on)
                             });
-                            post(Ev::Ext(ExtEv::Added(id, r)));
+                            post(Ev::Ext(if reload { ExtEv::Reloaded(id, r) } else { ExtEv::Added(id, r) }));
                             Ok(())
                         }));
                         if let Err(e) = unsafe { q.AddBrowserExtension(&HSTRING::from(dir.as_path()), &done) } {
-                            post(Ev::Ext(ExtEv::Added(key, Err(e))));
+                            post(Ev::Ext(if reload { ExtEv::Reloaded(key, Err(e)) } else { ExtEv::Added(key, Err(e)) }));
                         }
                     }
                 }

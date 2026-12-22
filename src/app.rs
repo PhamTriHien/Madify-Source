@@ -26,7 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[path = "dl.rs"]
-mod dl;
+pub mod dl;
 #[path = "ext.rs"]
 mod ext;
 #[path = "intro.rs"]
@@ -58,6 +58,7 @@ pub const WM_UPDATE: u32 = WM_APP + 4;
 /// Dikirim thread ekstensi saat unduhannya selesai.
 pub const WM_EXT: u32 = WM_APP + 5;
 pub const WM_TRANSLATE: u32 = WM_APP + 6;
+pub const WM_MEDIA: u32 = WM_APP + 7;
 type Painted = (String, i32, i32, Vec<u32>);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -65,7 +66,7 @@ pub enum Cmd {
     NewTab, CloseTab, Reopen, NextTab, PrevTab, TabN(usize), FocusUrl, Reload, Back, Forward, Home,
     Star, History, Bookmarks, Downloads, Settings, Memory, Private, ToggleBar, Fullscreen, Print,
     ZoomIn, ZoomOut, ZoomReset, Quit, Burn, Unfull,
-    Pip, SideTabs, Extensions, Reader, Translate,
+    Pip, SideTabs, Extensions, Reader, Translate, Media,
 }
 
 pub enum ExtEv {
@@ -74,7 +75,9 @@ pub enum ExtEv {
     /// Pengguna setuju memasang ekstensi yang sudah disiapkan.
     Install(String),
     /// Mesin selesai memuatnya, atau menolaknya.
-    Added(String, windows::core::Result<bool>),
+    Added(String, windows::core::Result<(String, bool)>),
+    LoadUnpacked(PathBuf),
+    Reloaded(String, windows::core::Result<(String, bool)>),
     Remove(String),
     Gone(String),
     Open(String),
@@ -177,6 +180,10 @@ pub enum Ev {
     TrRestore,
     TrQuick,
     TrLang(String),
+    MediaFound(u64, crate::media::MediaItem),
+    MediaDom(u64, String),
+    MediaMsg,
+    MediaDl(crate::media::MediaItem),
 }
 
 pub enum Modal {
@@ -189,6 +196,8 @@ pub enum Modal {
     RowMenu(usize),
     ExtMenu,
     TranslateMenu,
+    MediaMenu,
+    PickExtFolder,
     /// Menu klik-kanan satu ikon ekstensi di toolbar.
     ExtOne(usize),
     AskExt(String, crate::crx::Info),
@@ -206,7 +215,7 @@ pub enum Modal {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Hit {
-    Tab(u64), TabClose(u64), TabAudio(u64), NewTab, Back, Forward, Reload, Home, Star, Translate, Menu, Omni,
+    Tab(u64), TabClose(u64), TabAudio(u64), NewTab, Back, Forward, Reload, Home, Star, Translate, Media, Menu, Omni,
     Mark(usize), Wall, Row(usize), RowDel(usize), ClearHistory, AddMark,
     Close, Max, Min, Meter, Burn, Shield, Nav(usize), Set(u8, u8), Group(u8),
     Downloads, PickDns, Upgrade, NoNews, Dl(usize, u8), Ext(usize, u8), Intro(u8), Login, Logout,
@@ -271,6 +280,7 @@ struct Tab {
     group: u8,
     translated: bool,
     translating: bool,
+    media: Vec<crate::media::MediaItem>,
 }
 
 impl Tab {
@@ -427,6 +437,8 @@ pub struct App {
     ext_rx: std::sync::mpsc::Receiver<crate::crx::Msg>,
     tr_tx: std::sync::mpsc::Sender<(u64, String)>,
     tr_rx: std::sync::mpsc::Receiver<(u64, String)>,
+    media_tx: std::sync::mpsc::Sender<(u64, Vec<crate::media::MediaItem>)>,
+    media_rx: std::sync::mpsc::Receiver<(u64, Vec<crate::media::MediaItem>)>,
 }
 
 pub fn post(ev: Ev) {
@@ -528,6 +540,7 @@ impl App {
         let tog = [set.adblock, set.bookmark_bar, set.restore, set.live_wall, set.updates, set.side_tabs].map(|b| b as u8 as f32);
         let (ext_tx, ext_rx) = std::sync::mpsc::channel();
         let (tr_tx, tr_rx) = std::sync::mpsc::channel();
+        let (media_tx, media_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             hwnd, edit, popup, private, set, marks,
             history: if private { vec![] } else { load(&dir, "riwayat.json").unwrap_or_default() },
@@ -606,6 +619,8 @@ impl App {
             ext_rx,
             tr_tx,
             tr_rx,
+            media_tx,
+            media_rx,
         };
         lang::set(app.set.lang);
         app.set.tr_lang = crate::translate::valid_target(&app.set.tr_lang).into();
@@ -783,6 +798,7 @@ impl App {
             view: None, creating: false, shown: false, err: None, loading: false, back: false, fwd: false,
             audio: false, muted: false, downloads: 0, seen: Instant::now(), pip: false, burn: None, pinned: false, group: 0,
             translated: false, translating: false,
+            media: Vec::new(),
         });
         self.tabs.len() - 1
     }
@@ -1190,6 +1206,7 @@ impl App {
                         t.audio = false;
                         t.translated = false;
                         t.translating = false;
+                        t.media.clear();
                     }
                     self.page_full = false;
                     let again = self.last_death.is_some_and(|d| d.elapsed() < Duration::from_secs(20));
@@ -1222,6 +1239,7 @@ impl App {
                     if new_doc {
                         self.tabs[i].translated = false;
                         self.tabs[i].translating = false;
+                        self.tabs[i].media.clear();
                     } else {
                         self.visit(i);
                     }
@@ -1234,6 +1252,7 @@ impl App {
                     self.tabs[i].pip = false;
                     self.tabs[i].translated = false;
                     self.tabs[i].translating = false;
+                    self.tabs[i].media.clear();
                 }
             }
             Ev::Loaded(engine::POP_ID, ..) => self.ext_loaded(),
@@ -1540,6 +1559,48 @@ impl App {
                         v.translate_page(&tl);
                     }
                 }
+            }
+            Ev::MediaFound(id, item) => {
+                let Some(i) = self.index(id) else { return };
+                let tab_title = self.tabs[i].title.clone();
+                let mut item = item;
+                if (item.title.is_empty() || item.title == "Video" || item.title == "Audio") && !tab_title.is_empty() {
+                    item.title = tab_title.chars().take(72).collect();
+                }
+                let is_new_hls = item.kind == crate::media::Kind::Hls
+                    && !self.tabs[i].media.iter().any(|m| m.canonical == item.canonical);
+                let probe_item = is_new_hls.then(|| item.clone());
+                crate::media::merge_item(&mut self.tabs[i].media, item);
+                if let Some(p) = probe_item {
+                    let tx = self.media_tx.clone();
+                    let hwnd = self.hwnd.0 as isize;
+                    std::thread::spawn(move || {
+                        let found = crate::media::probe_hls(&p);
+                        if !found.is_empty() {
+                            let _ = tx.send((id, found));
+                            let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_MEDIA, WPARAM(0), LPARAM(0)) };
+                        }
+                    });
+                }
+            }
+            Ev::MediaDom(id, raw) => {
+                if let (Some(i), Some((title, items))) = (self.index(id), crate::media::parse_dom_message(&raw)) {
+                    let referer = self.tabs[i].url.clone();
+                    let page_title = if title.is_empty() { self.tabs[i].title.clone() } else { title };
+                    crate::media::enrich_from_dom(&mut self.tabs[i].media, &page_title, &items, &referer);
+                }
+            }
+            Ev::MediaMsg => {
+                while let Ok((id, items)) = self.media_rx.try_recv() {
+                    if let Some(i) = self.index(id) {
+                        for item in items {
+                            crate::media::merge_item(&mut self.tabs[i].media, item);
+                        }
+                    }
+                }
+            }
+            Ev::MediaDl(item) => {
+                self.dl_media(item);
             }
             Ev::Wheel(d) if self.over_side() => self.side_scroll -= d * self.s(74) / 120,
             Ev::Wheel(d) => self.scroll = (self.scroll - d * self.s(90) / 120).clamp(0, self.scroll_max),
@@ -1888,6 +1949,15 @@ impl App {
                     _ => self.modals.push(Modal::Msg(tr("Buka halaman web dulu untuk memakai fitur ini.").into())),
                 }
             }
+            Cmd::Media => {
+                if self.cur().page != Page::Web {
+                    self.modals.push(Modal::Msg(tr("Buka halaman web dulu untuk memakai fitur ini.").into()));
+                } else if self.cur().media.is_empty() {
+                    self.modals.push(Modal::Msg(tr("Tidak ada media yang terdeteksi di halaman ini.").into()));
+                } else {
+                    self.modals.push(Modal::MediaMenu);
+                }
+            }
             Cmd::Pip | Cmd::Reader | Cmd::Print | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset => {
                 let dark = self.dark;
                 let t = self.cur();
@@ -2080,7 +2150,8 @@ impl App {
         }
         let o = self.omni_rect(r.right);
         let h = self.s(19);
-        let reserve = if self.cur().page == Page::Web && !self.private { self.s(102) } else { self.s(72) };
+        let media_w = if self.cur().page == Page::Web && !self.cur().media.is_empty() { self.s(30) } else { 0 };
+        let reserve = if self.cur().page == Page::Web && !self.private { self.s(102) } else { self.s(72) } + media_w;
         let (x, w) = (o.left + self.s(34), o.right - o.left - reserve - self.offer_w);
         unsafe {
             let _ = SetWindowPos(self.edit, None, x, o.top + (o.bottom - o.top - h) / 2, w.max(0), h, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -2233,6 +2304,7 @@ impl App {
             Hit::Home => self.command(Cmd::Home),
             Hit::Star => self.command(Cmd::Star),
             Hit::Translate => self.modals.push(Modal::TranslateMenu),
+            Hit::Media => self.modals.push(Modal::MediaMenu),
             Hit::Menu => self.modals.push(Modal::MainMenu),
             Hit::Wall => self.modals.push(Modal::WallMenu),
             Hit::ClearHistory => self.modals.push(Modal::ConfirmClearHistory),
@@ -2388,6 +2460,11 @@ fn run_modal(m: Modal) {
         Modal::PickImage => {
             if let Some(p) = crate::pick_image(MAIN.get()) {
                 dispatch(Ev::PickedImage(p));
+            }
+        }
+        Modal::PickExtFolder => {
+            if let Some(p) = crate::pick_folder(MAIN.get()) {
+                dispatch(Ev::Ext(ExtEv::LoadUnpacked(p)));
             }
         }
         Modal::Msg(t) => unsafe {

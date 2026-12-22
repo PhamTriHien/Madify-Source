@@ -2,6 +2,8 @@
 //! dari byte yang benar-benar diterima, bukan perkiraan.
 use super::ui::*;
 use super::*;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -9,6 +11,7 @@ enum State { Run, Paused, Done, Stopped }
 
 pub struct Dl {
     op: Option<ICoreWebView2DownloadOperation>,
+    job: Option<Arc<crate::media::Job>>,
     /// Ditulis ke daftar unduhan di disk (tidak untuk jendela privat dan Tab Bara).
     keep: bool,
     path: PathBuf,
@@ -64,17 +67,31 @@ impl Dl {
         if self.state == State::Done { 1.0 } else if self.total > 0 { (self.got as f32 / self.total as f32).clamp(0.0, 1.0) } else { 0.0 }
     }
     fn poll(&mut self) {
-        let Some(op) = &self.op else { return };
         let now = Instant::now();
-        let r = engine::dl_read(op);
-        if !r.path.as_os_str().is_empty() {
-            self.path = r.path;
+        let (got, total, end) = if let Some(op) = &self.op {
+            let r = engine::dl_read(op);
+            if !r.path.as_os_str().is_empty() {
+                self.path = r.path;
+            }
+            (r.got, r.total, r.end)
+        } else if let Some(job) = &self.job {
+            let got = job.got.load(Ordering::Relaxed);
+            let total = job.total.load(Ordering::Relaxed);
+            let end = match job.state.load(Ordering::Relaxed) {
+                crate::media::STATE_DONE => Some(engine::DlEnd::Done),
+                crate::media::STATE_PAUSED => Some(engine::DlEnd::Paused),
+                crate::media::STATE_STOPPED => Some(engine::DlEnd::Stopped(job.why())),
+                _ => None,
+            };
+            (got, total, end)
+        } else {
+            return;
+        };
+        if got != self.got || self.marks.is_empty() {
+            self.marks.push_back((now, got));
         }
-        if r.got != self.got || self.marks.is_empty() {
-            self.marks.push_back((now, r.got));
-        }
-        self.got = r.got;
-        self.total = r.total;
+        self.got = got;
+        self.total = total;
         while self.marks.len() > 2 && now.duration_since(self.marks[0].0) > Duration::from_secs(3) {
             self.marks.pop_front();
         }
@@ -82,7 +99,7 @@ impl Dl {
             self.active += now.duration_since(self.last);
         }
         self.last = now;
-        let state = match r.end {
+        let state = match end {
             None => State::Run,
             Some(engine::DlEnd::Done) => State::Done,
             Some(engine::DlEnd::Paused) => State::Paused,
@@ -121,7 +138,7 @@ impl App {
         }
         for d in load::<Vec<Saved>>(&self.dir, "unduhan.json").unwrap_or_default() {
             self.dls.push(Dl {
-                op: None, keep: true, path: d.path, host: d.host, got: d.size, total: d.size, state: State::Done, why: "",
+                op: None, job: None, keep: true, path: d.path, host: d.host, got: d.size, total: d.size, state: State::Done, why: "",
                 marks: VecDeque::new(), speed: 0.0, active: Duration::ZERO, last: Instant::now(),
             });
         }
@@ -140,8 +157,30 @@ impl App {
         let i = self.index(tab);
         let keep = !self.private && i.is_none_or(|i| self.tabs[i].burn.is_none());
         let mut d = Dl {
-            host: host_of(&engine::dl_url(&op)).into(), op: Some(op), keep, path: PathBuf::new(), got: 0, total: 0, state: State::Run,
+            host: host_of(&engine::dl_url(&op)).into(), op: Some(op), job: None, keep, path: PathBuf::new(), got: 0, total: 0, state: State::Run,
             why: "", marks: VecDeque::new(), speed: 0.0, active: Duration::ZERO, last: Instant::now(),
+        };
+        d.poll();
+        self.dls.push(d);
+    }
+
+    pub(super) fn dl_media(&mut self, item: crate::media::MediaItem) {
+        let keep = !self.private && self.tabs[self.active].burn.is_none();
+        let job = crate::media::start_download(item);
+        let mut d = Dl {
+            host: job.host.clone(),
+            op: None,
+            path: job.path.clone(),
+            job: Some(job),
+            keep,
+            got: 0,
+            total: 0,
+            state: State::Run,
+            why: "",
+            marks: VecDeque::new(),
+            speed: 0.0,
+            active: Duration::ZERO,
+            last: Instant::now(),
         };
         d.poll();
         self.dls.push(d);
@@ -154,11 +193,14 @@ impl App {
     /// Perbarui semua unduhan yang belum selesai.
     pub(super) fn dl_poll(&mut self) {
         let mut done = false;
-        for d in self.dls.iter_mut().filter(|d| d.op.is_some()) {
+        for d in self.dls.iter_mut().filter(|d| d.op.is_some() || d.job.is_some()) {
             d.poll();
             if d.state == State::Done {
                 d.op = None;
+                d.job = None;
                 done = true;
+            } else if d.state == State::Stopped && d.job.is_some() {
+                d.job = None;
             }
         }
         if done {
@@ -168,29 +210,39 @@ impl App {
 
     pub(super) fn dl_act(&mut self, i: usize, what: u8) {
         let Some(d) = self.dls.get_mut(i) else { return };
-        match (what, &d.op) {
-            (0 | 3, _) if !d.path.exists() => self.modals.push(Modal::Msg(tr("Berkasnya sudah tidak ada di folder unduhan.").into())),
-            (0, _) => unsafe {
+        match (what, &d.op, &d.job) {
+            (0 | 3, _, _) if !d.path.exists() => self.modals.push(Modal::Msg(tr("Berkasnya sudah tidak ada di folder unduhan.").into())),
+            (0, _, _) => unsafe {
                 windows::Win32::UI::Shell::ShellExecuteW(Some(self.hwnd), w!("open"), &HSTRING::from(d.path.as_path()), None, None, SW_SHOWNORMAL);
             },
-            (1, Some(op)) => {
+            (1, Some(op), _) => {
                 let _ = unsafe { if d.state == State::Run { op.Pause() } else { op.Resume() } };
                 d.marks.clear();
             }
-            (2, Some(op)) => {
+            (1, None, Some(job)) => {
+                let next = d.state == State::Run;
+                job.paused.store(next, Ordering::Relaxed);
+                d.state = if next { State::Paused } else { State::Run };
+                d.marks.clear();
+            }
+            (2, Some(op), _) => {
                 let _ = unsafe { op.Cancel() };
             }
-            (3, _) => {
+            (2, None, Some(job)) => {
+                job.canceled.store(true, Ordering::Relaxed);
+                job.paused.store(false, Ordering::Relaxed);
+            }
+            (3, _, _) => {
                 use std::os::windows::process::CommandExt;
                 let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", d.path.display())).spawn();
             }
             // Berkas yang ditahan pemeriksaan keamanan diputuskan di panel bawaan mesin.
-            (5, _) => {
+            (5, _, _) => {
                 if let Some(v) = self.tabs.iter().find_map(|t| t.view.as_ref()) {
                     v.downloads();
                 }
             }
-            (4, _) => {
+            (4, _, _) => {
                 self.dls.remove(i);
                 self.save_dls();
             }
@@ -201,7 +253,7 @@ impl App {
 
     /// Lebar pil unduhan di toolbar; 0 bila tidak ada unduhan pada sesi ini.
     pub(super) fn dl_pill_w(&self, w: i32) -> i32 {
-        let show = self.dls.iter().any(|d| d.op.is_some() || d.active > Duration::ZERO);
+        let show = self.dls.iter().any(|d| d.op.is_some() || d.job.is_some() || d.active > Duration::ZERO);
         if show && w > self.s(700) { self.s(150) } else { 0 }
     }
 
@@ -219,7 +271,7 @@ impl App {
         c.arc(&d, s(2), op(self.ac()), -90.0, (360.0 * part).max(6.0));
         c.text("\u{E896}", &d, &self.fonts.tiny, self.ac(), CENTER);
         let text = if run.is_empty() {
-            let d = self.dls.iter().rev().find(|d| d.op.is_some() || d.active > Duration::ZERO);
+            let d = self.dls.iter().rev().find(|d| d.op.is_some() || d.job.is_some() || d.active > Duration::ZERO);
             tr(match d.map(|d| d.state) { Some(State::Paused) => "Dijeda", Some(State::Stopped) => "Unduhan", _ => "Selesai" }).to_string()
         } else {
             format!("{:.0}%  ·  {}/s", part * 100.0, size(run.iter().map(|d| d.speed).sum()))

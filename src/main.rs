@@ -7,6 +7,7 @@ mod engine;
 mod gfx;
 mod google;
 mod lang;
+mod media;
 mod scene;
 mod shell;
 mod store;
@@ -263,6 +264,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         app::WM_LOGIN => dispatch(Ev::LoginDone),
         app::WM_EXT => dispatch(Ev::ExtMsg),
         app::WM_TRANSLATE => dispatch(Ev::TrMsg),
+        app::WM_MEDIA => dispatch(Ev::MediaMsg),
         app::WM_UPDATE => dispatch(Ev::Update),
         WM_KEYDOWN => dispatch(Ev::Key(wp.0 as u16)),
         WM_PAINT => {
@@ -496,4 +498,25 @@ pub fn pick_image(owner: HWND) -> Option<PathBuf> {
     }
     let n = buf.iter().position(|c| *c == 0)?;
     Some(String::from_utf16_lossy(&buf[..n]).into())
+}
+
+pub fn pick_folder(owner: HWND) -> Option<PathBuf> {
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+        SIGDN_FILESYSPATH,
+    };
+    unsafe {
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dlg.GetOptions().ok()?;
+        dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM).ok()?;
+        let title = HSTRING::from(lang::tr("Pilih folder ekstensi"));
+        let _ = dlg.SetTitle(&title);
+        dlg.Show(Some(owner)).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let pw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = pw.to_string().ok();
+        CoTaskMemFree(Some(pw.0 as _));
+        s.map(PathBuf::from)
+    }
 }

@@ -48,6 +48,7 @@ pub struct Settings {
     pub side_tabs: bool,
     pub tr_lang: String,
     pub tr_quick: bool,
+    pub ext_dev: bool,
 }
 
 impl Default for Settings {
@@ -73,6 +74,7 @@ impl Default for Settings {
             side_tabs: false,
             tr_lang: "vi".into(),
             tr_quick: true,
+            ext_dev: false,
         }
     }
 }

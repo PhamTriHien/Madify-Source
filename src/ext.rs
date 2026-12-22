@@ -19,6 +19,8 @@ struct Saved {
     /// Ikonnya tampil di toolbar atas. Ekstensi lama (tanpa field ini) ikut tampil.
     #[serde(default = "yes")]
     pin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local: Option<PathBuf>,
 }
 
 pub struct Ext {
@@ -26,6 +28,8 @@ pub struct Ext {
     pub(super) on: bool,
     pub(super) gone: bool,
     pub(super) pin: bool,
+    pub(super) local: Option<PathBuf>,
+    pub(super) reload: bool,
     pub(super) info: Info,
     icon: Option<Image>,
 }
@@ -56,6 +60,9 @@ pub(super) const OPTIONS: u8 = 6;
 pub(super) const OPEN: u8 = 7;
 /// Sematkan / lepas ikon ekstensi dari toolbar.
 pub(super) const PIN: u8 = 8;
+pub(super) const DEV: u8 = 9;
+pub(super) const UNPACKED: u8 = 10;
+pub(super) const RELOAD: u8 = 11;
 
 impl App {
     pub(super) fn load_exts(&mut self) {
@@ -64,24 +71,32 @@ impl App {
         }
         let list: Vec<Saved> = load(&self.dir, "ekstensi.json").unwrap_or_default();
         for s in list {
-            // Pembaruan yang sudah diunduh dipasang di sini, selagi mesin web belum menyala.
-            if !s.gone {
+            if s.local.is_none() && !s.gone {
                 let _ = crx::swap(&self.dir, &s.id);
             }
-            let info = crx::read(&crx::folder(&self.dir, &s.id));
+            let dir = s.local.clone().unwrap_or_else(|| crx::folder(&self.dir, &s.id));
+            let info = crx::read(&dir);
             let gone = s.gone || info.is_err();
-            self.push_ext(s.id, s.on, gone, s.pin, info.unwrap_or_default());
+            self.push_ext(s.id, s.on, gone, s.pin, s.local, info.unwrap_or_default());
         }
     }
 
-    fn push_ext(&mut self, id: String, on: bool, gone: bool, pin: bool, info: Info) {
+    fn ext_dir(&self, e: &Ext) -> PathBuf {
+        e.local.clone().unwrap_or_else(|| crx::folder(&self.dir, &e.id))
+    }
+
+    fn push_ext(&mut self, id: String, on: bool, gone: bool, pin: bool, local: Option<PathBuf>, info: Info) {
         let icon = info.icon.as_deref().and_then(Image::from_file);
         self.exts.retain(|e| e.id != id);
-        self.exts.push(Ext { id, on, gone, pin, info, icon });
+        self.exts.push(Ext { id, on, gone, pin, local, reload: false, info, icon });
     }
 
     fn save_exts(&mut self) {
-        let v: Vec<Saved> = self.exts.iter().map(|e| Saved { id: e.id.clone(), on: e.on, gone: e.gone, pin: e.pin }).collect();
+        let v: Vec<Saved> = self
+            .exts
+            .iter()
+            .map(|e| Saved { id: e.id.clone(), on: e.on, gone: e.gone, pin: e.pin, local: e.local.clone() })
+            .collect();
         Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "ekstensi.json", &v);
     }
 
@@ -91,12 +106,14 @@ impl App {
     }
 
     /// Samakan ekstensi di mesin web dengan daftar kita. Butuh satu tab situs yang menyala.
-    pub(super) fn sync_exts(&mut self) {
+    pub(super) fn sync_exts(&mut self) -> bool {
         if self.exts.is_empty() || self.private {
-            return;
+            return false;
         }
-        let Some(v) = self.tabs.iter().filter(|t| t.burn.is_none()).find_map(|t| t.view.as_ref()) else { return };
-        v.sync_exts(self.exts.iter().map(|e| (e.id.clone(), crx::folder(&self.dir, &e.id), e.on, e.gone)).collect());
+        let Some(v) = self.tabs.iter().filter(|t| t.burn.is_none()).find_map(|t| t.view.as_ref()) else { return false };
+        let want = self.exts.iter().map(|e| (e.id.clone(), self.ext_dir(e), e.on, e.gone, e.reload)).collect();
+        v.sync_exts(want);
+        true
     }
 
     fn ext_job(&mut self, f: impl FnOnce() -> Option<crx::Msg> + Send + 'static) {
@@ -112,11 +129,12 @@ impl App {
     /// Cari versi baru ekstensi sekali sehari.
     pub(super) fn refresh_exts(&mut self) {
         let due = self.ext_asked.is_none_or(|t| t.elapsed() > Duration::from_secs(24 * 3600));
-        if self.private || !self.set.updates || !due || self.exts.iter().all(|e| e.gone) {
+        let list: Vec<_> = self.live_exts().filter(|(_, e)| e.local.is_none()).map(|(_, e)| (e.id.clone(), e.info.clone())).collect();
+        if self.private || !self.set.updates || !due || list.is_empty() {
             return;
         }
         self.ext_asked = Some(Instant::now());
-        let (dir, list) = (self.dir.clone(), self.live_exts().map(|(_, e)| (e.id.clone(), e.info.clone())).collect::<Vec<_>>());
+        let dir = self.dir.clone();
         self.ext_job(move || {
             list.iter().for_each(|(id, i)| crx::refresh(&dir, id, i));
             None
@@ -153,9 +171,68 @@ impl App {
         });
     }
 
+    fn load_unpacked(&mut self, dir: PathBuf) {
+        if self.private {
+            return self.modals.push(Modal::Msg(tr("Ekstensi tidak berjalan di jendela privat.").into()));
+        }
+        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let dir = PathBuf::from(dir.to_string_lossy().trim_start_matches(r"\\?\").to_string());
+        let existing = self.live_exts().find(|(_, e)| e.local.as_deref() == Some(dir.as_path())).map(|(_, e)| e.id.clone());
+        if let Some(id) = existing {
+            self.reload_ext(&id);
+            return;
+        }
+        let info = match crx::read(&dir) {
+            Ok(i) => i,
+            Err(e) => return self.modals.push(Modal::Msg(format!("{}\n\n{e}", tr("Ekstensi tidak bisa dipasang.")))),
+        };
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&dir.to_string_lossy().to_ascii_lowercase(), &mut h);
+        let id = format!("local-{:016x}", std::hash::Hasher::finish(&h));
+        self.push_ext(id, true, false, true, Some(dir), info);
+        self.save_exts();
+        self.sync_exts();
+    }
+
+    fn reload_ext(&mut self, id: &str) {
+        let Some(pos) = self.exts.iter().position(|e| e.id == id && !e.gone) else { return };
+        let Some(dir) = self.exts[pos].local.clone() else { return };
+        let info = match crx::read(&dir) {
+            Ok(i) => i,
+            Err(e) => return self.modals.push(Modal::Msg(format!("{}\n\n{e}", tr("Ekstensi tidak bisa dipasang.")))),
+        };
+        let name = info.name.clone();
+        let icon = info.icon.as_deref().and_then(Image::from_file);
+        self.exts[pos].info = info;
+        self.exts[pos].icon = icon;
+        self.exts[pos].reload = true;
+        if !self.sync_exts() {
+            self.exts[pos].reload = false;
+            self.modals.push(Modal::Msg(trf("{} sudah dimuat ulang.", &[&name])));
+        }
+    }
+
     pub(super) fn ext_event(&mut self, ev: ExtEv) {
         match ev {
             ExtEv::Fetch(id) => self.fetch_ext(id),
+            ExtEv::LoadUnpacked(dir) => self.load_unpacked(dir),
+            ExtEv::Reloaded(key, r) => {
+                let Some(pos) = self.exts.iter().position(|e| e.id == key) else { return };
+                self.exts[pos].reload = false;
+                let name = self.exts[pos].info.name.clone();
+                match r {
+                    Ok((real_id, _)) => {
+                        if !real_id.is_empty() && real_id != key {
+                            self.exts[pos].id = real_id;
+                        }
+                        self.save_exts();
+                        self.modals.push(Modal::Msg(trf("{} sudah dimuat ulang.", &[&name])));
+                    }
+                    Err(e) => {
+                        self.modals.push(Modal::Msg(format!("{} {name}\n\n{e}", tr("Ekstensi tidak bisa dipasang."))));
+                    }
+                }
+            }
             ExtEv::Install(id) => {
                 let (dir, key) = (self.dir.clone(), id.clone());
                 if let Err(e) = crx::swap(&dir, &key) {
@@ -163,30 +240,45 @@ impl App {
                     return;
                 }
                 match crx::read(&crx::folder(&dir, &key)) {
-                    Ok(info) => self.push_ext(id, true, false, true, info),
+                    Ok(info) => self.push_ext(id, true, false, true, None, info),
                     Err(e) => return self.modals.push(Modal::Msg(e)),
                 }
                 self.save_exts();
                 self.sync_exts();
             }
             ExtEv::Added(id, r) => {
+                let is_local = self.exts.iter().any(|e| e.id == id && e.local.is_some());
                 let name = self.exts.iter().find(|e| e.id == id).map(|e| e.info.name.clone()).unwrap_or_default();
                 match r {
-                    Ok(true) => self.modals.push(Modal::Msg(trf("{} sudah terpasang. Muat ulang halaman yang sudah terbuka supaya ikut berjalan di sana.", &[&name]))),
-                    Ok(false) => {}
+                    Ok((real_id, on)) => {
+                        if let Some(e) = self.exts.iter_mut().find(|e| e.id == id) {
+                            if !real_id.is_empty() && real_id != id {
+                                e.id = real_id;
+                            }
+                        }
+                        self.save_exts();
+                        if on {
+                            self.modals.push(Modal::Msg(trf("{} sudah terpasang. Muat ulang halaman yang sudah terbuka supaya ikut berjalan di sana.", &[&name])));
+                        }
+                    }
                     Err(e) => {
                         self.exts.retain(|e| e.id != id);
                         self.save_exts();
-                        let _ = std::fs::remove_dir_all(crx::folder(&self.dir, &id));
+                        if !is_local {
+                            let _ = std::fs::remove_dir_all(crx::folder(&self.dir, &id));
+                        }
                         self.modals.push(Modal::Msg(format!("{} {name}\n\n{e}", tr("Ekstensi tidak bisa dipasang."))));
                     }
                 }
             }
             ExtEv::Gone(id) => {
+                let is_local = self.exts.iter().any(|e| e.id == id && e.local.is_some());
                 self.exts.retain(|e| e.id != id);
                 self.save_exts();
-                let _ = std::fs::remove_dir_all(crx::folder(&self.dir, &id));
-                crx::discard(&self.dir, &id);
+                if !is_local {
+                    let _ = std::fs::remove_dir_all(crx::folder(&self.dir, &id));
+                    crx::discard(&self.dir, &id);
+                }
             }
             ExtEv::Remove(id) => {
                 if let Some(e) = self.exts.iter_mut().find(|e| e.id == id) {
@@ -228,6 +320,22 @@ impl App {
             }
             SHOP => self.open_new(crx::STORE),
             PUZZLE => self.modals.push(Modal::ExtMenu),
+            DEV => {
+                self.set.ext_dev = !self.set.ext_dev;
+                self.save_settings();
+            }
+            UNPACKED => {
+                if self.private {
+                    self.modals.push(Modal::Msg(tr("Ekstensi tidak berjalan di jendela privat.").into()));
+                } else {
+                    self.modals.push(Modal::PickExtFolder);
+                }
+            }
+            RELOAD => {
+                if let Some(id) = self.exts.get(i).filter(|e| !e.gone && e.local.is_some()).map(|e| e.id.clone()) {
+                    self.reload_ext(&id);
+                }
+            }
             OPEN => {
                 if let Some(id) = self.exts.get(i).filter(|e| !e.gone).map(|e| e.id.clone()) {
                     self.open_ext(&id);
@@ -377,15 +485,35 @@ impl App {
         c.fill(&area, k.page);
         let w = s(860).min(area.right - s(40));
         let x = (area.right - w) / 2;
-        let rh = s(82);
+        let dev = self.set.ext_dev;
+        let rh = s(if dev { 100 } else { 82 });
         let list: Vec<usize> = self.live_exts().map(|(i, _)| i).collect();
-        self.scroll_max = (s(150) + list.len() as i32 * rh - (area.bottom - area.top)).max(0);
+        self.scroll_max = (s(216) + list.len() as i32 * rh - (area.bottom - area.top)).max(0);
         let y0 = area.top + s(20) - self.scroll;
         let hero = rect(x, y0, w, s(104));
         self.hero(&c, hero, tr("Ekstensi"), &trf("{} terpasang", &[&list.len()]), "\u{EA86}");
         let bw = c.text_width("Chrome Web Store", &self.fonts.semi) + s(62);
         self.pill(&c, rect(hero.right - s(168) - bw, y0 + s(33), bw, s(38)), "\u{E719}", "Chrome Web Store", Hit::Ext(0, SHOP), false);
-        let y1 = y0 + s(120);
+        let dev_bar = rect(x, y0 + s(118), w, s(56));
+        self.card(&c, &dev_bar, 0.0);
+        let dcy = (dev_bar.top + dev_bar.bottom) / 2;
+        self.chip(&c, dev_bar.left + s(14), dcy, s(32), "\u{E943}");
+        let dev_lbl = tr("Mode pengembang");
+        let dlw = c.text_width(dev_lbl, &self.fonts.bold);
+        c.text(dev_lbl, &rect(dev_bar.left + s(58), dcy - s(14), dlw + s(8), s(28)), &self.fonts.bold, k.text, LEFT);
+        let dt = rect(dev_bar.left + s(70) + dlw, dcy - s(13), s(46), s(26));
+        if dev {
+            c.round2(&dt, s(13), ga, gb);
+        } else {
+            c.round(&dt, s(13), op(lerp(k.hover, k.dim, 0.35)));
+        }
+        c.round(&rect(dt.left + if dev { s(23) } else { s(3) }, dt.top + s(3), s(20), s(20)), s(10), 0xffff_ffff);
+        self.hits.push((inset(&dt, -s(6)), Hit::Ext(0, DEV)));
+        if dev && !self.private {
+            let uw = c.text_width(tr("Muat tanpa paket"), &self.fonts.semi) + s(58);
+            self.pill(&c, rect(dev_bar.right - s(14) - uw, dcy - s(18), uw, s(36)), "\u{E8B7}", "Muat tanpa paket", Hit::Ext(0, UNPACKED), true);
+        }
+        let y1 = dev_bar.bottom + s(14);
         if list.is_empty() {
             let m = if self.private { "Ekstensi tidak berjalan di jendela privat." } else { "Belum ada ekstensi. Buka Chrome Web Store, pilih satu, lalu klik Pasang di Madify." };
             self.empty(&c, rect(x, y1, w, s(160)), "\u{EA86}", tr(m));
@@ -399,9 +527,9 @@ impl App {
                 continue;
             }
             self.card(&c, &r, 0.0);
-            let (on, name, about, more) = {
+            let (on, name, about, more, id, local) = {
                 let e = &self.exts[i];
-                (e.on, format!("{}  {}", e.info.name, e.info.version), e.info.about.clone(), !e.info.options.is_empty())
+                (e.on, format!("{}  {}", e.info.name, e.info.version), e.info.about.clone(), !e.info.options.is_empty(), e.id.clone(), e.local.clone())
             };
             let cy = (r.top + r.bottom) / 2;
             match &self.exts[i].icon {
@@ -420,6 +548,10 @@ impl App {
             end = t.left - s(12);
             self.button(&c, rect(end - s(34), cy - s(17), s(34), s(34)), "\u{E74D}", Hit::Ext(i, REMOVE), true, Some(k.dim));
             end -= s(38);
+            if local.is_some() {
+                self.button(&c, rect(end - s(34), cy - s(17), s(34), s(34)), "\u{E72C}", Hit::Ext(i, RELOAD), true, Some(self.ac()));
+                end -= s(38);
+            }
             if more && on {
                 self.button(&c, rect(end - s(34), cy - s(17), s(34), s(34)), "\u{E713}", Hit::Ext(i, OPTIONS), true, Some(k.dim));
                 end -= s(38);
@@ -429,8 +561,19 @@ impl App {
             self.button(&c, rect(end - s(34), cy - s(17), s(34), s(34)), "\u{E718}", Hit::Ext(i, PIN), true, Some(pc));
             end -= s(38);
             let l = x + s(70);
-            c.text(&name, &RECT { left: l, top: cy - s(22), right: end - s(8), bottom: cy }, &self.fonts.bold, if on { k.text } else { k.dim }, LEFT);
-            c.text(&about, &RECT { left: l, top: cy, right: end - s(8), bottom: cy + s(20) }, &self.fonts.small, k.dim, LEFT);
+            if dev {
+                let title = if local.is_some() { format!("{name}  ·  {}", tr("Ekstensi lokal")) } else { name };
+                let meta = match local {
+                    Some(p) => format!("ID: {id}  ·  {}", p.display()),
+                    None => format!("ID: {id}"),
+                };
+                c.text(&title, &RECT { left: l, top: cy - s(30), right: end - s(8), bottom: cy - s(8) }, &self.fonts.bold, if on { k.text } else { k.dim }, LEFT);
+                c.text(&about, &RECT { left: l, top: cy - s(9), right: end - s(8), bottom: cy + s(11) }, &self.fonts.small, k.dim, LEFT);
+                c.text(&meta, &RECT { left: l, top: cy + s(11), right: end - s(8), bottom: cy + s(30) }, &self.fonts.small, k.dim, LEFT);
+            } else {
+                c.text(&name, &RECT { left: l, top: cy - s(22), right: end - s(8), bottom: cy }, &self.fonts.bold, if on { k.text } else { k.dim }, LEFT);
+                c.text(&about, &RECT { left: l, top: cy, right: end - s(8), bottom: cy + s(20) }, &self.fonts.small, k.dim, LEFT);
+            }
         }
     }
 }

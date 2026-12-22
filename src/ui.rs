@@ -518,7 +518,11 @@ impl App {
         };
         c.text(g, &rect(o.left + s(9), o.top, s(22), s(34)), &self.fonts.icon, fg, CENTER);
         if page == Page::Web {
+            let has_media = !self.tabs[self.active].media.is_empty();
             let tr_x = if self.private { o.right - s(34) } else { o.right - s(64) };
+            if has_media {
+                self.button(&c, rect(tr_x - s(30), o.top + s(3), s(28), s(28)), "\u{E714}", Hit::Media, true, Some(ac));
+            }
             let tr_col = if translated || translating { ac } else { k.dim };
             self.button(&c, rect(tr_x, o.top + s(3), s(28), s(28)), "\u{F2B7}", Hit::Translate, true, Some(tr_col));
             if !self.private {
@@ -533,7 +537,8 @@ impl App {
             let bw = c.text_width(tr(label), &self.fonts.semi) + s(28);
             // Di jendela sempit alamatnya lebih penting daripada tombolnya.
             if o.right - o.left > bw + s(170) {
-                let right_pad = if self.private { s(38) } else { s(68) };
+                let media_pad = if page == Page::Web && !self.tabs[self.active].media.is_empty() { s(30) } else { 0 };
+                let right_pad = if self.private { s(38) } else { s(68) } + media_pad;
                 let r = rect(o.right - right_pad - bw, o.top + s(4), bw, s(26));
                 let hit = Hit::Ext(0, super::ext::INSTALL);
                 let main = label != "Terpasang";
@@ -1670,6 +1675,7 @@ impl App {
                         cmd("\u{E8A7}", "Video di jendela kecil", "Alt+P", Cmd::Pip),
                         cmd("\u{E736}", "Mode Baca", "", Cmd::Reader),
                         cmd("\u{F2B7}", "Terjemahkan halaman", "Alt+T", Cmd::Translate),
+                        cmd("\u{E714}", "Unduh media", "", Cmd::Media),
                         cmd("\u{E749}", "Cetak", "Ctrl+P", Cmd::Print),
                         sep(),
                         cmd("\u{E950}", "Pemakaian memori", "", Cmd::Memory),
@@ -1804,6 +1810,35 @@ impl App {
                         v.push(Item { look: Look::Row, glyph: "", text: label.into(), key: "", on: self.set.tr_lang.eq_ignore_ascii_case(code), ev: Some(Ev::TrLang(code.into())) });
                     }
                     self.open_menu(v, 270, 9, Some(Hit::Translate));
+                }
+                Modal::MediaMenu => {
+                    let items = self.tabs[self.active].media.clone();
+                    let mut v = vec![Item { look: Look::Row, glyph: "\u{E714}", text: tr("Media di halaman ini").into(), key: "", on: false, ev: None }];
+                    v.push(sep());
+                    if items.is_empty() {
+                        v.push(Item { look: Look::Row, glyph: "", text: tr("Tidak ada media yang terdeteksi di halaman ini.").into(), key: "", on: false, ev: None });
+                    } else {
+                        for m in items {
+                            let badge = m.badge();
+                            let glyph = match m.kind {
+                                crate::media::Kind::Audio => "\u{E8D6}",
+                                crate::media::Kind::Hls => "\u{E768}",
+                                crate::media::Kind::Video => "\u{E714}",
+                            };
+                            v.push(Item {
+                                look: Look::Row,
+                                glyph,
+                                text: m.display_label(),
+                                key: badge,
+                                on: false,
+                                ev: Some(Ev::MediaDl(m)),
+                            });
+                        }
+                    }
+                    v.push(sep());
+                    v.push(cmd("\u{E896}", "Buka daftar unduhan", "Ctrl+J", Cmd::Downloads));
+                    let anchor = self.hits.iter().any(|(_, h)| *h == Hit::Media).then_some(Hit::Media).or(Some(Hit::Menu));
+                    self.open_menu(v, 360, 10, anchor);
                 }
                 Modal::ExtOne(i) => {
                     if let Some((id, name, on, pinned)) = self.ext_at(i) {

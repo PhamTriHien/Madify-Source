@@ -411,4 +411,24 @@ mod tests {
         assert_eq!(offered("<app><updatecheck status=\"noupdate\"/></app>"), None);
         assert_eq!(page(&"../x.html".into()), "");
     }
+
+    #[test]
+    fn reads_unpacked_manifest() {
+        let base = std::env::temp_dir().join(format!("madify-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(read(&base).is_err());
+
+        let mv2 = r#"{"manifest_version":2,"name":"Old","version":"1.0"}"#;
+        std::fs::write(base.join("manifest.json"), mv2).unwrap();
+        assert!(read(&base).is_err());
+
+        let mv3 = r#"{"manifest_version":3,"name":"Local Helper","version":"2.1","description":"Test unpacked","action":{"default_popup":"popup.html"}}"#;
+        std::fs::write(base.join("manifest.json"), mv3).unwrap();
+        let info = read(&base).unwrap();
+        assert_eq!(info.name, "Local Helper");
+        assert_eq!(info.version, "2.1");
+        assert_eq!(info.popup, "popup.html");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

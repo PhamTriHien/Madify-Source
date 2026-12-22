@@ -1,362 +1,375 @@
-# Indonesia|English|Español|简体中文. Kolom pertama adalah kunci di kode; {} diisi saat berjalan.
-Tab baru|New tab|Nueva pestaña|新标签页
-Riwayat|History|Historial|历史记录
-Bookmark|Bookmarks|Marcadores|书签
-Pengaturan|Settings|Ajustes|设置
-Pemakaian memori|Memory usage|Uso de memoria|内存占用
-Unduhan|Downloads|Descargas|下载
-Tampilan|Appearance|Apariencia|外观
-Wallpaper, warna, dan tema|Themes, wallpaper, and colors|Temas, fondo y colores|主题、壁纸与颜色
-Khas Madify|Only in Madify|Propio de Madify|Madify 特色
-Fitur yang lahir di Madify|Features born in Madify|Funciones nacidas en Madify|源自 Madify 的功能
-Performa|Performance|Rendimiento|性能
-Memori dan tab yang tidur|Memory and sleeping tabs|Memoria y pestañas dormidas|内存与休眠标签页
-Privasi|Privacy|Privacidad|隐私
-Iklan, pelacak, dan jejak|Ads, trackers, and traces|Anuncios, rastreadores y huellas|广告、跟踪器与痕迹
-Umum|General|General|常规
-Bahasa, pencarian, dan penyimpanan|Language, search, and storage|Idioma, búsqueda y datos|语言、搜索与存储
-Pintasan|Shortcuts|Atajos|快捷键
-Semua tombol cepat|Every keyboard shortcut|Todos los atajos de teclado|所有键盘快捷键
-Akun|Account|Cuenta|账户
-Profil kamu di Madify|Your Madify profile|Tu perfil de Madify|你的 Madify 个人资料
-Tentang|About|Acerca de|关于
-Versi dan mesin|Version and engine|Versión y motor|版本与引擎
-Api|Fire|Fuego|火焰
-Ungu|Violet|Violeta|紫罗兰
-Laut|Ocean|Océano|海洋
-Hutan|Forest|Bosque|森林
-Emas|Gold|Oro|金色
-Mawar|Rose|Rosa|玫瑰
-Kawah|Crater|Cráter|火山口
-Bara|Ember|Brasa|余烬
-Aurora|Aurora|Aurora|极光
-Batik Api|Fire Batik|Batik de fuego|火焰蜡染
-Samudra|Sea|Mar|大海
-Nebula|Nebula|Nebulosa|星云
-Gambar sendiri|Your own image|Tu propia imagen|自定义图片
-Sudah hemat|Already lean|Ya optimizado|已是最省
-Padam…|Dousing…|Apagando…|休眠中…
-Tab Bara|Ember tab|Pestaña Brasa|余烬标签页
-Tab Bara  ·  hangus dalam {} menit  ·  tanpa riwayat|Ember tab  ·  burns out in {} min  ·  no history|Pestaña Brasa  ·  se apaga en {} min  ·  sin historial|余烬标签页  ·  {} 分钟后燃尽  ·  不留历史
-Selamat pagi|Good morning|Buenos días|早上好
-Selamat siang|Good afternoon|Buenas tardes|下午好
-Selamat sore|Good afternoon|Buenas tardes|下午好
-Selamat malam|Good evening|Buenas noches|晚上好
-Cari di web atau ketik alamat|Search the web or type an address|Busca en la web o escribe una dirección|搜索网络或输入网址
-{} iklan dan pelacak diblokir|{} ads and trackers blocked|{} anuncios y rastreadores bloqueados|已拦截 {} 个广告和跟踪器
-Wallpaper|Wallpaper|Fondo|壁纸
-Wallpaper home page|Home page wallpaper|Fondo de la página de inicio|主页壁纸
-Otomatis|Automatic|Automático|自动
-Gelap|Dark|Oscuro|深色
-Terang|Light|Claro|浅色
-Mode warna|Color mode|Modo de color|颜色模式
-Otomatis mengikuti Windows|Automatic follows Windows|Automático sigue a Windows|自动跟随 Windows
-Bar bookmark|Bookmarks bar|Barra de marcadores|书签栏
-Deretan bookmark di bawah kotak alamat|Your bookmarks below the address bar|Tus marcadores bajo la barra de direcciones|在地址栏下方显示书签
-Kawah Hidup|Living Crater|Cráter vivo|活火山
-Lava di wallpaper Kawah membesar saat memori naik, langitnya ikut jam|Lava grows as memory rises, and the sky follows the clock|La lava crece con la memoria y el cielo sigue la hora|内存越高熔岩越旺，天空随时间变化
-5 menit|5 min|5 min|5 分钟
-10 menit|10 min|10 min|10 分钟
-30 menit|30 min|30 min|30 分钟
-1 jam|1 hour|1 hora|1 小时
-Tab Bara: waktu hangus|Ember tab: burn time|Pestaña Brasa: duración|余烬标签页：燃尽时间
-Tab privat yang menutup dirinya sendiri|A private tab that closes itself|Una pestaña privada que se cierra sola|会自动关闭的私密标签页
-Buka Tab Bara|Open an Ember tab|Abrir una pestaña Brasa|打开余烬标签页
-Riwayat dan cookie-nya ikut hangus. Ctrl+Shift+E|History and cookies burn with it. Ctrl+Shift+E|El historial y las cookies se queman con ella. Ctrl+Shift+E|历史和 Cookie 一并销毁。Ctrl+Shift+E
-Nyalakan|Light it|Encender|点燃
-Padamkan|Douse|Apagar|休眠
-Tidurkan semua tab lain sekarang, tanpa menutupnya|Put every other tab to sleep now, without closing it|Duerme ahora las demás pestañas sin cerrarlas|立即休眠其他标签页而不关闭
-Aplikasi Madify {} MB, sisanya mesin web|Madify app {} MB, the rest is the web engine|App Madify {} MB, el resto es el motor web|Madify 应用 {} MB，其余为网页引擎
-{} tab tidur  ·  {} tab belum dimuat|{} tabs asleep  ·  {} tabs not loaded|{} pestañas dormidas  ·  {} sin cargar|{} 个休眠  ·  {} 个未加载
-Rincian|Details|Detalles|详情
-Mati|Off|No|关闭
-Batas memori|Memory limit|Límite de memoria|内存上限
-Lewat batas, tab lain langsung ditidurkan|Past the limit, other tabs go to sleep right away|Al superarlo, las demás pestañas se duermen|超过上限时立即休眠其他标签页
-15 dtk|15 s|15 s|15 秒
-30 dtk|30 s|30 s|30 秒
-1 mnt|1 min|1 min|1 分钟
-5 mnt|5 min|5 min|5 分钟
-15 mnt|15 min|15 min|15 分钟
-30 mnt|30 min|30 min|30 分钟
-Tidak|Never|Nunca|从不
-Tidurkan tab|Put tabs to sleep|Dormir pestañas|休眠标签页
-Kecuali yang bersuara atau mengunduh|Except tabs with sound or downloads|Salvo las que tienen audio o descargas|播放声音或下载中的除外
-Lepas dari memori|Unload from memory|Descargar de la memoria|从内存中卸载
-Paling hemat, tapi isian formulir hilang|Saves the most, but form input is lost|Ahorra más, pero se pierden los formularios|最省内存，但会丢失表单内容
-Blokir iklan dan pelacak|Block ads and trackers|Bloquear anuncios y rastreadores|拦截广告和跟踪器
-{} permintaan diblokir sejak Madify dibuka|{} requests blocked since Madify opened|{} solicitudes bloqueadas desde que se abrió Madify|自启动以来已拦截 {} 个请求
-{} halaman tersimpan di komputer ini|{} pages saved on this computer|{} páginas guardadas en este equipo|此电脑上保存了 {} 个页面
-Hapus riwayat|Clear history|Borrar historial|清除历史
-Cookie, cache, dan data situs|Cookies, cache, and site data|Cookies, caché y datos de sitios|Cookie、缓存和网站数据
-Kamu akan keluar dari semua akun di Madify|You will be signed out of every site|Se cerrará la sesión en todos los sitios|你将退出所有网站的登录
-Hapus data|Clear data|Borrar datos|清除数据
-Bahasa|Language|Idioma|语言
-Bahasa halaman web ikut berubah setelah Madify dibuka ulang|Websites follow after Madify restarts|Los sitios web cambian al reiniciar Madify|网页语言在重启 Madify 后生效
-Mesin pencari|Search engine|Buscador|搜索引擎
-Dipakai saat ketikan bukan alamat|Used when what you type is not an address|Se usa cuando no escribes una dirección|输入内容不是网址时使用
-Pulihkan tab saat Madify dibuka|Restore tabs when Madify opens|Restaurar pestañas al abrir Madify|启动时恢复标签页
-Halaman baru dimuat ketika tabnya diklik|Pages load only when you click their tab|Las páginas se cargan al hacer clic|点击标签页时才加载
-Folder data|Data folder|Carpeta de datos|数据文件夹
-Buka folder|Open folder|Abrir carpeta|打开文件夹
-Tutup tab|Close tab|Cerrar pestaña|关闭标签页
-Buka lagi tab tertutup|Reopen closed tab|Reabrir pestaña cerrada|重新打开关闭的标签页
-Pindah tab|Switch tab|Cambiar de pestaña|切换标签页
-Kotak alamat|Address bar|Barra de direcciones|地址栏
-Bookmark halaman|Bookmark this page|Guardar en marcadores|收藏此页
-Cari di halaman|Find in page|Buscar en la página|页内查找
-Jendela privat|Private window|Ventana privada|隐私窗口
-Muat ulang|Reload|Recargar|重新加载
-Layar penuh|Full screen|Pantalla completa|全屏
-Home page|Home page|Página de inicio|主页
-Versi {}|Version {}|Versión {}|版本 {}
-Aplikasi ditulis dengan Rust  ·  Mesin web: WebView2 {}|App written in Rust  ·  Web engine: WebView2 {}|App escrita en Rust  ·  Motor web: WebView2 {}|应用使用 Rust 编写  ·  网页引擎：WebView2 {}
-Putar ulang sambutan|Replay the welcome tour|Repetir la bienvenida|重播欢迎向导
-Animasi pembuka dan pilihan awal|Opening animation and first choices|Animación inicial y primeras opciones|开场动画与初始选项
-Putar|Play|Ver|播放
-{} kunjungan tersimpan di komputer ini|{} visits saved on this computer|{} visitas guardadas en este equipo|此电脑上保存了 {} 次访问
-{} situs tersimpan|{} saved sites|{} sitios guardados|已保存 {} 个网站
-Total {} MB  ·  diperbarui otomatis|Total {} MB  ·  updates by itself|Total {} MB  ·  se actualiza solo|共 {} MB  ·  自动更新
-Hapus semua|Clear all|Borrar todo|全部清除
-Belum ada riwayat|No history yet|Aún no hay historial|暂无历史记录
-Belum ada bookmark. Klik bintang di kotak alamat untuk menambah.|No bookmarks yet. Click the star in the address bar to add one.|Aún no hay marcadores. Haz clic en la estrella para añadir uno.|暂无书签。点击地址栏中的星标即可添加。
-{} MB terpakai  ·  {} tab, {} tidur|{} MB used  ·  {} tabs, {} asleep|{} MB en uso  ·  {} pestañas, {} dormidas|已用 {} MB  ·  {} 个标签页，{} 个休眠
-Privat|Private|Privada|隐私
-Zoom|Zoom|Zoom|缩放
-Cetak|Print|Imprimir|打印
-Keluar|Exit|Salir|退出
-tanpa batas|no limit|sin límite|无上限
-batas {} MB|limit {} MB|límite {} MB|上限 {} MB
-{} MB terpakai, {}|{} MB used, {}|{} MB en uso, {}|已用 {} MB，{}
-Padamkan {} tab lain|Douse {} other tabs|Apagar {} pestañas más|休眠其他 {} 个标签页
-Padamkan tab lain|Douse other tabs|Apagar las demás pestañas|休眠其他标签页
-Rincian memori|Memory details|Detalles de memoria|内存详情
-Atur batas memori|Set the memory limit|Fijar el límite de memoria|设置内存上限
-Duplikat tab|Duplicate tab|Duplicar pestaña|复制标签页
-Bunyikan tab|Unmute tab|Activar sonido|取消静音
-Bisukan tab|Mute tab|Silenciar pestaña|静音标签页
-Isi ulang waktu hangus|Refill burn time|Recargar el tiempo|重新计时
-Tutup tab lainnya|Close other tabs|Cerrar las demás|关闭其他标签页
-Buka di tab baru|Open in a new tab|Abrir en pestaña nueva|在新标签页中打开
-Hapus bookmark|Delete bookmark|Eliminar marcador|删除书签
-Pilih gambar sendiri|Choose your own image|Elegir tu propia imagen|选择自己的图片
-Pengaturan tampilan|Appearance settings|Ajustes de apariencia|外观设置
-Oke|OK|Aceptar|好
-Batal|Cancel|Cancelar|取消
-Hapus|Delete|Eliminar|删除
-Tab ini masih mengunduh berkas. Tutup dan batalkan unduhannya?|This tab is still downloading a file. Close it and cancel the download?|Esta pestaña sigue descargando. ¿Cerrarla y cancelar la descarga?|此标签页仍在下载文件。要关闭并取消下载吗？
-Masih ada unduhan yang berjalan. Keluar dan batalkan unduhannya?|Downloads are still running. Exit and cancel them?|Aún hay descargas en curso. ¿Salir y cancelarlas?|仍有下载正在进行。要退出并取消吗？
-Hapus semua riwayat? Tindakan ini tidak bisa dibatalkan.|Clear all history? This cannot be undone.|¿Borrar todo el historial? No se puede deshacer.|清除所有历史记录？此操作无法撤销。
-Hapus semua cookie, cache, dan data situs? Kamu akan keluar dari semua akun di Madify.|Clear all cookies, cache, and site data? You will be signed out of every site.|¿Borrar cookies, caché y datos de sitios? Se cerrará la sesión en todos los sitios.|清除所有 Cookie、缓存和网站数据？你将退出所有网站的登录。
-Halaman tidak bisa dibuka.|The page could not be opened.|No se pudo abrir la página.|无法打开页面。
-Mesin web (WebView2 Runtime) tidak bisa dijalankan. Pastikan sudah terpasang dan disk tidak penuh.|The web engine (WebView2 Runtime) could not start. Make sure it is installed and the disk is not full.|El motor web (WebView2 Runtime) no pudo iniciarse. Comprueba que esté instalado y que haya espacio.|网页引擎（WebView2 Runtime）无法启动。请确认已安装且磁盘未满。
-Alamat tidak valid:|Invalid address:|Dirección no válida:|网址无效：
-Data Madify gagal disimpan. Periksa ruang kosong di disk.|Madify could not save its data. Check the free disk space.|Madify no pudo guardar sus datos. Revisa el espacio en disco.|Madify 无法保存数据。请检查磁盘空间。
-Mesin web berhenti berulang kali. Tab dikembalikan ke home page.|The web engine keeps stopping. The tab went back to the home page.|El motor web se detiene una y otra vez. La pestaña volvió al inicio.|网页引擎反复停止。标签页已返回主页。
-Cookie, cache, dan data situs dihapus.|Cookies, cache, and site data were cleared.|Se borraron las cookies, la caché y los datos.|Cookie、缓存和网站数据已清除。
-Buka satu situs dulu, lalu coba lagi. Mesin web sedang tidak menyala.|Open any website first, then try again. The web engine is not running.|Abre un sitio web e inténtalo de nuevo. El motor web no está activo.|请先打开任意网站再重试。网页引擎未运行。
-Buka halaman web dulu untuk memakai fitur ini.|Open a web page first to use this.|Abre una página web para usar esta función.|请先打开网页再使用此功能。
-Gambar itu tidak bisa dibaca. Pakai berkas JPG, PNG, atau BMP.|That image could not be read. Use a JPG, PNG, or BMP file.|No se pudo leer la imagen. Usa un archivo JPG, PNG o BMP.|无法读取该图片。请使用 JPG、PNG 或 BMP 文件。
-Wallpaper gagal disimpan.|The wallpaper could not be saved.|No se pudo guardar el fondo.|无法保存壁纸。
-Jendela privat gagal dibuka.|The private window could not be opened.|No se pudo abrir la ventana privada.|无法打开隐私窗口。
-Aplikasi Madify (Rust)|Madify app (Rust)|App Madify (Rust)|Madify 应用（Rust）
-Mesin web: induk|Web engine: main|Motor web: principal|网页引擎：主进程
-Mesin web: halaman|Web engine: page|Motor web: página|网页引擎：页面
-Mesin web: grafis (GPU)|Web engine: graphics (GPU)|Motor web: gráficos (GPU)|网页引擎：图形（GPU）
-Mesin web: jaringan/audio/penyimpanan|Web engine: network/audio/storage|Motor web: red/audio/almacenamiento|网页引擎：网络/音频/存储
-Mesin web: lainnya|Web engine: other|Motor web: otros|网页引擎：其他
-Pilih wallpaper|Choose a wallpaper|Elige un fondo|选择壁纸
-{} berjalan  ·  {}/dtk|{} running  ·  {}/s|{} en curso  ·  {}/s|{} 个进行中  ·  {}/秒
-{} berkas|{} in the list|{} en la lista|列表中有 {} 个
-Belum ada unduhan|No downloads yet|Aún no hay descargas|暂无下载
-{} dari {}  ·  {}/dtk  ·  sisa {}|{} of {}  ·  {}/s  ·  {} left|{} de {}  ·  {}/s  ·  quedan {}|{} / {}  ·  {}/秒  ·  剩余 {}
-{}  ·  {}/dtk|{}  ·  {}/s|{}  ·  {}/s|{}  ·  {}/秒
-Dijeda  ·  {} dari {}|Paused  ·  {} of {}|En pausa  ·  {} de {}|已暂停  ·  {} / {}
-Selesai  ·  {}  ·  rata-rata {}/dtk|Done  ·  {}  ·  average {}/s|Lista  ·  {}  ·  media {}/s|已完成  ·  {}  ·  平均 {}/秒
-Selesai  ·  {}|Done  ·  {}|Lista  ·  {}|已完成  ·  {}
-Selesai|Done|Lista|已完成
-Dijeda|Paused|En pausa|已暂停
-Dibatalkan|Canceled|Cancelada|已取消
-Ditahan pemeriksaan keamanan|Held by the security check|Retenida por el control de seguridad|被安全检查拦截
-Ruang disk tidak cukup|Not enough disk space|No hay espacio en disco|磁盘空间不足
-Koneksi terputus|Connection lost|Conexión perdida|连接已断开
-Server menolak unduhan ini|The server refused this download|El servidor rechazó la descarga|服务器拒绝了此下载
-Berkas gagal ditulis|The file could not be written|No se pudo escribir el archivo|无法写入文件
-Buka|Open|Abrir|打开
-Folder|Folder|Carpeta|文件夹
-Jeda|Pause|Pausar|暂停
-Lanjut|Resume|Reanudar|继续
-Tinjau|Review|Revisar|查看
-Berkasnya sudah tidak ada di folder unduhan.|The file is no longer in the downloads folder.|El archivo ya no está en la carpeta de descargas.|文件已不在下载文件夹中。
-{} dtk|{} s|{} s|{} 秒
-{} mnt {} dtk|{} min {} s|{} min {} s|{} 分 {} 秒
-{} jam {} mnt|{} h {} min|{} h {} min|{} 小时 {} 分
-Selamat datang di Madify|Welcome to Madify|Te damos la bienvenida a Madify|欢迎使用 Madify
-Ringan, hangat, dan sepenuhnya milikmu|Light, warm, and all yours|Ligero, cálido y todo tuyo|轻巧、温暖，完全属于你
-Mulai|Get started|Empezar|开始
-Pilih suasanamu|Pick your mood|Elige tu ambiente|选择你的风格
-Wallpaper di belakang langsung ikut berubah|The wallpaper behind changes as you choose|El fondo cambia mientras eliges|背后的壁纸会随选择变化
-Atur sesukamu|Make it yours|Hazlo tuyo|随心设置
-Semua ini bisa diubah lagi di Pengaturan|You can change all of this later in Settings|Podrás cambiarlo todo en Ajustes|以后都可在设置中更改
-Siapa yang memakai Madify?|Who is using Madify?|¿Quién usa Madify?|谁在使用 Madify？
-Masuk kalau mau disapa dengan namamu. Boleh dilewati.|Sign in to be greeted by name. You can skip this.|Inicia sesión para un saludo con tu nombre. Puedes omitirlo.|登录后将以你的名字问候。可以跳过。
-Kembali|Back|Atrás|返回
-Lanjutkan|Continue|Continuar|继续
-Lewati|Skip|Omitir|跳过
-Mulai jelajah|Start browsing|Empezar a navegar|开始浏览
-Masuk dengan Google|Sign in with Google|Iniciar sesión con Google|使用 Google 登录
-Belum masuk|Not signed in|Sin iniciar sesión|未登录
-Nama dan foto profilmu tampil di Madify|Your name and photo appear in Madify|Tu nombre y foto aparecen en Madify|你的名字和头像将显示在 Madify 中
-Keluar dari akun|Sign out|Cerrar sesión|退出登录
-Menunggu di browser…|Waiting in your browser…|Esperando en tu navegador…|正在浏览器中等待…
-Selesaikan login di browser yang baru terbuka|Finish signing in in the browser that just opened|Termina de iniciar sesión en el navegador que se abrió|请在刚打开的浏览器中完成登录
-Login Google belum aktif: berkas google.json belum ada|Google sign-in is not set up yet: google.json is missing|El inicio con Google no está configurado: falta google.json|Google 登录尚未配置：缺少 google.json
-Login Google butuh berkas google.json dari Google Cloud di samping Madify.exe. Langkahnya ada di README.md.|Google sign-in needs a google.json file from Google Cloud next to Madify.exe. The steps are in README.md.|El inicio con Google necesita un archivo google.json de Google Cloud junto a Madify.exe. Los pasos están en README.md.|Google 登录需要将 Google Cloud 的 google.json 放在 Madify.exe 旁边。步骤见 README.md。
-Login gagal. Coba lagi.|Sign-in failed. Try again.|No se pudo iniciar sesión. Inténtalo de nuevo.|登录失败，请重试。
-Privasi akun|Account privacy|Privacidad de la cuenta|账户隐私
-Hanya nama, email, dan foto yang disimpan, di komputer ini saja|Only your name, email, and photo are kept, on this computer only|Solo se guardan tu nombre, correo y foto, en este equipo|仅在此电脑上保存姓名、邮箱和头像
-Tema|Theme|Tema|主题
-Es|Ice|Hielo|冰蓝
-Neon|Neon|Neón|霓虹
-Senja|Sunset|Atardecer|日落
-Matcha|Matcha|Matcha|抹茶
-Kopi|Coffee|Café|咖啡
-Grafit|Graphite|Grafito|石墨
-DNS|DNS|DNS|DNS
-Server alamat yang dipakai Madify|The address server Madify uses|El servidor de direcciones de Madify|Madify 使用的域名服务器
-Sistem|System|Sistema|系统
-Ikut pengaturan Windows|Follows Windows settings|Sigue los ajustes de Windows|跟随 Windows 设置
-Blokir situs berbahaya|Blocks harmful sites|Bloquea sitios dañinos|拦截恶意网站
-Blokir iklan|Blocks ads|Bloquea anuncios|拦截广告
-Aman untuk keluarga|Family friendly|Apto para la familia|家庭友好
-Alamat sendiri|Custom|Personalizado|自定义
-Server DoH pilihanmu|Your own DoH server|Tu propio servidor DoH|你自己的 DoH 服务器
-Alamat DNS harus berupa server DoH, contohnya dns:https://dns.google/dns-query|A DNS address must be a DoH server, for example dns:https://dns.google/dns-query|La dirección DNS debe ser un servidor DoH, por ejemplo dns:https://dns.google/dns-query|DNS 地址必须是 DoH 服务器，例如 dns:https://dns.google/dns-query
-Terapkan sekarang|Apply now|Aplicar ahora|立即应用
-Semua halaman yang terbuka akan dimuat ulang|Every open page will reload|Se recargarán todas las páginas abiertas|所有打开的页面都会重新加载
-Terapkan|Apply|Aplicar|应用
-DNS bawaan sistem dipakai|Using the system DNS|Usando el DNS del sistema|正在使用系统 DNS
-DNS pilihanmu dipakai|Using your chosen DNS|Usando el DNS que elegiste|正在使用你选择的 DNS
-DNS Windows kamu tidak diubah|Your Windows DNS is not changed|No se cambia el DNS de Windows|不会更改 Windows 的 DNS
-Terenkripsi, dan hanya berlaku di Madify|Encrypted, and only inside Madify|Cifrado, y solo dentro de Madify|已加密，仅在 Madify 内生效
-Tunggu unduhan selesai dulu, lalu coba lagi.|Wait for the downloads to finish, then try again.|Espera a que terminen las descargas e inténtalo de nuevo.|请等待下载完成后再试。
-Alamat ini tidak ditemukan|This address was not found|No se encontró esta dirección|找不到此网址
-Periksa ejaannya, koneksi internet, atau pilihan DNS|Check the spelling, your connection, or your DNS choice|Revisa la ortografía, la conexión o el DNS|请检查拼写、网络连接或 DNS 设置
-Situs ini terlalu lama menjawab|This site took too long to answer|Este sitio tardó demasiado en responder|此网站响应时间过长
-Coba lagi sebentar lagi|Try again in a moment|Inténtalo de nuevo en un momento|请稍后重试
-Koneksi ke situs ini tidak aman|The connection to this site is not secure|La conexión con este sitio no es segura|与此网站的连接不安全
-Sertifikatnya bermasalah, jadi Madify tidak membukanya|Its certificate has a problem, so Madify did not open it|Su certificado tiene un problema y Madify no lo abrió|其证书存在问题，因此 Madify 未打开它
-Situs ini tidak bisa dihubungi|This site can't be reached|No se puede acceder a este sitio|无法访问此网站
-Periksa koneksi internet, lalu coba lagi|Check your internet connection, then try again|Revisa tu conexión a internet e inténtalo de nuevo|请检查网络连接后重试
-Coba lagi|Try again|Reintentar|重试
-Pilih DNS|Choose DNS|Elegir DNS|选择 DNS
-Beri tahu versi baru|Tell me about new versions|Avisar de nuevas versiones|有新版本时通知我
-Madify menanyakan rilis terbaru ke GitHub|Madify asks GitHub for the latest release|Madify consulta en GitHub la última versión|Madify 向 GitHub 查询最新版本
-Madify {} sudah tersedia|Madify {} is available|Madify {} ya está disponible|Madify {} 已发布
-Madify dibuka ulang setelah diperbarui, tab kamu tetap ada|Madify reopens after updating, and your tabs stay|Madify se reabre tras actualizarse y conserva tus pestañas|更新后 Madify 会重新打开，标签页会保留
-Perbarui|Update|Actualizar|更新
-Mengunduh…|Downloading…|Descargando…|正在下载…
-Pembaruan gagal. Coba lagi nanti.|The update failed. Try again later.|La actualización falló. Inténtalo más tarde.|更新失败，请稍后重试。
-Pasang Madify|Install Madify|Instalar Madify|安装 Madify
-Browser ringan yang ditulis dengan Rust|A light browser written in Rust|Un navegador ligero escrito en Rust|用 Rust 编写的轻量浏览器
-Pintasan di desktop|Desktop shortcut|Acceso en el escritorio|桌面快捷方式
-Pintasan di menu Start|Start menu shortcut|Acceso en el menú Inicio|开始菜单快捷方式
-Pasang sekarang|Install now|Instalar ahora|立即安装
-Menyalakan api…|Lighting the fire…|Encendiendo el fuego…|正在点燃火焰…
-Memperbarui Madify…|Updating Madify…|Actualizando Madify…|正在更新 Madify…
-Madify siap dipakai|Madify is ready|Madify está listo|Madify 已准备就绪
-Selamat menjelajah|Enjoy browsing|Disfruta navegando|尽情浏览吧
-Buka Madify|Open Madify|Abrir Madify|打开 Madify
-Copot Madify|Uninstall Madify|Desinstalar Madify|卸载 Madify
-Aplikasi dan pintasannya akan dihapus dari komputer ini|The app and its shortcuts will be removed from this computer|Se eliminarán la app y sus accesos de este equipo|将从此电脑移除应用及其快捷方式
-Hapus juga bookmark, riwayat, dan pengaturan|Also delete bookmarks, history, and settings|Borrar también marcadores, historial y ajustes|同时删除书签、历史和设置
-Copot|Uninstall|Desinstalar|卸载
-Tidak jadi|Keep Madify|Conservar Madify|保留 Madify
-Memadamkan api…|Putting out the fire…|Apagando el fuego…|正在熄灭火焰…
-Madify sudah dicopot|Madify was removed|Madify se ha eliminado|Madify 已卸载
-Terima kasih sudah memakai Madify|Thank you for using Madify|Gracias por usar Madify|感谢使用 Madify
-Data kamu tetap disimpan di komputer ini|Your data is still kept on this computer|Tus datos siguen en este equipo|你的数据仍保留在此电脑上
-Tutup|Close|Cerrar|关闭
-Tutup Madify dulu, lalu coba lagi|Close Madify first, then try again|Cierra Madify e inténtalo de nuevo|请先关闭 Madify，然后重试
-Pemasangan gagal|The installation failed|La instalación falló|安装失败
-Pencopotan gagal|The uninstall failed|La desinstalación falló|卸载失败
-Perlu WebView2 Runtime dari Microsoft untuk membuka situs|Opening websites needs Microsoft's WebView2 Runtime|Para abrir sitios hace falta WebView2 Runtime de Microsoft|打开网站需要 Microsoft 的 WebView2 Runtime
-Perbarui Madify|Update Madify|Actualizar Madify|更新 Madify
-Versi {} terpasang, versi {} siap dipasang|Version {} is installed, version {} is ready|Tienes la versión {}, la {} está lista|已安装版本 {}，可更新到版本 {}
-Madify sudah terpasang|Madify is already installed|Madify ya está instalado|Madify 已安装
-Versi {}, sama dengan installer ini|Version {}, the same as this installer|Versión {}, la misma que este instalador|版本 {}，与此安装程序相同
-Versi {} lebih baru dari installer ini ({})|Version {} is newer than this installer ({})|La versión {} es más reciente que este instalador ({})|版本 {} 比此安装程序 ({}) 更新
-Pasang ulang|Reinstall|Reinstalar|重新安装
-Tab vertikal|Vertical tabs|Pestañas verticales|垂直标签页
-Tab mendatar|Horizontal tabs|Pestañas horizontales|水平标签页
-Tab berjajar ke bawah di sisi kiri. Ctrl+Shift+,|Tabs run down the left side. Ctrl+Shift+,|Las pestañas van en el lado izquierdo. Ctrl+Shift+,|标签页显示在左侧。Ctrl+Shift+,
-Browser default|Default browser|Navegador predeterminado|默认浏览器
-Tautan dari aplikasi lain dibuka di Madify|Links from other apps open in Madify|Los enlaces de otras aplicaciones se abren en Madify|其他应用中的链接会在 Madify 中打开
-Buka pengaturan Windows, lalu pilih Madify|Opens Windows settings, where you choose Madify|Abre la configuración de Windows para elegir Madify|打开 Windows 设置并选择 Madify
-Jadikan default|Make default|Predeterminar|设为默认
-Pengaturan Windows tidak bisa dibuka.|Windows settings could not be opened.|No se pudo abrir la configuración de Windows.|无法打开 Windows 设置。
-Impor bookmark|Import bookmarks|Importar marcadores|导入书签
-Dari Chrome, Edge, Brave, Vivaldi, atau Opera di komputer ini|From Chrome, Edge, Brave, Vivaldi, or Opera on this computer|Desde Chrome, Edge, Brave, Vivaldi u Opera en este equipo|从此电脑上的 Chrome、Edge、Brave、Vivaldi 或 Opera 导入
-Impor|Import|Importar|导入
-Tidak ada bookmark dari browser lain di komputer ini.|No bookmarks from other browsers were found on this computer.|No se encontraron marcadores de otros navegadores en este equipo.|在此电脑上未找到其他浏览器的书签。
-Bookmark di browser itu tidak bisa dibaca.|The bookmarks in that browser could not be read.|No se pudieron leer los marcadores de ese navegador.|无法读取该浏览器的书签。
-{} bookmark ditambahkan. Yang sudah ada tidak digandakan.|{} bookmarks added. Ones you already had were skipped.|{} marcadores añadidos. Se omitieron los que ya tenías.|已添加 {} 个书签，已有的书签已跳过。
-Video di jendela kecil|Picture-in-picture|Imagen en imagen|画中画
-Tidak ada video yang bisa dipindah di halaman ini. Putar videonya dulu, lalu coba lagi.|No video on this page can be moved. Play the video first, then try again.|Ningún vídeo de esta página se puede mover. Reprodúcelo primero e inténtalo de nuevo.|此页面没有可移动的视频。请先播放视频，然后重试。
-Ekstensi|Extensions|Extensiones|扩展程序
-{} terpasang|{} installed|{} instaladas|已安装 {} 个
-Terpasang|Installed|Instalada|已安装
-Pasang di Madify|Add to Madify|Añadir a Madify|添加到 Madify
-Pasang|Install|Instalar|安装
-Pasang {}?|Install {}?|¿Instalar {}?|安装 {}？
-Ekstensi ini bisa:|This extension can:|Esta extensión puede:|此扩展程序可以：
-Ekstensi ini tidak meminta izin khusus.|This extension asks for no special permissions.|Esta extensión no pide permisos especiales.|此扩展程序不需要特殊权限。
-Membaca dan mengubah isi semua situs yang kamu buka|Read and change content on every site you open|Leer y cambiar el contenido de todos los sitios que abras|读取和更改你打开的所有网站的内容
-Membaca dan mengubah isi {}|Read and change content on {}|Leer y cambiar el contenido de {}|读取和更改 {} 的内容
-Melihat alamat yang kamu kunjungi|See the addresses you visit|Ver las direcciones que visitas|查看你访问的网址
-Mengatur unduhan|Manage downloads|Gestionar las descargas|管理下载内容
-Membaca papan klip|Read the clipboard|Leer el portapapeles|读取剪贴板
-Mengendalikan koneksi atau halaman|Control your connection or pages|Controlar la conexión o las páginas|控制你的连接或页面
-Berbicara dengan aplikasi lain di komputer ini|Talk to other apps on this computer|Comunicarse con otras aplicaciones de este equipo|与此电脑上的其他应用通信
-Mengatur ekstensi lain|Manage other extensions|Gestionar otras extensiones|管理其他扩展程序
-Paket ekstensinya rusak.|The extension package is damaged.|El paquete de la extensión está dañado.|扩展程序包已损坏。
-Ini tema atau aplikasi Chrome, bukan ekstensi.|This is a Chrome theme or app, not an extension.|Esto es un tema o una aplicación de Chrome, no una extensión.|这是 Chrome 主题或应用，不是扩展程序。
-Ekstensi ini memakai format lama (Manifest V2) yang sudah tidak didukung mesin Chromium.|This extension uses the old Manifest V2 format, which the Chromium engine no longer supports.|Esta extensión usa el formato antiguo Manifest V2, que el motor Chromium ya no admite.|此扩展程序使用旧的 Manifest V2 格式，Chromium 引擎已不再支持。
-Chrome Web Store tidak menyediakan ekstensi ini untuk Madify.|Chrome Web Store does not offer this extension to Madify.|Chrome Web Store no ofrece esta extensión para Madify.|Chrome 应用商店未向 Madify 提供此扩展程序。
-Ekstensi tidak bisa dipasang.|The extension could not be installed.|No se pudo instalar la extensión.|无法安装扩展程序。
-{} sudah terpasang. Muat ulang halaman yang sudah terbuka supaya ikut berjalan di sana.|{} is installed. Reload pages that are already open to use it there.|{} está instalada. Recarga las páginas abiertas para usarla en ellas.|{} 已安装。重新加载已打开的页面即可使用。
-Hapus {}? Pengaturan ekstensi ini ikut terhapus.|Remove {}? Its settings will be deleted too.|¿Eliminar {}? También se borrará su configuración.|删除 {}？其设置也会一并删除。
-Kelola ekstensi|Manage extensions|Gestionar extensiones|管理扩展程序
-Ekstensi tidak berjalan di jendela privat.|Extensions do not run in private windows.|Las extensiones no funcionan en ventanas privadas.|扩展程序不会在隐私窗口中运行。
-Belum ada ekstensi. Buka Chrome Web Store, pilih satu, lalu klik Pasang di Madify.|No extensions yet. Open Chrome Web Store, pick one, then click Add to Madify.|Aún no hay extensiones. Abre Chrome Web Store, elige una y haz clic en Añadir a Madify.|还没有扩展程序。打开 Chrome 应用商店，选择一个，然后点击“添加到 Madify”。
-Tambah|Add|Añadir|添加
-Tambah bookmark|Add bookmark|Añadir marcador|添加书签
-Nama|Name|Nombre|名称
-Alamat|Address|Dirección|网址
-Simpan|Save|Guardar|保存
-Hapus dari riwayat|Remove from history|Eliminar del historial|从历史记录中删除
-Mode Baca|Reader mode|Modo lectura|阅读模式
-Sematkan tab|Pin tab|Fijar pestaña|固定标签页
-Matikan|Turn off|Apagar|关闭
-Sematkan ke toolbar|Pin to toolbar|Fijar en la barra|固定到工具栏
-Lepas dari toolbar|Unpin from toolbar|Quitar de la barra|从工具栏取消固定
-Lepas sematan|Unpin tab|Dejar de fijar|取消固定
-Grup warna|Color group|Grupo de color|颜色分组
-Tanpa grup|No group|Sin grupo|无分组
-Merah|Red|Rojo|红色
-Oranye|Orange|Naranja|橙色
-Kuning|Yellow|Amarillo|黄色
-Hijau|Green|Verde|绿色
-Biru|Blue|Azul|蓝色
-Ungu|Purple|Morado|紫色
-Grup {}|Group {}|Grupo {}|组 {}
-Grup baru|New group|Grupo nuevo|新建分组
-Ganti nama grup|Rename group|Renombrar grupo|重命名分组
-Lipat grup|Collapse group|Contraer grupo|折叠分组
-Buka grup|Expand group|Expandir grupo|展开分组
-Keluarkan dari grup|Remove from group|Quitar del grupo|移出分组
-Nama grup|Group name|Nombre del grupo|分组名称
-Terjemahkan halaman|Translate page|Traducir página|翻译页面
-Tampilkan halaman asli|Show original|Mostrar original|显示原文
-Terjemahan cepat saat memilih teks|Quick translate on selection|Traducción rápida al seleccionar|划词快速翻译
-Bahasa tujuan|Target language|Idioma de destino|目标语言
-Menerjemahkan…|Translating…|Traduciendo…|正在翻译…
+# Indonesia|English|Español|简体中文|Tiếng Việt. Kolom pertama adalah kunci di kode; {} diisi saat berjalan.
+Tab baru|New tab|Nueva pestaña|新标签页|Tab mới
+Riwayat|History|Historial|历史记录|Lịch sử
+Bookmark|Bookmarks|Marcadores|书签|Dấu trang
+Pengaturan|Settings|Ajustes|设置|Cài đặt
+Pemakaian memori|Memory usage|Uso de memoria|内存占用|Mức dùng bộ nhớ
+Unduhan|Downloads|Descargas|下载|Tải xuống
+Tampilan|Appearance|Apariencia|外观|Giao diện
+Wallpaper, warna, dan tema|Themes, wallpaper, and colors|Temas, fondo y colores|主题、壁纸与颜色|Chủ đề, hình nền và màu sắc
+Khas Madify|Only in Madify|Propio de Madify|Madify 特色|Đặc trưng Madify
+Fitur yang lahir di Madify|Features born in Madify|Funciones nacidas en Madify|源自 Madify 的功能|Tính năng riêng của Madify
+Performa|Performance|Rendimiento|性能|Hiệu năng
+Memori dan tab yang tidur|Memory and sleeping tabs|Memoria y pestañas dormidas|内存与休眠标签页|Bộ nhớ và tab ngủ
+Privasi|Privacy|Privacidad|隐私|Quyền riêng tư
+Iklan, pelacak, dan jejak|Ads, trackers, and traces|Anuncios, rastreadores y huellas|广告、跟踪器与痕迹|Quảng cáo, trình theo dõi và dấu vết
+Umum|General|General|常规|Chung
+Bahasa, pencarian, dan penyimpanan|Language, search, and storage|Idioma, búsqueda y datos|语言、搜索与存储|Ngôn ngữ, tìm kiếm và lưu trữ
+Pintasan|Shortcuts|Atajos|快捷键|Phím tắt
+Semua tombol cepat|Every keyboard shortcut|Todos los atajos de teclado|所有键盘快捷键|Tất cả phím tắt bàn phím
+Akun|Account|Cuenta|账户|Tài khoản
+Profil kamu di Madify|Your Madify profile|Tu perfil de Madify|你的 Madify 个人资料|Hồ sơ Madify của bạn
+Tentang|About|Acerca de|关于|Giới thiệu
+Versi dan mesin|Version and engine|Versión y motor|版本与引擎|Phiên bản và nhân trình duyệt
+Api|Fire|Fuego|火焰|Lửa
+Ungu|Violet|Violeta|紫罗兰|Tím
+Laut|Ocean|Océano|海洋|Đại dương
+Hutan|Forest|Bosque|森林|Rừng
+Emas|Gold|Oro|金色|Vàng
+Mawar|Rose|Rosa|玫瑰|Hồng
+Kawah|Crater|Cráter|火山口|Miệng núi lửa
+Bara|Ember|Brasa|余烬|Than hồng
+Aurora|Aurora|Aurora|极光|Cực quang
+Batik Api|Fire Batik|Batik de fuego|火焰蜡染|Họa tiết lửa
+Samudra|Sea|Mar|大海|Biển cả
+Nebula|Nebula|Nebulosa|星云|Tinh vân
+Gambar sendiri|Your own image|Tu propia imagen|自定义图片|Ảnh của riêng bạn
+Sudah hemat|Already lean|Ya optimizado|已是最省|Đã tối ưu
+Padam…|Dousing…|Apagando…|休眠中…|Đang cho ngủ…
+Tab Bara|Ember tab|Pestaña Brasa|余烬标签页|Tab tự hủy
+Tab Bara  ·  hangus dalam {} menit  ·  tanpa riwayat|Ember tab  ·  burns out in {} min  ·  no history|Pestaña Brasa  ·  se apaga en {} min  ·  sin historial|余烬标签页  ·  {} 分钟后燃尽  ·  不留历史|Tab tự hủy  ·  tự đóng sau {} phút  ·  không lưu lịch sử
+Selamat pagi|Good morning|Buenos días|早上好|Chào buổi sáng
+Selamat siang|Good afternoon|Buenas tardes|下午好|Chào buổi trưa
+Selamat sore|Good afternoon|Buenas tardes|下午好|Chào buổi chiều
+Selamat malam|Good evening|Buenas noches|晚上好|Chào buổi tối
+Cari di web atau ketik alamat|Search the web or type an address|Busca en la web o escribe una dirección|搜索网络或输入网址|Tìm kiếm trên web hoặc nhập địa chỉ
+{} iklan dan pelacak diblokir|{} ads and trackers blocked|{} anuncios y rastreadores bloqueados|已拦截 {} 个广告和跟踪器|Đã chặn {} quảng cáo và trình theo dõi
+Wallpaper|Wallpaper|Fondo|壁纸|Hình nền
+Wallpaper home page|Home page wallpaper|Fondo de la página de inicio|主页壁纸|Hình nền trang chủ
+Otomatis|Automatic|Automático|自动|Tự động
+Gelap|Dark|Oscuro|深色|Tối
+Terang|Light|Claro|浅色|Sáng
+Mode warna|Color mode|Modo de color|颜色模式|Chế độ màu
+Otomatis mengikuti Windows|Automatic follows Windows|Automático sigue a Windows|自动跟随 Windows|Tự động theo Windows
+Bar bookmark|Bookmarks bar|Barra de marcadores|书签栏|Thanh dấu trang
+Deretan bookmark di bawah kotak alamat|Your bookmarks below the address bar|Tus marcadores bajo la barra de direcciones|在地址栏下方显示书签|Dấu trang của bạn dưới thanh địa chỉ
+Kawah Hidup|Living Crater|Cráter vivo|活火山|Núi lửa sống
+Lava di wallpaper Kawah membesar saat memori naik, langitnya ikut jam|Lava grows as memory rises, and the sky follows the clock|La lava crece con la memoria y el cielo sigue la hora|内存越高熔岩越旺，天空随时间变化|Dung nham dâng theo RAM và bầu trời đổi theo giờ
+5 menit|5 min|5 min|5 分钟|5 phút
+10 menit|10 min|10 min|10 分钟|10 phút
+30 menit|30 min|30 min|30 分钟|30 phút
+1 jam|1 hour|1 hora|1 小时|1 giờ
+Tab Bara: waktu hangus|Ember tab: burn time|Pestaña Brasa: duración|余烬标签页：燃尽时间|Tab tự hủy: thời gian tự đóng
+Tab privat yang menutup dirinya sendiri|A private tab that closes itself|Una pestaña privada que se cierra sola|会自动关闭的私密标签页|Tab riêng tư tự động đóng
+Buka Tab Bara|Open an Ember tab|Abrir una pestaña Brasa|打开余烬标签页|Mở tab tự hủy
+Riwayat dan cookie-nya ikut hangus. Ctrl+Shift+E|History and cookies burn with it. Ctrl+Shift+E|El historial y las cookies se queman con ella. Ctrl+Shift+E|历史和 Cookie 一并销毁。Ctrl+Shift+E|Lịch sử và cookie bị xóa theo. Ctrl+Shift+E
+Nyalakan|Light it|Encender|点燃|Bật lên
+Padamkan|Douse|Apagar|休眠|Cho ngủ
+Tidurkan semua tab lain sekarang, tanpa menutupnya|Put every other tab to sleep now, without closing it|Duerme ahora las demás pestañas sin cerrarlas|立即休眠其他标签页而不关闭|Cho tất cả tab khác ngủ ngay mà không đóng
+Aplikasi Madify {} MB, sisanya mesin web|Madify app {} MB, the rest is the web engine|App Madify {} MB, el resto es el motor web|Madify 应用 {} MB，其余为网页引擎|Ứng dụng Madify {} MB, phần còn lại là nhân web
+{} tab tidur  ·  {} tab belum dimuat|{} tabs asleep  ·  {} tabs not loaded|{} pestañas dormidas  ·  {} sin cargar|{} 个休眠  ·  {} 个未加载|{} tab ngủ  ·  {} tab chưa tải
+Rincian|Details|Detalles|详情|Chi tiết
+Mati|Off|No|关闭|Tắt
+Batas memori|Memory limit|Límite de memoria|内存上限|Giới hạn bộ nhớ
+Lewat batas, tab lain langsung ditidurkan|Past the limit, other tabs go to sleep right away|Al superarlo, las demás pestañas se duermen|超过上限时立即休眠其他标签页|Vượt giới hạn sẽ cho ngủ ngay các tab khác
+15 dtk|15 s|15 s|15 秒|15 giây
+30 dtk|30 s|30 s|30 秒|30 giây
+1 mnt|1 min|1 min|1 分钟|1 phút
+5 mnt|5 min|5 min|5 分钟|5 phút
+15 mnt|15 min|15 min|15 分钟|15 phút
+30 mnt|30 min|30 min|30 分钟|30 phút
+Tidak|Never|Nunca|从不|Không bao giờ
+Tidurkan tab|Put tabs to sleep|Dormir pestañas|休眠标签页|Cho tab ngủ
+Kecuali yang bersuara atau mengunduh|Except tabs with sound or downloads|Salvo las que tienen audio o descargas|播放声音或下载中的除外|Trừ tab đang phát tiếng hoặc tải xuống
+Lepas dari memori|Unload from memory|Descargar de la memoria|从内存中卸载|Giải phóng khỏi bộ nhớ
+Paling hemat, tapi isian formulir hilang|Saves the most, but form input is lost|Ahorra más, pero se pierden los formularios|最省内存，但会丢失表单内容|Tiết kiệm nhất nhưng mất nội dung biểu mẫu
+Blokir iklan dan pelacak|Block ads and trackers|Bloquear anuncios y rastreadores|拦截广告和跟踪器|Chặn quảng cáo và trình theo dõi
+{} permintaan diblokir sejak Madify dibuka|{} requests blocked since Madify opened|{} solicitudes bloqueadas desde que se abrió Madify|自启动以来已拦截 {} 个请求|Đã chặn {} yêu cầu từ khi mở Madify
+{} halaman tersimpan di komputer ini|{} pages saved on this computer|{} páginas guardadas en este equipo|此电脑上保存了 {} 个页面|Đã lưu {} trang trên máy này
+Hapus riwayat|Clear history|Borrar historial|清除历史|Xóa lịch sử
+Cookie, cache, dan data situs|Cookies, cache, and site data|Cookies, caché y datos de sitios|Cookie、缓存和网站数据|Cookie, bộ nhớ đệm và dữ liệu trang web
+Kamu akan keluar dari semua akun di Madify|You will be signed out of every site|Se cerrará la sesión en todos los sitios|你将退出所有网站的登录|Bạn sẽ bị đăng xuất khỏi mọi trang web
+Hapus data|Clear data|Borrar datos|清除数据|Xóa dữ liệu
+Bahasa|Language|Idioma|语言|Ngôn ngữ
+Bahasa halaman web ikut berubah setelah Madify dibuka ulang|Websites follow after Madify restarts|Los sitios web cambian al reiniciar Madify|网页语言在重启 Madify 后生效|Ngôn ngữ trang web sẽ áp dụng sau khi khởi động lại Madify
+Mesin pencari|Search engine|Buscador|搜索引擎|Công cụ tìm kiếm
+Dipakai saat ketikan bukan alamat|Used when what you type is not an address|Se usa cuando no escribes una dirección|输入内容不是网址时使用|Dùng khi nội dung nhập không phải địa chỉ web
+Pulihkan tab saat Madify dibuka|Restore tabs when Madify opens|Restaurar pestañas al abrir Madify|启动时恢复标签页|Khôi phục tab khi mở Madify
+Halaman baru dimuat ketika tabnya diklik|Pages load only when you click their tab|Las páginas se cargan al hacer clic|点击标签页时才加载|Trang chỉ tải khi bạn nhấp vào tab
+Folder data|Data folder|Carpeta de datos|数据文件夹|Thư mục dữ liệu
+Buka folder|Open folder|Abrir carpeta|打开文件夹|Mở thư mục
+Tutup tab|Close tab|Cerrar pestaña|关闭标签页|Đóng tab
+Buka lagi tab tertutup|Reopen closed tab|Reabrir pestaña cerrada|重新打开关闭的标签页|Mở lại tab đã đóng
+Pindah tab|Switch tab|Cambiar de pestaña|切换标签页|Chuyển tab
+Kotak alamat|Address bar|Barra de direcciones|地址栏|Thanh địa chỉ
+Bookmark halaman|Bookmark this page|Guardar en marcadores|收藏此页|Lưu dấu trang
+Cari di halaman|Find in page|Buscar en la página|页内查找|Tìm trên trang
+Jendela privat|Private window|Ventana privada|隐私窗口|Cửa sổ riêng tư
+Muat ulang|Reload|Recargar|重新加载|Tải lại
+Layar penuh|Full screen|Pantalla completa|全屏|Toàn màn hình
+Home page|Home page|Página de inicio|主页|Trang chủ
+Versi {}|Version {}|Versión {}|版本 {}|Phiên bản {}
+Aplikasi ditulis dengan Rust  ·  Mesin web: WebView2 {}|App written in Rust  ·  Web engine: WebView2 {}|App escrita en Rust  ·  Motor web: WebView2 {}|应用使用 Rust 编写  ·  网页引擎：WebView2 {}|Ứng dụng viết bằng Rust  ·  Nhân web: WebView2 {}
+Putar ulang sambutan|Replay the welcome tour|Repetir la bienvenida|重播欢迎向导|Xem lại giới thiệu
+Animasi pembuka dan pilihan awal|Opening animation and first choices|Animación inicial y primeras opciones|开场动画与初始选项|Hoạt ảnh mở đầu và tùy chọn ban đầu
+Putar|Play|Ver|播放|Phát
+{} kunjungan tersimpan di komputer ini|{} visits saved on this computer|{} visitas guardadas en este equipo|此电脑上保存了 {} 次访问|Đã lưu {} lượt truy cập trên máy này
+{} situs tersimpan|{} saved sites|{} sitios guardados|已保存 {} 个网站|Đã lưu {} trang web
+Total {} MB  ·  diperbarui otomatis|Total {} MB  ·  updates by itself|Total {} MB  ·  se actualiza solo|共 {} MB  ·  自动更新|Tổng {} MB  ·  tự động cập nhật
+Hapus semua|Clear all|Borrar todo|全部清除|Xóa tất cả
+Belum ada riwayat|No history yet|Aún no hay historial|暂无历史记录|Chưa có lịch sử
+Belum ada bookmark. Klik bintang di kotak alamat untuk menambah.|No bookmarks yet. Click the star in the address bar to add one.|Aún no hay marcadores. Haz clic en la estrella para añadir uno.|暂无书签。点击地址栏中的星标即可添加。|Chưa có dấu trang. Nhấn biểu tượng sao trên thanh địa chỉ để thêm.
+{} MB terpakai  ·  {} tab, {} tidur|{} MB used  ·  {} tabs, {} asleep|{} MB en uso  ·  {} pestañas, {} dormidas|已用 {} MB  ·  {} 个标签页，{} 个休眠|Đang dùng {} MB  ·  {} tab, {} ngủ
+Privat|Private|Privada|隐私|Riêng tư
+Zoom|Zoom|Zoom|缩放|Thu phóng
+Cetak|Print|Imprimir|打印|In
+Keluar|Exit|Salir|退出|Thoát
+tanpa batas|no limit|sin límite|无上限|không giới hạn
+batas {} MB|limit {} MB|límite {} MB|上限 {} MB|giới hạn {} MB
+{} MB terpakai, {}|{} MB used, {}|{} MB en uso, {}|已用 {} MB，{}|Đang dùng {} MB, {}
+Padamkan {} tab lain|Douse {} other tabs|Apagar {} pestañas más|休眠其他 {} 个标签页|Cho ngủ {} tab khác
+Padamkan tab lain|Douse other tabs|Apagar las demás pestañas|休眠其他标签页|Cho ngủ các tab khác
+Rincian memori|Memory details|Detalles de memoria|内存详情|Chi tiết bộ nhớ
+Atur batas memori|Set the memory limit|Fijar el límite de memoria|设置内存上限|Đặt giới hạn bộ nhớ
+Duplikat tab|Duplicate tab|Duplicar pestaña|复制标签页|Nhân bản tab
+Bunyikan tab|Unmute tab|Activar sonido|取消静音|Bật tiếng tab
+Bisukan tab|Mute tab|Silenciar pestaña|静音标签页|Tắt tiếng tab
+Isi ulang waktu hangus|Refill burn time|Recargar el tiempo|重新计时|Gia hạn thời gian tự hủy
+Tutup tab lainnya|Close other tabs|Cerrar las demás|关闭其他标签页|Đóng các tab khác
+Buka di tab baru|Open in a new tab|Abrir en pestaña nueva|在新标签页中打开|Mở trong tab mới
+Hapus bookmark|Delete bookmark|Eliminar marcador|删除书签|Xóa dấu trang
+Pilih gambar sendiri|Choose your own image|Elegir tu propia imagen|选择自己的图片|Chọn ảnh của riêng bạn
+Pengaturan tampilan|Appearance settings|Ajustes de apariencia|外观设置|Cài đặt giao diện
+Oke|OK|Aceptar|好|OK
+Batal|Cancel|Cancelar|取消|Hủy
+Hapus|Delete|Eliminar|删除|Xóa
+Tab ini masih mengunduh berkas. Tutup dan batalkan unduhannya?|This tab is still downloading a file. Close it and cancel the download?|Esta pestaña sigue descargando. ¿Cerrarla y cancelar la descarga?|此标签页仍在下载文件。要关闭并取消下载吗？|Tab này đang tải tệp. Đóng và hủy tải xuống?
+Masih ada unduhan yang berjalan. Keluar dan batalkan unduhannya?|Downloads are still running. Exit and cancel them?|Aún hay descargas en curso. ¿Salir y cancelarlas?|仍有下载正在进行。要退出并取消吗？|Vẫn còn tệp đang tải. Thoát và hủy tải xuống?
+Hapus semua riwayat? Tindakan ini tidak bisa dibatalkan.|Clear all history? This cannot be undone.|¿Borrar todo el historial? No se puede deshacer.|清除所有历史记录？此操作无法撤销。|Xóa toàn bộ lịch sử? Thao tác này không thể hoàn tác.
+Hapus semua cookie, cache, dan data situs? Kamu akan keluar dari semua akun di Madify.|Clear all cookies, cache, and site data? You will be signed out of every site.|¿Borrar cookies, caché y datos de sitios? Se cerrará la sesión en todos los sitios.|清除所有 Cookie、缓存和网站数据？你将退出所有网站的登录。|Xóa toàn bộ cookie, bộ nhớ đệm và dữ liệu trang web? Bạn sẽ bị đăng xuất khỏi mọi trang web.
+Halaman tidak bisa dibuka.|The page could not be opened.|No se pudo abrir la página.|无法打开页面。|Không thể mở trang.
+Mesin web (WebView2 Runtime) tidak bisa dijalankan. Pastikan sudah terpasang dan disk tidak penuh.|The web engine (WebView2 Runtime) could not start. Make sure it is installed and the disk is not full.|El motor web (WebView2 Runtime) no pudo iniciarse. Comprueba que esté instalado y que haya espacio.|网页引擎（WebView2 Runtime）无法启动。请确认已安装且磁盘未满。|Không thể khởi động nhân web (WebView2 Runtime). Hãy kiểm tra đã cài đặt và ổ đĩa còn trống.
+Alamat tidak valid:|Invalid address:|Dirección no válida:|网址无效：|Địa chỉ không hợp lệ:
+Data Madify gagal disimpan. Periksa ruang kosong di disk.|Madify could not save its data. Check the free disk space.|Madify no pudo guardar sus datos. Revisa el espacio en disco.|Madify 无法保存数据。请检查磁盘空间。|Madify không thể lưu dữ liệu. Hãy kiểm tra dung lượng ổ đĩa trống.
+Mesin web berhenti berulang kali. Tab dikembalikan ke home page.|The web engine keeps stopping. The tab went back to the home page.|El motor web se detiene una y otra vez. La pestaña volvió al inicio.|网页引擎反复停止。标签页已返回主页。|Nhân web ngừng hoạt động liên tục. Tab đã quay về trang chủ.
+Cookie, cache, dan data situs dihapus.|Cookies, cache, and site data were cleared.|Se borraron las cookies, la caché y los datos.|Cookie、缓存和网站数据已清除。|Đã xóa cookie, bộ nhớ đệm và dữ liệu trang web.
+Buka satu situs dulu, lalu coba lagi. Mesin web sedang tidak menyala.|Open any website first, then try again. The web engine is not running.|Abre un sitio web e inténtalo de nuevo. El motor web no está activo.|请先打开任意网站再重试。网页引擎未运行。|Hãy mở một trang web trước rồi thử lại. Nhân web chưa chạy.
+Buka halaman web dulu untuk memakai fitur ini.|Open a web page first to use this.|Abre una página web para usar esta función.|请先打开网页再使用此功能。|Hãy mở một trang web trước để dùng tính năng này.
+Gambar itu tidak bisa dibaca. Pakai berkas JPG, PNG, atau BMP.|That image could not be read. Use a JPG, PNG, or BMP file.|No se pudo leer la imagen. Usa un archivo JPG, PNG o BMP.|无法读取该图片。请使用 JPG、PNG 或 BMP 文件。|Không thể đọc ảnh đó. Hãy dùng tệp JPG, PNG hoặc BMP.
+Wallpaper gagal disimpan.|The wallpaper could not be saved.|No se pudo guardar el fondo.|无法保存壁纸。|Không thể lưu hình nền.
+Jendela privat gagal dibuka.|The private window could not be opened.|No se pudo abrir la ventana privada.|无法打开隐私窗口。|Không thể mở cửa sổ riêng tư.
+Aplikasi Madify (Rust)|Madify app (Rust)|App Madify (Rust)|Madify 应用（Rust）|Ứng dụng Madify (Rust)
+Mesin web: induk|Web engine: main|Motor web: principal|网页引擎：主进程|Nhân web: tiến trình chính
+Mesin web: halaman|Web engine: page|Motor web: página|网页引擎：页面|Nhân web: trang
+Mesin web: grafis (GPU)|Web engine: graphics (GPU)|Motor web: gráficos (GPU)|网页引擎：图形（GPU）|Nhân web: đồ họa (GPU)
+Mesin web: jaringan/audio/penyimpanan|Web engine: network/audio/storage|Motor web: red/audio/almacenamiento|网页引擎：网络/音频/存储|Nhân web: mạng/âm thanh/lưu trữ
+Mesin web: lainnya|Web engine: other|Motor web: otros|网页引擎：其他|Nhân web: khác
+Pilih wallpaper|Choose a wallpaper|Elige un fondo|选择壁纸|Chọn hình nền
+{} berjalan  ·  {}/dtk|{} running  ·  {}/s|{} en curso  ·  {}/s|{} 个进行中  ·  {}/秒|{} đang tải  ·  {}/giây
+{} berkas|{} in the list|{} en la lista|列表中有 {} 个|{} tệp trong danh sách
+Belum ada unduhan|No downloads yet|Aún no hay descargas|暂无下载|Chưa có tệp tải xuống
+{} dari {}  ·  {}/dtk  ·  sisa {}|{} of {}  ·  {}/s  ·  {} left|{} de {}  ·  {}/s  ·  quedan {}|{} / {}  ·  {}/秒  ·  剩余 {}|{} / {}  ·  {}/giây  ·  còn {}
+{}  ·  {}/dtk|{}  ·  {}/s|{}  ·  {}/s|{}  ·  {}/秒|{}  ·  {}/giây
+Dijeda  ·  {} dari {}|Paused  ·  {} of {}|En pausa  ·  {} de {}|已暂停  ·  {} / {}|Tạm dừng  ·  {} / {}
+Selesai  ·  {}  ·  rata-rata {}/dtk|Done  ·  {}  ·  average {}/s|Lista  ·  {}  ·  media {}/s|已完成  ·  {}  ·  平均 {}/秒|Hoàn tất  ·  {}  ·  trung bình {}/giây
+Selesai  ·  {}|Done  ·  {}|Lista  ·  {}|已完成  ·  {}|Hoàn tất  ·  {}
+Selesai|Done|Lista|已完成|Hoàn tất
+Dijeda|Paused|En pausa|已暂停|Tạm dừng
+Dibatalkan|Canceled|Cancelada|已取消|Đã hủy
+Ditahan pemeriksaan keamanan|Held by the security check|Retenida por el control de seguridad|被安全检查拦截|Bị giữ để kiểm tra bảo mật
+Ruang disk tidak cukup|Not enough disk space|No hay espacio en disco|磁盘空间不足|Không đủ dung lượng ổ đĩa
+Koneksi terputus|Connection lost|Conexión perdida|连接已断开|Mất kết nối
+Server menolak unduhan ini|The server refused this download|El servidor rechazó la descarga|服务器拒绝了此下载|Máy chủ từ chối tải xuống này
+Berkas gagal ditulis|The file could not be written|No se pudo escribir el archivo|无法写入文件|Không thể ghi tệp
+Buka|Open|Abrir|打开|Mở
+Folder|Folder|Carpeta|文件夹|Thư mục
+Jeda|Pause|Pausar|暂停|Tạm dừng
+Lanjut|Resume|Reanudar|继续|Tiếp tục
+Tinjau|Review|Revisar|查看|Xem xét
+Berkasnya sudah tidak ada di folder unduhan.|The file is no longer in the downloads folder.|El archivo ya no está en la carpeta de descargas.|文件已不在下载文件夹中。|Tệp không còn trong thư mục tải xuống.
+{} dtk|{} s|{} s|{} 秒|{} giây
+{} mnt {} dtk|{} min {} s|{} min {} s|{} 分 {} 秒|{} phút {} giây
+{} jam {} mnt|{} h {} min|{} h {} min|{} 小时 {} 分|{} giờ {} phút
+Selamat datang di Madify|Welcome to Madify|Te damos la bienvenida a Madify|欢迎使用 Madify|Chào mừng đến với Madify
+Ringan, hangat, dan sepenuhnya milikmu|Light, warm, and all yours|Ligero, cálido y todo tuyo|轻巧、温暖，完全属于你|Nhẹ nhàng, ấm áp và hoàn toàn của bạn
+Mulai|Get started|Empezar|开始|Bắt đầu
+Pilih suasanamu|Pick your mood|Elige tu ambiente|选择你的风格|Chọn phong cách của bạn
+Wallpaper di belakang langsung ikut berubah|The wallpaper behind changes as you choose|El fondo cambia mientras eliges|背后的壁纸会随选择变化|Hình nền phía sau thay đổi ngay khi bạn chọn
+Atur sesukamu|Make it yours|Hazlo tuyo|随心设置|Tùy chỉnh theo ý bạn
+Semua ini bisa diubah lagi di Pengaturan|You can change all of this later in Settings|Podrás cambiarlo todo en Ajustes|以后都可在设置中更改|Bạn có thể thay đổi lại tất cả trong Cài đặt
+Siapa yang memakai Madify?|Who is using Madify?|¿Quién usa Madify?|谁在使用 Madify？|Ai đang dùng Madify?
+Masuk kalau mau disapa dengan namamu. Boleh dilewati.|Sign in to be greeted by name. You can skip this.|Inicia sesión para un saludo con tu nombre. Puedes omitirlo.|登录后将以你的名字问候。可以跳过。|Đăng nhập để được chào theo tên. Có thể bỏ qua.
+Kembali|Back|Atrás|返回|Quay lại
+Lanjutkan|Continue|Continuar|继续|Tiếp tục
+Lewati|Skip|Omitir|跳过|Bỏ qua
+Mulai jelajah|Start browsing|Empezar a navegar|开始浏览|Bắt đầu duyệt web
+Masuk dengan Google|Sign in with Google|Iniciar sesión con Google|使用 Google 登录|Đăng nhập bằng Google
+Belum masuk|Not signed in|Sin iniciar sesión|未登录|Chưa đăng nhập
+Nama dan foto profilmu tampil di Madify|Your name and photo appear in Madify|Tu nombre y foto aparecen en Madify|你的名字和头像将显示在 Madify 中|Tên và ảnh hồ sơ của bạn hiển thị trong Madify
+Keluar dari akun|Sign out|Cerrar sesión|退出登录|Đăng xuất
+Menunggu di browser…|Waiting in your browser…|Esperando en tu navegador…|正在浏览器中等待…|Đang chờ trong trình duyệt…
+Selesaikan login di browser yang baru terbuka|Finish signing in in the browser that just opened|Termina de iniciar sesión en el navegador que se abrió|请在刚打开的浏览器中完成登录|Hoàn tất đăng nhập ở trình duyệt vừa mở
+Login Google belum aktif: berkas google.json belum ada|Google sign-in is not set up yet: google.json is missing|El inicio con Google no está configurado: falta google.json|Google 登录尚未配置：缺少 google.json|Đăng nhập Google chưa bật: thiếu tệp google.json
+Login Google butuh berkas google.json dari Google Cloud di samping Madify.exe. Langkahnya ada di README.md.|Google sign-in needs a google.json file from Google Cloud next to Madify.exe. The steps are in README.md.|El inicio con Google necesita un archivo google.json de Google Cloud junto a Madify.exe. Los pasos están en README.md.|Google 登录需要将 Google Cloud 的 google.json 放在 Madify.exe 旁边。步骤见 README.md。|Đăng nhập Google cần tệp google.json từ Google Cloud đặt cạnh Madify.exe. Hướng dẫn trong README.md.
+Login gagal. Coba lagi.|Sign-in failed. Try again.|No se pudo iniciar sesión. Inténtalo de nuevo.|登录失败，请重试。|Đăng nhập thất bại. Vui lòng thử lại.
+Privasi akun|Account privacy|Privacidad de la cuenta|账户隐私|Quyền riêng tư tài khoản
+Hanya nama, email, dan foto yang disimpan, di komputer ini saja|Only your name, email, and photo are kept, on this computer only|Solo se guardan tu nombre, correo y foto, en este equipo|仅在此电脑上保存姓名、邮箱和头像|Chỉ lưu tên, email và ảnh đại diện trên máy này
+Tema|Theme|Tema|主题|Chủ đề
+Es|Ice|Hielo|冰蓝|Băng
+Neon|Neon|Neón|霓虹|Neon
+Senja|Sunset|Atardecer|日落|Hoàng hôn
+Matcha|Matcha|Matcha|抹茶|Matcha
+Kopi|Coffee|Café|咖啡|Cà phê
+Grafit|Graphite|Grafito|石墨|Than chì
+DNS|DNS|DNS|DNS|DNS
+Server alamat yang dipakai Madify|The address server Madify uses|El servidor de direcciones de Madify|Madify 使用的域名服务器|Máy chủ phân giải tên miền Madify sử dụng
+Sistem|System|Sistema|系统|Hệ thống
+Ikut pengaturan Windows|Follows Windows settings|Sigue los ajustes de Windows|跟随 Windows 设置|Theo cài đặt Windows
+Blokir situs berbahaya|Blocks harmful sites|Bloquea sitios dañinos|拦截恶意网站|Chặn trang nguy hiểm
+Blokir iklan|Blocks ads|Bloquear anuncios|拦截广告|Chặn quảng cáo
+Aman untuk keluarga|Family friendly|Apto para la familia|家庭友好|An toàn cho gia đình
+Alamat sendiri|Custom|Personalizado|自定义|Tùy chỉnh
+Server DoH pilihanmu|Your own DoH server|Tu propio servidor DoH|你自己的 DoH 服务器|Máy chủ DoH của riêng bạn
+Alamat DNS harus berupa server DoH, contohnya dns:https://dns.google/dns-query|A DNS address must be a DoH server, for example dns:https://dns.google/dns-query|La dirección DNS debe ser un servidor DoH, por ejemplo dns:https://dns.google/dns-query|DNS 地址必须是 DoH 服务器，例如 dns:https://dns.google/dns-query|Địa chỉ DNS phải là máy chủ DoH, ví dụ dns:https://dns.google/dns-query
+Terapkan sekarang|Apply now|Aplicar ahora|立即应用|Áp dụng ngay
+Semua halaman yang terbuka akan dimuat ulang|Every open page will reload|Se recargarán todas las páginas abiertas|所有打开的页面都会重新加载|Mọi trang đang mở sẽ được tải lại
+Terapkan|Apply|Aplicar|应用|Áp dụng
+DNS bawaan sistem dipakai|Using the system DNS|Usando el DNS del sistema|正在使用系统 DNS|Đang dùng DNS hệ thống
+DNS pilihanmu dipakai|Using your chosen DNS|Usando el DNS que elegiste|正在使用你选择的 DNS|Đang dùng DNS bạn đã chọn
+DNS Windows kamu tidak diubah|Your Windows DNS is not changed|No se cambia el DNS de Windows|不会更改 Windows 的 DNS|Không thay đổi DNS của Windows
+Terenkripsi, dan hanya berlaku di Madify|Encrypted, and only inside Madify|Cifrado, y solo dentro de Madify|已加密，仅在 Madify 内生效|Được mã hóa và chỉ áp dụng trong Madify
+Tunggu unduhan selesai dulu, lalu coba lagi.|Wait for the downloads to finish, then try again.|Espera a que terminen las descargas e inténtalo de nuevo.|请等待下载完成后再试。|Hãy chờ tải xuống hoàn tất rồi thử lại.
+Alamat ini tidak ditemukan|This address was not found|No se encontró esta dirección|找不到此网址|Không tìm thấy địa chỉ này
+Periksa ejaannya, koneksi internet, atau pilihan DNS|Check the spelling, your connection, or your DNS choice|Revisa la ortografía, la conexión o el DNS|请检查拼写、网络连接或 DNS 设置|Kiểm tra chính tả, kết nối mạng hoặc tùy chọn DNS
+Situs ini terlalu lama menjawab|This site took too long to answer|Este sitio tardó demasiado en responder|此网站响应时间过长|Trang web phản hồi quá lâu
+Coba lagi sebentar lagi|Try again in a moment|Inténtalo de nuevo en un momento|请稍后重试|Hãy thử lại sau ít phút
+Koneksi ke situs ini tidak aman|The connection to this site is not secure|La conexión con este sitio no es segura|与此网站的连接不安全|Kết nối đến trang này không an toàn
+Sertifikatnya bermasalah, jadi Madify tidak membukanya|Its certificate has a problem, so Madify did not open it|Su certificado tiene un problema y Madify no lo abrió|其证书存在问题，因此 Madify 未打开它|Chứng chỉ gặp vấn đề nên Madify không mở trang này
+Situs ini tidak bisa dihubungi|This site can't be reached|No se puede acceder a este sitio|无法访问此网站|Không thể truy cập trang này
+Periksa koneksi internet, lalu coba lagi|Check your internet connection, then try again|Revisa tu conexión a internet e inténtalo de nuevo|请检查网络连接后重试|Kiểm tra kết nối internet rồi thử lại
+Coba lagi|Try again|Reintentar|重试|Thử lại
+Pilih DNS|Choose DNS|Elegir DNS|选择 DNS|Chọn DNS
+Beri tahu versi baru|Tell me about new versions|Avisar de nuevas versiones|有新版本时通知我|Thông báo khi có phiên bản mới
+Madify menanyakan rilis terbaru ke GitHub|Madify asks GitHub for the latest release|Madify consulta en GitHub la última versión|Madify 向 GitHub 查询最新版本|Madify kiểm tra bản phát hành mới nhất trên GitHub
+Madify {} sudah tersedia|Madify {} is available|Madify {} ya está disponible|Madify {} 已发布|Đã có Madify {}
+Madify dibuka ulang setelah diperbarui, tab kamu tetap ada|Madify reopens after updating, and your tabs stay|Madify se reabre tras actualizarse y conserva tus pestañas|更新后 Madify 会重新打开，标签页会保留|Madify tự mở lại sau khi cập nhật và giữ nguyên các tab
+Perbarui|Update|Actualizar|更新|Cập nhật
+Mengunduh…|Downloading…|Descargando…|正在下载…|Đang tải…
+Pembaruan gagal. Coba lagi nanti.|The update failed. Try again later.|La actualización falló. Inténtalo más tarde.|更新失败，请稍后重试。|Cập nhật thất bại. Vui lòng thử lại sau.
+Pasang Madify|Install Madify|Instalar Madify|安装 Madify|Cài đặt Madify
+Browser ringan yang ditulis dengan Rust|A light browser written in Rust|Un navegador ligero escrito en Rust|用 Rust 编写的轻量浏览器|Trình duyệt gọn nhẹ viết bằng Rust
+Pintasan di desktop|Desktop shortcut|Acceso en el escritorio|桌面快捷方式|Lối tắt trên màn hình nền
+Pintasan di menu Start|Start menu shortcut|Acceso en el menú Inicio|开始菜单快捷方式|Lối tắt trong menu Start
+Pasang sekarang|Install now|Instalar ahora|立即安装|Cài đặt ngay
+Menyalakan api…|Lighting the fire…|Encendiendo el fuego…|正在点燃火焰…|Đang nhóm lửa…
+Memperbarui Madify…|Updating Madify…|Actualizando Madify…|正在更新 Madify…|Đang cập nhật Madify…
+Madify siap dipakai|Madify is ready|Madify está listo|Madify 已准备就绪|Madify đã sẵn sàng
+Selamat menjelajah|Enjoy browsing|Disfruta navegando|尽情浏览吧|Chúc bạn duyệt web vui vẻ
+Buka Madify|Open Madify|Abrir Madify|打开 Madify|Mở Madify
+Copot Madify|Uninstall Madify|Desinstalar Madify|卸载 Madify|Gỡ cài đặt Madify
+Aplikasi dan pintasannya akan dihapus dari komputer ini|The app and its shortcuts will be removed from this computer|Se eliminarán la app y sus accesos de este equipo|将从此电脑移除应用及其快捷方式|Ứng dụng và lối tắt sẽ bị xóa khỏi máy này
+Hapus juga bookmark, riwayat, dan pengaturan|Also delete bookmarks, history, and settings|Borrar también marcadores, historial y ajustes|同时删除书签、历史和设置|Xóa cả dấu trang, lịch sử và cài đặt
+Copot|Uninstall|Desinstalar|卸载|Gỡ cài đặt
+Tidak jadi|Keep Madify|Conservar Madify|保留 Madify|Giữ lại Madify
+Memadamkan api…|Putting out the fire…|Apagando el fuego…|正在熄灭火焰…|Đang dập lửa…
+Madify sudah dicopot|Madify was removed|Madify se ha eliminado|Madify 已卸载|Đã gỡ cài đặt Madify
+Terima kasih sudah memakai Madify|Thank you for using Madify|Gracias por usar Madify|感谢使用 Madify|Cảm ơn bạn đã sử dụng Madify
+Data kamu tetap disimpan di komputer ini|Your data is still kept on this computer|Tus datos siguen en este equipo|你的数据仍保留在此电脑上|Dữ liệu của bạn vẫn được giữ trên máy này
+Tutup|Close|Cerrar|关闭|Đóng
+Tutup Madify dulu, lalu coba lagi|Close Madify first, then try again|Cierra Madify e inténtalo de nuevo|请先关闭 Madify，然后重试|Hãy đóng Madify trước rồi thử lại
+Pemasangan gagal|The installation failed|La instalación falló|安装失败|Cài đặt thất bại
+Pencopotan gagal|The uninstall failed|La desinstalación falló|卸载失败|Gỡ cài đặt thất bại
+Perlu WebView2 Runtime dari Microsoft untuk membuka situs|Opening websites needs Microsoft's WebView2 Runtime|Para abrir sitios hace falta WebView2 Runtime de Microsoft|打开网站需要 Microsoft 的 WebView2 Runtime|Cần WebView2 Runtime của Microsoft để mở trang web
+Perbarui Madify|Update Madify|Actualizar Madify|更新 Madify|Cập nhật Madify
+Versi {} terpasang, versi {} siap dipasang|Version {} is installed, version {} is ready|Tienes la versión {}, la {} está lista|已安装版本 {}，可更新到版本 {}|Đang cài bản {}, sẵn sàng cập nhật lên {}
+Madify sudah terpasang|Madify is already installed|Madify ya está instalado|Madify 已安装|Madify đã được cài đặt
+Versi {}, sama dengan installer ini|Version {}, the same as this installer|Versión {}, la misma que este instalador|版本 {}，与此安装程序相同|Phiên bản {}, trùng với bộ cài này
+Versi {} lebih baru dari installer ini ({})|Version {} is newer than this installer ({})|La versión {} es más reciente que este instalador ({})|版本 {} 比此安装程序 ({}) 更新|Phiên bản {} mới hơn bộ cài này ({})
+Pasang ulang|Reinstall|Reinstalar|重新安装|Cài đặt lại
+Tab vertikal|Vertical tabs|Pestañas verticales|垂直标签页|Tab dọc
+Tab mendatar|Horizontal tabs|Pestañas horizontales|水平标签页|Tab ngang
+Tab berjajar ke bawah di sisi kiri. Ctrl+Shift+,|Tabs run down the left side. Ctrl+Shift+,|Las pestañas van en el lado izquierdo. Ctrl+Shift+,|标签页显示在左侧。Ctrl+Shift+,|Tab xếp dọc bên trái. Ctrl+Shift+,
+Browser default|Default browser|Navegador predeterminado|默认浏览器|Trình duyệt mặc định
+Tautan dari aplikasi lain dibuka di Madify|Links from other apps open in Madify|Los enlaces de otras aplicaciones se abren en Madify|其他应用中的链接会在 Madify 中打开|Liên kết từ ứng dụng khác sẽ mở bằng Madify
+Buka pengaturan Windows, lalu pilih Madify|Opens Windows settings, where you choose Madify|Abre la configuración de Windows para elegir Madify|打开 Windows 设置并选择 Madify|Mở cài đặt Windows rồi chọn Madify
+Jadikan default|Make default|Predeterminar|设为默认|Đặt làm mặc định
+Pengaturan Windows tidak bisa dibuka.|Windows settings could not be opened.|No se pudo abrir la configuración de Windows.|无法打开 Windows 设置。|Không thể mở cài đặt Windows.
+Impor bookmark|Import bookmarks|Importar marcadores|导入书签|Nhập dấu trang
+Dari Chrome, Edge, Brave, Vivaldi, atau Opera di komputer ini|From Chrome, Edge, Brave, Vivaldi, or Opera on this computer|Desde Chrome, Edge, Brave, Vivaldi u Opera en este equipo|从此电脑上的 Chrome、Edge、Brave、Vivaldi 或 Opera 导入|Từ Chrome, Edge, Brave, Vivaldi hoặc Opera trên máy này
+Impor|Import|Importar|导入|Nhập
+Tidak ada bookmark dari browser lain di komputer ini.|No bookmarks from other browsers were found on this computer.|No se encontraron marcadores de otros navegadores en este equipo.|在此电脑上未找到其他浏览器的书签。|Không tìm thấy dấu trang từ trình duyệt khác trên máy này.
+Bookmark di browser itu tidak bisa dibaca.|The bookmarks in that browser could not be read.|No se pudieron leer los marcadores de ese navegador.|无法读取该浏览器的书签。|Không thể đọc dấu trang của trình duyệt đó.
+{} bookmark ditambahkan. Yang sudah ada tidak digandakan.|{} bookmarks added. Ones you already had were skipped.|{} marcadores añadidos. Se omitieron los que ya tenías.|已添加 {} 个书签，已有的书签已跳过。|Đã thêm {} dấu trang. Các mục đã có được bỏ qua.
+Video di jendela kecil|Picture-in-picture|Imagen en imagen|画中画|Hình trong hình (PiP)
+Tidak ada video yang bisa dipindah di halaman ini. Putar videonya dulu, lalu coba lagi.|No video on this page can be moved. Play the video first, then try again.|Ningún vídeo de esta página se puede mover. Reprodúcelo primero e inténtalo de nuevo.|此页面没有可移动的视频。请先播放视频，然后重试。|Không có video nào trên trang có thể tách cửa sổ. Hãy phát video trước rồi thử lại.
+Ekstensi|Extensions|Extensiones|扩展程序|Tiện ích mở rộng
+{} terpasang|{} installed|{} instaladas|已安装 {} 个|Đã cài {} tiện ích
+Terpasang|Installed|Instalada|已安装|Đã cài đặt
+Pasang di Madify|Add to Madify|Añadir a Madify|添加到 Madify|Thêm vào Madify
+Pasang|Install|Instalar|安装|Cài đặt
+Pasang {}?|Install {}?|¿Instalar {}?|安装 {}？|Cài đặt {}?
+Ekstensi ini bisa:|This extension can:|Esta extensión puede:|此扩展程序可以：|Tiện ích này có thể:
+Ekstensi ini tidak meminta izin khusus.|This extension asks for no special permissions.|Esta extensión no pide permisos especiales.|此扩展程序不需要特殊权限。|Tiện ích này không yêu cầu quyền đặc biệt.
+Membaca dan mengubah isi semua situs yang kamu buka|Read and change content on every site you open|Leer y cambiar el contenido de todos los sitios que abras|读取和更改你打开的所有网站的内容|Đọc và thay đổi nội dung mọi trang web bạn mở
+Membaca dan mengubah isi {}|Read and change content on {}|Leer y cambiar el contenido de {}|读取和更改 {} 的内容|Đọc và thay đổi nội dung trên {}
+Melihat alamat yang kamu kunjungi|See the addresses you visit|Ver las direcciones que visitas|查看你访问的网址|Xem các địa chỉ bạn truy cập
+Mengatur unduhan|Manage downloads|Gestionar las descargas|管理下载内容|Quản lý tải xuống
+Membaca papan klip|Read the clipboard|Leer el portapapeles|读取剪贴板|Đọc bảng nhớ tạm
+Mengendalikan koneksi atau halaman|Control your connection or pages|Controlar la conexión o las páginas|控制你的连接或页面|Kiểm soát kết nối hoặc trang web
+Berbicara dengan aplikasi lain di komputer ini|Talk to other apps on this computer|Comunicarse con otras aplicaciones de este equipo|与此电脑上的其他应用通信|Giao tiếp với ứng dụng khác trên máy này
+Mengatur ekstensi lain|Manage other extensions|Gestionar otras extensiones|管理其他扩展程序|Quản lý tiện ích mở rộng khác
+Paket ekstensinya rusak.|The extension package is damaged.|El paquete de la extensión está dañado.|扩展程序包已损坏。|Gói tiện ích bị hỏng.
+Ini tema atau aplikasi Chrome, bukan ekstensi.|This is a Chrome theme or app, not an extension.|Esto es un tema o una aplicación de Chrome, no una extensión.|这是 Chrome 主题或应用，不是扩展程序。|Đây là chủ đề hoặc ứng dụng Chrome, không phải tiện ích.
+Ekstensi ini memakai format lama (Manifest V2) yang sudah tidak didukung mesin Chromium.|This extension uses the old Manifest V2 format, which the Chromium engine no longer supports.|Esta extensión usa el formato antiguo Manifest V2, que el motor Chromium ya no admite.|此扩展程序使用旧的 Manifest V2 格式，Chromium 引擎已不再支持。|Tiện ích này dùng định dạng cũ (Manifest V2) không còn được Chromium hỗ trợ.
+Chrome Web Store tidak menyediakan ekstensi ini untuk Madify.|Chrome Web Store does not offer this extension to Madify.|Chrome Web Store no ofrece esta extensión para Madify.|Chrome 应用商店未向 Madify 提供此扩展程序。|Chrome Web Store không cung cấp tiện ích này cho Madify.
+Ekstensi tidak bisa dipasang.|The extension could not be installed.|No se pudo instalar la extensión.|无法安装扩展程序。|Không thể cài đặt tiện ích.
+{} sudah terpasang. Muat ulang halaman yang sudah terbuka supaya ikut berjalan di sana.|{} is installed. Reload pages that are already open to use it there.|{} está instalada. Recarga las páginas abiertas para usarla en ellas.|{} 已安装。重新加载已打开的页面即可使用。|Đã cài đặt {}. Hãy tải lại các trang đang mở để tiện ích hoạt động.
+Hapus {}? Pengaturan ekstensi ini ikut terhapus.|Remove {}? Its settings will be deleted too.|¿Eliminar {}? También se borrará su configuración.|删除 {}？其设置也会一并删除。|Gỡ bỏ {}? Cài đặt của tiện ích này cũng sẽ bị xóa.
+Kelola ekstensi|Manage extensions|Gestionar extensiones|管理扩展程序|Quản lý tiện ích
+Ekstensi tidak berjalan di jendela privat.|Extensions do not run in private windows.|Las extensiones no funcionan en ventanas privadas.|扩展程序不会在隐私窗口中运行。|Tiện ích không chạy trong cửa sổ riêng tư.
+Belum ada ekstensi. Buka Chrome Web Store, pilih satu, lalu klik Pasang di Madify.|No extensions yet. Open Chrome Web Store, pick one, then click Add to Madify.|Aún no hay extensiones. Abre Chrome Web Store, elige una y haz clic en Añadir a Madify.|还没有扩展程序。打开 Chrome 应用商店，选择一个，然后点击“添加到 Madify”。|Chưa có tiện ích nào. Hãy mở Chrome Web Store, chọn một tiện ích rồi nhấn Thêm vào Madify.
+Tambah|Add|Añadir|添加|Thêm
+Tambah bookmark|Add bookmark|Añadir marcador|添加书签|Thêm dấu trang
+Nama|Name|Nombre|名称|Tên
+Alamat|Address|Dirección|网址|Địa chỉ
+Simpan|Save|Guardar|保存|Lưu
+Hapus dari riwayat|Remove from history|Eliminar del historial|从历史记录中删除|Xóa khỏi lịch sử
+Mode Baca|Reader mode|Modo lectura|阅读模式|Chế độ đọc
+Sematkan tab|Pin tab|Fijar pestaña|固定标签页|Ghim tab
+Matikan|Turn off|Apagar|关闭|Tắt
+Sematkan ke toolbar|Pin to toolbar|Fijar en la barra|固定到工具栏|Ghim lên thanh công cụ
+Lepas dari toolbar|Unpin from toolbar|Quitar de la barra|从工具栏取消固定|Bỏ ghim khỏi thanh công cụ
+Lepas sematan|Unpin tab|Dejar de fijar|取消固定|Bỏ ghim tab
+Grup warna|Color group|Grupo de color|颜色分组|Nhóm màu
+Tanpa grup|No group|Sin grupo|无分组|Không nhóm
+Merah|Red|Rojo|红色|Đỏ
+Oranye|Orange|Naranja|橙色|Cam
+Kuning|Yellow|Amarillo|黄色|Vàng
+Hijau|Green|Verde|绿色|Xanh lá
+Biru|Blue|Azul|蓝色|Xanh dương
+Ungu|Purple|Morado|紫色|Tím
+Grup {}|Group {}|Grupo {}|组 {}|Nhóm {}
+Grup baru|New group|Grupo nuevo|新建分组|Nhóm mới
+Ganti nama grup|Rename group|Renombrar grupo|重命名分组|Đổi tên nhóm
+Lipat grup|Collapse group|Contraer grupo|折叠分组|Thu gọn nhóm
+Buka grup|Expand group|Expandir grupo|展开分组|Mở rộng nhóm
+Keluarkan dari grup|Remove from group|Quitar del grupo|移出分组|Xóa khỏi nhóm
+Nama grup|Group name|Nombre del grupo|分组名称|Tên nhóm
+Terjemahkan halaman|Translate page|Traducir página|翻译页面|Dịch trang
+Tampilkan halaman asli|Show original|Mostrar original|显示原文|Hiển thị bản gốc
+Terjemahan cepat saat memilih teks|Quick translate on selection|Traducción rápida al seleccionar|划词快速翻译|Dịch nhanh khi bôi đen văn bản
+Bahasa tujuan|Target language|Idioma de destino|目标语言|Ngôn ngữ đích
+Menerjemahkan…|Translating…|Traduciendo…|正在翻译…|Đang dịch…
+Mode pengembang|Developer mode|Modo desarrollador|开发者模式|Chế độ nhà phát triển
+Muat tanpa paket|Load unpacked|Cargar descomprimida|加载已解压的扩展程序|Tải tiện ích đã giải nén
+Pilih folder ekstensi|Choose extension folder|Elige la carpeta de la extensión|选择扩展程序文件夹|Chọn thư mục tiện ích
+Muat ulang ekstensi|Reload extension|Recargar extensión|重新加载扩展程序|Tải lại tiện ích
+Ekstensi lokal|Unpacked|Descomprimida|已解压|Đã giải nén
+{} sudah dimuat ulang.|{} reloaded.|{} recargada.|{} 已重新加载。|Đã tải lại {}.
+Folder ekstensi ini sudah terpasang.|This extension folder is already loaded.|Esta carpeta de extensión ya está cargada.|此扩展程序文件夹已加载。|Thư mục tiện ích này đã được tải.
+Unduh media|Download media|Descargar medios|下载媒体|Tải media
+Media di halaman ini|Media on this page|Medios en esta página|此页面上的媒体|Media trên trang này
+Tidak ada media yang terdeteksi di halaman ini.|No downloadable media detected on this page.|No se detectaron medios descargables en esta página.|此页面未检测到可下载的媒体。|Không phát hiện media tải được trên trang này.
+Aliran media ini dilindungi DRM.|This media stream is DRM-protected.|Esta transmisión está protegida por DRM.|此媒体流受 DRM 保护。|Luồng media này được bảo vệ DRM.
+Unduhan media gagal.|Media download failed.|La descarga de medios falló.|媒体下载失败。|Tải media thất bại.
+Buka daftar unduhan|Open downloads|Abrir descargas|打开下载列表|Mở danh sách tải xuống
