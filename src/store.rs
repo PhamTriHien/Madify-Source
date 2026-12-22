@@ -46,6 +46,8 @@ pub struct Settings {
     pub welcomed: bool,
     /// Tab berjajar ke bawah di sisi kiri.
     pub side_tabs: bool,
+    pub tr_lang: String,
+    pub tr_quick: bool,
 }
 
 impl Default for Settings {
@@ -69,6 +71,8 @@ impl Default for Settings {
             updates: true,
             welcomed: false,
             side_tabs: false,
+            tr_lang: "vi".into(),
+            tr_quick: true,
         }
     }
 }

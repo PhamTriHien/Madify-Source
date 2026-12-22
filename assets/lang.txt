@@ -355,3 +355,8 @@ Lipat grup|Collapse group|Contraer grupo|折叠分组
 Buka grup|Expand group|Expandir grupo|展开分组
 Keluarkan dari grup|Remove from group|Quitar del grupo|移出分组
 Nama grup|Group name|Nombre del grupo|分组名称
+Terjemahkan halaman|Translate page|Traducir página|翻译页面
+Tampilkan halaman asli|Show original|Mostrar original|显示原文
+Terjemahan cepat saat memilih teks|Quick translate on selection|Traducción rápida al seleccionar|划词快速翻译
+Bahasa tujuan|Target language|Idioma de destino|目标语言
+Menerjemahkan…|Translating…|Traduciendo…|正在翻译…
