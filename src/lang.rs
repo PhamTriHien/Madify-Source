@@ -4,8 +4,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 /// Nama bahasa dan kode regionalnya. Urutan ini yang disimpan di pengaturan; 0 = bawaan.
-pub const LANGS: [(&str, &str); 5] =
-    [("English", "en-US"), ("Indonesia", "id-ID"), ("Español", "es-ES"), ("中文", "zh-CN"), ("العربية", "ar-AE")];
+pub const LANGS: [(&str, &str); 6] = [
+    ("English", "en-US"),
+    ("Indonesia", "id-ID"),
+    ("Español", "es-ES"),
+    ("中文", "zh-CN"),
+    ("العربية", "ar-AE"),
+    ("Tiếng Việt", "vi-VN"),
+];
 
 static LANG: AtomicUsize = AtomicUsize::new(0);
 
@@ -22,16 +28,16 @@ pub fn rtl() -> bool {
     code().starts_with("ar")
 }
 
-fn table() -> &'static HashMap<&'static str, [&'static str; 5]> {
-    static T: OnceLock<HashMap<&'static str, [&'static str; 5]>> = OnceLock::new();
+fn table() -> &'static HashMap<&'static str, [&'static str; 6]> {
+    static T: OnceLock<HashMap<&'static str, [&'static str; 6]>> = OnceLock::new();
     T.get_or_init(|| {
         include_str!("../assets/lang.txt")
             .lines()
             .filter(|l| !l.starts_with('#'))
             .filter_map(|l| {
                 let mut p = l.split('|');
-                let (id, en, es, zh, ar) = (p.next()?, p.next()?, p.next()?, p.next()?, p.next()?);
-                Some((id, [en, id, es, zh, ar]))
+                let (id, en, es, zh, ar, vi) = (p.next()?, p.next()?, p.next()?, p.next()?, p.next()?, p.next()?);
+                Some((id, [en, id, es, zh, ar, vi]))
             })
             .collect()
     })
@@ -81,5 +87,14 @@ mod tests {
         }
         assert_eq!(trf("{} mnt {} dtk", &[&1, &2]), "1 min 2 s");
         assert_eq!(tr("https://contoh.id"), "https://contoh.id");
+    }
+
+    #[test]
+    fn vietnamese_table_entries() {
+        assert_eq!(LANGS[5], ("Tiếng Việt", "vi-VN"));
+        assert_eq!(table()["Pengaturan"][5], "Cài đặt");
+        assert_eq!(table()["AMOLED"][5], "AMOLED");
+        assert_eq!(table()["Unduhan"][5], "Tải xuống");
+        assert_eq!(table()["Muat dari folder"][5], "Tải từ thư mục");
     }
 }
