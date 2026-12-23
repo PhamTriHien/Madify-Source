@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +17,9 @@ pub const STATE_STOPPED: u8 = 3;
 
 const MIN_VIDEO_BYTES: i64 = 262_144;
 const MAX_PLAYLIST_BYTES: usize = 512 * 1024;
+const MAX_PLAYER_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ITEMS: usize = 24;
+const GV_CHUNK: i64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -39,6 +41,8 @@ pub struct MediaItem {
     pub referer: String,
     pub origin: String,
     pub ua: String,
+    pub audio_url: Option<String>,
+    pub audio_size: i64,
 }
 
 impl MediaItem {
@@ -47,8 +51,9 @@ impl MediaItem {
         if !self.quality.is_empty() {
             meta.push(self.quality.clone());
         }
-        if self.size > 0 {
-            meta.push(crate::app::dl::size(self.size as f64));
+        let total = self.size.max(0) + self.audio_size.max(0);
+        if total > 0 {
+            meta.push(crate::app::dl::size(total as f64));
         } else if self.duration > 0.0 {
             meta.push(fmt_dur(self.duration));
         }
@@ -411,11 +416,21 @@ pub fn classify_response(
         referer: referer.into(),
         origin: origin.into(),
         ua: ua.into(),
+        audio_url: None,
+        audio_size: 0,
     })
 }
 
-fn quality_rank(q: &str) -> u32 {
-    q.trim_end_matches('p').parse::<u32>().unwrap_or(0)
+fn quality_rank(q: &str) -> (u32, u32) {
+    if let Some((res, fps)) = q.split_once('p') {
+        let h = res.parse::<u32>().unwrap_or(0);
+        let f = if fps.is_empty() { 30 } else { fps.parse::<u32>().unwrap_or(30) };
+        (h, f)
+    } else if let Some(k) = q.strip_suffix('k').or_else(|| q.strip_suffix('K')) {
+        (k.parse::<u32>().unwrap_or(0), 0)
+    } else {
+        (0, 0)
+    }
 }
 
 fn sort_items(list: &mut Vec<MediaItem>) {
@@ -453,6 +468,10 @@ pub fn merge_item(list: &mut Vec<MediaItem>, item: MediaItem) {
         }
         if existing.ua.is_empty() && !item.ua.is_empty() {
             existing.ua = item.ua;
+        }
+        if existing.audio_url.is_none() && item.audio_url.is_some() {
+            existing.audio_url = item.audio_url;
+            existing.audio_size = item.audio_size;
         }
         sort_items(list);
         return;
@@ -526,6 +545,8 @@ pub fn enrich_from_dom(list: &mut Vec<MediaItem>, page_title: &str, dom_items: &
                     referer: referer.into(),
                     origin: origin_of(referer),
                     ua: String::new(),
+                    audio_url: None,
+                    audio_size: 0,
                 },
             );
         } else if !q.is_empty() || d.duration > 0.0 {
@@ -676,6 +697,853 @@ fn build_headers(item: &MediaItem, range_from: Option<i64>) -> String {
         h.push_str(&format!("Range: bytes={start}-\r\n"));
     }
     h
+}
+
+fn valid_yt_id(s: &str) -> bool {
+    s.len() == 11 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn extract_youtube_id(url: &str) -> Option<String> {
+    let low = url.to_ascii_lowercase();
+    if !(low.starts_with("http://") || low.starts_with("https://")) {
+        return None;
+    }
+    let host = crate::store::host_of(url).to_ascii_lowercase();
+    let (_, rest) = url.split_once("://")?;
+    let path_query = rest.find('/').map_or("", |idx| &rest[idx..]);
+    let (path, query) = split_url_parts(path_query);
+    if host == "youtu.be" {
+        let seg = path.trim_start_matches('/').split('/').next().unwrap_or("");
+        return valid_yt_id(seg).then(|| seg.to_string());
+    }
+    if !matches!(
+        host.as_str(),
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com"
+    ) {
+        return None;
+    }
+    if path == "/watch" {
+        if let Some(v) = query_param(query, "v") {
+            if valid_yt_id(&v) {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    for prefix in ["/shorts/", "/live/", "/embed/"] {
+        if let Some(tail) = path.strip_prefix(prefix) {
+            let seg = tail.split('/').next().unwrap_or("");
+            if valid_yt_id(seg) {
+                return Some(seg.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn json_i64(v: &serde_json::Value) -> i64 {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+        .unwrap_or(0)
+}
+
+fn json_f64(v: &serde_json::Value) -> f64 {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .unwrap_or(0.0)
+}
+
+fn http_post_json(
+    url: &str,
+    ua: &str,
+    extra_headers: &str,
+    body: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
+    let (tls, host, port, path) = parse_url_host_path(url)?;
+    let agent = if ua.trim().is_empty() { "Madify".to_string() } else { sanitize_hdr(ua) };
+    let headers = format!("Content-Type: application/json\r\n{extra_headers}");
+    unsafe {
+        let s = WinH(WinHttpOpen(
+            &HSTRING::from(agent),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        ));
+        if s.0.is_null() {
+            return Err("Koneksi terputus");
+        }
+        let _ = WinHttpSetTimeouts(s.0, 10_000, 10_000, 15_000, 15_000);
+        let c = WinH(WinHttpConnect(s.0, &HSTRING::from(host), port, 0));
+        if c.0.is_null() {
+            return Err("Koneksi terputus");
+        }
+        let flags = if tls { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let r = WinH(WinHttpOpenRequest(
+            c.0,
+            w!("POST"),
+            &HSTRING::from(path),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        ));
+        if r.0.is_null() {
+            return Err("Koneksi terputus");
+        }
+        let h: Vec<u16> = headers.encode_utf16().collect();
+        let data = (!body.is_empty()).then_some(body.as_ptr() as *const c_void);
+        WinHttpSendRequest(
+            r.0,
+            (!h.is_empty()).then_some(&h[..]),
+            data,
+            body.len() as u32,
+            body.len() as u32,
+            0,
+        )
+        .map_err(|_| "Koneksi terputus")?;
+        WinHttpReceiveResponse(r.0, std::ptr::null_mut()).map_err(|_| "Koneksi terputus")?;
+        let (mut code, mut n) = (0u32, 4u32);
+        WinHttpQueryHeaders(
+            r.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut code as *mut _ as *mut _),
+            &mut n,
+            std::ptr::null_mut(),
+        )
+        .map_err(|_| "Koneksi terputus")?;
+        if code != 200 {
+            return Err("Server menolak unduhan ini");
+        }
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let mut got = 0u32;
+            WinHttpReadData(r.0, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut got)
+                .map_err(|_| "Koneksi terputus")?;
+            if got == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..got as usize]);
+            if out.len() > max_bytes {
+                return Err("Unduhan media gagal.");
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub fn parse_youtube_player(video_id: &str, ua: &str, json_bytes: &[u8]) -> Vec<MediaItem> {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(json_bytes) else {
+        return Vec::new();
+    };
+    if v["playabilityStatus"]["status"].as_str() != Some("OK") {
+        return Vec::new();
+    }
+    let title: String = v["videoDetails"]["title"]
+        .as_str()
+        .unwrap_or("Video")
+        .trim()
+        .chars()
+        .take(72)
+        .collect();
+    let duration = json_f64(&v["videoDetails"]["lengthSeconds"]);
+    let sd = &v["streamingData"];
+    let empty = Vec::new();
+    let adaptive = sd["adaptiveFormats"].as_array().unwrap_or(&empty);
+    let progressive = sd["formats"].as_array().unwrap_or(&empty);
+
+    let mut best_aac: Option<(i64, i64, i64, String)> = None;
+    for a in adaptive {
+        let mime = a["mimeType"].as_str().unwrap_or("").to_ascii_lowercase();
+        let url = a["url"].as_str().unwrap_or("").trim();
+        if !mime.starts_with("audio/mp4") || url.is_empty() {
+            continue;
+        }
+        let itag = json_i64(&a["itag"]);
+        let bitrate = json_i64(&a["bitrate"]);
+        let size = json_i64(&a["contentLength"]);
+        let rank = (itag == 140, bitrate, size);
+        let replace = match &best_aac {
+            None => true,
+            Some((bi, bb, bs, _)) => rank > (*bi == 140, *bb, *bs),
+        };
+        if replace {
+            best_aac = Some((itag, bitrate, size, url.to_string()));
+        }
+    }
+
+    let mut by_quality: Vec<(String, bool, MediaItem)> = Vec::new();
+    for f in adaptive {
+        let mime = f["mimeType"].as_str().unwrap_or("").to_ascii_lowercase();
+        let url = f["url"].as_str().unwrap_or("").trim();
+        if !mime.starts_with("video/mp4") || url.is_empty() {
+            continue;
+        }
+        let itag = json_i64(&f["itag"]);
+        let itag_s = itag.to_string();
+        let q = f["qualityLabel"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| parse_itag_quality(&itag_s).to_string());
+        if q.is_empty() {
+            continue;
+        }
+        let is_avc = mime.contains("avc1");
+        let size = json_i64(&f["contentLength"]);
+        let (audio_url, audio_size) = match &best_aac {
+            Some((_, _, asz, aurl)) => (Some(aurl.clone()), *asz),
+            None => (None, 0),
+        };
+        let item = MediaItem {
+            url: url.to_string(),
+            canonical: format!("yt:{video_id}:v:{itag}"),
+            kind: Kind::Video,
+            ext: "mp4".into(),
+            title: title.clone(),
+            quality: q.clone(),
+            size,
+            duration,
+            referer: "https://www.youtube.com/".into(),
+            origin: "https://www.youtube.com".into(),
+            ua: ua.into(),
+            audio_url,
+            audio_size,
+        };
+        if let Some((_, prev_avc, prev_item)) = by_quality.iter_mut().find(|(pq, _, _)| *pq == q) {
+            if is_avc && !*prev_avc {
+                *prev_avc = true;
+                *prev_item = item;
+            }
+        } else {
+            by_quality.push((q, is_avc, item));
+        }
+    }
+
+    let mut out: Vec<MediaItem> = by_quality.into_iter().map(|(_, _, it)| it).collect();
+    if out.is_empty() {
+        for f in progressive {
+            let mime = f["mimeType"].as_str().unwrap_or("").to_ascii_lowercase();
+            let url = f["url"].as_str().unwrap_or("").trim();
+            if !mime.starts_with("video/mp4") || url.is_empty() {
+                continue;
+            }
+            let itag = json_i64(&f["itag"]);
+            let itag_s = itag.to_string();
+            let q = f["qualityLabel"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| parse_itag_quality(&itag_s).to_string());
+            out.push(MediaItem {
+                url: url.to_string(),
+                canonical: format!("yt:{video_id}:p:{itag}"),
+                kind: Kind::Video,
+                ext: "mp4".into(),
+                title: title.clone(),
+                quality: q,
+                size: json_i64(&f["contentLength"]),
+                duration,
+                referer: "https://www.youtube.com/".into(),
+                origin: "https://www.youtube.com".into(),
+                ua: ua.into(),
+                audio_url: None,
+                audio_size: 0,
+            });
+        }
+    }
+
+    if let Some((aitag, bitrate, asize, aurl)) = best_aac {
+        let kbps = (bitrate / 1000).max(48);
+        out.push(MediaItem {
+            url: aurl,
+            canonical: format!("yt:{video_id}:a:{aitag}"),
+            kind: Kind::Audio,
+            ext: "m4a".into(),
+            title,
+            quality: format!("{kbps}k"),
+            size: asize,
+            duration,
+            referer: "https://www.youtube.com/".into(),
+            origin: "https://www.youtube.com".into(),
+            ua: ua.into(),
+            audio_url: None,
+            audio_size: 0,
+        });
+    }
+
+    sort_items(&mut out);
+    out
+}
+
+pub fn probe_youtube(video_id: &str) -> Vec<MediaItem> {
+    if !valid_yt_id(video_id) {
+        return Vec::new();
+    }
+    let endpoint = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+    let clients: [(&str, &str, serde_json::Value); 3] = [
+        (
+            "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+            "X-YouTube-Client-Name: 92\r\nX-YouTube-Client-Version: 0.147.945\r\n",
+            serde_json::json!({
+                "videoId": video_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+                "context": {
+                    "client": {
+                        "clientName": "IOS_PRODUCER",
+                        "clientVersion": "0.147.945",
+                        "deviceMake": "Apple",
+                        "deviceModel": "iPhone16,2",
+                        "osName": "iPhone",
+                        "osVersion": "18.3.2.22D82",
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                }
+            }),
+        ),
+        (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+            "X-YouTube-Client-Name: 101\r\nX-YouTube-Client-Version: 1.02\r\n",
+            serde_json::json!({
+                "videoId": video_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+                "context": {
+                    "client": {
+                        "clientName": "VISIONOS",
+                        "clientVersion": "1.02",
+                        "deviceMake": "Apple",
+                        "deviceModel": "RealityDevice17,1",
+                        "osName": "visionOS",
+                        "osVersion": "26.5.23O471",
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                }
+            }),
+        ),
+        (
+            "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip",
+            "X-YouTube-Client-Name: 3\r\nX-YouTube-Client-Version: 21.26.364\r\n",
+            serde_json::json!({
+                "videoId": video_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID",
+                        "clientVersion": "21.26.364",
+                        "androidSdkVersion": 30,
+                        "osName": "Android",
+                        "osVersion": "11",
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                }
+            }),
+        ),
+    ];
+
+    for (ua, hdrs, body_val) in clients {
+        let Ok(body) = serde_json::to_vec(&body_val) else { continue };
+        let Ok(raw) = http_post_json(endpoint, ua, hdrs, &body, MAX_PLAYER_BYTES) else { continue };
+        let items = parse_youtube_player(video_id, ua, &raw);
+        if !items.is_empty() {
+            return items;
+        }
+    }
+    Vec::new()
+}
+
+fn append_range_query(url: &str, start: i64, end: i64) -> String {
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}range={start}-{end}")
+}
+
+fn build_stream_headers(referer: &str, origin: &str, range_from: Option<i64>) -> String {
+    let mut h = String::new();
+    let rf = sanitize_hdr(referer);
+    if !rf.is_empty() {
+        h.push_str(&format!("Referer: {rf}\r\n"));
+    }
+    let og = sanitize_hdr(origin);
+    if !og.is_empty() {
+        h.push_str(&format!("Origin: {og}\r\n"));
+    }
+    if let Some(start) = range_from {
+        h.push_str(&format!("Range: bytes={start}-\r\n"));
+    }
+    h
+}
+
+fn download_stream_to_file(
+    url: &str,
+    size: i64,
+    ua: &str,
+    referer: &str,
+    origin: &str,
+    part: &Path,
+    job: &Job,
+    set_job_total: bool,
+) -> Result<(), &'static str> {
+    let is_gv = url.to_ascii_lowercase().contains("googlevideo.com");
+    if is_gv && size > 0 {
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(part)
+            .map_err(|_| "Berkas gagal ditulis")?;
+        let mut writer = BufWriter::with_capacity(65_536, file);
+        let hdrs = build_stream_headers(referer, origin, None);
+        let mut offset = 0i64;
+        while offset < size {
+            if !wait_while_paused(job) {
+                return Err("Dibatalkan");
+            }
+            let end = (offset + GV_CHUNK - 1).min(size - 1);
+            let chunk_url = append_range_query(url, offset, end);
+            let got_before = job.got.load(Ordering::Relaxed);
+            let mut attempt = 0u8;
+            let bytes = loop {
+                if !wait_while_paused(job) {
+                    return Err("Dibatalkan");
+                }
+                match stream_into_writer(&chunk_url, ua, &hdrs, &mut writer, job, Some(0)) {
+                    Ok(n) => break n,
+                    Err("Dibatalkan") => return Err("Dibatalkan"),
+                    Err(e) => {
+                        let _ = writer.flush();
+                        let _ = writer.get_mut().set_len(offset as u64);
+                        let _ = writer.seek(SeekFrom::Start(offset as u64));
+                        job.got.store(got_before, Ordering::Relaxed);
+                        if job.paused.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        attempt += 1;
+                        if attempt > 2 {
+                            return Err(e);
+                        }
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                }
+            };
+            if bytes == 0 {
+                break;
+            }
+            offset += bytes;
+        }
+        writer.flush().map_err(|_| "Berkas gagal ditulis")?;
+        let _ = writer.get_ref().sync_data();
+        return Ok(());
+    }
+
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(part)
+        .map_err(|_| "Berkas gagal ditulis")?;
+    let mut writer = BufWriter::with_capacity(
+        65_536,
+        file.try_clone().map_err(|_| "Berkas gagal ditulis")?,
+    );
+    let mut offset = 0i64;
+    let total = if set_job_total {
+        (size > 0).then_some(size)
+    } else {
+        Some(0)
+    };
+    loop {
+        if !wait_while_paused(job) {
+            return Err("Dibatalkan");
+        }
+        let range = (offset > 0).then_some(offset);
+        let hdrs = build_stream_headers(referer, origin, range);
+        match stream_into_writer(url, ua, &hdrs, &mut writer, job, total) {
+            Ok(_bytes) => {
+                writer.flush().map_err(|_| "Berkas gagal ditulis")?;
+                let _ = file.sync_data();
+                return Ok(());
+            }
+            Err("Dibatalkan") => return Err("Dibatalkan"),
+            Err(e) if job.paused.load(Ordering::Relaxed) => {
+                offset = job.got.load(Ordering::Relaxed);
+                let _ = e;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn read_be_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+fn read_be_u64(b: &[u8], off: usize) -> u64 {
+    u64::from_be_bytes([
+        b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7],
+    ])
+}
+
+fn write_be_u32(b: &mut [u8], off: usize, v: u32) {
+    if off + 4 <= b.len() {
+        b[off..off + 4].copy_from_slice(&v.to_be_bytes());
+    }
+}
+
+fn read_box_header(f: &mut File, file_len: u64) -> Result<Option<(u64, [u8; 4], u64, u64)>, &'static str> {
+    let start = f.stream_position().map_err(|_| "Berkas gagal ditulis")?;
+    if start >= file_len {
+        return Ok(None);
+    }
+    if file_len - start < 8 {
+        return Ok(None);
+    }
+    let mut hdr = [0u8; 8];
+    f.read_exact(&mut hdr).map_err(|_| "Berkas gagal ditulis")?;
+    let sz32 = read_be_u32(&hdr, 0) as u64;
+    let typ = [hdr[4], hdr[5], hdr[6], hdr[7]];
+    let (hdr_len, box_size) = if sz32 == 1 {
+        if file_len - start < 16 {
+            return Err("Unduhan media gagal.");
+        }
+        let mut ext = [0u8; 8];
+        f.read_exact(&mut ext).map_err(|_| "Berkas gagal ditulis")?;
+        (16u64, read_be_u64(&ext, 0))
+    } else if sz32 == 0 {
+        (8u64, file_len - start)
+    } else {
+        (8u64, sz32)
+    };
+    if box_size < hdr_len || start.saturating_add(box_size) > file_len {
+        return Err("Unduhan media gagal.");
+    }
+    Ok(Some((start, typ, hdr_len, box_size)))
+}
+
+fn find_child_boxes(data: &[u8]) -> Vec<([u8; 4], usize, usize)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let sz32 = read_be_u32(data, pos) as u64;
+        let typ = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]];
+        let (hdr_len, box_size) = if sz32 == 1 {
+            if pos + 16 > data.len() {
+                break;
+            }
+            (16usize, read_be_u64(data, pos + 8) as usize)
+        } else if sz32 == 0 {
+            (8usize, data.len() - pos)
+        } else {
+            (8usize, sz32 as usize)
+        };
+        if box_size < hdr_len || pos + box_size > data.len() {
+            break;
+        }
+        out.push((typ, pos, pos + box_size));
+        pos += box_size;
+    }
+    out
+}
+
+fn make_box(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let total = (8 + payload.len()) as u32;
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&total.to_be_bytes());
+    out.extend_from_slice(typ);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn patch_mvhd_next_track_id(mvhd: &mut [u8], next_id: u32) {
+    if mvhd.len() < 108 {
+        return;
+    }
+    let off = if mvhd[8] == 1 { 116 } else { 104 };
+    write_be_u32(mvhd, off, next_id);
+}
+
+fn patch_trex_track_id(trex: &mut [u8], track_id: u32) {
+    write_be_u32(trex, 12, track_id);
+}
+
+fn patch_tkhd_track_id(tkhd: &mut [u8], track_id: u32) {
+    if tkhd.len() < 24 {
+        return;
+    }
+    let off = if tkhd[8] == 1 { 28 } else { 20 };
+    write_be_u32(tkhd, off, track_id);
+}
+
+fn read_mdhd_timescale(trak: &[u8]) -> u32 {
+    if trak.len() < 8 {
+        return 1;
+    }
+    for (typ, s, e) in find_child_boxes(&trak[8..]) {
+        if &typ == b"mdia" && e > s + 8 {
+            for (mtyp, ms, me) in find_child_boxes(&trak[8 + s + 8..8 + e]) {
+                if &mtyp == b"mdhd" {
+                    let mdhd = &trak[8 + s + 8 + ms..8 + s + 8 + me];
+                    if mdhd.len() >= 24 {
+                        let off = if mdhd[8] == 1 { 28 } else { 20 };
+                        if off + 4 <= mdhd.len() {
+                            let ts = read_be_u32(mdhd, off);
+                            if ts > 0 {
+                                return ts;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    1
+}
+
+fn patch_moof(moof: &mut [u8], seq: u32, new_track_id: Option<u32>) -> u64 {
+    if moof.len() < 8 {
+        return 0;
+    }
+    let mut decode_time = 0u64;
+    let children = find_child_boxes(&moof[8..]);
+    for (typ, s, e) in children {
+        let bs = 8 + s;
+        let be = 8 + e;
+        if &typ == b"mfhd" {
+            write_be_u32(&mut moof[bs..be], 12, seq);
+        } else if &typ == b"traf" && be > bs + 8 {
+            let tchildren = find_child_boxes(&moof[bs + 8..be]);
+            for (ttyp, ts, te) in tchildren {
+                let tbs = bs + 8 + ts;
+                let tbe = bs + 8 + te;
+                if &ttyp == b"tfhd" {
+                    if let Some(tid) = new_track_id {
+                        write_be_u32(&mut moof[tbs..tbe], 12, tid);
+                    }
+                } else if &ttyp == b"tfdt" {
+                    let tfdt = &moof[tbs..tbe];
+                    if tfdt.len() >= 16 {
+                        if tfdt[8] == 1 && tfdt.len() >= 20 {
+                            decode_time = read_be_u64(tfdt, 12);
+                        } else {
+                            decode_time = read_be_u32(tfdt, 12) as u64;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    decode_time
+}
+
+struct Frag {
+    moof: Vec<u8>,
+    mdat_pos: u64,
+    mdat_len: u64,
+    after_pos: u64,
+    decode_secs: f64,
+}
+
+fn read_init_boxes(f: &mut File, file_len: u64) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
+    let mut ftyp = Vec::new();
+    let mut moov = Vec::new();
+    f.seek(SeekFrom::Start(0)).map_err(|_| "Berkas gagal ditulis")?;
+    while let Some((start, typ, hdr_len, box_size)) = read_box_header(f, file_len)? {
+        if &typ == b"ftyp" || &typ == b"moov" {
+            if box_size > 16 * 1024 * 1024 {
+                return Err("Unduhan media gagal.");
+            }
+            f.seek(SeekFrom::Start(start)).map_err(|_| "Berkas gagal ditulis")?;
+            let mut buf = vec![0u8; box_size as usize];
+            f.read_exact(&mut buf).map_err(|_| "Berkas gagal ditulis")?;
+            if &typ == b"ftyp" {
+                ftyp = buf;
+            } else {
+                moov = buf;
+                break;
+            }
+        } else {
+            f.seek(SeekFrom::Start(start + box_size)).map_err(|_| "Berkas gagal ditulis")?;
+        }
+        let _ = hdr_len;
+    }
+    if moov.is_empty() {
+        return Err("Unduhan media gagal.");
+    }
+    Ok((ftyp, moov))
+}
+
+fn next_frag(f: &mut File, file_len: u64, pos: u64, timescale: u32) -> Result<Option<Frag>, &'static str> {
+    f.seek(SeekFrom::Start(pos)).map_err(|_| "Berkas gagal ditulis")?;
+    while let Some((start, typ, _hdr_len, box_size)) = read_box_header(f, file_len)? {
+        if &typ == b"moof" {
+            if box_size > 16 * 1024 * 1024 {
+                return Err("Unduhan media gagal.");
+            }
+            f.seek(SeekFrom::Start(start)).map_err(|_| "Berkas gagal ditulis")?;
+            let mut moof = vec![0u8; box_size as usize];
+            f.read_exact(&mut moof).map_err(|_| "Berkas gagal ditulis")?;
+            let mut probe = moof.clone();
+            let dts = patch_moof(&mut probe, 1, None);
+            let decode_secs = dts as f64 / timescale.max(1) as f64;
+            let mut mpos = start + box_size;
+            while mpos < file_len {
+                f.seek(SeekFrom::Start(mpos)).map_err(|_| "Berkas gagal ditulis")?;
+                let Some((mstart, mtyp, _, msize)) = read_box_header(f, file_len)? else { break };
+                if &mtyp == b"mdat" {
+                    return Ok(Some(Frag {
+                        moof,
+                        mdat_pos: mstart,
+                        mdat_len: msize,
+                        after_pos: mstart + msize,
+                        decode_secs,
+                    }));
+                }
+                if &mtyp == b"moof" {
+                    return Err("Unduhan media gagal.");
+                }
+                mpos = mstart + msize;
+            }
+            return Err("Unduhan media gagal.");
+        }
+        f.seek(SeekFrom::Start(start + box_size)).map_err(|_| "Berkas gagal ditulis")?;
+    }
+    Ok(None)
+}
+
+fn copy_exact(src: &mut File, start: u64, mut len: u64, dst: &mut BufWriter<File>) -> Result<(), &'static str> {
+    src.seek(SeekFrom::Start(start)).map_err(|_| "Berkas gagal ditulis")?;
+    let mut buf = [0u8; 65_536];
+    while len > 0 {
+        let want = (buf.len() as u64).min(len) as usize;
+        src.read_exact(&mut buf[..want]).map_err(|_| "Berkas gagal ditulis")?;
+        dst.write_all(&buf[..want]).map_err(|_| "Berkas gagal ditulis")?;
+        len -= want as u64;
+    }
+    Ok(())
+}
+
+pub fn mux_fmp4(video_path: &Path, audio_path: &Path, out_path: &Path, job: Option<&Job>) -> Result<(), &'static str> {
+    let mut vf = File::open(video_path).map_err(|_| "Berkas gagal ditulis")?;
+    let mut af = File::open(audio_path).map_err(|_| "Berkas gagal ditulis")?;
+    let vlen = vf.metadata().map_err(|_| "Berkas gagal ditulis")?.len();
+    let alen = af.metadata().map_err(|_| "Berkas gagal ditulis")?.len();
+
+    let (v_ftyp, v_moov) = read_init_boxes(&mut vf, vlen)?;
+    let mut v_pos = vf.stream_position().map_err(|_| "Berkas gagal ditulis")?;
+    let (_a_ftyp, a_moov) = read_init_boxes(&mut af, alen)?;
+    let mut a_pos = af.stream_position().map_err(|_| "Berkas gagal ditulis")?;
+
+    let mut mvhd = Vec::new();
+    let mut v_mvex_children = Vec::new();
+    let mut v_trak = Vec::new();
+    for (typ, s, e) in find_child_boxes(&v_moov[8..]) {
+        let slice = &v_moov[8 + s..8 + e];
+        if &typ == b"mvhd" {
+            mvhd = slice.to_vec();
+        } else if &typ == b"mvex" && slice.len() >= 8 {
+            v_mvex_children = slice[8..].to_vec();
+        } else if &typ == b"trak" {
+            v_trak = slice.to_vec();
+        }
+    }
+
+    let mut a_trex_boxes = Vec::new();
+    let mut a_trak = Vec::new();
+    for (typ, s, e) in find_child_boxes(&a_moov[8..]) {
+        let slice = &a_moov[8 + s..8 + e];
+        if &typ == b"mvex" && slice.len() >= 8 {
+            for (mtyp, ms, me) in find_child_boxes(&slice[8..]) {
+                if &mtyp == b"trex" {
+                    let mut trex = slice[8 + ms..8 + me].to_vec();
+                    patch_trex_track_id(&mut trex, 2);
+                    a_trex_boxes.extend_from_slice(&trex);
+                }
+            }
+        } else if &typ == b"trak" {
+            a_trak = slice.to_vec();
+        }
+    }
+
+    if mvhd.is_empty() || v_trak.is_empty() || a_trak.is_empty() || v_mvex_children.is_empty() || a_trex_boxes.is_empty() {
+        return Err("Unduhan media gagal.");
+    }
+
+    patch_mvhd_next_track_id(&mut mvhd, 3);
+    let v_timescale = read_mdhd_timescale(&v_trak);
+    let a_timescale = read_mdhd_timescale(&a_trak);
+    for (typ, s, e) in find_child_boxes(&a_trak[8..]) {
+        if &typ == b"tkhd" {
+            patch_tkhd_track_id(&mut a_trak[8 + s..8 + e], 2);
+        }
+    }
+
+    let mut mvex_payload = v_mvex_children;
+    mvex_payload.extend_from_slice(&a_trex_boxes);
+    let merged_mvex = make_box(b"mvex", &mvex_payload);
+
+    let mut moov_payload = Vec::with_capacity(mvhd.len() + merged_mvex.len() + v_trak.len() + a_trak.len());
+    moov_payload.extend_from_slice(&mvhd);
+    moov_payload.extend_from_slice(&merged_mvex);
+    moov_payload.extend_from_slice(&v_trak);
+    moov_payload.extend_from_slice(&a_trak);
+    let merged_moov = make_box(b"moov", &moov_payload);
+
+    let out_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(out_path)
+        .map_err(|_| "Berkas gagal ditulis")?;
+    let mut writer = BufWriter::with_capacity(65_536, out_file);
+    writer.write_all(&v_ftyp).map_err(|_| "Berkas gagal ditulis")?;
+    writer.write_all(&merged_moov).map_err(|_| "Berkas gagal ditulis")?;
+
+    let mut v_frag = next_frag(&mut vf, vlen, v_pos, v_timescale)?;
+    let mut a_frag = next_frag(&mut af, alen, a_pos, a_timescale)?;
+    let mut seq = 1u32;
+
+    loop {
+        if let Some(j) = job {
+            if !wait_while_paused(j) {
+                return Err("Dibatalkan");
+            }
+        }
+        let take_video = match (&v_frag, &a_frag) {
+            (Some(v), Some(a)) => v.decode_secs <= a.decode_secs,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        if take_video {
+            let mut f = v_frag.take().unwrap();
+            v_pos = f.after_pos;
+            patch_moof(&mut f.moof, seq, None);
+            writer.write_all(&f.moof).map_err(|_| "Berkas gagal ditulis")?;
+            copy_exact(&mut vf, f.mdat_pos, f.mdat_len, &mut writer)?;
+            v_frag = next_frag(&mut vf, vlen, v_pos, v_timescale)?;
+        } else {
+            let mut f = a_frag.take().unwrap();
+            a_pos = f.after_pos;
+            patch_moof(&mut f.moof, seq, Some(2));
+            writer.write_all(&f.moof).map_err(|_| "Berkas gagal ditulis")?;
+            copy_exact(&mut af, f.mdat_pos, f.mdat_len, &mut writer)?;
+            a_frag = next_frag(&mut af, alen, a_pos, a_timescale)?;
+        }
+        seq += 1;
+    }
+
+    writer.flush().map_err(|_| "Berkas gagal ditulis")?;
+    let _ = writer.get_ref().sync_data();
+    Ok(())
 }
 
 pub fn probe_hls(item: &MediaItem) -> Vec<MediaItem> {
@@ -887,31 +1755,7 @@ fn stream_into_writer(
 }
 
 fn download_direct(item: &MediaItem, part: &Path, job: &Job) -> Result<(), &'static str> {
-    let file = OpenOptions::new().create(true).write(true).truncate(true).open(part).map_err(|_| "Berkas gagal ditulis")?;
-    let mut writer = BufWriter::with_capacity(65_536, file.try_clone().map_err(|_| "Berkas gagal ditulis")?);
-    let mut offset = 0i64;
-    let total = (item.size > 0).then_some(item.size);
-    loop {
-        if !wait_while_paused(job) {
-            return Err("Dibatalkan");
-        }
-        let range = (offset > 0).then_some(offset);
-        let hdrs = build_headers(item, range);
-        match stream_into_writer(&item.url, &item.ua, &hdrs, &mut writer, job, total) {
-            Ok(_bytes) => {
-                writer.flush().map_err(|_| "Berkas gagal ditulis")?;
-                let _ = file.sync_data();
-                return Ok(());
-            }
-            Err("Dibatalkan") => return Err("Dibatalkan"),
-            Err(e) if job.paused.load(Ordering::Relaxed) => {
-                offset = job.got.load(Ordering::Relaxed);
-                let _ = e;
-                continue;
-            }
-            Err(e) => return Err(e),
-        }
-    }
+    download_stream_to_file(&item.url, item.size, &item.ua, &item.referer, &item.origin, part, job, true)
 }
 
 fn download_hls(item: &MediaItem, part: &Path, job: &Job) -> Result<(), &'static str> {
@@ -969,9 +1813,10 @@ pub fn start_download(item: MediaItem) -> Arc<Job> {
     let final_path = unique_path(&dir, &stem, &item.ext);
     let part_path = PathBuf::from(format!("{}.part", final_path.display()));
     let host = crate::store::host_of(&item.url).to_string();
+    let initial_total = item.size.max(0) + item.audio_size.max(0);
     let job = Arc::new(Job {
         got: AtomicI64::new(0),
-        total: AtomicI64::new(item.size.max(0)),
+        total: AtomicI64::new(initial_total),
         state: AtomicU8::new(STATE_RUN),
         paused: AtomicBool::new(false),
         canceled: AtomicBool::new(false),
@@ -981,6 +1826,40 @@ pub fn start_download(item: MediaItem) -> Arc<Job> {
     });
     let worker = job.clone();
     std::thread::spawn(move || {
+        if item.kind == Kind::Video {
+            if let Some(audio_url) = item.audio_url.clone() {
+                let v_part = PathBuf::from(format!("{}.v.part", final_path.display()));
+                let a_part = PathBuf::from(format!("{}.a.part", final_path.display()));
+                let mux_part = PathBuf::from(format!("{}.mux.part", final_path.display()));
+                let res = download_stream_to_file(&item.url, item.size, &item.ua, &item.referer, &item.origin, &v_part, &worker, false)
+                    .and_then(|()| {
+                        download_stream_to_file(&audio_url, item.audio_size, &item.ua, &item.referer, &item.origin, &a_part, &worker, false)
+                    })
+                    .and_then(|()| mux_fmp4(&v_part, &a_part, &mux_part, Some(&worker)));
+                let _ = std::fs::remove_file(&v_part);
+                let _ = std::fs::remove_file(&a_part);
+                match res {
+                    Ok(()) => {
+                        if std::fs::rename(&mux_part, &final_path).is_ok() {
+                            let final_sz = std::fs::metadata(&final_path).map(|m| m.len() as i64).unwrap_or_else(|_| worker.got.load(Ordering::Relaxed));
+                            worker.got.store(final_sz, Ordering::Relaxed);
+                            worker.total.store(final_sz, Ordering::Relaxed);
+                            worker.state.store(STATE_DONE, Ordering::Relaxed);
+                        } else {
+                            let _ = std::fs::remove_file(&mux_part);
+                            worker.set_why("Berkas gagal ditulis");
+                            worker.state.store(STATE_STOPPED, Ordering::Relaxed);
+                        }
+                    }
+                    Err(why) => {
+                        let _ = std::fs::remove_file(&mux_part);
+                        worker.set_why(why);
+                        worker.state.store(STATE_STOPPED, Ordering::Relaxed);
+                    }
+                }
+                return;
+            }
+        }
         let res = match item.kind {
             Kind::Hls => download_hls(&item, &part_path, &worker),
             Kind::Video | Kind::Audio => download_direct(&item, &part_path, &worker),
@@ -1010,7 +1889,7 @@ pub fn start_download(item: MediaItem) -> Arc<Job> {
 pub const MEDIA_JS: &str = r#"(()=>{try{
 if(window.__madify_media_hook)return;
 window.__madify_media_hook=true;
-let last='';let timer=null;
+let last='';let timer=null;let obs=null;
 const report=()=>{try{
   const items=[];
   for(const el of document.querySelectorAll('video,audio')){
@@ -1019,6 +1898,11 @@ const report=()=>{try{
     const w=el.videoWidth||0,h=el.videoHeight||0;
     const d=Number.isFinite(el.duration)?el.duration:0;
     if(src||h>0||d>0)items.push({src,kind,w,h,d});
+    for(const se of el.querySelectorAll('source[src]')){
+      const u=(se.src||se.getAttribute('src')||'').trim();
+      if(u.startsWith('http://')||u.startsWith('https://'))items.push({src:u,kind,w,h,d});
+      if(items.length>=20)break;
+    }
     if(items.length>=20)break;
   }
   const sig=JSON.stringify({t:document.title||'',i:items});
@@ -1027,11 +1911,19 @@ const report=()=>{try{
     window.chrome&&window.chrome.webview&&window.chrome.webview.postMessage({__madify_media:true,title:document.title||'',items});
   }
 }catch(e){}};
-const kick=()=>{if(timer)clearTimeout(timer);timer=setTimeout(report,400);};
+const watch=()=>{try{
+  if(!obs&&document.documentElement){
+    obs=new MutationObserver(kick);
+    obs.observe(document.documentElement,{childList:true,subtree:true});
+  }
+}catch(e){}};
+const kick=()=>{watch();if(timer)clearTimeout(timer);timer=setTimeout(report,400);};
 document.addEventListener('loadedmetadata',kick,true);
 document.addEventListener('play',kick,true);
 document.addEventListener('DOMContentLoaded',kick);
-new MutationObserver(kick).observe(document.documentElement,{childList:true,subtree:true});
+window.addEventListener('popstate',()=>{last='';kick();});
+window.addEventListener('yt-navigate-finish',()=>{last='';kick();});
+watch();
 }catch(e){}})()"#;
 
 #[cfg(test)]
@@ -1167,5 +2059,144 @@ mod tests {
     fn sanitizes_media_filenames() {
         assert_eq!(sanitize_filename("My:Video/Name*Test?.mp4"), "My_Video_Name_Test_.mp4");
         assert_eq!(sanitize_filename("   ...  "), "media");
+    }
+
+    #[test]
+    fn extracts_youtube_video_ids() {
+        assert_eq!(extract_youtube_id("https://www.youtube.com/watch?v=FnLF_cjO1KI&list=RDFnLF_cjO1KI"), Some("FnLF_cjO1KI".into()));
+        assert_eq!(extract_youtube_id("https://m.youtube.com/watch?app=desktop&v=dQw4w9WgXcQ"), Some("dQw4w9WgXcQ".into()));
+        assert_eq!(extract_youtube_id("https://music.youtube.com/watch?v=dQw4w9WgXcQ"), Some("dQw4w9WgXcQ".into()));
+        assert_eq!(extract_youtube_id("https://www.youtube.com/shorts/FnLF_cjO1KI"), Some("FnLF_cjO1KI".into()));
+        assert_eq!(extract_youtube_id("https://www.youtube.com/live/FnLF_cjO1KI?feature=share"), Some("FnLF_cjO1KI".into()));
+        assert_eq!(extract_youtube_id("https://www.youtube.com/embed/FnLF_cjO1KI"), Some("FnLF_cjO1KI".into()));
+        assert_eq!(extract_youtube_id("https://youtu.be/dQw4w9WgXcQ?t=12"), Some("dQw4w9WgXcQ".into()));
+        assert_eq!(extract_youtube_id("https://www.youtube.com/"), None);
+        assert_eq!(extract_youtube_id("https://example.com/watch?v=dQw4w9WgXcQ"), None);
+    }
+
+    #[test]
+    fn parses_youtube_player_response_formats() {
+        let json = serde_json::json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": { "title": "Sample Track", "lengthSeconds": "213" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    { "itag": 134, "mimeType": "video/mp4; codecs=\"avc1.4D401E\"", "qualityLabel": "360p", "contentLength": "8000000", "url": "https://rr1.googlevideo.com/v360" },
+                    { "itag": 400, "mimeType": "video/mp4; codecs=\"av01.0.12M.08\"", "qualityLabel": "1080p60", "contentLength": "50000000", "url": "https://rr1.googlevideo.com/av1" },
+                    { "itag": 299, "mimeType": "video/mp4; codecs=\"avc1.64002A\"", "qualityLabel": "1080p60", "contentLength": "60000000", "url": "https://rr1.googlevideo.com/h264" },
+                    { "itag": 298, "mimeType": "video/mp4; codecs=\"avc1.4D4020\"", "qualityLabel": "720p60", "contentLength": "30000000", "url": "https://rr1.googlevideo.com/v720" },
+                    { "itag": 135, "mimeType": "video/mp4; codecs=\"avc1.4D401F\"", "qualityLabel": "480p", "contentLength": "14000000", "url": "https://rr1.googlevideo.com/v480" },
+                    { "itag": 139, "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"", "bitrate": 49000, "contentLength": "1300000", "url": "https://rr1.googlevideo.com/a139" },
+                    { "itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 129000, "contentLength": "3400000", "url": "https://rr1.googlevideo.com/a140" }
+                ]
+            }
+        });
+        let items = parse_youtube_player("FnLF_cjO1KI", "TestUA", json.to_string().as_bytes());
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0].quality, "1080p60");
+        assert_eq!(items[0].url, "https://rr1.googlevideo.com/h264");
+        assert_eq!(items[0].audio_url.as_deref(), Some("https://rr1.googlevideo.com/a140"));
+        assert_eq!(items[0].audio_size, 3_400_000);
+        assert_eq!(items[1].quality, "720p60");
+        assert_eq!(items[2].quality, "480p");
+        assert_eq!(items[3].quality, "360p");
+        assert_eq!(items[4].kind, Kind::Audio);
+        assert_eq!(items[4].ext, "m4a");
+        assert_eq!(items[4].quality, "129k");
+        assert!(items[0].display_label().contains("60.5 MB") || items[0].display_label().contains("60 MB"));
+    }
+
+    fn make_synth_fmp4(timescale: u32, frags: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&make_box(b"ftyp", b"isom\x00\x00\x02\x00isom"));
+        let mut mvhd = vec![0u8; 100];
+        write_be_u32(&mut mvhd, 96, 2);
+        let mvhd_box = make_box(b"mvhd", &mvhd);
+        let mut trex = vec![0u8; 24];
+        write_be_u32(&mut trex, 4, 1);
+        let mvex_box = make_box(b"mvex", &make_box(b"trex", &trex));
+        let mut tkhd = vec![0u8; 84];
+        write_be_u32(&mut tkhd, 12, 1);
+        let tkhd_box = make_box(b"tkhd", &tkhd);
+        let mut mdhd = vec![0u8; 24];
+        write_be_u32(&mut mdhd, 12, timescale);
+        let mdia_box = make_box(b"mdia", &make_box(b"mdhd", &mdhd));
+        let mut trak_payload = tkhd_box;
+        trak_payload.extend_from_slice(&mdia_box);
+        let trak_box = make_box(b"trak", &trak_payload);
+        let mut moov_payload = mvhd_box;
+        moov_payload.extend_from_slice(&mvex_box);
+        moov_payload.extend_from_slice(&trak_box);
+        out.extend_from_slice(&make_box(b"moov", &moov_payload));
+        out.extend_from_slice(&make_box(b"sidx", &[0u8; 16]));
+        for (idx, (dts, payload)) in frags.iter().enumerate() {
+            let mut mfhd = vec![0u8; 8];
+            write_be_u32(&mut mfhd, 4, (idx + 1) as u32);
+            let mut tfhd = vec![0u8; 8];
+            write_be_u32(&mut tfhd, 4, 1);
+            let mut tfdt = vec![0u8; 8];
+            write_be_u32(&mut tfdt, 4, *dts);
+            let mut traf_payload = make_box(b"tfhd", &tfhd);
+            traf_payload.extend_from_slice(&make_box(b"tfdt", &tfdt));
+            let mut moof_payload = make_box(b"mfhd", &mfhd);
+            moof_payload.extend_from_slice(&make_box(b"traf", &traf_payload));
+            out.extend_from_slice(&make_box(b"moof", &moof_payload));
+            out.extend_from_slice(&make_box(b"mdat", payload));
+        }
+        out
+    }
+
+    #[test]
+    fn muxes_two_fmp4_streams_into_dual_track_mp4() {
+        let base = std::env::temp_dir().join(format!("madify-mux-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let vp = base.join("v.mp4");
+        let ap = base.join("a.mp4");
+        let op = base.join("out.mp4");
+        std::fs::write(&vp, make_synth_fmp4(1000, &[(0, b"V0"), (2000, b"V2")])).unwrap();
+        std::fs::write(&ap, make_synth_fmp4(1000, &[(500, b"A1"), (3000, b"A3")])).unwrap();
+
+        mux_fmp4(&vp, &ap, &op, None).unwrap();
+        let merged = std::fs::read(&op).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+
+        let top = find_child_boxes(&merged);
+        assert_eq!(&top[0].0, b"ftyp");
+        assert_eq!(&top[1].0, b"moov");
+        let moov = &merged[top[1].1..top[1].2];
+        let mc = find_child_boxes(&moov[8..]);
+        let mvhd = &moov[8 + mc[0].1..8 + mc[0].2];
+        assert_eq!(read_be_u32(mvhd, 104), 3);
+        let mvex = &moov[8 + mc[1].1..8 + mc[1].2];
+        let trexs = find_child_boxes(&mvex[8..]);
+        assert_eq!(trexs.len(), 2);
+        assert_eq!(read_be_u32(&mvex[8 + trexs[0].1..8 + trexs[0].2], 12), 1);
+        assert_eq!(read_be_u32(&mvex[8 + trexs[1].1..8 + trexs[1].2], 12), 2);
+        let t1 = &moov[8 + mc[2].1..8 + mc[2].2];
+        let t2 = &moov[8 + mc[3].1..8 + mc[3].2];
+        assert_eq!(read_be_u32(&t1[8..], 20), 1);
+        assert_eq!(read_be_u32(&t2[8..], 20), 2);
+
+        let frags: Vec<_> = top[2..].chunks(2).collect();
+        assert_eq!(frags.len(), 4);
+        let expected: [(u32, u32, &[u8]); 4] = [
+            (1, 1, b"V0"),
+            (2, 2, b"A1"),
+            (3, 1, b"V2"),
+            (4, 2, b"A3"),
+        ];
+        for (pair, (eseq, etid, epay)) in frags.iter().zip(expected.iter()) {
+            assert_eq!(&pair[0].0, b"moof");
+            assert_eq!(&pair[1].0, b"mdat");
+            let mut moof = merged[pair[0].1..pair[0].2].to_vec();
+            let moof_c = find_child_boxes(&moof[8..]);
+            assert_eq!(read_be_u32(&moof[8 + moof_c[0].1..8 + moof_c[0].2], 12), *eseq);
+            let traf = &mut moof[8 + moof_c[1].1..8 + moof_c[1].2];
+            let traf_c = find_child_boxes(&traf[8..]);
+            assert_eq!(read_be_u32(&traf[8 + traf_c[0].1..8 + traf_c[0].2], 12), *etid);
+            let mdat_payload = &merged[pair[1].1 + 8..pair[1].2];
+            assert_eq!(mdat_payload, *epay);
+        }
     }
 }

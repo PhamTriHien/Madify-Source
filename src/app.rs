@@ -354,6 +354,7 @@ struct Tab {
     tidy: u8,
     tidied: Option<Instant>,
     media: Vec<crate::media::MediaItem>,
+    media_yt: String,
 }
 
 impl Tab {
@@ -538,8 +539,8 @@ pub struct App {
     ext_rx: std::sync::mpsc::Receiver<crate::crx::Msg>,
     tr_tx: std::sync::mpsc::Sender<(u64, String)>,
     tr_rx: std::sync::mpsc::Receiver<(u64, String)>,
-    media_tx: std::sync::mpsc::Sender<(u64, Vec<crate::media::MediaItem>)>,
-    media_rx: std::sync::mpsc::Receiver<(u64, Vec<crate::media::MediaItem>)>,
+    media_tx: std::sync::mpsc::Sender<(u64, Option<String>, Vec<crate::media::MediaItem>)>,
+    media_rx: std::sync::mpsc::Receiver<(u64, Option<String>, Vec<crate::media::MediaItem>)>,
 }
 
 pub fn post(ev: Ev) {
@@ -953,6 +954,7 @@ impl App {
             audio: false, muted: false, downloads: 0, seen: Instant::now(), pip: false, burn: None, pinned: false, group: 0,
             translated: false, translating: false, tidy: 0, tidied: None,
             media: Vec::new(),
+            media_yt: String::new(),
         });
         self.tabs.len() - 1
     }
@@ -1035,6 +1037,7 @@ impl App {
             t.loading = false;
             t.audio = false;
             t.media.clear();
+            t.media_yt.clear();
         }
         self.ext_pop = None;
         self.ext_synced = false;
@@ -1371,6 +1374,31 @@ impl App {
         }
     }
 
+    fn probe_youtube_tab(&mut self, i: usize, url: &str) {
+        let yt = crate::media::extract_youtube_id(url);
+        if yt.as_deref() == Some(self.tabs[i].media_yt.as_str()) {
+            return;
+        }
+        if !self.tabs[i].media_yt.is_empty() || yt.is_some() {
+            let had = !self.tabs[i].media.is_empty();
+            self.tabs[i].media.clear();
+            self.tabs[i].media_yt = yt.clone().unwrap_or_default();
+            if had && i == self.active {
+                self.sync();
+            }
+        }
+        if let Some(vid) = yt {
+            let id = self.tabs[i].id;
+            let tx = self.media_tx.clone();
+            let hwnd = self.hwnd.0 as isize;
+            std::thread::spawn(move || {
+                let found = crate::media::probe_youtube(&vid);
+                let _ = tx.send((id, Some(vid), found));
+                let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_MEDIA, WPARAM(0), LPARAM(0)) };
+            });
+        }
+    }
+
     fn visit(&mut self, i: usize) {
         let t = &self.tabs[i];
         if self.private || t.burn.is_some() || !t.url.starts_with("http") {
@@ -1417,6 +1445,7 @@ impl App {
                         t.translated = false;
                         t.translating = false;
                         t.media.clear();
+                        t.media_yt.clear();
                     }
                     self.page_full = false;
                     let again = self.last_death.is_some_and(|d| d.elapsed() < Duration::from_secs(20));
@@ -1450,20 +1479,31 @@ impl App {
                     if !new_doc && t.tidy == 0 && url != t.url && t.tidied.is_none_or(|a| a.elapsed() > Duration::from_secs(60)) {
                         t.tidy = 3;
                     }
-                    self.tabs[i].url = url;
+                    self.tabs[i].url = url.clone();
                     if new_doc {
+                        let had = !self.tabs[i].media.is_empty();
                         self.tabs[i].media.clear();
+                        self.tabs[i].media_yt.clear();
+                        if had && i == self.active {
+                            self.sync();
+                        }
                     } else {
                         self.visit(i);
                     }
+                    self.probe_youtube_tab(i, &url);
                 }
             }
             Ev::Loading(id) => {
                 if let Some(i) = self.index(id) {
+                    let had = !self.tabs[i].media.is_empty();
                     self.tabs[i].loading = true;
                     self.tabs[i].err = None;
                     self.tabs[i].pip = false;
                     self.tabs[i].media.clear();
+                    self.tabs[i].media_yt.clear();
+                    if had && i == self.active {
+                        self.sync();
+                    }
                 }
             }
             Ev::Loaded(engine::POP_ID, ..) => self.ext_loaded(),
@@ -1857,7 +1897,7 @@ impl App {
                     std::thread::spawn(move || {
                         let found = crate::media::probe_hls(&p);
                         if !found.is_empty() {
-                            let _ = tx.send((id, found));
+                            let _ = tx.send((id, None, found));
                             let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_MEDIA, WPARAM(0), LPARAM(0)) };
                         }
                     });
@@ -1875,8 +1915,13 @@ impl App {
                 }
             }
             Ev::MediaMsg => {
-                while let Ok((id, items)) = self.media_rx.try_recv() {
+                while let Ok((id, yt_tag, items)) = self.media_rx.try_recv() {
                     if let Some(i) = self.index(id) {
+                        if let Some(ref vid) = yt_tag {
+                            if self.tabs[i].media_yt != *vid {
+                                continue;
+                            }
+                        }
                         let was_empty = self.tabs[i].media.is_empty();
                         for item in items {
                             crate::media::merge_item(&mut self.tabs[i].media, item);
@@ -2266,6 +2311,15 @@ impl App {
                 if self.cur().page == Page::Web && !self.cur().media.is_empty() {
                     self.modals.push(Modal::MediaMenu);
                 } else {
+                    if self.cur().page == Page::Web {
+                        let url = self.cur().url.clone();
+                        if let Some(vid) = crate::media::extract_youtube_id(&url) {
+                            if self.cur().media_yt != vid {
+                                self.probe_youtube_tab(self.active, &url);
+                                return;
+                            }
+                        }
+                    }
                     self.modals.push(Modal::Msg(tr("Tidak ada media yang terdeteksi di halaman ini.").into()));
                 }
             }
