@@ -236,6 +236,8 @@ pub enum Ev {
     MediaDom(u64, String),
     MediaMsg,
     MediaDl(crate::media::MediaItem),
+    MediaDlReady(crate::media::MediaItem),
+    MediaProbeReady(u64, crate::media::MediaItem),
 }
 
 pub enum Modal {
@@ -1892,23 +1894,37 @@ impl App {
                     self.sync();
                 }
                 if let Some(p) = probe_item {
-                    let tx = self.media_tx.clone();
-                    let hwnd = self.hwnd.0 as isize;
-                    std::thread::spawn(move || {
-                        let found = crate::media::probe_hls(&p);
-                        if !found.is_empty() {
-                            let _ = tx.send((id, None, found));
-                            let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_MEDIA, WPARAM(0), LPARAM(0)) };
+                    if p.cookie.is_empty() {
+                        if let Some(v) = &self.tabs[i].view {
+                            let mut p = p;
+                            let url = p.url.clone();
+                            v.cookies_for(&url, move |cookie| {
+                                p.cookie = cookie;
+                                post(Ev::MediaProbeReady(id, p));
+                            });
+                            return;
                         }
-                    });
+                    }
+                    post(Ev::MediaProbeReady(id, p));
                 }
             }
+            Ev::MediaProbeReady(id, p) => {
+                let tx = self.media_tx.clone();
+                let hwnd = self.hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    let found = crate::media::probe_hls(&p);
+                    if !found.is_empty() {
+                        let _ = tx.send((id, None, found));
+                        let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_MEDIA, WPARAM(0), LPARAM(0)) };
+                    }
+                });
+            }
             Ev::MediaDom(id, raw) => {
-                if let (Some(i), Some((title, items))) = (self.index(id), crate::media::parse_dom_message(&raw)) {
+                if let (Some(i), Some((title, ua, items))) = (self.index(id), crate::media::parse_dom_message(&raw)) {
                     let was_empty = self.tabs[i].media.is_empty();
                     let referer = self.tabs[i].url.clone();
                     let page_title = if title.is_empty() { self.tabs[i].title.clone() } else { title };
-                    crate::media::enrich_from_dom(&mut self.tabs[i].media, &page_title, &items, &referer);
+                    crate::media::enrich_from_dom(&mut self.tabs[i].media, &page_title, &ua, &items, &referer);
                     if was_empty && !self.tabs[i].media.is_empty() && i == self.active {
                         self.sync();
                     }
@@ -1932,7 +1948,28 @@ impl App {
                     }
                 }
             }
-            Ev::MediaDl(item) => {
+            Ev::MediaDl(mut item) => {
+                if item.referer.is_empty() {
+                    item.referer = self.tabs[self.active].url.clone();
+                }
+                if item.audio_url.is_none() {
+                    if let Some(v) = &self.tabs[self.active].view {
+                        let url = item.url.clone();
+                        v.cookies_for(&url, move |cookie| {
+                            if !cookie.is_empty() {
+                                item.cookie = cookie;
+                            }
+                            post(Ev::MediaDlReady(item));
+                        });
+                        paint = false;
+                    } else {
+                        self.dl_media(item);
+                    }
+                } else {
+                    self.dl_media(item);
+                }
+            }
+            Ev::MediaDlReady(item) => {
                 self.dl_media(item);
             }
             Ev::Wheel(d) if self.over_side() => self.side_scroll -= d * self.s(74) / 120,

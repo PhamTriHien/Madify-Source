@@ -391,7 +391,7 @@ impl View {
                 )?;
                 if id != POP_ID {
                     w2.add_WebResourceResponseReceived(
-                        &WebResourceResponseReceivedEventHandler::create(Box::new(move |_, a| {
+                        &WebResourceResponseReceivedEventHandler::create(Box::new(move |w, a| {
                             let Some(a) = a else { return Ok(()) };
                             let Ok(req) = a.Request() else { return Ok(()) };
                             let Ok(res) = a.Response() else { return Ok(()) };
@@ -430,11 +430,14 @@ impl View {
                                 ),
                                 Err(_) => return Ok(()),
                             };
-                            let (rf, og, ua) = match req.Headers() {
-                                Ok(h) => (qh(&h, "Referer"), qh(&h, "Origin"), qh(&h, "User-Agent")),
-                                Err(_) => (String::new(), String::new(), String::new()),
+                            let (mut rf, og, ua, cookie) = match req.Headers() {
+                                Ok(h) => (qh(&h, "Referer"), qh(&h, "Origin"), qh(&h, "User-Agent"), qh(&h, "Cookie")),
+                                Err(_) => (String::new(), String::new(), String::new(), String::new()),
                             };
-                            if let Some(item) = crate::media::classify_response(&url, status, &ct, &cl, &cr, &cd, &rf, &og, &ua) {
+                            if rf.is_empty() {
+                                rf = w.as_ref().map(|w| read(|p| w.Source(p))).unwrap_or_default();
+                            }
+                            if let Some(item) = crate::media::classify_response(&url, status, &ct, &cl, &cr, &cd, &rf, &og, &ua, &cookie) {
                                 post(Ev::MediaFound(id, item));
                             }
                             Ok(())
@@ -723,6 +726,45 @@ impl View {
     }
     pub fn source(&self) -> String {
         read(|p| unsafe { self.web.Source(p) })
+    }
+    pub fn cookies_for(&self, url: &str, done: impl FnOnce(String) + 'static) {
+        if let Ok(w2) = self.web.cast::<ICoreWebView2_2>() {
+            if let Ok(cm) = unsafe { w2.CookieManager() } {
+                let cb = std::rc::Rc::new(std::cell::Cell::new(Some(done)));
+                let cb2 = cb.clone();
+                let handler = GetCookiesCompletedHandler::create(Box::new(move |hr, list| {
+                    let mut pairs = Vec::new();
+                    if hr.is_ok() {
+                        if let Some(list) = list {
+                            let mut count = 0u32;
+                            if unsafe { list.Count(&mut count) }.is_ok() {
+                                for idx in 0..count {
+                                    if let Ok(c) = unsafe { list.GetValueAtIndex(idx) } {
+                                        let name = read(|p| unsafe { c.Name(p) });
+                                        let value = read(|p| unsafe { c.Value(p) });
+                                        if !name.is_empty() {
+                                            pairs.push(format!("{name}={value}"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(f) = cb.take() {
+                        f(pairs.join("; "));
+                    }
+                    Ok(())
+                }));
+                if unsafe { cm.GetCookies(&HSTRING::from(url), &handler) }.is_ok() {
+                    return;
+                }
+                if let Some(f) = cb2.take() {
+                    f(String::new());
+                }
+                return;
+            }
+        }
+        done(String::new());
     }
     pub fn go(&self, url: &str) -> bool {
         unsafe { self.web.Navigate(&HSTRING::from(url)).is_ok() }

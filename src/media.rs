@@ -15,6 +15,8 @@ pub const STATE_PAUSED: u8 = 1;
 pub const STATE_DONE: u8 = 2;
 pub const STATE_STOPPED: u8 = 3;
 
+pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
 const MIN_VIDEO_BYTES: i64 = 262_144;
 const MAX_PLAYLIST_BYTES: usize = 512 * 1024;
 const MAX_PLAYER_BYTES: usize = 2 * 1024 * 1024;
@@ -41,6 +43,8 @@ pub struct MediaItem {
     pub referer: String,
     pub origin: String,
     pub ua: String,
+    pub cookie: String,
+    pub playing: bool,
     pub audio_url: Option<String>,
     pub audio_size: i64,
 }
@@ -117,8 +121,11 @@ impl Job {
 pub struct DomMedia {
     pub src: String,
     pub kind: Kind,
+    pub width: u32,
     pub height: u32,
     pub duration: f64,
+    pub playing: bool,
+    pub title: String,
 }
 
 #[derive(Clone, Debug)]
@@ -197,32 +204,31 @@ fn query_param(query: &str, name: &str) -> Option<String> {
 }
 
 fn strip_range_params(url: &str) -> (String, String) {
-    let (base, query) = split_url_parts(url);
+    let no_frag = url.split('#').next().unwrap_or(url);
+    let (base, query) = split_url_parts(no_frag);
     if query.is_empty() {
         return (base.to_string(), base.to_string());
     }
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|p| {
-            let k = p.split('=').next().unwrap_or("").to_ascii_lowercase();
-            !matches!(k.as_str(), "range" | "rn" | "rbuf")
-        })
-        .collect();
-    let clean_url = if kept.is_empty() {
-        base.to_string()
-    } else {
-        format!("{base}?{}", kept.join("&"))
-    };
-    let host = crate::store::host_of(url).to_ascii_lowercase();
-    let canonical = if host.contains("googlevideo.com") && base.contains("/videoplayback") {
+    let host = crate::store::host_of(no_frag).to_ascii_lowercase();
+    if host.contains("googlevideo.com") && base.contains("/videoplayback") {
+        let kept: Vec<&str> = query
+            .split('&')
+            .filter(|p| {
+                let k = p.split('=').next().unwrap_or("").to_ascii_lowercase();
+                !matches!(k.as_str(), "range" | "rn" | "rbuf")
+            })
+            .collect();
+        let clean_url = if kept.is_empty() {
+            base.to_string()
+        } else {
+            format!("{base}?{}", kept.join("&"))
+        };
         let id = query_param(query, "id").unwrap_or_default();
         let itag = query_param(query, "itag").unwrap_or_default();
         let mime = query_param(query, "mime").unwrap_or_default();
-        format!("gv:{id}:{itag}:{mime}")
-    } else {
-        clean_url.clone()
-    };
-    (clean_url, canonical)
+        return (clean_url, format!("gv:{id}:{itag}:{mime}"));
+    }
+    (no_frag.to_string(), no_frag.to_string())
 }
 
 fn parse_total_size(content_range: &str, content_length: &str, query: &str) -> i64 {
@@ -334,6 +340,7 @@ pub fn classify_response(
     referer: &str,
     origin: &str,
     ua: &str,
+    cookie: &str,
 ) -> Option<MediaItem> {
     if !(status == 200 || status == 206) {
         return None;
@@ -416,9 +423,34 @@ pub fn classify_response(
         referer: referer.into(),
         origin: origin.into(),
         ua: ua.into(),
+        cookie: cookie.into(),
+        playing: false,
         audio_url: None,
         audio_size: 0,
     })
+}
+
+fn resolution_label(w: u32, h: u32) -> String {
+    let dim = if w > 0 && h > 0 { w.min(h) } else { h };
+    if dim > 0 { format!("{dim}p") } else { String::new() }
+}
+
+fn clean_page_title(t: &str) -> String {
+    let mut s = t.trim();
+    for suffix in [" - YouTube", " | TikTok", " - TikTok", " — TikTok"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            if !stripped.trim().is_empty() {
+                s = stripped.trim();
+                break;
+            }
+        }
+    }
+    s.chars().take(72).collect()
+}
+
+fn is_generic_title(title: &str, url: &str) -> bool {
+    let t = title.trim();
+    t.is_empty() || t == "Video" || t == "Audio" || t == crate::store::host_of(url)
 }
 
 fn quality_rank(q: &str) -> (u32, u32) {
@@ -435,9 +467,13 @@ fn quality_rank(q: &str) -> (u32, u32) {
 
 fn sort_items(list: &mut Vec<MediaItem>) {
     list.sort_by(|a, b| {
-        let ka = match a.kind { Kind::Video => 0, Kind::Hls => 1, Kind::Audio => 2 };
-        let kb = match b.kind { Kind::Video => 0, Kind::Hls => 1, Kind::Audio => 2 };
-        ka.cmp(&kb)
+        b.playing
+            .cmp(&a.playing)
+            .then_with(|| {
+                let ka = match a.kind { Kind::Video => 0, Kind::Hls => 1, Kind::Audio => 2 };
+                let kb = match b.kind { Kind::Video => 0, Kind::Hls => 1, Kind::Audio => 2 };
+                ka.cmp(&kb)
+            })
             .then_with(|| quality_rank(&b.quality).cmp(&quality_rank(&a.quality)))
             .then_with(|| b.size.cmp(&a.size))
     });
@@ -457,7 +493,7 @@ pub fn merge_item(list: &mut Vec<MediaItem>, item: MediaItem) {
         if item.duration > existing.duration {
             existing.duration = item.duration;
         }
-        if (existing.title.is_empty() || existing.title == "Video" || existing.title == "Audio") && !item.title.is_empty() {
+        if is_generic_title(&existing.title, &existing.url) && !is_generic_title(&item.title, &item.url) {
             existing.title = item.title;
         }
         if existing.referer.is_empty() && !item.referer.is_empty() {
@@ -469,6 +505,10 @@ pub fn merge_item(list: &mut Vec<MediaItem>, item: MediaItem) {
         if existing.ua.is_empty() && !item.ua.is_empty() {
             existing.ua = item.ua;
         }
+        if !item.cookie.is_empty() {
+            existing.cookie = item.cookie;
+        }
+        existing.playing |= item.playing;
         if existing.audio_url.is_none() && item.audio_url.is_some() {
             existing.audio_url = item.audio_url;
             existing.audio_size = item.audio_size;
@@ -480,12 +520,13 @@ pub fn merge_item(list: &mut Vec<MediaItem>, item: MediaItem) {
     sort_items(list);
 }
 
-pub fn parse_dom_message(raw: &str) -> Option<(String, Vec<DomMedia>)> {
+pub fn parse_dom_message(raw: &str) -> Option<(String, String, Vec<DomMedia>)> {
     let v: serde_json::Value = serde_json::from_str(raw).ok()?;
     if v.get("__madify_media").and_then(|b| b.as_bool()) != Some(true) {
         return None;
     }
     let title = v.get("title").and_then(|t| t.as_str()).unwrap_or("").trim().to_string();
+    let ua = v.get("ua").and_then(|t| t.as_str()).unwrap_or("").trim().to_string();
     let arr = v.get("items").and_then(|a| a.as_array())?;
     let mut items = Vec::new();
     for entry in arr.iter().take(24) {
@@ -494,40 +535,59 @@ pub fn parse_dom_message(raw: &str) -> Option<(String, Vec<DomMedia>)> {
             Some("audio") => Kind::Audio,
             _ => Kind::Video,
         };
+        let width = entry.get("w").and_then(|n| n.as_u64()).unwrap_or(0) as u32;
         let height = entry.get("h").and_then(|n| n.as_u64()).unwrap_or(0) as u32;
         let duration = entry.get("d").and_then(|n| n.as_f64()).filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0);
-        items.push(DomMedia { src, kind, height, duration });
+        let playing = entry.get("p").and_then(|n| n.as_u64()).unwrap_or(0) != 0
+            || entry.get("p").and_then(|b| b.as_bool()).unwrap_or(false);
+        let item_title = entry.get("t").and_then(|s| s.as_str()).unwrap_or("").trim().chars().take(72).collect();
+        items.push(DomMedia { src, kind, width, height, duration, playing, title: item_title });
     }
-    Some((title, items))
+    Some((title, ua, items))
 }
 
-pub fn enrich_from_dom(list: &mut Vec<MediaItem>, page_title: &str, dom_items: &[DomMedia], referer: &str) {
-    let clean_title = page_title.trim();
-    if !clean_title.is_empty() {
-        for m in list.iter_mut() {
-            if m.title.is_empty() || m.title == "Video" || m.title == "Audio" || m.title == crate::store::host_of(&m.url) {
-                m.title = clean_title.chars().take(72).collect();
-            }
-        }
-    }
+pub fn enrich_from_dom(list: &mut Vec<MediaItem>, page_title: &str, ua: &str, dom_items: &[DomMedia], referer: &str) {
+    let clean_title = clean_page_title(page_title);
     for d in dom_items {
-        let q = if d.height > 0 { format!("{}p", d.height) } else { String::new() };
+        let q = resolution_label(d.width, d.height);
+        let best_title = if !d.title.is_empty() {
+            d.title.clone()
+        } else {
+            clean_title.clone()
+        };
         if d.src.starts_with("http://") || d.src.starts_with("https://") {
             let (clean_url, canonical) = strip_range_params(&d.src);
-            if let Some(m) = list.iter_mut().find(|m| m.canonical == canonical) {
+            let (dpath, _) = split_url_parts(&clean_url);
+            let idx = list.iter().position(|m| m.canonical == canonical).or_else(|| {
+                (dpath.len() >= 16)
+                    .then(|| list.iter().position(|m| split_url_parts(&m.url).0 == dpath))
+                    .flatten()
+            });
+            if let Some(m) = idx.map(|i| &mut list[i]) {
                 if !q.is_empty() && m.quality.is_empty() {
                     m.quality = q;
                 }
                 if d.duration > m.duration {
                     m.duration = d.duration;
                 }
+                if d.playing {
+                    m.playing = true;
+                }
+                if !d.title.is_empty() && is_generic_title(&m.title, &m.url) {
+                    m.title = d.title.clone();
+                } else if !clean_title.is_empty() && is_generic_title(&m.title, &m.url) {
+                    m.title = clean_title.clone();
+                }
+                if m.ua.is_empty() && !ua.is_empty() {
+                    m.ua = ua.to_string();
+                }
                 continue;
             }
             let ext = url_ext(&clean_url);
             let kind = if ext == "m3u8" { Kind::Hls } else { d.kind };
             let ext = ext_for_mime("", &ext, kind);
-            let title = if !clean_title.is_empty() {
-                clean_title.chars().take(72).collect()
+            let title = if !best_title.is_empty() {
+                best_title
             } else {
                 url_title(&clean_url)
             };
@@ -543,13 +603,15 @@ pub fn enrich_from_dom(list: &mut Vec<MediaItem>, page_title: &str, dom_items: &
                     size: 0,
                     duration: d.duration,
                     referer: referer.into(),
-                    origin: origin_of(referer),
-                    ua: String::new(),
+                    origin: String::new(),
+                    ua: ua.into(),
+                    cookie: String::new(),
+                    playing: d.playing,
                     audio_url: None,
                     audio_size: 0,
                 },
             );
-        } else if !q.is_empty() || d.duration > 0.0 {
+        } else if (!q.is_empty() || d.duration > 0.0 || d.playing) && list.len() <= 8 {
             for m in list.iter_mut().filter(|m| m.kind == d.kind || m.kind == Kind::Hls) {
                 if m.duration == 0.0 && d.duration > 0.0 {
                     m.duration = d.duration;
@@ -557,16 +619,23 @@ pub fn enrich_from_dom(list: &mut Vec<MediaItem>, page_title: &str, dom_items: &
                 if m.quality.is_empty() && !q.is_empty() && d.kind == Kind::Video && m.kind == Kind::Video {
                     m.quality = q.clone();
                 }
+                if !clean_title.is_empty() && is_generic_title(&m.title, &m.url) {
+                    m.title = clean_title.clone();
+                }
+                if m.ua.is_empty() && !ua.is_empty() {
+                    m.ua = ua.to_string();
+                }
+            }
+        }
+    }
+    if !clean_title.is_empty() && list.len() <= 4 {
+        for m in list.iter_mut() {
+            if is_generic_title(&m.title, &m.url) {
+                m.title = clean_title.clone();
             }
         }
     }
     sort_items(list);
-}
-
-fn origin_of(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else { return String::new() };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if host.is_empty() { String::new() } else { format!("{scheme}://{host}") }
 }
 
 pub fn resolve_url(base: &str, rel: &str) -> String {
@@ -683,20 +752,13 @@ fn sanitize_hdr(v: &str) -> String {
     v.chars().filter(|c| *c != '\r' && *c != '\n').collect()
 }
 
-fn build_headers(item: &MediaItem, range_from: Option<i64>) -> String {
-    let mut h = String::new();
-    let rf = sanitize_hdr(&item.referer);
-    if !rf.is_empty() {
-        h.push_str(&format!("Referer: {rf}\r\n"));
+fn effective_ua(ua: &str) -> String {
+    let cleaned = sanitize_hdr(ua.trim());
+    if cleaned.is_empty() {
+        DEFAULT_UA.to_string()
+    } else {
+        cleaned
     }
-    let og = sanitize_hdr(&item.origin);
-    if !og.is_empty() {
-        h.push_str(&format!("Origin: {og}\r\n"));
-    }
-    if let Some(start) = range_from {
-        h.push_str(&format!("Range: bytes={start}-\r\n"));
-    }
-    h
 }
 
 fn valid_yt_id(s: &str) -> bool {
@@ -911,6 +973,8 @@ pub fn parse_youtube_player(video_id: &str, ua: &str, json_bytes: &[u8]) -> Vec<
             referer: "https://www.youtube.com/".into(),
             origin: "https://www.youtube.com".into(),
             ua: ua.into(),
+            cookie: String::new(),
+            playing: false,
             audio_url,
             audio_size,
         };
@@ -951,6 +1015,8 @@ pub fn parse_youtube_player(video_id: &str, ua: &str, json_bytes: &[u8]) -> Vec<
                 referer: "https://www.youtube.com/".into(),
                 origin: "https://www.youtube.com".into(),
                 ua: ua.into(),
+                cookie: String::new(),
+                playing: false,
                 audio_url: None,
                 audio_size: 0,
             });
@@ -971,6 +1037,8 @@ pub fn parse_youtube_player(video_id: &str, ua: &str, json_bytes: &[u8]) -> Vec<
             referer: "https://www.youtube.com/".into(),
             origin: "https://www.youtube.com".into(),
             ua: ua.into(),
+            cookie: String::new(),
+            playing: false,
             audio_url: None,
             audio_size: 0,
         });
@@ -1066,15 +1134,38 @@ fn append_range_query(url: &str, start: i64, end: i64) -> String {
     format!("{url}{sep}range={start}-{end}")
 }
 
-fn build_stream_headers(referer: &str, origin: &str, range_from: Option<i64>) -> String {
+fn build_stream_headers(
+    referer: &str,
+    origin: &str,
+    cookie: &str,
+    kind: Kind,
+    range_from: Option<i64>,
+    include_origin: bool,
+) -> String {
     let mut h = String::new();
+    h.push_str("Accept: */*\r\n");
+    h.push_str("Accept-Language: en-US,en;q=0.9\r\n");
+    let dest = match kind {
+        Kind::Video => "video",
+        Kind::Audio => "audio",
+        Kind::Hls => "empty",
+    };
+    let mode = if kind == Kind::Hls && include_origin { "cors" } else { "no-cors" };
+    h.push_str(&format!("Sec-Fetch-Dest: {dest}\r\n"));
+    h.push_str(&format!("Sec-Fetch-Mode: {mode}\r\n"));
     let rf = sanitize_hdr(referer);
     if !rf.is_empty() {
         h.push_str(&format!("Referer: {rf}\r\n"));
     }
-    let og = sanitize_hdr(origin);
-    if !og.is_empty() {
-        h.push_str(&format!("Origin: {og}\r\n"));
+    if include_origin {
+        let og = sanitize_hdr(origin);
+        if !og.is_empty() {
+            h.push_str(&format!("Origin: {og}\r\n"));
+        }
+    }
+    let ck = sanitize_hdr(cookie.trim());
+    if !ck.is_empty() {
+        h.push_str(&format!("Cookie: {ck}\r\n"));
     }
     if let Some(start) = range_from {
         h.push_str(&format!("Range: bytes={start}-\r\n"));
@@ -1082,12 +1173,21 @@ fn build_stream_headers(referer: &str, origin: &str, range_from: Option<i64>) ->
     h
 }
 
+struct StreamRes {
+    status: u32,
+    read: i64,
+    total: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn download_stream_to_file(
     url: &str,
     size: i64,
     ua: &str,
     referer: &str,
     origin: &str,
+    cookie: &str,
+    kind: Kind,
     part: &Path,
     job: &Job,
     set_job_total: bool,
@@ -1101,7 +1201,7 @@ fn download_stream_to_file(
             .open(part)
             .map_err(|_| "Berkas gagal ditulis")?;
         let mut writer = BufWriter::with_capacity(65_536, file);
-        let hdrs = build_stream_headers(referer, origin, None);
+        let hdrs = build_stream_headers(referer, origin, cookie, kind, None, true);
         let mut offset = 0i64;
         while offset < size {
             if !wait_while_paused(job) {
@@ -1111,14 +1211,14 @@ fn download_stream_to_file(
             let chunk_url = append_range_query(url, offset, end);
             let got_before = job.got.load(Ordering::Relaxed);
             let mut attempt = 0u8;
-            let bytes = loop {
+            let res = loop {
                 if !wait_while_paused(job) {
                     return Err("Dibatalkan");
                 }
                 match stream_into_writer(&chunk_url, ua, &hdrs, &mut writer, job, Some(0)) {
-                    Ok(n) => break n,
-                    Err("Dibatalkan") => return Err("Dibatalkan"),
-                    Err(e) => {
+                    Ok(r) => break r,
+                    Err((_, "Dibatalkan")) => return Err("Dibatalkan"),
+                    Err((_, e)) => {
                         let _ = writer.flush();
                         let _ = writer.get_mut().set_len(offset as u64);
                         let _ = writer.seek(SeekFrom::Start(offset as u64));
@@ -1134,10 +1234,10 @@ fn download_stream_to_file(
                     }
                 }
             };
-            if bytes == 0 {
+            if res.read == 0 {
                 break;
             }
-            offset += bytes;
+            offset += res.read;
         }
         writer.flush().map_err(|_| "Berkas gagal ditulis")?;
         let _ = writer.get_ref().sync_data();
@@ -1155,6 +1255,10 @@ fn download_stream_to_file(
         file.try_clone().map_err(|_| "Berkas gagal ditulis")?,
     );
     let mut offset = 0i64;
+    let mut use_range = false;
+    let mut use_origin = false;
+    let mut retried_403 = false;
+    let mut known_end = size;
     let total = if set_job_total {
         (size > 0).then_some(size)
     } else {
@@ -1164,21 +1268,43 @@ fn download_stream_to_file(
         if !wait_while_paused(job) {
             return Err("Dibatalkan");
         }
-        let range = (offset > 0).then_some(offset);
-        let hdrs = build_stream_headers(referer, origin, range);
-        match stream_into_writer(url, ua, &hdrs, &mut writer, job, total) {
-            Ok(_bytes) => {
+        let range = if offset > 0 || use_range { Some(offset) } else { None };
+        let hdrs = build_stream_headers(referer, origin, cookie, kind, range, use_origin);
+        let pass_total = if known_end > 0 && set_job_total { Some(known_end) } else { total };
+        match stream_into_writer(url, ua, &hdrs, &mut writer, job, pass_total) {
+            Ok(res) => {
+                offset += res.read;
+                if res.total > known_end {
+                    known_end = res.total;
+                    if set_job_total {
+                        job.total.store(known_end, Ordering::Relaxed);
+                    }
+                }
+                if res.status == 206 && known_end > 0 && offset < known_end && res.read > 0 {
+                    use_range = true;
+                    continue;
+                }
                 writer.flush().map_err(|_| "Berkas gagal ditulis")?;
                 let _ = file.sync_data();
                 return Ok(());
             }
-            Err("Dibatalkan") => return Err("Dibatalkan"),
-            Err(e) if job.paused.load(Ordering::Relaxed) => {
+            Err((_, "Dibatalkan")) => return Err("Dibatalkan"),
+            Err((code, _)) if offset == 0 && !retried_403 && matches!(code, 403 | 400 | 416) => {
+                retried_403 = true;
+                use_range = true;
+                use_origin = false;
+                let _ = writer.flush();
+                let _ = writer.get_mut().set_len(0);
+                let _ = writer.seek(SeekFrom::Start(0));
+                job.got.store(0, Ordering::Relaxed);
+                continue;
+            }
+            Err((_, e)) if job.paused.load(Ordering::Relaxed) => {
                 offset = job.got.load(Ordering::Relaxed);
                 let _ = e;
                 continue;
             }
-            Err(e) => return Err(e),
+            Err((_, e)) => return Err(e),
         }
     }
 }
@@ -1550,8 +1676,8 @@ pub fn probe_hls(item: &MediaItem) -> Vec<MediaItem> {
     if item.kind != Kind::Hls {
         return Vec::new();
     }
-    let hdrs = build_headers(item, None);
-    let Ok(bytes) = crate::google::http_max("GET", &item.url, &hdrs, &[], MAX_PLAYLIST_BYTES) else {
+    let hdrs = build_stream_headers(&item.referer, &item.origin, &item.cookie, Kind::Hls, None, !item.origin.is_empty());
+    let Ok(bytes) = http_get_bytes(&item.url, &item.ua, &hdrs, MAX_PLAYLIST_BYTES) else {
         return Vec::new();
     };
     let text = String::from_utf8_lossy(&bytes);
@@ -1642,13 +1768,13 @@ fn parse_url_host_path(url: &str) -> Result<(bool, String, u16, String), &'stati
     Ok((tls, host.to_string(), port, if path.is_empty() { "/".into() } else { path.to_string() }))
 }
 
-fn query_content_length(req: *mut c_void) -> i64 {
-    let mut buf = [0u16; 32];
+fn query_header_str(req: *mut c_void, flag: u32) -> String {
+    let mut buf = [0u16; 128];
     let mut size = (buf.len() * 2) as u32;
     let ok = unsafe {
         WinHttpQueryHeaders(
             req,
-            WINHTTP_QUERY_CONTENT_LENGTH,
+            flag,
             PCWSTR::null(),
             Some(buf.as_mut_ptr() as *mut _),
             &mut size,
@@ -1656,14 +1782,83 @@ fn query_content_length(req: *mut c_void) -> i64 {
         )
     };
     if ok.is_err() {
-        return 0;
+        return String::new();
     }
     let len = (size as usize / 2).min(buf.len());
     String::from_utf16_lossy(&buf[..len])
         .trim_end_matches('\0')
         .trim()
+        .to_string()
+}
+
+fn query_content_length(req: *mut c_void) -> i64 {
+    query_header_str(req, WINHTTP_QUERY_CONTENT_LENGTH)
         .parse::<i64>()
         .unwrap_or(0)
+}
+
+fn query_content_range_total(req: *mut c_void) -> i64 {
+    let cr = query_header_str(req, WINHTTP_QUERY_CONTENT_RANGE);
+    parse_total_size(&cr, "", "")
+}
+
+fn has_manual_cookie(headers: &str) -> bool {
+    headers.starts_with("Cookie: ") || headers.contains("\r\nCookie: ")
+}
+
+fn http_get_bytes(url: &str, ua: &str, headers: &str, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+    let (tls, host, port, path) = parse_url_host_path(url)?;
+    let agent = effective_ua(ua);
+    unsafe {
+        let s = WinH(WinHttpOpen(&HSTRING::from(agent), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
+        if s.0.is_null() {
+            return Err("Koneksi terputus");
+        }
+        let _ = WinHttpSetTimeouts(s.0, 10_000, 10_000, 15_000, 15_000);
+        let c = WinH(WinHttpConnect(s.0, &HSTRING::from(host), port, 0));
+        if c.0.is_null() {
+            return Err("Koneksi terputus");
+        }
+        let flags = if tls { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let r = WinH(WinHttpOpenRequest(c.0, w!("GET"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags));
+        if r.0.is_null() {
+            return Err("Koneksi terputus");
+        }
+        if has_manual_cookie(headers) {
+            let opt = WINHTTP_DISABLE_COOKIES.to_ne_bytes();
+            let _ = WinHttpSetOption(Some(r.0 as *const c_void), WINHTTP_OPTION_DISABLE_FEATURE, Some(&opt));
+        }
+        let h: Vec<u16> = headers.encode_utf16().collect();
+        WinHttpSendRequest(r.0, (!h.is_empty()).then_some(&h[..]), None, 0, 0, 0).map_err(|_| "Koneksi terputus")?;
+        WinHttpReceiveResponse(r.0, std::ptr::null_mut()).map_err(|_| "Koneksi terputus")?;
+        let (mut code, mut n) = (0u32, 4u32);
+        WinHttpQueryHeaders(
+            r.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut code as *mut _ as *mut _),
+            &mut n,
+            std::ptr::null_mut(),
+        )
+        .map_err(|_| "Koneksi terputus")?;
+        if code != 200 && code != 206 {
+            return Err("Server menolak unduhan ini");
+        }
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let mut got = 0u32;
+            WinHttpReadData(r.0, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut got).map_err(|_| "Koneksi terputus")?;
+            if got == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..got as usize]);
+            if out.len() > max_bytes {
+                return Err("Unduhan media gagal.");
+            }
+        }
+        Ok(out)
+    }
 }
 
 fn wait_while_paused(job: &Job) -> bool {
@@ -1691,27 +1886,31 @@ fn stream_into_writer(
     writer: &mut BufWriter<File>,
     job: &Job,
     known_total: Option<i64>,
-) -> Result<i64, &'static str> {
-    let (tls, host, port, path) = parse_url_host_path(url)?;
-    let agent = if ua.trim().is_empty() { "Madify".to_string() } else { sanitize_hdr(ua) };
+) -> Result<StreamRes, (u32, &'static str)> {
+    let (tls, host, port, path) = parse_url_host_path(url).map_err(|e| (0, e))?;
+    let agent = effective_ua(ua);
     unsafe {
         let s = WinH(WinHttpOpen(&HSTRING::from(agent), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
         if s.0.is_null() {
-            return Err("Koneksi terputus");
+            return Err((0, "Koneksi terputus"));
         }
         let _ = WinHttpSetTimeouts(s.0, 10_000, 10_000, 30_000, 30_000);
         let c = WinH(WinHttpConnect(s.0, &HSTRING::from(host), port, 0));
         if c.0.is_null() {
-            return Err("Koneksi terputus");
+            return Err((0, "Koneksi terputus"));
         }
         let flags = if tls { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
         let r = WinH(WinHttpOpenRequest(c.0, w!("GET"), &HSTRING::from(path), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags));
         if r.0.is_null() {
-            return Err("Koneksi terputus");
+            return Err((0, "Koneksi terputus"));
+        }
+        if has_manual_cookie(headers) {
+            let opt = WINHTTP_DISABLE_COOKIES.to_ne_bytes();
+            let _ = WinHttpSetOption(Some(r.0 as *const c_void), WINHTTP_OPTION_DISABLE_FEATURE, Some(&opt));
         }
         let h: Vec<u16> = headers.encode_utf16().collect();
-        WinHttpSendRequest(r.0, (!h.is_empty()).then_some(&h[..]), None, 0, 0, 0).map_err(|_| "Koneksi terputus")?;
-        WinHttpReceiveResponse(r.0, std::ptr::null_mut()).map_err(|_| "Koneksi terputus")?;
+        WinHttpSendRequest(r.0, (!h.is_empty()).then_some(&h[..]), None, 0, 0, 0).map_err(|_| (0, "Koneksi terputus"))?;
+        WinHttpReceiveResponse(r.0, std::ptr::null_mut()).map_err(|_| (0, "Koneksi terputus"))?;
         let (mut code, mut n) = (0u32, 4u32);
         WinHttpQueryHeaders(
             r.0,
@@ -1721,51 +1920,60 @@ fn stream_into_writer(
             &mut n,
             std::ptr::null_mut(),
         )
-        .map_err(|_| "Koneksi terputus")?;
+        .map_err(|_| (0, "Koneksi terputus"))?;
         if code != 200 && code != 206 {
-            return Err("Server menolak unduhan ini");
+            return Err((code, "Server menolak unduhan ini"));
         }
-        if let Some(t) = known_total {
-            if t > 0 {
-                job.total.store(t, Ordering::Relaxed);
-            }
-        } else {
-            let cl = query_content_length(r.0);
-            if cl > 0 {
-                job.total.store(cl, Ordering::Relaxed);
-            }
+        let cr_total = query_content_range_total(r.0);
+        let cl = query_content_length(r.0);
+        let resp_total = if cr_total > 0 { cr_total } else if code == 200 { cl } else { 0 };
+        match known_total {
+            Some(t) if t > 0 => job.total.store(t, Ordering::Relaxed),
+            None if resp_total > 0 => job.total.store(resp_total, Ordering::Relaxed),
+            _ => {}
         }
         let mut buf = [0u8; 65_536];
         let mut read_total = 0i64;
         loop {
             if !wait_while_paused(job) {
-                return Err("Dibatalkan");
+                return Err((0, "Dibatalkan"));
             }
             let mut got = 0u32;
-            WinHttpReadData(r.0, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut got).map_err(|_| "Koneksi terputus")?;
+            WinHttpReadData(r.0, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut got).map_err(|_| (0, "Koneksi terputus"))?;
             if got == 0 {
                 break;
             }
-            writer.write_all(&buf[..got as usize]).map_err(|_| "Berkas gagal ditulis")?;
+            writer.write_all(&buf[..got as usize]).map_err(|_| (0, "Berkas gagal ditulis"))?;
             read_total += got as i64;
             job.got.fetch_add(got as i64, Ordering::Relaxed);
         }
-        Ok(read_total)
+        Ok(StreamRes { status: code, read: read_total, total: resp_total })
     }
 }
 
 fn download_direct(item: &MediaItem, part: &Path, job: &Job) -> Result<(), &'static str> {
-    download_stream_to_file(&item.url, item.size, &item.ua, &item.referer, &item.origin, part, job, true)
+    download_stream_to_file(
+        &item.url,
+        item.size,
+        &item.ua,
+        &item.referer,
+        &item.origin,
+        &item.cookie,
+        item.kind,
+        part,
+        job,
+        true,
+    )
 }
 
 fn download_hls(item: &MediaItem, part: &Path, job: &Job) -> Result<(), &'static str> {
-    let hdrs = build_headers(item, None);
-    let raw = crate::google::http_max("GET", &item.url, &hdrs, &[], MAX_PLAYLIST_BYTES).map_err(|_| "Koneksi terputus")?;
+    let hdrs = build_stream_headers(&item.referer, &item.origin, &item.cookie, Kind::Hls, None, !item.origin.is_empty());
+    let raw = http_get_bytes(&item.url, &item.ua, &hdrs, MAX_PLAYLIST_BYTES)?;
     let text = String::from_utf8_lossy(&raw);
     let (playlist_url, playlist_text) = if text.contains("#EXT-X-STREAM-INF:") {
         let variants = parse_hls_master(&item.url, &text);
         let (best_url, _, _) = variants.into_iter().next().ok_or("Unduhan media gagal.")?;
-        let raw_sub = crate::google::http_max("GET", &best_url, &hdrs, &[], MAX_PLAYLIST_BYTES).map_err(|_| "Koneksi terputus")?;
+        let raw_sub = http_get_bytes(&best_url, &item.ua, &hdrs, MAX_PLAYLIST_BYTES)?;
         (best_url, String::from_utf8_lossy(&raw_sub).into_owned())
     } else {
         (item.url.clone(), text.into_owned())
@@ -1783,14 +1991,14 @@ fn download_hls(item: &MediaItem, part: &Path, job: &Job) -> Result<(), &'static
         if !wait_while_paused(job) {
             return Err("Dibatalkan");
         }
-        stream_into_writer(init_url, &item.ua, &hdrs, &mut writer, job, Some(0))?;
+        stream_into_writer(init_url, &item.ua, &hdrs, &mut writer, job, Some(0)).map_err(|(_, e)| e)?;
     }
     let seg_count = media.segments.len() as i64;
     for (idx, seg_url) in media.segments.iter().enumerate() {
         if !wait_while_paused(job) {
             return Err("Dibatalkan");
         }
-        stream_into_writer(seg_url, &item.ua, &hdrs, &mut writer, job, Some(0))?;
+        stream_into_writer(seg_url, &item.ua, &hdrs, &mut writer, job, Some(0)).map_err(|(_, e)| e)?;
         let done = (idx + 1) as i64;
         let got = job.got.load(Ordering::Relaxed);
         if got > 0 && done > 0 {
@@ -1831,9 +2039,9 @@ pub fn start_download(item: MediaItem) -> Arc<Job> {
                 let v_part = PathBuf::from(format!("{}.v.part", final_path.display()));
                 let a_part = PathBuf::from(format!("{}.a.part", final_path.display()));
                 let mux_part = PathBuf::from(format!("{}.mux.part", final_path.display()));
-                let res = download_stream_to_file(&item.url, item.size, &item.ua, &item.referer, &item.origin, &v_part, &worker, false)
+                let res = download_stream_to_file(&item.url, item.size, &item.ua, &item.referer, &item.origin, &item.cookie, Kind::Video, &v_part, &worker, false)
                     .and_then(|()| {
-                        download_stream_to_file(&audio_url, item.audio_size, &item.ua, &item.referer, &item.origin, &a_part, &worker, false)
+                        download_stream_to_file(&audio_url, item.audio_size, &item.ua, &item.referer, &item.origin, &item.cookie, Kind::Audio, &a_part, &worker, false)
                     })
                     .and_then(|()| mux_fmp4(&v_part, &a_part, &mux_part, Some(&worker)));
                 let _ = std::fs::remove_file(&v_part);
@@ -1890,6 +2098,16 @@ pub const MEDIA_JS: &str = r#"(()=>{try{
 if(window.__madify_media_hook)return;
 window.__madify_media_hook=true;
 let last='';let timer=null;let obs=null;
+const captionOf=(el)=>{try{
+  const own=(el.getAttribute('aria-label')||el.title||'').trim();
+  if(own.length>=4)return own.slice(0,72);
+  const card=el.closest('[data-e2e="recommend-list-item-container"],[data-e2e="explore-item"],article,figure,section');
+  if(card){
+    const node=card.querySelector('[data-e2e="video-desc"],[data-e2e="browse-video-desc"],[data-e2e="explore-card-desc"],figcaption,h1,h2');
+    const txt=(node&&node.textContent||'').replace(/\s+/g,' ').trim();
+    if(txt.length>=2)return txt.slice(0,72);
+  }
+}catch(e){}return '';};
 const report=()=>{try{
   const items=[];
   for(const el of document.querySelectorAll('video,audio')){
@@ -1897,10 +2115,12 @@ const report=()=>{try{
     const src=(el.currentSrc||el.src||'').trim();
     const w=el.videoWidth||0,h=el.videoHeight||0;
     const d=Number.isFinite(el.duration)?el.duration:0;
-    if(src||h>0||d>0)items.push({src,kind,w,h,d});
+    const p=(!el.paused&&!el.ended&&el.readyState>=2)?1:0;
+    const t=captionOf(el);
+    if(src||h>0||d>0)items.push({src,kind,w,h,d,p,t});
     for(const se of el.querySelectorAll('source[src]')){
       const u=(se.src||se.getAttribute('src')||'').trim();
-      if(u.startsWith('http://')||u.startsWith('https://'))items.push({src:u,kind,w,h,d});
+      if(u.startsWith('http://')||u.startsWith('https://'))items.push({src:u,kind,w,h,d,p,t});
       if(items.length>=20)break;
     }
     if(items.length>=20)break;
@@ -1908,7 +2128,7 @@ const report=()=>{try{
   const sig=JSON.stringify({t:document.title||'',i:items});
   if(items.length&&sig!==last){
     last=sig;
-    window.chrome&&window.chrome.webview&&window.chrome.webview.postMessage({__madify_media:true,title:document.title||'',items});
+    window.chrome&&window.chrome.webview&&window.chrome.webview.postMessage({__madify_media:true,title:document.title||'',ua:navigator.userAgent||'',items});
   }
 }catch(e){}};
 const watch=()=>{try{
@@ -1942,6 +2162,7 @@ mod tests {
             "https://example.com/watch",
             "https://example.com",
             "UA",
+            "",
         )
         .unwrap();
         assert_eq!(mp4.kind, Kind::Video);
@@ -1955,6 +2176,7 @@ mod tests {
             "1024",
             "bytes 0-1023/9999999",
             "attachment; filename=\"demo_video.webm\"",
+            "",
             "",
             "",
             "",
@@ -1975,13 +2197,14 @@ mod tests {
             "",
             "",
             "",
+            "",
         )
         .unwrap();
         assert_eq!(hls.kind, Kind::Hls);
 
-        assert!(classify_response("https://cdn.example.com/seg1.ts", 200, "video/mp2t", "900000", "", "", "", "", "").is_none());
-        assert!(classify_response("https://cdn.example.com/tiny.mp4", 200, "video/mp4", "40000", "", "", "", "", "").is_none());
-        assert!(classify_response("https://cdn.example.com/index.html", 200, "text/html", "50000", "", "", "", "", "").is_none());
+        assert!(classify_response("https://cdn.example.com/seg1.ts", 200, "video/mp2t", "900000", "", "", "", "", "", "").is_none());
+        assert!(classify_response("https://cdn.example.com/tiny.mp4", 200, "video/mp4", "40000", "", "", "", "", "", "").is_none());
+        assert!(classify_response("https://cdn.example.com/index.html", 200, "text/html", "50000", "", "", "", "", "", "").is_none());
     }
 
     #[test]
@@ -1996,6 +2219,7 @@ mod tests {
             "https://www.youtube.com/",
             "https://www.youtube.com",
             "UA",
+            "",
         )
         .unwrap();
         let b = classify_response(
@@ -2008,6 +2232,7 @@ mod tests {
             "https://www.youtube.com/",
             "https://www.youtube.com",
             "UA",
+            "",
         )
         .unwrap();
         assert_eq!(a.canonical, b.canonical);
@@ -2198,5 +2423,92 @@ mod tests {
             let mdat_payload = &merged[pair[1].1 + 8..pair[1].2];
             assert_eq!(mdat_payload, *epay);
         }
+    }
+
+    #[test]
+    fn computes_portrait_and_landscape_resolutions() {
+        assert_eq!(resolution_label(1080, 1920), "1080p");
+        assert_eq!(resolution_label(1920, 1080), "1080p");
+        assert_eq!(resolution_label(720, 1280), "720p");
+        assert_eq!(resolution_label(576, 1024), "576p");
+        assert_eq!(resolution_label(0, 720), "720p");
+        assert_eq!(resolution_label(0, 0), "");
+    }
+
+    #[test]
+    fn preserves_signed_non_youtube_urls_and_prioritizes_playing() {
+        let tt_url = "https://v16-webapp-prime.tiktok.com/video/tos/clip123456/?expire=1&signature=abc&rn=99&range=0-500";
+        let (clean, canon) = strip_range_params(tt_url);
+        assert_eq!(clean, tt_url);
+        assert_eq!(canon, tt_url);
+
+        let mut list = vec![
+            classify_response(
+                "https://v16-webapp-prime.tiktok.com/video/tos/other999999/?sig=x",
+                200,
+                "video/mp4",
+                "9000000",
+                "",
+                "",
+                "https://www.tiktok.com/",
+                "",
+                "",
+                "",
+            )
+            .unwrap(),
+            classify_response(
+                tt_url,
+                206,
+                "video/mp4",
+                "1024",
+                "bytes 0-1023/3000000",
+                "",
+                "https://www.tiktok.com/",
+                "",
+                "",
+                "tt_chain_token=xyz",
+            )
+            .unwrap(),
+        ];
+        list[1].title = "Video".into();
+        let dom = vec![DomMedia {
+            src: tt_url.into(),
+            kind: Kind::Video,
+            width: 1080,
+            height: 1920,
+            duration: 15.0,
+            playing: true,
+            title: "Cute Cat Clip".into(),
+        }];
+        enrich_from_dom(&mut list, "Explore | TikTok", "ChromeUA", &dom, "https://www.tiktok.com/explore");
+        assert_eq!(list[0].url, tt_url);
+        assert!(list[0].playing);
+        assert_eq!(list[0].quality, "1080p");
+        assert_eq!(list[0].title, "Cute Cat Clip");
+        assert_eq!(list[0].ua, "ChromeUA");
+        assert_eq!(list[0].cookie, "tt_chain_token=xyz");
+        assert_eq!(list[1].quality, "");
+        assert!(!list[1].playing);
+    }
+
+    #[test]
+    fn builds_browser_headers_with_cookie_and_range() {
+        assert_eq!(effective_ua(""), DEFAULT_UA);
+        assert!(!effective_ua("").contains("Madify"));
+        let h = build_stream_headers(
+            "https://www.tiktok.com/explore",
+            "https://www.tiktok.com",
+            "ttwid=1; tt_chain_token=abc",
+            Kind::Video,
+            Some(0),
+            false,
+        );
+        assert!(h.contains("Accept: */*\r\n"));
+        assert!(h.contains("Sec-Fetch-Dest: video\r\n"));
+        assert!(h.contains("Referer: https://www.tiktok.com/explore\r\n"));
+        assert!(h.contains("Cookie: ttwid=1; tt_chain_token=abc\r\n"));
+        assert!(h.contains("Range: bytes=0-\r\n"));
+        assert!(!h.contains("Origin:"));
+        assert!(has_manual_cookie(&h));
     }
 }
