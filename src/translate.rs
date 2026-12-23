@@ -1,8 +1,13 @@
+//! Penerjemah halaman dan teks pilihan, memakai layanan Google Translate. Ditulis oleh PhamTriHien
+//! (Madify-Source PR #2). Teks dikirim ke Google hanya saat pengguna meminta terjemahan, dan skripnya
+//! baru dipasang ke halaman saat itu juga, kecuali terjemahan cepat dinyalakan.
 use crate::google::http;
+use crate::lang::{code, tr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-pub const TARGETS: [(&str, &str); 9] = [
+pub const TARGETS: [(&str, &str); 10] = [
     ("vi", "Tiếng Việt"),
     ("en", "English"),
     ("id", "Indonesia"),
@@ -12,14 +17,22 @@ pub const TARGETS: [(&str, &str); 9] = [
     ("ko", "한국어"),
     ("fr", "Français"),
     ("de", "Deutsch"),
+    ("ar", "العربية"),
 ];
 
 const BATCH_MAX_ITEMS: usize = 32;
 const BATCH_MAX_BYTES: usize = 6_000;
+/// Permintaan yang dilayani bersamaan; halaman tidak boleh memicu thread tanpa batas.
+const JOBS: usize = 4;
 const QUICK_MAX_CHARS: usize = 1_200;
 
-pub fn valid_target(code: &str) -> &'static str {
-    TARGETS.iter().find(|(c, _)| c.eq_ignore_ascii_case(code)).map_or("vi", |(c, _)| *c)
+fn find(want: &str) -> Option<&'static str> {
+    TARGETS.iter().find(|(c, _)| c.eq_ignore_ascii_case(want)).map(|(c, _)| *c)
+}
+
+/// Bahasa tujuan. Kosong atau tidak dikenal: ikut bahasa antarmuka Madify.
+pub fn valid_target(want: &str) -> &'static str {
+    find(want).or_else(|| find(code())).or_else(|| find(code().split('-').next()?)).unwrap_or("en")
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -200,9 +213,11 @@ pub fn translate_quick(text: &str, target: &str, auto_flip: bool) -> Result<Quic
     let tl = valid_target(target);
     let res = fetch_quick(&clipped, tl)?;
     if auto_flip && same_lang(&res.src, tl) {
-        let alt = if same_lang(tl, "en") { "vi" } else { "en" };
-        if let Ok(flipped) = fetch_quick(&clipped, alt) {
-            return Ok(flipped);
+        let alt = if same_lang(tl, "en") { valid_target("") } else { "en" };
+        if alt != tl {
+            if let Ok(flipped) = fetch_quick(&clipped, alt) {
+                return Ok(flipped);
+            }
         }
     }
     Ok(res)
@@ -216,7 +231,20 @@ pub fn handle_req(raw: &str) -> Option<String> {
     let kind = v.get("kind").and_then(Value::as_str)?;
     let rid = v.get("rid").and_then(Value::as_u64).unwrap_or(0);
     let gen = v.get("gen").and_then(Value::as_u64).unwrap_or(0);
-    let tl = v.get("tl").and_then(Value::as_str).unwrap_or("vi");
+    let tl = v.get("tl").and_then(Value::as_str).unwrap_or("");
+    // Pengaman: dilepas otomatis saat fungsi ini selesai.
+    struct Job;
+    impl Drop for Job {
+        fn drop(&mut self) {
+            RUNNING.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    static RUNNING: AtomicUsize = AtomicUsize::new(0);
+    let full = RUNNING.fetch_add(1, Ordering::Relaxed) >= JOBS;
+    let _job = Job;
+    if full {
+        return Some(json!({ "__madify_tr": true, "kind": kind, "rid": rid, "gen": gen, "err": "busy" }).to_string());
+    }
     let reply = match kind {
         "batch" => {
             let texts: Vec<String> = v
@@ -225,6 +253,7 @@ pub fn handle_req(raw: &str) -> Option<String> {
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
+                .take(BATCH_MAX_ITEMS + 1)
                 .map(String::from)
                 .collect();
             match translate_batch(&texts, tl) {
@@ -252,19 +281,23 @@ pub fn init_js(target: &str, quick: bool, dark: bool) -> String {
         "quick": quick,
         "dark": dark,
         "langs": langs,
+        "fail": tr("Terjemahan gagal"),
+        "listen": tr("Dengarkan"),
+        "copy": tr("Salin"),
+        "close": tr("Tutup"),
     });
     BRIDGE_JS.replace("__MADIFY_TR_CFG__", &cfg.to_string())
 }
 
 const BRIDGE_JS: &str = r###"(()=>{
 try{
-if(window.__madifyTrInit||!/^https?:$/i.test(location.protocol)||!window.chrome||!window.chrome.webview)return;
+if(window.__madifyTrInit||window.top!==window||!/^https?:$/i.test(location.protocol)||!window.chrome||!window.chrome.webview)return;
 window.__madifyTrInit=true;
 const CFG=__MADIFY_TR_CFG__;
 const LANGS=CFG.langs||[];
 const SKIP_TAG=new Set(['SCRIPT','STYLE','NOSCRIPT','TEXTAREA','INPUT','SELECT','OPTION','CODE','PRE','KBD','SAMP','VAR','SVG','MATH','CANVAS','IFRAME','AUDIO','VIDEO']);
 const SKIP_ATTR='[contenteditable]:not([contenteditable="false"]),[translate="no"],.notranslate,#__madify_tr_host__';
-const ST={on:false,busy:false,tl:CFG.tl||'vi',quick:CFG.quick!==false,dark:!!CFG.dark,gen:0,rid:0,pending:new Map(),cache:new Map(),orig:new WeakMap(),nodes:new Set(),origTitle:null,obs:null,obsTimer:0,inflight:0,lastSel:'',lastRect:null,selTimer:0,toastTimer:0,btn:null,card:null,toast:null,host:null,shadow:null};
+const ST={on:false,busy:false,tl:CFG.tl||'en',quick:CFG.quick!==false,dark:!!CFG.dark,gen:0,rid:0,pending:new Map(),cache:new Map(),orig:new WeakMap(),nodes:new Set(),origTitle:null,obs:null,obsTimer:0,inflight:0,lastSel:'',lastRect:null,selTimer:0,toastTimer:0,btn:null,card:null,toast:null,host:null,shadow:null};
 const post=m=>{try{window.chrome.webview.postMessage(m)}catch(e){}};
 const sendState=()=>post({__madify_tr:true,kind:'state',on:ST.on,busy:ST.busy});
 const langLabel=c=>{const h=LANGS.find(l=>l.c.toLowerCase()===(c||'').toLowerCase());return h?h.n:(c||'').toUpperCase();};
@@ -275,10 +308,11 @@ function ensureUI(){
   host.id='__madify_tr_host__';
   host.style.cssText='all:initial;position:fixed;z-index:2147483647;top:0;left:0;width:0;height:0;pointer-events:none;';
   const shadow=host.attachShadow({mode:'closed'});
-  const style=document.createElement('style');
-  style.textContent=`
+  // Bukan elemen <style>: situs dengan CSP ketat memblokirnya.
+  const style=new CSSStyleSheet();
+  style.replaceSync(`
     :host{all:initial;font-family:"Segoe UI",system-ui,-apple-system,sans-serif;}
-    .wrap{--bg:#1f1e24;--fg:#f4f2f7;--dim:#a8a4b2;--bd:rgba(255,255,255,.14);--hd:#2a2831;--ac:#ff7a2f;--hv:rgba(255,255,255,.1);--sh:0 12px 32px rgba(0,0,0,.48);}
+    .wrap{font-family:"Segoe UI",system-ui,sans-serif;--bg:#1f1e24;--fg:#f4f2f7;--dim:#a8a4b2;--bd:rgba(255,255,255,.14);--hd:#2a2831;--ac:#ff7a2f;--hv:rgba(255,255,255,.1);--sh:0 12px 32px rgba(0,0,0,.48);}
     .wrap.light{--bg:#ffffff;--fg:#1f1d24;--dim:#605c6b;--bd:rgba(20,18,28,.14);--hd:#f3f1f6;--ac:#e02a55;--hv:rgba(20,18,28,.07);--sh:0 10px 28px rgba(20,18,28,.18);}
     .btn{position:fixed;pointer-events:auto;width:30px;height:30px;border-radius:10px;border:1px solid var(--bd);background:var(--bg);color:var(--ac);box-shadow:var(--sh);display:none;align-items:center;justify-content:center;cursor:pointer;padding:0;transition:transform .12s ease;}
     .btn:hover{transform:scale(1.08);background:var(--hd);}
@@ -298,20 +332,21 @@ function ensureUI(){
     .muted{color:var(--dim);font-size:12px;}
     .toast{position:fixed;pointer-events:auto;top:14px;right:14px;display:none;align-items:center;gap:8px;padding:7px 12px;border-radius:10px;border:1px solid var(--bd);background:var(--bg);color:var(--fg);box-shadow:var(--sh);font-size:12px;}
     .toast.err{color:#ff5b6e;}
-  `;
+  `);
+  shadow.adoptedStyleSheets=[style];
   const wrap=document.createElement('div');
   wrap.className=ST.dark?'wrap':'wrap light';
   const btn=document.createElement('button');
   btn.className='btn';
   btn.type='button';
   btn.setAttribute('aria-label','Translate');
-  btn.innerHTML='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>';
+  btn.append(TR_ICON());
   const card=document.createElement('div');
   card.className='card';
   const toast=document.createElement('div');
   toast.className='toast';
   wrap.append(btn,card,toast);
-  shadow.append(style,wrap);
+  shadow.append(wrap);
   (document.documentElement||document.body).appendChild(host);
   const stop=e=>{e.stopPropagation();};
   btn.addEventListener('mousedown',stop);
@@ -355,7 +390,7 @@ function speak(text,lang){
   }catch(e){}
 }
 function copyText(text,btn){
-  const ok=()=>{btn.innerHTML='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"/></svg>';setTimeout(()=>{btn.innerHTML=COPY_SVG;},1100);};
+  const ok=()=>{btn.replaceChildren(OK_ICON());setTimeout(()=>btn.replaceChildren(COPY_ICON()),1100);};
   if(navigator.clipboard&&navigator.clipboard.writeText){
     navigator.clipboard.writeText(text).then(ok).catch(()=>fallbackCopy(text,ok));
   }else{fallbackCopy(text,ok);}
@@ -363,9 +398,15 @@ function copyText(text,btn){
 function fallbackCopy(text,done){
   try{const ta=document.createElement('textarea');ta.value=text;ta.style.cssText='position:fixed;opacity:0;';document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();done();}catch(e){}
 }
-const SPK_SVG='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>';
-const COPY_SVG='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
-const X_SVG='<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+const svg=(size,...parts)=>{const N='http://www.w3.org/2000/svg',s=document.createElementNS(N,'svg');
+  for(const [k,v] of Object.entries({width:size,height:size,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','stroke-width':2,'stroke-linecap':'round','stroke-linejoin':'round'}))s.setAttribute(k,v);
+  for(const d of parts){const p=document.createElementNS(N,'path');p.setAttribute('d',d);s.appendChild(p);}
+  return s;};
+const TR_ICON=()=>svg(16,'m5 8 6 6','m4 14 6-6 2-3','M2 5h12','M7 2h1','m22 22-5-10-5 10','M14 18h6');
+const SPK_ICON=()=>svg(14,'M11 5 6 9H2v6h4l5 4z','M15.54 8.46a5 5 0 0 1 0 7.07');
+const COPY_ICON=()=>svg(14,'M11 9h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2z','M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1');
+const OK_ICON=()=>svg(14,'M20 6 9 17l-5-5');
+const X_ICON=()=>svg(14,'M18 6 6 18','M6 6l12 12');
 function placeCard(r){
   const w=Math.min(320,window.innerWidth-16);
   const h=ST.card.offsetHeight||120;
@@ -392,15 +433,15 @@ function renderCardHeader(pairText,tl,onSpeak,onCopy){
   }
   sel.addEventListener('change',()=>openQuick(ST.lastSel,ST.lastRect,sel.value,false));
   const spk=document.createElement('button');
-  spk.className='ib';spk.type='button';spk.title='Listen';spk.innerHTML=SPK_SVG;
+  spk.className='ib';spk.type='button';spk.title=CFG.listen;spk.append(SPK_ICON());
   spk.disabled=!onSpeak;
   if(onSpeak)spk.addEventListener('click',onSpeak);
   const cp=document.createElement('button');
-  cp.className='ib';cp.type='button';cp.title='Copy';cp.innerHTML=COPY_SVG;
+  cp.className='ib';cp.type='button';cp.title=CFG.copy;cp.append(COPY_ICON());
   cp.disabled=!onCopy;
   if(onCopy)cp.addEventListener('click',()=>onCopy(cp));
   const cls=document.createElement('button');
-  cls.className='ib';cls.type='button';cls.title='Close';cls.innerHTML=X_SVG;
+  cls.className='ib';cls.type='button';cls.title=CFG.close;cls.append(X_ICON());
   cls.addEventListener('click',hideQuick);
   head.append(pair,sel,spk,cp,cls);
   return head;
@@ -410,7 +451,7 @@ function openQuick(text,rect,tl,autoFlip){
   ensureUI();
   hideBtn();
   const reqToken=++ST.rid;
-  ST.card.innerHTML='';
+  ST.card.replaceChildren();
   const body=document.createElement('div');
   body.className='body';
   const m=document.createElement('div');m.className='muted';m.textContent='…';
@@ -422,10 +463,10 @@ function openQuick(text,rect,tl,autoFlip){
     gen:ST.gen,
     resolve:msg=>{
       if(ST.card.style.display==='none')return;
-      ST.card.innerHTML='';
+      ST.card.replaceChildren();
       const r=msg.res;
       const b=document.createElement('div');b.className='body';
-      const main=document.createElement('div');main.className='main';main.textContent=r.text;
+      const main=document.createElement('div');main.className='main';main.dir='auto';main.textContent=r.text;
       b.appendChild(main);
       if(r.phonetic){
         const ipa=document.createElement('div');ipa.className='ipa';ipa.textContent='/'+r.phonetic+'/';
@@ -448,9 +489,9 @@ function openQuick(text,rect,tl,autoFlip){
     },
     reject:err=>{
       if(ST.card.style.display==='none')return;
-      ST.card.innerHTML='';
+      ST.card.replaceChildren();
       const b=document.createElement('div');b.className='body';
-      const e=document.createElement('div');e.className='err';e.textContent=String(err||'Translation failed');
+      const e=document.createElement('div');e.className='err';e.textContent=CFG.fail;
       b.appendChild(e);
       ST.card.append(renderCardHeader('! → '+shortCode(tl),tl,null,null),b);
       placeCard(rect);
@@ -590,7 +631,7 @@ async function runNodes(nodes,gen,tl,withTitle){
     }
     if(gen===ST.gen&&ST.inflight<=1)hideToast();
   }catch(err){
-    if(gen===ST.gen)showToast(String(err||'Translation failed'),true,4000);
+    if(gen===ST.gen)showToast(CFG.fail,true,4000);
   }finally{
     ST.inflight=Math.max(0,ST.inflight-1);
     if(gen===ST.gen&&ST.inflight===0){ST.busy=false;sendState();}
@@ -638,6 +679,7 @@ window.chrome.webview.addEventListener('message',ev=>{
   ST.pending.delete(m.rid);
   if(m.err)p.reject(m.err);else p.resolve(m);
 });
+window.addEventListener('pageshow',e=>{if(e.persisted)sendState();});
 document.addEventListener('mouseup',checkSelection,true);
 document.addEventListener('dblclick',checkSelection,true);
 document.addEventListener('mousedown',e=>{
@@ -656,7 +698,8 @@ mod tests {
     fn target_and_encoding() {
         assert_eq!(valid_target("vi"), "vi");
         assert_eq!(valid_target("ZH-cn"), "zh-CN");
-        assert_eq!(valid_target("unknown"), "vi");
+        assert_eq!(valid_target("ar"), "ar");
+        assert_eq!(valid_target("unknown"), valid_target(""));
         assert_eq!(form_encode("a b&é"), "a%20b%26%C3%A9");
     }
 

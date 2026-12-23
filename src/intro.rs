@@ -11,7 +11,7 @@ pub struct Intro {
     since: Instant,
 }
 
-type LoginResult = Result<(Account, Vec<u8>), String>;
+type LoginResult = Result<(Account, Vec<u8>, String), String>;
 pub struct Login {
     rx: Receiver<LoginResult>,
     stop: Arc<AtomicBool>,
@@ -61,9 +61,9 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         self.login = Some(Login { rx, stop: stop.clone() });
-        let hwnd = self.hwnd.0 as isize;
+        let (hwnd, drive) = (self.hwnd.0 as isize, self.set.drive_sync);
         std::thread::spawn(move || {
-            let r = google::login(&cfg, &stop, |url| unsafe {
+            let r = google::login(&cfg, &stop, drive, |url| unsafe {
                 windows::Win32::UI::Shell::ShellExecuteW(None, w!("open"), &HSTRING::from(url), None, None, SW_SHOWNORMAL);
             });
             let _ = tx.send(r);
@@ -75,13 +75,17 @@ impl App {
         let Some(r) = self.login.as_ref().and_then(|l| l.rx.try_recv().ok()) else { return };
         self.login = None;
         match r {
-            Ok((a, photo)) => {
+            Ok((a, photo, refresh)) => {
                 self.photo = None; // GDI+ mengunci berkas lama selama gambarnya dipakai
                 let file = self.dir.join("akun-foto");
                 let _ = if photo.is_empty() { std::fs::remove_file(&file) } else { std::fs::write(&file, photo) };
                 Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "akun.json", &a);
                 self.account = Some(a);
                 self.load_photo();
+                if self.set.drive_sync {
+                    self.save_refresh(&refresh);
+                    self.start_sync();
+                }
             }
             Err(e) => self.modals.push(Modal::Msg(format!("{}\n\n{e}", tr("Login gagal. Coba lagi.")))),
         }
@@ -93,6 +97,7 @@ impl App {
         for f in ["akun.json", "akun-foto"] {
             let _ = std::fs::remove_file(self.dir.join(f));
         }
+        self.forget_sync();
     }
 
     pub(super) fn avatar(&self, c: &Canvas, r: &RECT) {
@@ -114,7 +119,16 @@ impl App {
         self.card(c, &r, 0.0);
         self.avatar(c, &rect(r.left + s(20), r.top + s(20), s(64), s(64)));
         let (title, sub, label, hit, main) = match (&self.account, &self.login) {
-            (Some(a), _) => (a.name.clone(), a.email.clone(), "Keluar dari akun", Hit::Logout, false),
+            (Some(a), _) => {
+                let status = match self.sync_state {
+                    1 => tr("menyinkronkan…"),
+                    3 => tr("sinkron tertunda"),
+                    _ if self.refresh.is_some() => tr("tersinkron lewat Drive"),
+                    _ => "",
+                };
+                let sub = if status.is_empty() { a.email.clone() } else { format!("{} · {}", a.email, status) };
+                (a.name.clone(), sub, "Keluar dari akun", Hit::Logout, false)
+            }
             (None, Some(_)) => (
                 tr("Menunggu di browser…").to_string(), tr("Selesaikan login di browser yang baru terbuka").to_string(), "Batal", Hit::Logout, false,
             ),

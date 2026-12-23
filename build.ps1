@@ -1,4 +1,4 @@
-# Builds Madify.exe and Madify-Setup.exe into dist\.  Usage: .\build.ps1 [-Test]
+# Builds Madify.exe, Madify-Setup.exe, and Madify-Portable.zip into dist\.  Usage: .\build.ps1 [-Test]
 param([switch]$Test)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
@@ -16,4 +16,11 @@ Copy-Item "$target\release\madify.exe" dist\Madify.exe -Force
 # The installer embeds dist\Madify.exe, so it is built second.
 Invoke-Cargo build --release -p madify-setup
 Copy-Item "$target\release\madify-setup.exe" dist\Madify-Setup.exe -Force
-Get-ChildItem dist\*.exe | ForEach-Object { '{0,-18} {1,8:N0} KB  {2}' -f $_.Name, ($_.Length / 1KB), (Get-FileHash $_ -Algorithm SHA256).Hash }
+# Portable: Madify keeps everything in a "data" folder when one sits next to Madify.exe.
+$portable = "$target\portable\Madify"
+if (Test-Path "$target\portable") { Remove-Item "$target\portable" -Recurse -Force }
+New-Item -ItemType Directory -Force "$portable\data" | Out-Null
+Copy-Item dist\Madify.exe $portable
+Copy-Item assets\portable.txt "$portable\data\README.txt"
+Compress-Archive -Path $portable -DestinationPath dist\Madify-Portable.zip -Force
+Get-ChildItem dist\*.exe, dist\*.zip | ForEach-Object { '{0,-20} {1,8:N0} KB  {2}' -f $_.Name, ($_.Length / 1KB), (Get-FileHash $_ -Algorithm SHA256).Hash }

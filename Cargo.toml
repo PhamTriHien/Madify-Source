@@ -1,6 +1,6 @@
 [package]
 name = "madify"
-version = "1.1.2"
+version = "1.2.0"
 edition = "2021"
 description = "A light web browser for Windows, written in Rust"
 repository = "https://github.com/madriztra/Madify"
@@ -18,6 +18,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_GdiPlus",
+    "Win32_Graphics_Imaging",
     "Win32_Globalization",
     "Win32_Networking_WinHttp",
     "Win32_Security",
@@ -25,6 +26,7 @@ windows = { version = "0.62", features = [
     "Win32_Storage_FileSystem",
     "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_ProcessStatus",
@@ -32,6 +34,7 @@ windows = { version = "0.62", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",

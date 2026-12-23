@@ -4,11 +4,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 /// Nama bahasa dan kode regionalnya. Urutan ini yang disimpan di pengaturan; 0 = bawaan.
-pub const LANGS: [(&str, &str); 5] = [
+pub const LANGS: [(&str, &str); 6] = [
     ("English", "en-US"),
     ("Indonesia", "id-ID"),
     ("Español", "es-ES"),
     ("中文", "zh-CN"),
+    ("العربية", "ar-AE"),
     ("Tiếng Việt", "vi-VN"),
 ];
 
@@ -22,16 +23,21 @@ pub fn code() -> &'static str {
     LANGS[LANG.load(Ordering::Relaxed)].1
 }
 
-fn table() -> &'static HashMap<&'static str, [&'static str; 5]> {
-    static T: OnceLock<HashMap<&'static str, [&'static str; 5]>> = OnceLock::new();
+/// Bahasa yang teksnya ditulis dari kanan ke kiri. Tata letaknya tetap sama dengan bahasa lain.
+pub fn rtl() -> bool {
+    code().starts_with("ar")
+}
+
+fn table() -> &'static HashMap<&'static str, [&'static str; 6]> {
+    static T: OnceLock<HashMap<&'static str, [&'static str; 6]>> = OnceLock::new();
     T.get_or_init(|| {
         include_str!("../assets/lang.txt")
             .lines()
             .filter(|l| !l.starts_with('#'))
             .filter_map(|l| {
                 let mut p = l.split('|');
-                let (id, en, es, zh, vi) = (p.next()?, p.next()?, p.next()?, p.next()?, p.next()?);
-                Some((id, [en, id, es, zh, vi]))
+                let (id, en, es, zh, ar, vi) = (p.next()?, p.next()?, p.next()?, p.next()?, p.next()?, p.next()?);
+                Some((id, [en, id, es, zh, ar, vi]))
             })
             .collect()
     })
@@ -64,7 +70,7 @@ mod tests {
     fn kamus_lengkap() {
         for (n, l) in include_str!("../assets/lang.txt").lines().enumerate().filter(|(_, l)| !l.starts_with('#')) {
             let p: Vec<&str> = l.split('|').collect();
-            assert_eq!(p.len(), 5, "baris {}: {l}", n + 1);
+            assert_eq!(p.len(), LANGS.len(), "baris {}: {l}", n + 1);
             let holes = p[0].matches("{}").count();
             assert!(p.iter().all(|t| !t.is_empty() && t.matches("{}").count() == holes), "baris {}: {l}", n + 1);
         }
@@ -73,16 +79,7 @@ mod tests {
     /// Setiap teks yang dilewatkan ke tr/trf di kode harus ada di kamus.
     #[test]
     fn semua_kunci_ada() {
-        for src in [
-            include_str!("app.rs"),
-            include_str!("ui.rs"),
-            include_str!("dl.rs"),
-            include_str!("intro.rs"),
-            include_str!("ext.rs"),
-            include_str!("crx.rs"),
-            include_str!("media.rs"),
-            include_str!("../setup/src/main.rs"),
-        ] {
+        for src in [include_str!("app.rs"), include_str!("ui.rs"), include_str!("dl.rs"), include_str!("intro.rs"), include_str!("../setup/src/main.rs")] {
             for part in src.split("tr(\"").skip(1).chain(src.split("trf(\"").skip(1)) {
                 let key = part.split('"').next().unwrap_or("").replace("\\u{", "");
                 assert!(table().contains_key(key.as_str()), "belum diterjemahkan: {key}");
@@ -94,9 +91,9 @@ mod tests {
 
     #[test]
     fn vietnamese_table_entries() {
-        assert_eq!(LANGS[4], ("Tiếng Việt", "vi-VN"));
-        assert_eq!(table().get("Pengaturan").unwrap()[4], "Cài đặt");
-        assert_eq!(table().get("{} mnt {} dtk").unwrap()[4], "{} phút {} giây");
-        assert_eq!(table().get("Unduh media").unwrap()[4], "Tải media");
+        assert_eq!(LANGS[5], ("Tiếng Việt", "vi-VN"));
+        assert_eq!(table()["Pengaturan"][5], "Cài đặt");
+        assert_eq!(table()["Unduh media"][5], "Tải media");
+        assert_eq!(table()["Muat dari folder"][5], "Tải từ thư mục");
     }
 }

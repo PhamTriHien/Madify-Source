@@ -39,7 +39,7 @@ pub fn config(dir: &Path) -> Option<Config> {
         id: v.get("client_id")?.as_str()?.into(),
         secret: v.get("client_secret").and_then(|s| s.as_str()).unwrap_or("").into(),
         auth: "https://accounts.google.com/o/oauth2/v2/auth".into(),
-        token: "https://oauth2.googleapis.com/token".into(),
+        token: FAKE.map_or("https://oauth2.googleapis.com/token".into(), |f| format!("{f}/token")),
         user: "https://openidconnect.googleapis.com/v1/userinfo".into(),
     })
 }
@@ -198,13 +198,16 @@ fn wait_code(l: &TcpListener, state: &str, stop: &AtomicBool) -> Result<String, 
 }
 
 /// Jalankan seluruh alur login. `open` membuka alamat di browser pengguna.
-/// Hasilnya akun dan isi berkas foto (boleh kosong).
-pub fn login(cfg: &Config, stop: &AtomicBool, open: impl FnOnce(&str)) -> Result<(Account, Vec<u8>), String> {
+/// Izin Google Drive hanya diminta bila `drive`. Hasilnya akun, isi berkas foto (boleh kosong), dan refresh token.
+pub fn login(cfg: &Config, stop: &AtomicBool, drive: bool, open: impl FnOnce(&str)) -> Result<(Account, Vec<u8>, String), String> {
     let l = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let back = format!("http://127.0.0.1:{}", l.local_addr().map_err(|e| e.to_string())?.port());
     let (state, verifier) = (random()?, random()?);
+    // Scope drive.appdata: penyimpanan tersembunyi khusus Madify di Google Drive pengguna (untuk sync).
+    // access_type=offline + prompt=consent agar Google mengembalikan refresh token (untuk sync tanpa login ulang).
+    let extra = if drive { "%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive.appdata&access_type=offline&prompt=consent" } else { "&prompt=select_account" };
     open(&format!(
-        "{}?client_id={}&redirect_uri={}&response_type=code&scope=openid%20email%20profile&state={state}&code_challenge={}&code_challenge_method=S256&prompt=select_account",
+        "{}?client_id={}&redirect_uri={}&response_type=code&scope=openid%20email%20profile{extra}&state={state}&code_challenge={}&code_challenge_method=S256",
         cfg.auth, enc(&cfg.id), enc(&back), b64url(&sha256(verifier.as_bytes())),
     ));
     let code = wait_code(&l, &state, stop)?;
@@ -215,6 +218,8 @@ pub fn login(cfg: &Config, stop: &AtomicBool, open: impl FnOnce(&str)) -> Result
     let raw = http("POST", &cfg.token, "Content-Type: application/x-www-form-urlencoded", form.as_bytes())?;
     let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
     let token = v.get("access_token").and_then(|t| t.as_str()).ok_or("token")?;
+    // Refresh token hanya dikembalikan bila access_type=offline + prompt=consent (bisa kosong).
+    let refresh = v.get("refresh_token").and_then(|t| t.as_str()).unwrap_or("").to_string();
     let raw = http("GET", &cfg.user, &format!("Authorization: Bearer {token}"), &[])?;
     let u: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
     let get = |k: &str| u.get(k).and_then(|t| t.as_str()).unwrap_or("").to_string();
@@ -224,7 +229,73 @@ pub fn login(cfg: &Config, stop: &AtomicBool, open: impl FnOnce(&str)) -> Result
         return Err("profil kosong".into());
     }
     let photo = if pic.is_empty() { vec![] } else { http("GET", &pic, "", &[]).unwrap_or_default() };
-    Ok((Account { name, email }, photo))
+    Ok((Account { name, email }, photo, refresh))
+}
+
+/// Tukar refresh token dengan access token baru (dipakai saat sync, tanpa login ulang).
+pub fn access_from_refresh(cfg: &Config, refresh: &str) -> Result<String, String> {
+    let form = format!(
+        "client_id={}&client_secret={}&refresh_token={}&grant_type=refresh_token",
+        enc(&cfg.id), enc(&cfg.secret), enc(refresh),
+    );
+    let raw = http("POST", &cfg.token, "Content-Type: application/x-www-form-urlencoded", form.as_bytes())?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    v.get("access_token").and_then(|t| t.as_str()).map(String::from).ok_or_else(|| "token".into())
+}
+
+/// Server Google tiruan, hanya untuk build uji. Ditetapkan saat build, bukan dibaca saat berjalan,
+/// supaya program lain tidak bisa membelokkan token pengguna lewat variabel lingkungan.
+const FAKE: Option<&str> = option_env!("MADIFY_UJI_GOOGLE");
+
+/// Alamat REST Google Drive.
+fn drive_base() -> String {
+    FAKE.unwrap_or("https://www.googleapis.com").into()
+}
+
+/// Cari id berkas sync di appDataFolder (None bila belum ada).
+fn drive_id(base: &str, token: &str, name: &str) -> Result<Option<String>, String> {
+    let url = format!("{base}/drive/v3/files?spaces=appDataFolder&q=name%3D%27{}%27&fields=files(id)", enc(name));
+    let raw = http("GET", &url, &format!("Authorization: Bearer {token}"), &[])?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    Ok(v.get("files")
+        .and_then(|f| f.as_array())
+        .and_then(|a| a.first())
+        .and_then(|f| f.get("id"))
+        .and_then(|i| i.as_str())
+        .map(String::from))
+}
+
+/// Unduh isi berkas sync dari appDataFolder (None bila belum ada).
+pub fn drive_download(token: &str, name: &str) -> Result<Option<Vec<u8>>, String> {
+    let base = drive_base();
+    let Some(id) = drive_id(&base, token, name)? else { return Ok(None) };
+    let url = format!("{base}/drive/v3/files/{id}?alt=media");
+    Ok(Some(http("GET", &url, &format!("Authorization: Bearer {token}"), &[])?))
+}
+
+/// Unggah berkas sync ke appDataFolder: buat bila belum ada, perbarui bila sudah.
+pub fn drive_upload(token: &str, name: &str, data: &[u8]) -> Result<(), String> {
+    let base = drive_base();
+    let auth = format!("Authorization: Bearer {token}");
+    match drive_id(&base, token, name)? {
+        Some(id) => {
+            let url = format!("{base}/upload/drive/v3/files/{id}?uploadType=media");
+            http("PATCH", &url, &format!("{auth}\r\nContent-Type: application/json"), data)?;
+        }
+        None => {
+            let bound = "madifysync8b3f1";
+            let meta = format!("{{\"name\":{},\"parents\":[\"appDataFolder\"]}}", serde_json::Value::String(name.into()));
+            let mut body = Vec::new();
+            body.extend_from_slice(
+                format!("--{bound}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n--{bound}\r\nContent-Type: application/json\r\n\r\n").as_bytes(),
+            );
+            body.extend_from_slice(data);
+            body.extend_from_slice(format!("\r\n--{bound}--\r\n").as_bytes());
+            let url = format!("{base}/upload/drive/v3/files?uploadType=multipart");
+            http("POST", &url, &format!("{auth}\r\nContent-Type: multipart/related; boundary={bound}"), &body)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -262,7 +333,7 @@ mod tests {
                     }
                 }
                 let body = if req.starts_with("POST /token") {
-                    r#"{"access_token":"rahasia"}"#.to_string()
+                    r#"{"access_token":"rahasia","refresh_token":"segar"}"#.to_string()
                 } else if req.starts_with("GET /user") {
                     format!(r#"{{"name":"Uji Coba","email":"uji@contoh.test","picture":"{pic}"}}"#)
                 } else {
@@ -276,7 +347,8 @@ mod tests {
         let cfg = Config {
             id: "id-uji".into(), secret: "s".into(), auth: "http://x/auth".into(), token: format!("{base}/token"), user: format!("{base}/user"),
         };
-        let r = login(&cfg, &AtomicBool::new(false), |url| {
+        let r = login(&cfg, &AtomicBool::new(false), false, |url| {
+            assert!(!url.contains("drive") && !url.contains("offline"), "login biasa tidak meminta izin Drive");
             let q = url.split_once('?').unwrap().1.to_string();
             std::thread::spawn(move || {
                 let (back, state) = (param(&q, "redirect_uri").unwrap(), param(&q, "state").unwrap());
@@ -285,8 +357,8 @@ mod tests {
                 http("GET", &format!("{back}/?state={state}&code=4%2Fkode"), "", &[]).unwrap();
             });
         });
-        let (a, photo) = r.unwrap();
-        assert_eq!((a.name.as_str(), a.email.as_str(), &photo[..]), ("Uji Coba", "uji@contoh.test", &b"GAMBAR"[..]));
+        let (a, photo, refresh) = r.unwrap();
+        assert_eq!((a.name.as_str(), a.email.as_str(), &photo[..], refresh.as_str()), ("Uji Coba", "uji@contoh.test", &b"GAMBAR"[..], "segar"));
         let seen = server.join().unwrap();
         assert!(seen[0].contains("code=4%2Fkode") && seen[0].contains("code_verifier="));
         assert!(seen[1].contains("Authorization: Bearer rahasia"));

@@ -18,13 +18,14 @@ thread_local! {
     pub static ADBLOCK: Cell<bool> = const { Cell::new(true) };
     /// Tema gelap, dan warna latar sebelum halaman pertama tampil.
     pub static LOOK: Cell<(bool, u32)> = const { Cell::new((true, 0)) };
-    static TR_CFG: std::cell::RefCell<(String, bool)> = const { std::cell::RefCell::new((String::new(), true)) };
+    /// Bahasa tujuan terjemahan, dan apakah terjemahan cepat untuk teks pilihan menyala.
+    static TR_CFG: std::cell::RefCell<(String, bool)> = const { std::cell::RefCell::new((String::new(), false)) };
     static DNS_ON: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     pub static BLOCK_COUNT: Cell<u64> = const { Cell::new(0) };
 }
 
 pub fn set_translate_cfg(lang: &str, quick: bool) {
-    TR_CFG.with(|c| *c.borrow_mut() = (crate::translate::valid_target(lang).into(), quick));
+    TR_CFG.with(|c| *c.borrow_mut() = (lang.into(), quick));
 }
 
 /// Nomor tab untuk jendela kecil ekstensi, yang bukan tab.
@@ -48,7 +49,7 @@ fn flag(f: impl FnOnce(*mut BOOL) -> Res<()>) -> bool {
 }
 
 /// Seluruh isi IStream, untuk menyimpan logo situs ke disk.
-fn stream_bytes(s: &IStream) -> Vec<u8> {
+pub fn stream_bytes(s: &IStream) -> Vec<u8> {
     let mut out = Vec::new();
     unsafe {
         let _ = s.Seek(0, windows::Win32::System::Com::STREAM_SEEK_SET, None);
@@ -120,17 +121,27 @@ pub fn why_failed(code: i32) -> Option<(&'static str, &'static str)> {
     }
 }
 
-pub fn create_env(dir: &Path, dns: &str) -> Res<()> {
+/// `grab`: id ekstensi yang boleh mengambil suara tab, atau kosong. Mesinnya hanya menerima satu.
+/// `lean`: jangan simpan cache web ke disk.
+pub fn create_env(dir: &Path, dns: &str, grab: &str, lean: bool) -> Res<()> {
     if write_dns(&dir.join("mesin").join("EBWebView"), dns) {
         DNS_ON.with(|d| *d.borrow_mut() = dns.into());
     }
+    crate::inspeksi::prepare(&dir.join("mesin").join("EBWebView"));
     let opts = CoreWebView2EnvironmentOptions::default();
     unsafe {
         // Cache disk dibatasi 100 MB; tab dari situs yang sama berbagi satu proses.
-        let mut args = "--disk-cache-size=104857600 --process-per-site \
-                        --disable-features=msWebOOUI,msPdfOOUI".to_string();
+        // BackForwardCache: Kembali/Maju menampilkan halaman yang masih utuh di memori, tanpa memuat ulang.
+        // Dibatasi dua halaman per tab selama tiga menit supaya RAM tetap hemat.
+        // mse-*: potongan video yang sudah diputar disimpan paling banyak 60 MB, bukan 150 MB.
+        let mut args = "--process-per-site --mse-video-buffer-size-limit-mb=60 --mse-audio-buffer-size-limit-mb=6 --disable-features=msWebOOUI,msPdfOOUI --enable-features=BackForwardCache,BackForwardCacheSize:cache_size/2/foreground_cache_size/2,BackForwardCacheTimeToLiveControl:time_to_live_seconds/180".to_string();
         if let Ok(extra) = std::env::var("MADIFY_ARGS") {
             args = extra; // untuk membandingkan setelan mesin
+        }
+        // Ukuran 1 byte: tidak ada yang muat, jadi yang tersisa hanya cache di memori.
+        args.push_str(if lean { " --disk-cache-size=1 --media-cache-size=1 --disable-gpu-shader-disk-cache" } else { " --disk-cache-size=104857600" });
+        if !grab.is_empty() {
+            args.push_str(&format!(" --allowlisted-extension-id={grab}"));
         }
         opts.set_additional_browser_arguments(args);
         opts.set_language(crate::lang::code().into());
@@ -162,10 +173,87 @@ pub fn create_view(env: &Env, hwnd: HWND, id: u64, private: bool) -> Res<()> {
     }
 }
 
+/// Panggil perintah DevTools di halaman, atau di bingkai `session` bila tidak kosong.
+fn devtools(web: &ICoreWebView2, session: &str, method: &str, args: serde_json::Value, then: impl FnOnce(Option<serde_json::Value>) + 'static) {
+    let then = Cell::new(Some(then));
+    let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |hr, r| {
+        if let Some(f) = then.take() {
+            f(hr.ok().and_then(|_| serde_json::from_str(&r).ok()));
+        }
+        Ok(())
+    }));
+    let (method, args) = (HSTRING::from(method), HSTRING::from(args.to_string()));
+    let _ = unsafe {
+        match web.cast::<ICoreWebView2_11>() {
+            Ok(w) if !session.is_empty() => w.CallDevToolsProtocolMethodForSession(&HSTRING::from(session), &method, &args, &done),
+            _ => web.CallDevToolsProtocolMethod(&method, &args, &done),
+        }
+    };
+}
+
+/// Nama fungsi yang dipakai `assets/skrip.js`.
+const RUN: &str = "madifyJalan";
+const READY: &str = "https://madify.invalid/siap";
+
+fn bind_scripts(web: &ICoreWebView2, session: &str, names: &[String]) {
+    for n in names {
+        devtools(web, session, "Runtime.addBinding", serde_json::json!({ "name": RUN, "executionContextName": n }), |_| ());
+    }
+}
+
+/// Kabari kemunculan bingkai dari situs lain di dalam `session`.
+fn watch_frames(web: &ICoreWebView2, session: &str) {
+    let args = serde_json::json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true, "filter": [{ "type": "iframe" }] });
+    devtools(web, session, "Target.setAutoAttach", args, |_| ());
+}
+
+/// Jalankan teks skrip kiriman `assets/skrip.js`: di dunia terpisah pengirimnya, atau di halaman pada bingkai yang sama.
+/// Semuanya terikat pada konteks pengirim, jadi skrip tidak pernah nyasar ke halaman yang dibuka sesudahnya.
+fn run_script(web: &ICoreWebView2, session: String, v: &serde_json::Value) {
+    use serde_json::json;
+    let (Some(ctx), Some(raw)) = (v["executionContextId"].as_i64().filter(|_| v["name"] == RUN), v["payload"].as_str()) else { return };
+    let ask: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
+    let (Some(id), Some(code)) = (ask["id"].as_i64(), ask["code"].as_str().map(String::from)) else { return };
+    let (w, s) = (web.clone(), session.clone());
+    let reply = move |r: Option<serde_json::Value>| {
+        let bad = r.as_ref().map_or(Some("skrip gagal dijalankan"), |r| {
+            let e = &r["exceptionDetails"];
+            e["exception"]["description"].as_str().or(e["text"].as_str())
+        });
+        let js = format!("__madifySkrip.done({id},{})", json!(bad));
+        devtools(&w, &s, "Runtime.evaluate", json!({ "expression": js, "contextId": ctx }), |_| ());
+    };
+    if ask["main"] != true {
+        return devtools(web, &session, "Runtime.evaluate", json!({ "expression": code, "contextId": ctx }), reply);
+    }
+    // Dari `document` di dunia terpisah ke `document` yang sama di dunia halaman.
+    let (w, s) = (web.clone(), session.clone());
+    devtools(web, &session, "Runtime.evaluate", json!({ "expression": "document", "contextId": ctx }), move |r| {
+        let Some(o) = r.and_then(|r| r["result"]["objectId"].as_str().map(String::from)) else { return reply(None) };
+        let (w2, s2) = (w.clone(), s.clone());
+        devtools(&w, &s, "DOM.describeNode", json!({ "objectId": o }), move |r| {
+            let Some(n) = r.and_then(|r| r["node"]["backendNodeId"].as_i64()) else { return reply(None) };
+            let (w3, s3) = (w2.clone(), s2.clone());
+            devtools(&w2, &s2, "DOM.resolveNode", json!({ "backendNodeId": n }), move |r| {
+                let Some(o) = r.and_then(|r| r["object"]["objectId"].as_str().map(String::from)) else { return reply(None) };
+                devtools(&w3, &s3, "Runtime.callFunctionOn", json!({ "objectId": o, "functionDeclaration": code }), reply);
+            });
+        });
+    });
+}
+
+type Shared = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
 pub struct View {
     ctl: ICoreWebView2Controller,
     web: ICoreWebView2,
     pub suspended: bool,
+    /// Nama ekstensi yang skrip penggunanya sudah bisa dijalankan di tab ini.
+    armed: Shared,
+    /// Sesi DevTools bingkai dari situs lain, yang hidup di proses sendiri.
+    frames: Shared,
+    /// Nomor skrip terjemahan cepat yang terpasang, supaya bisa dicabut.
+    quick: std::rc::Rc<std::cell::RefCell<String>>,
 }
 
 impl Drop for View {
@@ -179,9 +267,15 @@ impl Drop for View {
 impl View {
     pub fn new(ctl: ICoreWebView2Controller, env: &Env, id: u64) -> Res<Self> {
         let web = unsafe { ctl.CoreWebView2()? };
-        let v = Self { ctl, web, suspended: false };
+        let v = Self { ctl, web, suspended: false, armed: Default::default(), frames: Default::default(), quick: Default::default() };
         v.hook(env, id)?;
-        let _ = v.identity(id);
+        let _ = v.identity();
+        if id != POP_ID && TR_CFG.with(|c| c.borrow().1) {
+            v.quick_script();
+        }
+        if id != POP_ID {
+            let _ = unsafe { v.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(crate::media::MEDIA_JS), &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())))) };
+        }
         v.scheme();
         v.paper(LOOK.get().1);
         Ok(v)
@@ -351,19 +445,14 @@ impl View {
             }
             if let Ok(w4) = web.cast::<ICoreWebView2_4>() {
                 w4.add_DownloadStarting(
-                    &DownloadStartingEventHandler::create(Box::new(move |w, a| {
+                    &DownloadStartingEventHandler::create(Box::new(move |_, a| {
                         let Some(a) = a else { return Ok(()) };
                         let op = a.DownloadOperation()?;
-                        let url = read(|p| op.Uri(p));
-                        let mut file = read(|p| a.ResultFilePath(p));
-                        if file.is_empty() {
-                            file = read(|p| op.ResultFilePath(p));
-                        }
-                        let src = w.as_ref().map(|w| read(|p| w.Source(p))).unwrap_or_default();
-                        if let Some(ext_id) = crate::crx::download_id(&src, &url, &file) {
-                            let _ = a.SetCancel(true);
-                            let _ = a.SetHandled(true);
-                            post(Ev::Ext(ExtEv::Fetch(ext_id)));
+                        // Paket ekstensi (.crx) tidak diunduh sebagai berkas (sering gagal): langsung dipasang.
+                        let path: String = read(|p| a.ResultFilePath(p)).into();
+                        if let Some(cid) = crate::crx::download_id(&dl_url(&op), &path) {
+                            a.SetCancel(true)?;
+                            post(Ev::InstallCrx(cid));
                             return Ok(());
                         }
                         a.SetHandled(true)?; // panel bawaan diganti halaman Unduhan
@@ -424,13 +513,30 @@ impl View {
                     web.AddWebResourceRequestedFilter(&HSTRING::from(p), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
                 }
             }
+            // Bingkai dari situs lain hanya ikut tercegat lewat pencegat versi baru.
+            let ours = windows::core::w!("https://madify.invalid/*");
+            match web.cast::<ICoreWebView2_22>() {
+                Ok(w) => w.AddWebResourceRequestedFilterWithRequestSourceKinds(ours, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL)?,
+                Err(_) => web.AddWebResourceRequestedFilter(ours, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?,
+            }
             let env = env.clone();
+            let (names, frames) = (self.armed.clone(), self.frames.clone());
             web.add_WebResourceRequested(
-                &WebResourceRequestedEventHandler::create(Box::new(move |_, a| {
+                &WebResourceRequestedEventHandler::create(Box::new(move |w, a| {
                     let Some(a) = a else { return Ok(()) };
                     let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
                     a.ResourceContext(&mut ctx)?;
                     let req = a.Request()?;
+                    let names = names.borrow();
+                    // `assets/skrip.js` baru mulai di sebuah bingkai dan butuh fungsinya.
+                    if !names.is_empty() && read(|p| req.Uri(p)) == READY {
+                        if let Some(w) = w {
+                            bind_scripts(&w, "", &names);
+                            frames.borrow().iter().for_each(|s| bind_scripts(&w, s, &names));
+                        }
+                        let r = env.CreateWebResourceResponse(None, 204, windows::core::w!("OK"), &HSTRING::from("Cache-Control: no-store"))?;
+                        return a.SetResponse(&r);
+                    }
                     if ADBLOCK.get()
                         && ctx != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
                         && is_blocked(&read(|p| req.Uri(p)))
@@ -448,6 +554,27 @@ impl View {
                 })),
                 t,
             )?;
+            if id != POP_ID {
+                web.add_WebMessageReceived(
+                    &WebMessageReceivedEventHandler::create(Box::new(move |w, a| {
+                        let Some(a) = a else { return Ok(()) };
+                        let msg = read(|p| a.WebMessageAsJson(p));
+                        if msg.contains("\"__madify_add\"") {
+                            // Id diambil dari alamat tab, bukan dari pesannya: hanya halaman toko yang didengar.
+                            let at = w.map(|w| read(|p| w.Source(p))).unwrap_or_default();
+                            if let Some(ext) = crate::crx::store_id(&at) {
+                                post(Ev::InstallCrx(ext.into()));
+                            }
+                        } else if msg.len() < 1_000_000 && msg.contains("\"__madify_tr\"") {
+                            post(Ev::TrReq(id, msg));
+                        } else if msg.len() < 1_000_000 && msg.contains("\"__madify_media\"") {
+                            post(Ev::MediaDom(id, msg));
+                        }
+                        Ok(())
+                    })),
+                    t,
+                )?;
+            }
             ctl.add_AcceleratorKeyPressed(
                 &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, a| {
                     let Some(a) = a else { return Ok(()) };
@@ -468,31 +595,23 @@ impl View {
                 })),
                 t,
             )?;
-            if id != POP_ID {
-                web.add_WebMessageReceived(
-                    &WebMessageReceivedEventHandler::create(Box::new(move |_, a| {
-                        let Some(a) = a else { return Ok(()) };
-                        let msg = read(|p| a.WebMessageAsJson(p));
-                        if msg.contains("\"__madify_tr\"") {
-                            post(Ev::TrReq(id, msg));
-                        } else if msg.contains("\"__madify_media\"") {
-                            post(Ev::MediaDom(id, msg));
-                        }
-                        Ok(())
-                    })),
-                    t,
-                )?;
-            }
         }
         Ok(())
     }
 
     /// Madify memperkenalkan diri sebagai Madify, bukan Edge: tanda Edg/ dibuang dari user agent
     /// dan daftar merek (Sec-CH-UA, navigator.userAgentData) diganti.
-    fn identity(&self, id: u64) -> Res<()> {
+    fn identity(&self) -> Res<()> {
         unsafe {
             let set: ICoreWebView2Settings2 = self.web.Settings()?.cast()?;
             set.SetIsBuiltInErrorPageEnabled(false)?; // diganti halaman galat Madify
+            // Password-manager bawaan WebView2: tawarkan simpan kredensial & isi otomatis.
+            // Penyimpanannya dienkripsi oleh mesin web (DPAPI) di profil; jendela privat
+            // tetap tidak menyimpan apa pun. if-let agar aman di runtime WebView2 lama.
+            if let Ok(s4) = self.web.Settings()?.cast::<ICoreWebView2Settings4>() {
+                let _ = s4.SetIsPasswordAutosaveEnabled(true);
+                let _ = s4.SetIsGeneralAutofillEnabled(true);
+            }
             let ua = read(|p| set.UserAgent(p));
             let ua: Vec<&str> = ua.split(' ').filter(|w| !w.starts_with("Edg")).collect();
             let ua = ua.join(" ");
@@ -500,9 +619,13 @@ impl View {
             let full = version();
             let full = full.split(' ').next().unwrap_or("").to_string();
             let major = full.split('.').next().unwrap_or("");
+            // "Google Chrome" disertakan supaya situs (termasuk Chrome Web Store) mengenali
+            // Madify sebagai peramban Chromium biasa, bukan Edge atau peramban tak dikenal;
+            // "Madify" tetap ada sebagai identitas aslinya.
             let list = |engine: &str, own: &str, other: &str| {
                 serde_json::json!([
                     { "brand": "Chromium", "version": engine },
+                    { "brand": "Google Chrome", "version": engine },
                     { "brand": "Madify", "version": own },
                     { "brand": "Not_A Brand", "version": other },
                 ])
@@ -519,17 +642,6 @@ impl View {
             if ADBLOCK.get() {
                 let d2 = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
                 self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(ADCLEAN), &d2)?;
-            }
-            if id != POP_ID {
-                let (tl, quick) = TR_CFG.with(|c| {
-                    let b = c.borrow();
-                    (if b.0.is_empty() { "vi".to_string() } else { b.0.clone() }, b.1)
-                });
-                let tr_js = crate::translate::init_js(&tl, quick, LOOK.get().0);
-                let d4 = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
-                self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(tr_js), &d4)?;
-                let d5 = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
-                self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(crate::media::MEDIA_JS), &d5)?;
             }
             let meta = serde_json::json!({
                 "userAgent": ua,
@@ -548,6 +660,48 @@ impl View {
         }
     }
     /// Situs yang mendukung mode gelap ikut tema Madify.
+    pub fn post_msg(&self, json: &str) {
+        let _ = unsafe { self.web.PostWebMessageAsJson(&HSTRING::from(json)) };
+    }
+    fn translate_js() -> String {
+        TR_CFG.with(|c| crate::translate::init_js(&c.borrow().0, c.borrow().1, LOOK.get().0))
+    }
+    /// Pasang penerjemah di halaman ini bila belum ada, lalu terjemahkan.
+    pub fn translate_page(&self, target: &str) {
+        let msg = serde_json::json!({ "__madify_tr": true, "cmd": "translate", "tl": crate::translate::valid_target(target) }).to_string();
+        let web = self.web.clone();
+        let done = ExecuteScriptCompletedHandler::create(Box::new(move |_, _| unsafe { web.PostWebMessageAsJson(&HSTRING::from(&msg)) }));
+        let _ = unsafe { self.web.ExecuteScript(&HSTRING::from(Self::translate_js()), &done) };
+    }
+    pub fn translate_restore(&self) {
+        self.post_msg(r#"{"__madify_tr":true,"cmd":"restore"}"#);
+    }
+    /// Pasang ulang skrip terjemahan cepat untuk halaman berikutnya, atau cabut bila dimatikan.
+    fn quick_script(&self) {
+        let old = self.quick.take();
+        if !old.is_empty() {
+            let _ = unsafe { self.web.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(old)) };
+        }
+        if TR_CFG.with(|c| c.borrow().1) {
+            let slot = self.quick.clone();
+            let done = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, id| {
+                slot.replace(id);
+                Ok(())
+            }));
+            let _ = unsafe { self.web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(Self::translate_js()), &done) };
+        }
+    }
+    /// Bahasa tujuan, tema, atau terjemahan cepat berganti: berlaku juga di halaman yang sedang terbuka.
+    pub fn translate_cfg(&self) {
+        self.quick_script();
+        let (tl, quick) = TR_CFG.with(|c| c.borrow().clone());
+        if quick {
+            let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+            let _ = unsafe { self.web.ExecuteScript(&HSTRING::from(Self::translate_js()), &done) };
+        }
+        let msg = serde_json::json!({ "__madify_tr": true, "cmd": "config", "tl": crate::translate::valid_target(&tl), "quick": quick, "dark": LOOK.get().0 });
+        self.post_msg(&msg.to_string());
+    }
     pub fn scheme(&self) {
         let v = if LOOK.get().0 { COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK } else { COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT };
         if let Ok(p) = self.web.cast::<ICoreWebView2_13>().and_then(|w| unsafe { w.Profile() }) {
@@ -560,6 +714,12 @@ impl View {
             let v = COREWEBVIEW2_COLOR { A: 255, R: (rgb >> 16) as u8, G: (rgb >> 8) as u8, B: rgb as u8 };
             let _ = unsafe { c.SetDefaultBackgroundColor(v) };
         }
+    }
+    /// Proses utama mesin web, untuk menunggu mesinnya benar-benar berhenti.
+    pub fn process(&self) -> u32 {
+        let mut pid = 0;
+        let _ = unsafe { self.web.BrowserProcessId(&mut pid) };
+        pid
     }
     pub fn source(&self) -> String {
         read(|p| unsafe { self.web.Source(p) })
@@ -615,6 +775,12 @@ impl View {
             self.memory(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
         }
     }
+    /// Buang sisa memori skrip yang menumpuk selama halaman dimuat. Mesin web menundanya cukup lama;
+    /// di YouTube sisanya sekitar 60 MB.
+    pub fn tidy(&self) {
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let _ = unsafe { self.web.CallDevToolsProtocolMethod(windows::core::w!("HeapProfiler.collectGarbage"), windows::core::w!("{}"), &done) };
+    }
     pub fn mute(&self, on: bool) {
         if let Ok(w) = self.web.cast::<ICoreWebView2_8>() {
             let _ = unsafe { w.SetIsMuted(on) };
@@ -637,9 +803,9 @@ impl View {
             let _ = unsafe { w.ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER) };
         }
     }
-    /// Samakan ekstensi yang dimuat mesin dengan daftar (id, folder, nyala, dihapus, muat ulang).
+    /// Samakan ekstensi yang dimuat mesin dengan daftar (id, folder, nyala, dihapus).
     /// Ekstensi yang tidak ada di daftar tidak disentuh: itu bawaan mesin.
-    pub fn sync_exts(&self, want: Vec<(String, PathBuf, bool, bool, bool)>) {
+    pub fn sync_exts(&self, want: Vec<(String, PathBuf, bool, bool)>) {
         let Ok(p) = self.web.cast::<ICoreWebView2_13>().and_then(|w| unsafe { w.Profile() }).and_then(|p| p.cast::<ICoreWebView2Profile7>()) else {
             return;
         };
@@ -650,10 +816,10 @@ impl View {
             let mut n = 0;
             unsafe { list.Count(&mut n)? };
             let have: Vec<_> = (0..n).filter_map(|i| unsafe { list.GetValueAtIndex(i) }.ok()).map(|e| (read(|p| unsafe { e.Id(p) }), e)).collect();
-            for (id, dir, on, gone, reload) in want {
+            for (id, dir, on, gone) in want {
                 let old = have.iter().find(|h| h.0 == id).map(|h| h.1.clone());
-                match (old, gone, reload) {
-                    (Some(e), true, _) => {
+                match (old, gone) {
+                    (Some(e), true) => {
                         let done = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |hr| {
                             if hr.is_ok() {
                                 post(Ev::Ext(ExtEv::Gone(id)));
@@ -662,54 +828,26 @@ impl View {
                         }));
                         let _ = unsafe { e.Remove(&done) };
                     }
-                    (None, true, _) => post(Ev::Ext(ExtEv::Gone(id))),
-                    (Some(e), false, true) => {
-                        let q2 = q.clone();
-                        let key = id.clone();
-                        let done = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |hr| {
-                            if let Err(err) = hr {
-                                post(Ev::Ext(ExtEv::Reloaded(key, Err(err))));
-                                return Ok(());
-                            }
-                            let key2 = key.clone();
-                            let added = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, ext| {
-                                let r = hr.and_then(|_| ext.ok_or_else(|| E_POINTER.into())).map(|ext| {
-                                    let real_id = read(|p| unsafe { ext.Id(p) });
-                                    if !on {
-                                        let _ = unsafe { ext.Enable(false, &BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())))) };
-                                    }
-                                    (real_id, on)
-                                });
-                                post(Ev::Ext(ExtEv::Reloaded(key, r)));
-                                Ok(())
-                            }));
-                            if let Err(err) = unsafe { q2.AddBrowserExtension(&HSTRING::from(dir.as_path()), &added) } {
-                                post(Ev::Ext(ExtEv::Reloaded(key2, Err(err))));
-                            }
-                            Ok(())
-                        }));
-                        let _ = unsafe { e.Remove(&done) };
-                    }
-                    (Some(e), false, false) => {
+                    (None, true) => post(Ev::Ext(ExtEv::Gone(id))),
+                    (Some(e), false) => {
                         if flag(|p| unsafe { e.IsEnabled(p) }) != on {
                             let _ = unsafe { e.Enable(on, &BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())))) };
                         }
                     }
-                    (None, false, reload) => {
+                    (None, false) => {
                         let key = id.clone();
                         let done = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, e| {
                             let r = hr.and_then(|_| e.ok_or_else(|| E_POINTER.into())).map(|e| {
-                                let real_id = read(|p| unsafe { e.Id(p) });
                                 if !on {
                                     let _ = unsafe { e.Enable(false, &BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())))) };
                                 }
-                                (real_id, on)
+                                on
                             });
-                            post(Ev::Ext(if reload { ExtEv::Reloaded(id, r) } else { ExtEv::Added(id, r) }));
+                            post(Ev::Ext(ExtEv::Added(id, r)));
                             Ok(())
                         }));
                         if let Err(e) = unsafe { q.AddBrowserExtension(&HSTRING::from(dir.as_path()), &done) } {
-                            post(Ev::Ext(if reload { ExtEv::Reloaded(key, Err(e)) } else { ExtEv::Added(key, Err(e)) }));
+                            post(Ev::Ext(ExtEv::Added(key, Err(e))));
                         }
                     }
                 }
@@ -718,6 +856,89 @@ impl View {
         }));
         let _ = unsafe { p.GetBrowserExtensions(&done) };
     }
+    /// Muat ulang ekstensi yang isi foldernya baru diganti. `quiet`: hanya kabarkan kegagalan.
+    pub fn reload_ext(&self, id: String, dir: &std::path::Path, on: bool, quiet: bool) {
+        let r = self.web.cast::<ICoreWebView2_13>().and_then(|w| unsafe { w.Profile() }).and_then(|p| p.cast::<ICoreWebView2Profile7>()).and_then(|p| {
+            let key = id.clone();
+            let done = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |hr, e| {
+                if let (Some(e), false) = (e, on) {
+                    let _ = unsafe { e.Enable(false, &BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())))) };
+                }
+                if !quiet || hr.is_err() {
+                    post(Ev::Ext(ExtEv::Reloaded(key, hr)));
+                }
+                Ok(())
+            }));
+            unsafe { p.AddBrowserExtension(&HSTRING::from(dir), &done) }
+        });
+        if let Err(e) = r {
+            post(Ev::Ext(ExtEv::Reloaded(id, Err(e))));
+        }
+    }
+    /// Beri dunia terpisah milik ekstensi `names` sebuah fungsi untuk menjalankan teks skrip.
+    /// Halaman web dan ekstensi lain tidak melihat fungsi ini.
+    pub fn arm_scripts(&self, names: &[String]) {
+        let first = self.armed.borrow().is_empty();
+        let new: Vec<String> = names.iter().filter(|n| !self.armed.borrow().contains(n)).cloned().collect();
+        if new.is_empty() {
+            return;
+        }
+        self.armed.borrow_mut().extend(new.clone());
+        if first {
+            let _ = self.hear_scripts();
+            watch_frames(&self.web, "");
+        }
+        bind_scripts(&self.web, "", &new);
+    }
+
+    fn hear_scripts(&self) -> Res<()> {
+        let mut t = 0i64;
+        unsafe {
+            let run = self.web.GetDevToolsProtocolEventReceiver(windows::core::w!("Runtime.bindingCalled"))?;
+            run.add_DevToolsProtocolEventReceived(
+                &DevToolsProtocolEventReceivedEventHandler::create(Box::new(|w, a| {
+                    if let (Some(w), Some(a)) = (w, a) {
+                        let v: serde_json::Value = serde_json::from_str(&read(|p| a.ParameterObjectAsJson(p))).unwrap_or_default();
+                        let from = a.cast::<ICoreWebView2DevToolsProtocolEventReceivedEventArgs2>().map(|a| read(|p| a.SessionId(p))).unwrap_or_default();
+                        run_script(&w, from, &v);
+                    }
+                    Ok(())
+                })),
+                &mut t,
+            )?;
+            // Bingkai dari situs lain hidup di proses sendiri, jadi disiapkan satu per satu saat muncul.
+            let (names, frames) = (self.armed.clone(), self.frames.clone());
+            let sub = self.web.GetDevToolsProtocolEventReceiver(windows::core::w!("Target.attachedToTarget"))?;
+            sub.add_DevToolsProtocolEventReceived(
+                &DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |w, a| {
+                    if let (Some(w), Some(a)) = (w, a) {
+                        let v: serde_json::Value = serde_json::from_str(&read(|p| a.ParameterObjectAsJson(p))).unwrap_or_default();
+                        if let Some(s) = v["sessionId"].as_str() {
+                            frames.borrow_mut().push(s.into());
+                            watch_frames(&w, s);
+                            bind_scripts(&w, s, &names.borrow());
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut t,
+            )?;
+            let frames = self.frames.clone();
+            let gone = self.web.GetDevToolsProtocolEventReceiver(windows::core::w!("Target.detachedFromTarget"))?;
+            gone.add_DevToolsProtocolEventReceived(
+                &DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, a| {
+                    if let Some(a) = a {
+                        let v: serde_json::Value = serde_json::from_str(&read(|p| a.ParameterObjectAsJson(p))).unwrap_or_default();
+                        frames.borrow_mut().retain(|s| v["sessionId"] != s.as_str());
+                    }
+                    Ok(())
+                })),
+                &mut t,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Ukur isi halaman ekstensi setelah `wait` milidetik.
     pub fn measure(&self, wait: u32) {
         let js = format!(
@@ -752,20 +973,6 @@ impl View {
         let ask = serde_json::json!({ "expression": js, "userGesture": true, "returnByValue": true });
         let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
         let _ = unsafe { self.web.CallDevToolsProtocolMethod(windows::core::w!("Runtime.evaluate"), &HSTRING::from(ask.to_string()), &done) };
-    }
-    pub fn post_msg(&self, json: &str) {
-        let _ = unsafe { self.web.PostWebMessageAsJson(&HSTRING::from(json)) };
-    }
-    pub fn translate_page(&self, target: &str) {
-        let msg = serde_json::json!({ "__madify_tr": true, "cmd": "translate", "tl": crate::translate::valid_target(target) });
-        self.post_msg(&msg.to_string());
-    }
-    pub fn translate_restore(&self) {
-        self.post_msg(r#"{"__madify_tr":true,"cmd":"restore"}"#);
-    }
-    pub fn translate_cfg(&self, target: &str, quick: bool, dark: bool) {
-        let msg = serde_json::json!({ "__madify_tr": true, "cmd": "config", "tl": crate::translate::valid_target(target), "quick": quick, "dark": dark });
-        self.post_msg(&msg.to_string());
     }
     pub fn zoom_now(&self) -> f64 {
         let mut z = 1.0;
@@ -837,7 +1044,10 @@ if(sp){
 var css='ins.adsbygoogle,.adsbygoogle,[data-ad-client],[data-ad-slot],[id^="google_ads_"],[id^="div-gpt-ad"],[id^="gpt-"],iframe[src*="googlesyndication"],iframe[src*="doubleclick"],iframe[src*="adservice"],iframe[src*="/ads/"],.ad-banner,.ad-container,.ad-wrapper,.ad-slot,.adslot,.advertisement,[class*="sponsored-"]{display:none!important}';
 if(yt)css+=' .video-ads,.ytp-ad-module,.ytp-ad-overlay-container,.ytp-ad-image-overlay,.ytp-ad-player-overlay,.ytp-ad-player-overlay-layout,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-banner-promo-renderer,ytd-promoted-sparkles-web-renderer,ytd-display-ad-renderer,ytd-companion-slot-renderer,#masthead-ad,#player-ads,ytmusic-mealbar-promo-renderer,ytd-ad-inline-playback-meta-block{display:none!important}';
 if(sp)css+=' [data-testid="ad-slot-container"],[data-testid="hpto-container"],.ad-container,[aria-label="Advertisement"]{display:none!important}';
-var mount=function(){try{var root=document.head||document.documentElement;if(!root||document.getElementById("mad-ad-css"))return;var s=document.createElement("style");s.id="mad-ad-css";s.textContent=css;root.appendChild(s);}catch(e){}};
+// Lembar gaya terpasang sebelum halaman mulai digambar, jadi tidak ada hitung ulang tata letak belakangan.
+var sheet=null;try{sheet=new CSSStyleSheet();sheet.replaceSync(css);}catch(e){sheet=null;}
+var mount=function(){try{if(sheet){var l=document.adoptedStyleSheets;if(l.indexOf(sheet)<0)document.adoptedStyleSheets=[].concat(Array.from(l),sheet);return;}}catch(e){}
+try{var root=document.head||document.documentElement;if(!root||document.getElementById("mad-ad-css"))return;var s=document.createElement("style");s.id="mad-ad-css";s.textContent=css;root.appendChild(s);}catch(e){}};
 mount();try{document.addEventListener("DOMContentLoaded",mount);}catch(e){}
 if(yt){
  var skip=function(){try{mount();var p=document.querySelector(".html5-video-player"),v=document.querySelector("video");
@@ -848,9 +1058,14 @@ if(yt){
 }catch(e){}})()"#;
 
 const BRANDS_JS: &str = r#"(()=>{const d=navigator.userAgentData,P=self.NavigatorUAData&&NavigatorUAData.prototype;
-if(!d||!P||!d.brands.some(b=>/Edge/.test(b.brand)))return;
+if(!d||!P)return;
+const need=l=>l.some(b=>/Edge/.test(b.brand))||!l.some(b=>/Google Chrome/.test(b.brand));
+if(!need(d.brands))return;
 const g=Object.getOwnPropertyDescriptor(P,'brands'),h=P.getHighEntropyValues,j=P.toJSON,
-f=(l,v)=>l.filter(b=>!/Edge/.test(b.brand)).concat({brand:'Madify',version:v}),
+cv=l=>{const c=l.find(b=>/Chromium/.test(b.brand));return c?c.version:'$MAJOR'},
+f=(l,v)=>{let o=l.filter(b=>!/Edge/.test(b.brand));
+if(!o.some(b=>/Google Chrome/.test(b.brand)))o=o.concat({brand:'Google Chrome',version:cv(l)});
+if(!o.some(b=>/Madify/.test(b.brand)))o=o.concat({brand:'Madify',version:v});return o},
 w=o=>{if(o.brands)o.brands=f(o.brands,'$MAJOR');if(o.fullVersionList)o.fullVersionList=f(o.fullVersionList,'$FULL');return o};
 Object.defineProperty(P,'brands',{...g,get(){return f(g.get.call(this),'$MAJOR')}});
 P.getHighEntropyValues=function(x){return h.call(this,x).then(w)};P.toJSON=function(){return w(j.call(this))}})()"#;
@@ -860,6 +1075,13 @@ P.getHighEntropyValues=function(x){return h.call(this,x).then(w)};P.toJSON=funct
 /// alamat, jadi semua rayuan itu disembunyikan agar halaman toko bersih dan identitas tetap Madify.
 const STOREFIX: &str = r#"(()=>{try{
 if(!/(^|\.)chromewebstore\.google\.com$/.test(location.hostname))return;
+// Tombol "Tambahkan ke Chrome", dalam bahasa apa pun, membuka pemasangan Madify. Tanpa ini mesin web
+// menampilkan dialognya sendiri yang bertuliskan Microsoft Edge.
+addEventListener('click',e=>{
+  const b=e.target.closest&&e.target.closest('button,[role=button]');
+  if(!b||!/chrome/i.test(b.innerText||'')||!/\/detail\//.test(location.pathname)||!window.chrome||!chrome.webview)return;
+  e.preventDefault();e.stopImmediatePropagation();chrome.webview.postMessage({__madify_add:true});
+},true);
 const BAD=['switch to chrome','get chrome','choose chrome','download chrome','install chrome','available on chrome','to add this extension','chuyển sang chrome','tải chrome','cài đặt chrome','beralih ke chrome','unduh chrome','cambiar a chrome','descargar chrome','切换到 chrome','下载 chrome'];
 const bad=s=>{s=(s||'').toLowerCase();return BAD.some(b=>s.includes(b))};
 const scrub=()=>{
@@ -916,8 +1138,13 @@ pub fn dl_read(op: &ICoreWebView2DownloadOperation) -> DlRead {
     unsafe {
         let _ = op.BytesReceived(&mut got);
         let _ = op.TotalBytesToReceive(&mut total);
-        let _ = op.State(&mut st);
-        let _ = op.InterruptReason(&mut why);
+        // Tab asalnya sudah tidak ada: jangan dibaca sebagai "masih berjalan".
+        if op.State(&mut st).is_err() {
+            st = COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED;
+            why = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN;
+        } else {
+            let _ = op.InterruptReason(&mut why);
+        }
     }
     let end = match st {
         COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS => None,
@@ -957,6 +1184,27 @@ pub fn dl_can_resume(op: &ICoreWebView2DownloadOperation) -> bool {
 pub fn version() -> &'static str {
     static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     V.get_or_init(|| read(|p| unsafe { GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), p) }))
+}
+
+/// Apakah mesin web untuk folder data ini sedang menyala, di jendela mana pun.
+/// Berkas kuncinya dibuka eksklusif dan hilang sendiri saat mesinnya berhenti.
+pub fn running(dir: &Path) -> bool {
+    let lock = dir.join("mesin").join("EBWebView").join("lockfile");
+    lock.exists() && std::fs::OpenOptions::new().write(true).open(lock).is_err()
+}
+
+/// Tunggu sebuah proses selesai, paling lama `ms` milidetik.
+pub fn wait_exit(pid: u32, ms: u32) {
+    use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    if pid == 0 {
+        return;
+    }
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            WaitForSingleObject(h, ms);
+            let _ = windows::Win32::Foundation::CloseHandle(h);
+        }
+    }
 }
 
 fn private_bytes(pid: u32) -> Option<u64> {

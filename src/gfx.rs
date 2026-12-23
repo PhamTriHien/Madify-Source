@@ -1,10 +1,12 @@
 //! Pembungkus tipis GDI/GDI+ untuk menggambar antarmuka tanpa HTML.
+use crate::lang::rtl;
 use std::ptr::null_mut;
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus::*;
 use windows::Win32::System::Com::IStream;
+use windows::Win32::UI::Shell::SHCreateMemStream;
 
 pub fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
     RECT { left: x, top: y, right: x + w, bottom: y + h }
@@ -25,20 +27,28 @@ pub fn startup() {
     unsafe { GdiplusStartup(&mut token, &input, null_mut()) };
 }
 
-pub struct Image(*mut GpBitmap);
+/// `1`: gambarnya nyaris hitam, jadi hilang di latar gelap.
+pub struct Image(*mut GpBitmap, bool);
 
 impl Image {
     pub fn from_stream(s: &IStream) -> Option<Self> {
         let mut b = null_mut();
         unsafe { GdipCreateBitmapFromStream(s, &mut b) };
-        (!b.is_null()).then_some(Self(b))
+        (!b.is_null()).then(|| Self(b, black(b)))
+    }
+    /// Tidak seperti `from_file`, berkas asalnya tidak terkunci selama gambarnya dipakai.
+    pub fn from_bytes(raw: &[u8]) -> Option<Self> {
+        Self::from_stream(&unsafe { SHCreateMemStream(Some(raw)) }?)
+    }
+    pub fn is_black(&self) -> bool {
+        self.1
     }
     pub fn from_file(path: &std::path::Path) -> Option<Self> {
         let mut b = null_mut();
         unsafe { GdipCreateBitmapFromFile(&HSTRING::from(path), &mut b) };
-        (!b.is_null()).then_some(Self(b))
+        (!b.is_null()).then_some(Self(b, false))
     }
-    fn size(&self) -> (i32, i32) {
+    pub fn size(&self) -> (i32, i32) {
         let (mut w, mut h) = (0, 0);
         unsafe {
             GdipGetImageWidth(self.0 as _, &mut w);
@@ -46,6 +56,28 @@ impl Image {
         }
         (w.max(1) as i32, h.max(1) as i32)
     }
+}
+
+/// Hanya untuk ikon kecil: bagian yang terlihat hampir seluruhnya gelap.
+fn black(b: *mut GpBitmap) -> bool {
+    let (mut w, mut h) = (0, 0);
+    unsafe {
+        GdipGetImageWidth(b as _, &mut w);
+        GdipGetImageHeight(b as _, &mut h);
+    }
+    if w == 0 || h == 0 || w > 256 || h > 256 {
+        return false;
+    }
+    let (mut seen, mut dark) = (0, 0);
+    for i in 0..400u32 {
+        let mut c = 0u32;
+        unsafe { GdipBitmapGetPixel(b, ((i % 20 * 2 + 1) * w / 40) as i32, ((i / 20 * 2 + 1) * h / 40) as i32, &mut c) };
+        if c >> 24 > 128 {
+            seen += 1;
+            dark += ((c >> 16 & 255).max(c >> 8 & 255).max(c & 255) < 72) as i32;
+        }
+    }
+    seen > 0 && dark * 10 > seen * 9
 }
 
 impl Drop for Image {
@@ -166,21 +198,39 @@ pub const LEFT: DRAW_TEXT_FORMAT = DT_LEFT;
 pub const CENTER: DRAW_TEXT_FORMAT = DT_CENTER;
 pub const RIGHT: DRAW_TEXT_FORMAT = DT_RIGHT;
 
+/// Urutan baca teks: huruf Arab dan Ibrani disusun dari kanan ke kiri, termasuk angka dan tanda bacanya.
+fn reading(s: &str) -> DRAW_TEXT_FORMAT {
+    let arabic = |c| matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefc}');
+    if rtl() && s.chars().any(arabic) { DT_RTLREADING } else { DT_LEFT }
+}
+
 pub struct Canvas {
     pub dc: HDC,
     g: *mut GpGraphics,
 }
 
 impl Canvas {
-    pub fn new(dc: HDC) -> Self {
+    fn with_mode(dc: HDC, mode: InterpolationMode) -> Self {
         let mut g = null_mut();
         unsafe {
             GdipCreateFromHDC(dc, &mut g);
             GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-            GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+            GdipSetInterpolationMode(g, mode);
             GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
         }
         Self { dc, g }
+    }
+
+    /// Kanvas untuk bingkai langsung: interpolasi bilinear yang ringan.
+    /// Dipakai tiap frame, jadi dipilih yang murah; untuk ikon kecil dan foto
+    /// mungil bedanya tak terlihat.
+    pub fn new(dc: HDC) -> Self {
+        Self::with_mode(dc, InterpolationModeBilinear)
+    }
+
+    /// Kanvas mutu tinggi untuk gambar yang di-cache sekali (wallpaper, thumbnail).
+    pub fn hq(dc: HDC) -> Self {
+        Self::with_mode(dc, InterpolationModeHighQualityBicubic)
     }
 
     pub fn fill(&self, r: &RECT, rgb: u32) {
@@ -330,7 +380,7 @@ impl Canvas {
             SelectObject(self.dc, font.0.into());
             SetBkMode(self.dc, TRANSPARENT);
             SetTextColor(self.dc, cr(rgb));
-            DrawTextW(self.dc, &mut buf, &mut r, align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            DrawTextW(self.dc, &mut buf, &mut r, align | reading(s) | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
         }
     }
 
@@ -342,7 +392,9 @@ impl Canvas {
             SelectObject(self.dc, font.0.into());
             SetBkMode(self.dc, TRANSPARENT);
             SetTextColor(self.dc, cr(rgb));
-            DrawTextW(self.dc, &mut buf, &mut r, DT_WORDBREAK | DT_NOPREFIX);
+            // Paragraf Arab rata kanan, karena barisnya dimulai dari sana.
+            let side = if reading(s) == DT_LEFT { DT_LEFT } else { DT_RIGHT | DT_RTLREADING };
+            DrawTextW(self.dc, &mut buf, &mut r, side | DT_WORDBREAK | DT_NOPREFIX);
         }
     }
 

@@ -24,6 +24,8 @@ pub struct Settings {
     pub discard_min: u64,
     pub restore: bool,
     pub bookmark_bar: bool,
+    /// Bar bookmark hanya tampil di halaman awal.
+    pub bar_home: bool,
     /// "tema:N" atau "file:nama-berkas" di folder data.
     pub wallpaper: String,
     pub accent: usize,
@@ -46,10 +48,31 @@ pub struct Settings {
     pub welcomed: bool,
     /// Tab berjajar ke bawah di sisi kiri.
     pub side_tabs: bool,
+    /// Bar tab dan toolbar lebih pendek.
+    pub compact: bool,
+    /// Tombol toolbar yang tampil, satu bit per tombol (urutannya di `ui::TOOLS`).
+    pub tools: u32,
+    /// Bagian halaman awal yang tampil, satu bit per bagian (urutannya di `ui::HOMES`).
+    pub home: u32,
+    /// Situs yang tabnya tidak pernah ditidurkan, berikut subdomainnya.
+    pub awake: Vec<String>,
+    /// Tab vertikal hanya ikon, dan melebar saat disentuh kursor.
+    pub side_slim: bool,
+    /// Bahasa tujuan terjemahan; kosong = ikut bahasa antarmuka.
     pub tr_lang: String,
+    /// Tombol terjemahan muncul saat memilih teks di halaman.
     pub tr_quick: bool,
-    pub ext_dev: bool,
+    /// Cache web tidak ditulis ke disk, supaya penulisan ke SSD berkurang.
+    pub ram_cache: bool,
+    /// Salin bookmark, riwayat, dan pengaturan ke Google Drive pengguna. Mati kecuali dinyalakan.
+    pub drive_sync: bool,
 }
+
+/// Tombol yang tampil sejak awal: maju sampai ekstensi. Riwayat, Bookmark, dan Unduhan menyusul bila dipilih.
+pub const TOOLS_DEFAULT: u32 = 0x7f;
+
+/// Semua bagian halaman awal kecuali jam 12 jam.
+pub const HOME_DEFAULT: u32 = 0b11101;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -60,6 +83,7 @@ impl Default for Settings {
             discard_min: 0,
             restore: true,
             bookmark_bar: true,
+            bar_home: false,
             wallpaper: "tema:0".into(),
             accent: 0,
             mode: 0,
@@ -72,17 +96,27 @@ impl Default for Settings {
             updates: true,
             welcomed: false,
             side_tabs: false,
-            tr_lang: "vi".into(),
-            tr_quick: true,
-            ext_dev: false,
+            compact: false,
+            tools: TOOLS_DEFAULT,
+            home: HOME_DEFAULT,
+            awake: Vec::new(),
+            side_slim: false,
+            tr_lang: String::new(),
+            tr_quick: false,
+            ram_cache: false,
+            drive_sync: false,
         }
     }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct Bookmark {
     pub url: String,
     pub title: String,
+    /// Nama folder, kosong bila di luar folder. Folder ada selama masih berisi.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -133,7 +167,8 @@ pub fn package() -> Option<String> {
     (r.0 == 0 && n > 1).then(|| String::from_utf16_lossy(&b[..n as usize - 1]))
 }
 
-pub fn data_dir() -> PathBuf {
+/// Folder data pangkal (profil "Utama"). Profil bernama bersarang di bawah `profiles/`.
+fn base_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("MADIFY_DATA") {
         return d.into();
     }
@@ -149,6 +184,44 @@ pub fn data_dir() -> PathBuf {
         }
     }
     local.join("Madify")
+}
+
+/// Buang karakter yang tak aman dari nama profil (cegah lompat folder, batasi panjang).
+pub fn clean_profile(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        .take(40)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Folder data untuk sebuah profil. `None`, kosong, atau "default" berarti profil Utama (pangkal).
+pub fn data_dir_for(profile: Option<&str>) -> PathBuf {
+    let base = base_dir();
+    if let Some(name) = profile {
+        let clean = clean_profile(name);
+        if !clean.is_empty() && clean != "default" {
+            // Windows tidak membedakan huruf besar-kecil: "kerja" dan "Kerja" adalah folder yang sama,
+            // jadi pakai ejaan yang sudah ada supaya datanya tidak dibuka dua proses sekaligus.
+            let known = profiles().into_iter().find(|p| p.to_lowercase() == clean.to_lowercase());
+            return base.join("profiles").join(known.unwrap_or(clean));
+        }
+    }
+    base
+}
+
+/// Daftar nama profil bernama yang sudah ada (selain Utama), urut abjad.
+pub fn profiles() -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(base_dir().join("profiles"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    v.sort();
+    v
 }
 
 pub fn load<T: DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {
@@ -174,6 +247,36 @@ pub fn save<T: Serialize + ?Sized>(dir: &Path, name: &str, value: &T) -> bool {
         .is_some()
 }
 
+/// Enkripsi data dengan DPAPI (hanya akun Windows yang sama bisa membukanya). Untuk refresh token Google.
+pub fn protect(data: &[u8]) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+    let mut input = data.to_vec();
+    let indata = CRYPT_INTEGER_BLOB { cbData: input.len() as u32, pbData: input.as_mut_ptr() };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptProtectData(&indata, windows::core::PCWSTR::null(), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).ok()?;
+        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(out.pbData as _)));
+        Some(v)
+    }
+}
+
+/// Buka data yang dienkripsi `protect`.
+pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::Security::Cryptography::{CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+    let mut input = data.to_vec();
+    let indata = CRYPT_INTEGER_BLOB { cbData: input.len() as u32, pbData: input.as_mut_ptr() };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptUnprotectData(&indata, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out).ok()?;
+        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(out.pbData as _)));
+        Some(v)
+    }
+}
+
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -191,6 +294,14 @@ fn encode_query(s: &str) -> String {
 }
 
 /// Ubah ketikan pengguna menjadi URL, atau pencarian bila bukan alamat.
+/// Teks tempelan menjadi satu baris: alamat yang terpotong baris disambung lagi, kalimat diberi spasi.
+pub fn one_line(t: &str) -> String {
+    let t: String = t.trim().chars().take(32_000).collect();
+    let lower = t.to_ascii_lowercase();
+    let glue = if lower.starts_with("http://") || lower.starts_with("https://") { "" } else { " " };
+    t.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(glue)
+}
+
 pub fn resolve(input: &str, engine: usize) -> String {
     let text = input.trim();
     let lower = text.to_ascii_lowercase();
@@ -238,6 +349,24 @@ pub fn host_of(url: &str) -> &str {
     host.split(':').next().unwrap_or("")
 }
 
+/// Nama situs dari ketikan pengguna atau alamat halaman, tanpa `www.`. None bila bukan nama situs.
+pub fn site_of(text: &str) -> Option<String> {
+    let t = text.trim().to_lowercase();
+    let t = if t.contains("://") { t } else { format!("https://{t}") };
+    let h = host_of(&t).trim_start_matches("*.").trim_start_matches("www.").trim_matches('.').to_string();
+    let ok = (h.contains('.') || h == "localhost") && h.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    ok.then_some(h)
+}
+
+/// Apakah alamat ini milik salah satu situs di daftar, atau subdomainnya.
+pub fn on_site(list: &[String], url: &str) -> bool {
+    if list.is_empty() {
+        return false;
+    }
+    let h = host_of(url).to_lowercase();
+    list.iter().any(|d| h == *d || h.strip_suffix(d.as_str()).is_some_and(|r| r.ends_with('.')))
+}
+
 /// Domain iklan dan pelacak pihak ketiga. Memblokirnya menghemat memori dan kuota.
 pub const BLOCKED: &[&str] = &[
     "doubleclick.net", "googlesyndication.com", "googleadservices.com", "google-analytics.com",
@@ -282,6 +411,45 @@ pub fn is_blocked(url: &str) -> bool {
     BLOCKED.iter().any(|d| host == *d || host.strip_suffix(d).is_some_and(|p| p.ends_with('.')))
 }
 
+/// Satu baris di daftar bookmark. Angkanya nomor bookmark; untuk folder, bookmark pertama di dalamnya.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Entry {
+    Up,
+    Folder(usize, usize),
+    Mark(usize),
+}
+
+/// Isi folder `dir`, atau tingkat teratas bila kosong: folder muncul di tempat bookmark pertamanya.
+pub fn entries(marks: &[Bookmark], dir: &str) -> Vec<Entry> {
+    let mut out = Vec::new();
+    if !dir.is_empty() {
+        out.push(Entry::Up);
+        out.extend((0..marks.len()).filter(|i| marks[*i].folder == dir).map(Entry::Mark));
+        return out;
+    }
+    let mut at: std::collections::HashMap<&str, usize> = Default::default();
+    for (i, m) in marks.iter().enumerate() {
+        if m.folder.is_empty() {
+            out.push(Entry::Mark(i));
+        } else if let Some(Entry::Folder(_, n)) = at.get(m.folder.as_str()).and_then(|k| out.get_mut(*k)) {
+            *n += 1;
+        } else {
+            at.insert(&m.folder, out.len());
+            out.push(Entry::Folder(i, 1));
+        }
+    }
+    out
+}
+
+/// Pindahkan bookmark ke akhir folder `to`, tanpa menggeser letak foldernya. Kosong: keluar dari folder.
+pub fn move_mark(marks: &mut Vec<Bookmark>, i: usize, to: String) {
+    let mut m = marks.remove(i);
+    let near = if to.is_empty() { &m.folder } else { &to };
+    let at = marks.iter().rposition(|b| b.folder == *near).map_or(i, |k| k + 1);
+    m.folder = to;
+    marks.insert(at, m);
+}
+
 /// Cari saran untuk kotak alamat: bookmark dulu, lalu riwayat terbaru.
 pub fn suggest(q: &str, marks: &[Bookmark], history: &[Visit], max: usize) -> Vec<Bookmark> {
     let q = q.trim().to_lowercase();
@@ -297,7 +465,7 @@ pub fn suggest(q: &str, marks: &[Bookmark], history: &[Visit], max: usize) -> Ve
         if (url.to_lowercase().contains(&q) || title.to_lowercase().contains(&q))
             && !out.iter().any(|o| o.url == *url)
         {
-            out.push(Bookmark { url: url.clone(), title: title.clone() });
+            out.push(Bookmark { url: url.clone(), title: title.clone(), ..Default::default() });
             if out.len() == max {
                 break;
             }
@@ -320,6 +488,33 @@ pub fn doh_url(t: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn situs_anti_tidur() {
+        let s = |t: &str| site_of(t).unwrap_or_default();
+        assert_eq!((s(" https://WWW.Spotify.com/x?y "), s("*.discord.com"), s("web.whatsapp.com:443/a")), ("spotify.com".into(), "discord.com".into(), "web.whatsapp.com".into()));
+        assert_eq!((s(""), s("musik saya"), s("spotify"), s("localhost:80")), ("".into(), "".into(), "".into(), "localhost".into()));
+        let l = ["spotify.com".to_string()];
+        assert!(on_site(&l, "https://open.spotify.com/a") && on_site(&l, "https://www.spotify.com") && on_site(&l, "https://spotify.com/"));
+        assert!(!on_site(&l, "https://notspotify.com/") && !on_site(&l, "https://spotify.com.evil.net/") && !on_site(&[], "https://spotify.com"));
+    }
+
+    #[test]
+    fn folder_bookmark() {
+        let b = |u: &str, f: &str| Bookmark { url: u.into(), title: u.into(), folder: f.into() };
+        let m = [b("1", ""), b("2", "A"), b("3", "B"), b("4", "A"), b("5", "")];
+        assert_eq!(entries(&m, ""), [Entry::Mark(0), Entry::Folder(1, 2), Entry::Folder(2, 1), Entry::Mark(4)]);
+        assert_eq!(entries(&m, "A"), [Entry::Up, Entry::Mark(1), Entry::Mark(3)]);
+        let mut l = m.to_vec();
+        move_mark(&mut l, 0, "B".into());
+        assert_eq!(l.iter().map(|b| b.url.as_str()).collect::<String>(), "23145");
+        assert_eq!(entries(&l, ""), [Entry::Folder(0, 2), Entry::Folder(1, 2), Entry::Mark(4)]);
+        move_mark(&mut l, 0, String::new());
+        assert_eq!(l.iter().map(|b| b.url.as_str()).collect::<String>(), "31425");
+        // Berkas dari versi lama tanpa folder tetap terbaca, dan yang tanpa folder ditulis seperti dulu.
+        let old: Bookmark = serde_json::from_str(r#"{"url":"u","title":"t"}"#).unwrap();
+        assert!(old.folder.is_empty() && !serde_json::to_string(&old).unwrap().contains("folder"));
+    }
 
     #[test]
     fn alamat_dns() {
@@ -358,7 +553,7 @@ mod tests {
 
     #[test]
     fn saran_tanpa_duplikat() {
-        let m = vec![Bookmark { url: "https://y.com/".into(), title: "YouTube".into() }];
+        let m = vec![Bookmark { url: "https://y.com/".into(), title: "YouTube".into(), ..Default::default() }];
         let h = vec![
             Visit { url: "https://y.com/".into(), title: "YouTube".into(), time: 1 },
             Visit { url: "https://z.com/you".into(), title: "Z".into(), time: 2 },
