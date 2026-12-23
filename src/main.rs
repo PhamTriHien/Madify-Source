@@ -9,6 +9,7 @@ mod google;
 mod icon;
 mod inspeksi;
 mod lang;
+mod media;
 mod scene;
 mod shell;
 mod store;
@@ -309,6 +310,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         app::WM_LOGIN => dispatch(Ev::LoginDone),
         app::WM_EXT => dispatch(Ev::ExtMsg),
         app::WM_TRANSLATE => dispatch(Ev::TrMsg),
+        app::WM_MEDIA => dispatch(Ev::MediaMsg),
         app::WM_SYNC => dispatch(Ev::SyncDone),
         app::WM_UPDATE => dispatch(Ev::Update),
         WM_KEYDOWN => dispatch(Ev::Key(wp.0 as u16)),

@@ -233,7 +233,8 @@ impl App {
     /// Lebar tempat ikon di ujung kanan kotak alamat.
     pub(super) fn omni_icons(&self) -> i32 {
         let web = self.tabs[self.active].page == Page::Web;
-        let n = (web && self.tool(TRANSLATE)) as i32 + (web && !self.private && self.tool(STAR)) as i32;
+        let has_media = web && !self.tabs[self.active].media.is_empty();
+        let n = (web && self.tool(TRANSLATE)) as i32 + (web && !self.private && self.tool(STAR)) as i32 + has_media as i32;
         self.s(8 + 30 * n)
     }
 
@@ -644,15 +645,20 @@ impl App {
         };
         c.text(g, &rect(o.left + s(9), o.top, s(22), s(34)), &self.fonts.icon, fg, CENTER);
         let starred = !self.private && self.tool(STAR);
-        if page == Page::Web && self.tool(TRANSLATE) {
-            let x = o.right - s(if starred { 64 } else { 34 });
-            let on = self.tabs[self.active].translated || self.tabs[self.active].translating;
-            self.button(&c, rect(x, o.top + s(3), s(28), s(28)), "\u{F2B7}", Hit::Translate, true, Some(if on { ac } else { k.dim }));
-        }
+        let mut rx = o.right - s(34);
         if page == Page::Web && starred {
             let marked = self.marks.iter().any(|m| m.url == url);
             let (g, col) = if marked { ("\u{E735}", ac) } else { ("\u{E734}", k.dim) };
-            self.button(&c, rect(o.right - s(34), o.top + s(3), s(28), s(28)), g, Hit::Star, true, Some(col));
+            self.button(&c, rect(rx, o.top + s(3), s(28), s(28)), g, Hit::Star, true, Some(col));
+            rx -= s(30);
+        }
+        if page == Page::Web && self.tool(TRANSLATE) {
+            let on = self.tabs[self.active].translated || self.tabs[self.active].translating;
+            self.button(&c, rect(rx, o.top + s(3), s(28), s(28)), "\u{F2B7}", Hit::Translate, true, Some(if on { ac } else { k.dim }));
+            rx -= s(30);
+        }
+        if page == Page::Web && !self.tabs[self.active].media.is_empty() {
+            self.button(&c, rect(rx, o.top + s(3), s(28), s(28)), "\u{E714}", Hit::Media, true, Some(ac));
         }
 
         let offer = std::mem::take(&mut self.offer_w);
@@ -1889,6 +1895,7 @@ impl App {
                         cmd("\u{E8A7}", "Video di jendela kecil", "Alt+P", Cmd::Pip),
                         cmd("\u{E736}", "Mode Baca", "", Cmd::Reader),
                         cmd("\u{F2B7}", if t.translated { "Tampilkan halaman asli" } else { "Terjemahkan halaman" }, "Alt+T", Cmd::Translate),
+                        cmd("\u{E714}", "Unduh media", "", Cmd::Media),
                         cmd("\u{E749}", "Cetak", "Ctrl+P", Cmd::Print),
                         sep(),
                         cmd("\u{E950}", "Pemakaian memori", "", Cmd::Memory),
@@ -2139,6 +2146,35 @@ impl App {
                         v.push(row("", name, now == code, Some(Ev::TrLang(code.into()))));
                     }
                     self.open_menu(v, 300, 13, Some(Hit::Translate));
+                }
+                Modal::MediaMenu => {
+                    let items = self.tabs[self.active].media.clone();
+                    let mut v = vec![Item { look: Look::Row, glyph: "\u{E714}", text: tr("Media di halaman ini").into(), key: "", on: false, ev: None }];
+                    v.push(sep());
+                    if items.is_empty() {
+                        v.push(Item { look: Look::Row, glyph: "", text: tr("Tidak ada media yang terdeteksi di halaman ini.").into(), key: "", on: false, ev: None });
+                    } else {
+                        for m in items {
+                            let badge = m.badge();
+                            let glyph = match m.kind {
+                                crate::media::Kind::Audio => "\u{E8D6}",
+                                crate::media::Kind::Hls => "\u{E768}",
+                                crate::media::Kind::Video => "\u{E714}",
+                            };
+                            v.push(Item {
+                                look: Look::Row,
+                                glyph,
+                                text: m.display_label(),
+                                key: badge,
+                                on: false,
+                                ev: Some(Ev::MediaDl(m)),
+                            });
+                        }
+                    }
+                    v.push(sep());
+                    v.push(cmd("\u{E896}", "Buka daftar unduhan", "Ctrl+J", Cmd::Downloads));
+                    let anchor = self.hits.iter().any(|(_, h)| *h == Hit::Media).then_some(Hit::Media).or(Some(Hit::Menu));
+                    self.open_menu(v, 360, 16, anchor);
                 }
                 Modal::ExtOne(i) => {
                     if let Some((id, name, on, pinned)) = self.ext_at(i) {

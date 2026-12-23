@@ -450,3 +450,9 @@ Jam|Clock|Reloj|时钟|الساعة
 Format 12 jam|12-hour format|Formato de 12 horas|12 小时制|نظام 12 ساعة
 Sapaan dan tanggal|Greeting and date|Saludo y fecha|问候语和日期|التحية والتاريخ
 Tombol di bawah|Bottom buttons|Botones inferiores|底部按钮|الأزرار السفلية
+Unduh media|Download media|Descargar multimedia|下载媒体|تنزيل الوسائط
+Media di halaman ini|Media on this page|Multimedia en esta página|此页面上的媒体|الوسائط في هذه الصفحة
+Tidak ada media yang terdeteksi di halaman ini.|No media detected on this page.|No se detectó multimedia en esta página.|此页面上未检测到媒体。|لم يتم اكتشاف وسائط في هذه الصفحة.
+Aliran media ini dilindungi DRM.|This media stream is DRM-protected.|Esta transmisión multimedia está protegida por DRM.|此媒体流受 DRM 保护。|هذا البث محمي بإدارة الحقوق الرقمية (DRM).
+Unduhan media gagal.|Media download failed.|Error al descargar multimedia.|媒体下载失败。|فشل تنزيل الوسائط.
+Buka daftar unduhan|Open downloads list|Abrir lista de descargas|打开下载列表|فتح قائمة التنزيلات
