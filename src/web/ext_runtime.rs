@@ -398,6 +398,62 @@ impl ExtRuntime {
         }
     }
 
+    pub fn context_menus_for(
+        &self,
+        has_sel: bool,
+        has_link: bool,
+        has_img: bool,
+        page_url: &str,
+    ) -> Vec<(String, String, String)> {
+        let Ok(g) = self.inner.lock() else { return Vec::new() };
+        let mut exts: Vec<&LoadedExt> = g.exts.values().filter(|e| e.on && !e.context_menus.is_empty()).collect();
+        exts.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut out = Vec::new();
+        let is_page = !has_sel && !has_link && !has_img;
+        for ext in exts {
+            for item in &ext.context_menus {
+                if item["visible"].as_bool() == Some(false)
+                    || item["enabled"].as_bool() == Some(false)
+                    || item["type"].as_str() == Some("separator")
+                {
+                    continue;
+                }
+                let Some(menu_id) = item["id"].as_str().filter(|s| !s.is_empty()) else { continue };
+                let Some(title) = item["title"].as_str().filter(|s| !s.is_empty()) else { continue };
+                let ctx_ok = match item.get("contexts").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+                    Some(ctxs) => ctxs.iter().filter_map(Value::as_str).any(|c| match c {
+                        "all" => true,
+                        "page" => is_page,
+                        "selection" => has_sel,
+                        "link" => has_link,
+                        "image" => has_img,
+                        _ => false,
+                    }),
+                    None => is_page,
+                };
+                if !ctx_ok {
+                    continue;
+                }
+                let url_ok = match item.get("documentUrlPatterns").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+                    Some(pats) => pats.iter().filter_map(Value::as_str).any(|p| match_pattern(p, page_url)),
+                    None => true,
+                };
+                if !url_ok {
+                    continue;
+                }
+                out.push((ext.id.clone(), menu_id.to_string(), title.to_string()));
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub fn context_menu_item(&self, ext_id: &str, menu_id: &str) -> Option<Value> {
+        let g = self.inner.lock().ok()?;
+        let ext = g.exts.get(ext_id).filter(|e| e.on)?;
+        ext.context_menus.iter().find(|m| m["id"].as_str() == Some(menu_id)).cloned()
+    }
+
     pub fn read_file(&self, ext_id: &str, rel_path: &str) -> Option<(Vec<u8>, &'static str)> {
         let g = self.inner.lock().ok()?;
         let ext = g.exts.get(ext_id)?;
@@ -2030,6 +2086,43 @@ mod tests {
         rt.handle_rpc("ext_p2", "scripting.executeScript", json!({ "target": { "tabId": 1 }, "func": "(a, b) => a + b", "args": [2, "x"] }), &mut |c| cmds.push(c)).unwrap();
         let injected: Vec<&str> = cmds.iter().filter_map(|c| match c { HostCmd::InjectScript { js, .. } => Some(js.as_str()), _ => None }).collect();
         assert_eq!(injected, vec!["(() => 1)();", "((a, b) => a + b)(2, \"x\");"]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn context_menus_filtering_and_lookup() {
+        let tmp = std::env::temp_dir().join(format!("madify-ctx-ext-{}", std::process::id()));
+        let ext_dir = tmp.join("ext_ctx");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Ctx","version":"1.0","permissions":["contextMenus"]}"#,
+        ).unwrap();
+
+        let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        rt.sync(&[("ext_ctx".into(), ext_dir.clone(), true, false)]);
+        rt.handle_rpc("ext_ctx", "contextMenus.create", json!({"id":"default_page","title":"Page Only"}), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_ctx", "contextMenus.create", json!({"id":"sel_item","title":"Search Sel","contexts":["selection"]}), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_ctx", "contextMenus.create", json!({"id":"link_item","title":"Open Link","contexts":["link"],"documentUrlPatterns":["https://example.com/*"]}), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_ctx", "contextMenus.create", json!({"id":"img_all","title":"Inspect","contexts":["all"]}), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_ctx", "contextMenus.create", json!({"id":"hidden","title":"Hidden","contexts":["all"],"visible":false}), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_ctx", "contextMenus.create", json!({"id":"disabled","title":"Disabled","contexts":["all"],"enabled":false}), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_ctx", "contextMenus.create", json!({"id":"sep","type":"separator","title":"Sep","contexts":["all"]}), &mut |_| {}).unwrap();
+
+        let ids = |sel, link, img, url| -> Vec<String> {
+            rt.context_menus_for(sel, link, img, url).into_iter().map(|(_, id, _)| id).collect()
+        };
+        assert_eq!(ids(false, false, false, "https://example.com/p"), vec!["default_page", "img_all"]);
+        assert_eq!(ids(true, false, false, "https://other.example/"), vec!["sel_item", "img_all"]);
+        assert_eq!(ids(false, true, false, "https://example.com/p"), vec!["link_item", "img_all"]);
+        assert_eq!(ids(false, true, false, "https://other.example/p"), vec!["img_all"]);
+        assert_eq!(rt.context_menu_item("ext_ctx", "sel_item").unwrap()["title"], "Search Sel");
+
+        rt.sync(&[("ext_ctx".into(), ext_dir, false, false)]);
+        assert!(rt.context_menus_for(false, false, false, "https://example.com/").is_empty());
+        assert!(rt.context_menu_item("ext_ctx", "sel_item").is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

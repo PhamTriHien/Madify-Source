@@ -1225,7 +1225,12 @@ impl App {
                 let asleep = self.tabs.iter().filter(|t| t.view.as_ref().is_some_and(|v| v.suspended)).count();
                 let unloaded = self.tabs.iter().filter(|t| t.page == Page::Web && t.view.is_none()).count();
                 let own = self.mem.first().map_or(0.0, |m| m.1 as f64 / 1048576.0);
-                c.text(&trf("Aplikasi Madify {} MB, sisanya mesin web", &[&format!("{own:.1}")]), &rect(x + s(140), y + s(64), w - s(320), s(22)), &self.fonts.ui, k.dim, LEFT);
+                let mem_line = if self.mem.len() <= 1 {
+                    format!("Madify Engine: {own:.1} MB")
+                } else {
+                    trf("Aplikasi Madify {} MB, sisanya mesin web", &[&format!("{own:.1}")])
+                };
+                c.text(&mem_line, &rect(x + s(140), y + s(64), w - s(320), s(22)), &self.fonts.ui, k.dim, LEFT);
                 c.text(&trf("{} tab tidur  ·  {} tab belum dimuat", &[&asleep, &unloaded]), &rect(x + s(140), y + s(86), w - s(320), s(22)), &self.fonts.ui, k.dim, LEFT);
                 self.pill(&c, rect(right - s(132), y + s(48), s(132), s(38)), "\u{E950}", "Rincian", Hit::Set(BUTTON, 2), false);
                 y = card.bottom + gap;

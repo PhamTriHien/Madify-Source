@@ -106,6 +106,105 @@ pub enum SizeVal {
     Pct(f32),
 }
 
+impl SizeVal {
+    #[cfg(test)]
+    pub fn resolve(&self, basis: f32) -> Option<f32> {
+        match *self {
+            SizeVal::Auto => None,
+            SizeVal::Px(px) => Some(px),
+            SizeVal::Pct(p) => Some(basis * p / 100.0),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CalcExpr {
+    Px(f32),
+    Pct(f32),
+    Add(Box<CalcExpr>, Box<CalcExpr>),
+    Sub(Box<CalcExpr>, Box<CalcExpr>),
+    Mul(Box<CalcExpr>, f32),
+    Div(Box<CalcExpr>, f32),
+    Min(Vec<CalcExpr>),
+    Max(Vec<CalcExpr>),
+    Clamp(Box<CalcExpr>, Box<CalcExpr>, Box<CalcExpr>),
+}
+
+impl CalcExpr {
+    pub fn eval(&self, basis: f32) -> f32 {
+        match self {
+            CalcExpr::Px(px) => *px,
+            CalcExpr::Pct(p) => basis * p / 100.0,
+            CalcExpr::Add(a, b) => a.eval(basis) + b.eval(basis),
+            CalcExpr::Sub(a, b) => a.eval(basis) - b.eval(basis),
+            CalcExpr::Mul(a, k) => a.eval(basis) * k,
+            CalcExpr::Div(a, k) => {
+                if k.abs() < 1e-6 {
+                    0.0
+                } else {
+                    a.eval(basis) / k
+                }
+            }
+            CalcExpr::Min(items) => items
+                .iter()
+                .map(|e| e.eval(basis))
+                .reduce(f32::min)
+                .unwrap_or(0.0),
+            CalcExpr::Max(items) => items
+                .iter()
+                .map(|e| e.eval(basis))
+                .reduce(f32::max)
+                .unwrap_or(0.0),
+            CalcExpr::Clamp(lo, val, hi) => {
+                let min_v = lo.eval(basis);
+                let max_v = hi.eval(basis);
+                val.eval(basis).min(max_v).max(min_v)
+            }
+        }
+    }
+
+    pub fn has_pct(&self) -> bool {
+        match self {
+            CalcExpr::Px(_) => false,
+            CalcExpr::Pct(_) => true,
+            CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) => a.has_pct() || b.has_pct(),
+            CalcExpr::Mul(a, _) | CalcExpr::Div(a, _) => a.has_pct(),
+            CalcExpr::Min(items) | CalcExpr::Max(items) => items.iter().any(CalcExpr::has_pct),
+            CalcExpr::Clamp(lo, val, hi) => lo.has_pct() || val.has_pct() || hi.has_pct(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GradientStop {
+    pub color: Color,
+    pub pos: Option<f32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum BackgroundImage {
+    #[default]
+    None,
+    LinearGradient {
+        angle_deg: f32,
+        stops: Vec<GradientStop>,
+    },
+    RadialGradient {
+        stops: Vec<GradientStop>,
+    },
+    Url(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoxShadow {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub blur: f32,
+    pub spread: f32,
+    pub color: Color,
+    pub inset: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum GridTrack {
     Px(f32),
@@ -172,6 +271,9 @@ pub struct ComputedStyle {
     pub display: Display,
     pub color: Color,
     pub background: Color,
+    pub background_image: BackgroundImage,
+    pub box_shadows: Vec<BoxShadow>,
+    pub content: Option<String>,
     pub font_size: f32,
     pub font_bold: bool,
     pub font_italic: bool,
@@ -196,10 +298,20 @@ pub struct ComputedStyle {
     pub height: SizeVal,
     pub max_height: SizeVal,
     pub min_height: SizeVal,
+    pub width_calc: Option<CalcExpr>,
+    pub max_width_calc: Option<CalcExpr>,
+    pub min_width_calc: Option<CalcExpr>,
+    pub height_calc: Option<CalcExpr>,
+    pub max_height_calc: Option<CalcExpr>,
+    pub min_height_calc: Option<CalcExpr>,
     pub box_sizing_border: bool,
     pub flex_dir: FlexDirection,
     pub flex_wrap: bool,
     pub flex_grow: f32,
+    pub flex_shrink: f32,
+    pub flex_basis: SizeVal,
+    pub flex_basis_calc: Option<CalcExpr>,
+    pub order: i32,
     pub justify: JustifyContent,
     pub align: AlignItems,
     pub justify_items: AlignItems,
@@ -217,6 +329,10 @@ pub struct ComputedStyle {
     pub right: SizeVal,
     pub bottom: SizeVal,
     pub left: SizeVal,
+    pub top_calc: Option<CalcExpr>,
+    pub right_calc: Option<CalcExpr>,
+    pub bottom_calc: Option<CalcExpr>,
+    pub left_calc: Option<CalcExpr>,
     pub z_index: Option<i32>,
     pub float: Float,
     pub clear: Clear,
@@ -234,6 +350,9 @@ impl Default for ComputedStyle {
             display: Display::Inline,
             color: Color::BLACK,
             background: Color::TRANSPARENT,
+            background_image: BackgroundImage::None,
+            box_shadows: Vec::new(),
+            content: None,
             font_size: 16.0,
             font_bold: false,
             font_italic: false,
@@ -258,10 +377,20 @@ impl Default for ComputedStyle {
             height: SizeVal::Auto,
             max_height: SizeVal::Auto,
             min_height: SizeVal::Auto,
+            width_calc: None,
+            max_width_calc: None,
+            min_width_calc: None,
+            height_calc: None,
+            max_height_calc: None,
+            min_height_calc: None,
             box_sizing_border: false,
             flex_dir: FlexDirection::Row,
             flex_wrap: false,
             flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: SizeVal::Auto,
+            flex_basis_calc: None,
+            order: 0,
             justify: JustifyContent::Start,
             align: AlignItems::Stretch,
             justify_items: AlignItems::Stretch,
@@ -279,6 +408,10 @@ impl Default for ComputedStyle {
             right: SizeVal::Auto,
             bottom: SizeVal::Auto,
             left: SizeVal::Auto,
+            top_calc: None,
+            right_calc: None,
+            bottom_calc: None,
+            left_calc: None,
             z_index: None,
             float: Float::None,
             clear: Clear::None,
@@ -334,6 +467,7 @@ pub struct FontFaceRule {
 pub struct Rule {
     pub selectors: Vec<String>,
     pub decls: Vec<Decl>,
+    pub layer: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -348,6 +482,19 @@ pub struct CssSheet {
     pub base_url: Option<String>,
     pub rules: Vec<(Option<String>, Rule)>,
     pub font_faces: Vec<FontFaceRule>,
+    pub layer_order: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PseudoStyles {
+    pub before: HashMap<NodeId, ComputedStyle>,
+    pub after: HashMap<NodeId, ComputedStyle>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PseudoKind {
+    Before,
+    After,
 }
 
 pub fn parse_css(input: &str) -> CssSheet {
@@ -360,7 +507,8 @@ pub fn parse_css_with_base(input: &str, base_url: Option<String>) -> CssSheet {
         base_url,
         ..CssSheet::default()
     };
-    parse_block(&cleaned, None, &mut sheet);
+    let mut anon_layer = 0usize;
+    parse_block(&cleaned, None, None, &mut anon_layer, &mut sheet);
     sheet
 }
 
@@ -383,7 +531,45 @@ fn strip_comments(s: &str) -> String {
     out
 }
 
-fn parse_block(src: &str, media: Option<&str>, sheet: &mut CssSheet) {
+fn qualify_layer(parent: Option<&str>, name: &str) -> String {
+    match parent {
+        Some(p) if !p.is_empty() => format!("{p}.{name}"),
+        _ => name.to_string(),
+    }
+}
+
+fn register_layer(order: &mut Vec<String>, full_name: &str) {
+    if order.iter().any(|existing| existing == full_name) {
+        return;
+    }
+    if let Some((parent, _)) = full_name.rsplit_once('.') {
+        if let Some(parent_idx) = order.iter().position(|existing| existing == parent) {
+            order.insert(parent_idx, full_name.to_string());
+            return;
+        }
+    }
+    order.push(full_name.to_string());
+}
+
+fn parse_layer_header(header: &str) -> Option<&str> {
+    if header.len() < 6 || !header[..6].eq_ignore_ascii_case("@layer") {
+        return None;
+    }
+    let rest = &header[6..];
+    if rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace() {
+        Some(rest.trim())
+    } else {
+        None
+    }
+}
+
+fn parse_block(
+    src: &str,
+    media: Option<&str>,
+    current_layer: Option<&str>,
+    anon_layer: &mut usize,
+    sheet: &mut CssSheet,
+) {
     let b = src.as_bytes();
     let mut i = 0usize;
     while i < b.len() {
@@ -419,11 +605,20 @@ fn parse_block(src: &str, media: Option<&str>, sheet: &mut CssSheet) {
         if i >= b.len() {
             break;
         }
+        let header = src[head_start..i].trim();
         if b[i] == b';' {
+            if let Some(names) = parse_layer_header(header) {
+                for raw_name in names.split(',') {
+                    let name = raw_name.trim();
+                    if !name.is_empty() {
+                        let full = qualify_layer(current_layer, name);
+                        register_layer(&mut sheet.layer_order, &full);
+                    }
+                }
+            }
             i += 1;
             continue;
         }
-        let header = src[head_start..i].trim();
         let body_start = i + 1;
         let mut depth = 1usize;
         quote = None;
@@ -460,13 +655,23 @@ fn parse_block(src: &str, media: Option<&str>, sheet: &mut CssSheet) {
                 Some(prev) if !prev.is_empty() => prev.to_string(),
                 _ => trimmed.to_string(),
             };
-            parse_block(body, Some(&combined), sheet);
+            parse_block(body, Some(&combined), current_layer, anon_layer, sheet);
         } else if header_low == "@font-face" {
             if let Some(ff) = parse_font_face(body) {
                 sheet.font_faces.push(ff);
             }
-        } else if header_low.starts_with("@layer") || header_low.starts_with("@supports") {
-            parse_block(body, media, sheet);
+        } else if let Some(layer_name) = parse_layer_header(header) {
+            let full = if layer_name.is_empty() {
+                let id = *anon_layer;
+                *anon_layer += 1;
+                qualify_layer(current_layer, &format!("__anon_{id}"))
+            } else {
+                qualify_layer(current_layer, layer_name)
+            };
+            register_layer(&mut sheet.layer_order, &full);
+            parse_block(body, media, Some(&full), anon_layer, sheet);
+        } else if header_low.starts_with("@supports") {
+            parse_block(body, media, current_layer, anon_layer, sheet);
         } else if header.starts_with('@') {
             continue;
         } else {
@@ -477,7 +682,14 @@ fn parse_block(src: &str, media: Option<&str>, sheet: &mut CssSheet) {
                 .collect();
             let decls = parse_decls(body);
             if !selectors.is_empty() && !decls.is_empty() {
-                sheet.rules.push((media.map(String::from), Rule { selectors, decls }));
+                sheet.rules.push((
+                    media.map(String::from),
+                    Rule {
+                        selectors,
+                        decls,
+                        layer: current_layer.map(String::from),
+                    },
+                ));
             }
         }
     }
@@ -718,6 +930,65 @@ pub fn ua_stylesheet() -> CssSheet {
     )
 }
 
+fn build_layer_map(sheets: &[CssSheet]) -> HashMap<&str, usize> {
+    let mut map = HashMap::new();
+    for sheet in sheets {
+        for name in &sheet.layer_order {
+            let next = map.len();
+            map.entry(name.as_str()).or_insert(next);
+        }
+    }
+    map
+}
+
+fn layer_rank(layer: Option<&str>, layer_map: &HashMap<&str, usize>, unlayered: usize) -> usize {
+    match layer {
+        Some(name) => layer_map.get(name).copied().unwrap_or(0),
+        None => unlayered,
+    }
+}
+
+fn split_pseudo_element(sel: &str) -> (&str, Option<PseudoKind>) {
+    let s = sel.trim();
+    for (suffix, kind) in [
+        ("::before", PseudoKind::Before),
+        (":before", PseudoKind::Before),
+        ("::after", PseudoKind::After),
+        (":after", PseudoKind::After),
+    ] {
+        if s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
+            let base = s[..s.len() - suffix.len()].trim();
+            let base = if base.is_empty() { "*" } else { base };
+            return (base, Some(kind));
+        }
+    }
+    (s, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_decl_batch(
+    st: &mut ComputedStyle,
+    batch: &[&Decl],
+    parent_style: &ComputedStyle,
+    root_fs: f32,
+    vw: f32,
+    vh: f32,
+) {
+    for d in batch {
+        if d.prop == "font-size" {
+            let resolved = resolve_vars(&d.val, &st.vars, 0).unwrap_or_default();
+            apply_decl(st, &d.prop, &resolved, parent_style, parent_style.font_size, root_fs, vw, vh);
+        }
+    }
+    let elem_em = st.font_size;
+    for d in batch {
+        if !d.prop.starts_with("--") && d.prop != "font-size" {
+            let resolved = resolve_vars(&d.val, &st.vars, 0).unwrap_or_default();
+            apply_decl(st, &d.prop, &resolved, parent_style, elem_em, root_fs, vw, vh);
+        }
+    }
+}
+
 pub fn compute_styles(
     doc: &Document,
     sheets: &[CssSheet],
@@ -729,8 +1000,119 @@ pub fn compute_styles(
 ) -> Vec<ComputedStyle> {
     let mut styles = vec![ComputedStyle::default(); doc.nodes.len()];
     let ua = ua_stylesheet();
-    compute_node(doc, doc.root, &ua, sheets, dark, vw, vh, hovered, focused, 16.0, &mut styles);
+    let layer_map = build_layer_map(sheets);
+    compute_node(
+        doc,
+        doc.root,
+        &ua,
+        sheets,
+        &layer_map,
+        dark,
+        vw,
+        vh,
+        hovered,
+        focused,
+        16.0,
+        &mut styles,
+    );
     styles
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_pseudo_styles(
+    doc: &Document,
+    sheets: &[CssSheet],
+    dark: bool,
+    vw: f32,
+    vh: f32,
+    hovered: Option<NodeId>,
+    focused: Option<NodeId>,
+    base_styles: &[ComputedStyle],
+) -> PseudoStyles {
+    let mut out = PseudoStyles::default();
+    let layer_map = build_layer_map(sheets);
+    let unlayered = layer_map.len();
+    let mut pseudo_rules: Vec<(usize, &str, PseudoKind, &Rule)> = Vec::new();
+    for sheet in sheets {
+        for (media, rule) in &sheet.rules {
+            if let Some(m) = media {
+                if !media_matches(m, dark, vw, vh) {
+                    continue;
+                }
+            }
+            let rank = layer_rank(rule.layer.as_deref(), &layer_map, unlayered);
+            for sel in &rule.selectors {
+                let (base_sel, pseudo) = split_pseudo_element(sel);
+                if let Some(kind) = pseudo {
+                    pseudo_rules.push((rank, base_sel, kind, rule));
+                }
+            }
+        }
+    }
+    if pseudo_rules.is_empty() {
+        return out;
+    }
+    let root_fs = doc
+        .document_element()
+        .and_then(|id| base_styles.get(id.0))
+        .map_or(16.0, |st| st.font_size);
+
+    for idx in 0..doc.nodes.len() {
+        let id = NodeId(idx);
+        if !matches!(doc.nodes[idx].kind, NodeKind::Element(_)) {
+            continue;
+        }
+        let Some(parent_style) = base_styles.get(idx) else {
+            continue;
+        };
+        if parent_style.display == Display::None {
+            continue;
+        }
+        for kind in [PseudoKind::Before, PseudoKind::After] {
+            let mut matched: Vec<((u8, usize, u16, u16, u16), usize, &Decl)> = Vec::new();
+            let mut order = 0usize;
+            for (rank, base_sel, rkind, rule) in &pseudo_rules {
+                if *rkind != kind {
+                    continue;
+                }
+                if selector_matches_pseudo(doc, id, base_sel, hovered, focused) {
+                    let spec = specificity(base_sel);
+                    for d in &rule.decls {
+                        let key = if d.important {
+                            (1u8, unlayered - *rank, spec.0, spec.1, spec.2)
+                        } else {
+                            (0u8, *rank, spec.0, spec.1, spec.2)
+                        };
+                        matched.push((key, order, d));
+                        order += 1;
+                    }
+                }
+            }
+            if matched.is_empty() {
+                continue;
+            }
+            matched.sort_by_key(|(k, o, _)| (*k, *o));
+            let mut st = ComputedStyle::inherit_from(parent_style);
+            let ordered: Vec<&Decl> = matched.iter().map(|(_, _, d)| *d).collect();
+            for d in &ordered {
+                if d.prop.starts_with("--") {
+                    st.vars.insert(d.prop.clone(), d.val.clone());
+                }
+            }
+            apply_decl_batch(&mut st, &ordered, parent_style, root_fs, vw, vh);
+            if st.content.is_some() && st.display != Display::None {
+                match kind {
+                    PseudoKind::Before => {
+                        out.before.insert(id, st);
+                    }
+                    PseudoKind::After => {
+                        out.after.insert(id, st);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -739,6 +1121,7 @@ fn compute_node(
     id: NodeId,
     ua: &CssSheet,
     sheets: &[CssSheet],
+    layer_map: &HashMap<&str, usize>,
     dark: bool,
     vw: f32,
     vh: f32,
@@ -759,21 +1142,35 @@ fn compute_node(
     let mut st = ComputedStyle::inherit_from(&parent_style);
 
     if matches!(doc.nodes[id.0].kind, NodeKind::Element(_)) {
-        let mut matched: Vec<((u8, u16, u16, u16), usize, &Decl)> = Vec::new();
+        let unlayered = layer_map.len();
+        let mut matched: Vec<((u8, usize, u16, u16, u16), usize, &Decl)> = Vec::new();
         let mut order = 0usize;
-        for (layer, sheet) in std::iter::once((0u8, ua)).chain(sheets.iter().map(|s| (1u8, s))) {
+        for (origin, sheet) in std::iter::once((0u8, ua)).chain(sheets.iter().map(|s| (1u8, s))) {
             for (media, rule) in &sheet.rules {
                 if let Some(m) = media {
-                    if !media_matches(m, dark, vw) {
+                    if !media_matches(m, dark, vw, vh) {
                         continue;
                     }
                 }
+                let rank = if origin == 0 {
+                    0
+                } else {
+                    layer_rank(rule.layer.as_deref(), layer_map, unlayered)
+                };
                 for sel in &rule.selectors {
+                    if split_pseudo_element(sel).1.is_some() {
+                        continue;
+                    }
                     if selector_matches_pseudo(doc, id, sel, hovered, focused) {
                         let spec = specificity(sel);
                         for d in &rule.decls {
-                            let weight = if d.important { 2 + layer } else { layer };
-                            matched.push(((weight, spec.0, spec.1, spec.2), order, d));
+                            let (weight, lkey) = if d.important {
+                                let lk = if origin == 0 { 0 } else { unlayered - rank };
+                                (2 + origin, lk)
+                            } else {
+                                (origin, rank)
+                            };
+                            matched.push(((weight, lkey, spec.0, spec.1, spec.2), order, d));
                             order += 1;
                         }
                     }
@@ -789,7 +1186,7 @@ fn compute_node(
 
         let mut ua_normal: Vec<&Decl> = Vec::new();
         let mut after_pres: Vec<&Decl> = Vec::new();
-        for ((weight, _, _, _), _, d) in &matched {
+        for ((weight, _, _, _, _), _, d) in &matched {
             if !d.important && *weight == 0 {
                 ua_normal.push(d);
             } else if !d.important {
@@ -799,12 +1196,12 @@ fn compute_node(
         for d in inline_decls.iter().filter(|d| !d.important) {
             after_pres.push(d);
         }
-        for ((weight, _, _, _), _, d) in &matched {
+        for ((weight, _, _, _, _), _, d) in &matched {
             if d.important && *weight == 2 {
                 after_pres.push(d);
             }
         }
-        for ((weight, _, _, _), _, d) in &matched {
+        for ((weight, _, _, _, _), _, d) in &matched {
             if d.important && *weight == 3 {
                 after_pres.push(d);
             }
@@ -819,25 +1216,9 @@ fn compute_node(
             }
         }
 
-        let apply_batch = |st: &mut ComputedStyle, batch: &[&Decl]| {
-            for d in batch {
-                if d.prop == "font-size" {
-                    let resolved = resolve_vars(&d.val, &st.vars, 0).unwrap_or_default();
-                    apply_decl(st, &d.prop, &resolved, &parent_style, parent_style.font_size, root_fs, vw, vh);
-                }
-            }
-            let elem_em = st.font_size;
-            for d in batch {
-                if !d.prop.starts_with("--") && d.prop != "font-size" {
-                    let resolved = resolve_vars(&d.val, &st.vars, 0).unwrap_or_default();
-                    apply_decl(st, &d.prop, &resolved, &parent_style, elem_em, root_fs, vw, vh);
-                }
-            }
-        };
-
-        apply_batch(&mut st, &ua_normal);
+        apply_decl_batch(&mut st, &ua_normal, &parent_style, root_fs, vw, vh);
         apply_presentational_attrs(doc, id, &mut st);
-        apply_batch(&mut st, &after_pres);
+        apply_decl_batch(&mut st, &after_pres, &parent_style, root_fs, vw, vh);
     }
 
     let next_root_fs = if doc.elem(id).is_some_and(|e| e.tag == "html") {
@@ -847,8 +1228,41 @@ fn compute_node(
     };
     styles[id.0] = st;
 
+    if let Some(sr) = doc.nodes[id.0].shadow_root {
+        styles[sr.0] = ComputedStyle::inherit_from(&styles[id.0]);
+        for &child in &doc.nodes[sr.0].children {
+            compute_node(
+                doc,
+                child,
+                ua,
+                sheets,
+                layer_map,
+                dark,
+                vw,
+                vh,
+                hovered,
+                focused,
+                next_root_fs,
+                styles,
+            );
+        }
+    }
+
     for &child in &doc.nodes[id.0].children {
-        compute_node(doc, child, ua, sheets, dark, vw, vh, hovered, focused, next_root_fs, styles);
+        compute_node(
+            doc,
+            child,
+            ua,
+            sheets,
+            layer_map,
+            dark,
+            vw,
+            vh,
+            hovered,
+            focused,
+            next_root_fs,
+            styles,
+        );
     }
 }
 
@@ -948,14 +1362,14 @@ fn split_first_top_level_comma(s: &str) -> (&str, Option<&str>) {
     (s, None)
 }
 
-fn media_matches(cond: &str, dark: bool, vw: f32) -> bool {
+pub fn media_matches(cond: &str, dark: bool, vw: f32, vh: f32) -> bool {
     let low = cond.to_ascii_lowercase();
     split_top_level(&low, ',')
         .into_iter()
-        .any(|group| media_group_matches(group.trim(), dark, vw))
+        .any(|group| media_group_matches(group.trim(), dark, vw, vh))
 }
 
-fn media_group_matches(low: &str, dark: bool, vw: f32) -> bool {
+fn media_group_matches(low: &str, dark: bool, vw: f32, vh: f32) -> bool {
     if low.is_empty() {
         return true;
     }
@@ -979,11 +1393,37 @@ fn media_group_matches(low: &str, dark: bool, vw: f32) -> bool {
                 return false;
             }
         }
+        if let Some(px) = extract_media_px(p, "max-height:") {
+            if vh > px {
+                return false;
+            }
+        }
+        if let Some(px) = extract_media_px(p, "min-height:") {
+            if vh < px {
+                return false;
+            }
+        }
+        if let Some(orient) = extract_media_ident(p, "orientation:") {
+            match orient {
+                "portrait" if vh < vw => return false,
+                "landscape" if vw <= vh => return false,
+                _ => {}
+            }
+        }
         if !p.starts_with("not ") && p.contains("print") && !p.contains("screen") {
             return false;
         }
     }
     true
+}
+
+fn extract_media_ident<'a>(low: &'a str, needle: &str) -> Option<&'a str> {
+    let idx = low.find(needle)?;
+    let rest = low[idx + needle.len()..].trim();
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .unwrap_or(rest.len());
+    (end > 0).then_some(&rest[..end])
 }
 
 fn extract_media_px(low: &str, needle: &str) -> Option<f32> {
@@ -1024,11 +1464,25 @@ pub fn specificity(sel: &str) -> (u16, u16, u16) {
                     i += 1;
                 }
             }
-            b'.' | b':' => {
+            b'.' => {
                 classes += 1;
                 i += 1;
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'-' | b'_')) {
                     i += 1;
+                }
+            }
+            b':' => {
+                let double = i + 1 < b.len() && b[i + 1] == b':';
+                i += if double { 2 } else { 1 };
+                let start = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'-' | b'_')) {
+                    i += 1;
+                }
+                let name = &sel[start..i];
+                if double || name.eq_ignore_ascii_case("before") || name.eq_ignore_ascii_case("after") {
+                    tags += 1;
+                } else {
+                    classes += 1;
                 }
             }
             b'[' => {
@@ -1071,15 +1525,31 @@ fn copy_prop(st: &mut ComputedStyle, prop: &str, src: &ComputedStyle) {
     match prop {
         "display" => st.display = src.display,
         "position" => st.position = src.position,
-        "top" => st.top = src.top,
-        "right" => st.right = src.right,
-        "bottom" => st.bottom = src.bottom,
-        "left" => st.left = src.left,
+        "top" => {
+            st.top = src.top;
+            st.top_calc = src.top_calc.clone();
+        }
+        "right" => {
+            st.right = src.right;
+            st.right_calc = src.right_calc.clone();
+        }
+        "bottom" => {
+            st.bottom = src.bottom;
+            st.bottom_calc = src.bottom_calc.clone();
+        }
+        "left" => {
+            st.left = src.left;
+            st.left_calc = src.left_calc.clone();
+        }
         "inset" => {
             st.top = src.top;
             st.right = src.right;
             st.bottom = src.bottom;
             st.left = src.left;
+            st.top_calc = src.top_calc.clone();
+            st.right_calc = src.right_calc.clone();
+            st.bottom_calc = src.bottom_calc.clone();
+            st.left_calc = src.left_calc.clone();
         }
         "z-index" => st.z_index = src.z_index,
         "float" => st.float = src.float,
@@ -1091,7 +1561,14 @@ fn copy_prop(st: &mut ComputedStyle, prop: &str, src: &ComputedStyle) {
         "overflow-x" => st.overflow_x = src.overflow_x,
         "overflow-y" => st.overflow_y = src.overflow_y,
         "color" => st.color = src.color,
-        "background" | "background-color" => st.background = src.background,
+        "background" => {
+            st.background = src.background;
+            st.background_image = src.background_image.clone();
+        }
+        "background-color" => st.background = src.background,
+        "background-image" => st.background_image = src.background_image.clone(),
+        "box-shadow" => st.box_shadows = src.box_shadows.clone(),
+        "content" => st.content = src.content.clone(),
         "font-size" => st.font_size = src.font_size,
         "font-weight" => st.font_bold = src.font_bold,
         "font-style" => st.font_italic = src.font_italic,
@@ -1137,15 +1614,45 @@ fn copy_prop(st: &mut ComputedStyle, prop: &str, src: &ComputedStyle) {
         "border-left" => st.border_width.left = src.border_width.left,
         "border-color" => st.border_color = src.border_color,
         "border-radius" => st.border_radius = src.border_radius,
-        "width" => st.width = src.width,
-        "max-width" => st.max_width = src.max_width,
-        "min-width" => st.min_width = src.min_width,
-        "height" => st.height = src.height,
-        "max-height" => st.max_height = src.max_height,
-        "min-height" => st.min_height = src.min_height,
+        "width" => {
+            st.width = src.width;
+            st.width_calc = src.width_calc.clone();
+        }
+        "max-width" => {
+            st.max_width = src.max_width;
+            st.max_width_calc = src.max_width_calc.clone();
+        }
+        "min-width" => {
+            st.min_width = src.min_width;
+            st.min_width_calc = src.min_width_calc.clone();
+        }
+        "height" => {
+            st.height = src.height;
+            st.height_calc = src.height_calc.clone();
+        }
+        "max-height" => {
+            st.max_height = src.max_height;
+            st.max_height_calc = src.max_height_calc.clone();
+        }
+        "min-height" => {
+            st.min_height = src.min_height;
+            st.min_height_calc = src.min_height_calc.clone();
+        }
         "flex-direction" => st.flex_dir = src.flex_dir,
         "flex-wrap" => st.flex_wrap = src.flex_wrap,
-        "flex-grow" | "flex" => st.flex_grow = src.flex_grow,
+        "flex-grow" => st.flex_grow = src.flex_grow,
+        "flex-shrink" => st.flex_shrink = src.flex_shrink,
+        "flex-basis" => {
+            st.flex_basis = src.flex_basis;
+            st.flex_basis_calc = src.flex_basis_calc.clone();
+        }
+        "flex" => {
+            st.flex_grow = src.flex_grow;
+            st.flex_shrink = src.flex_shrink;
+            st.flex_basis = src.flex_basis;
+            st.flex_basis_calc = src.flex_basis_calc.clone();
+        }
+        "order" => st.order = src.order,
         "justify-content" => st.justify = src.justify,
         "align-items" => st.align = src.align,
         "justify-items" => st.justify_items = src.justify_items,
@@ -1229,40 +1736,62 @@ fn apply_decl(
                 _ => Position::Static,
             };
         }
-        "top" => st.top = parse_size(v, em, rem, vw, vh),
-        "right" => st.right = parse_size(v, em, rem, vw, vh),
-        "bottom" => st.bottom = parse_size(v, em, rem, vw, vh),
-        "left" => st.left = parse_size(v, em, rem, vw, vh),
+        "top" => set_size_and_calc(&mut st.top, &mut st.top_calc, v, em, rem, vw, vh),
+        "right" => set_size_and_calc(&mut st.right, &mut st.right_calc, v, em, rem, vw, vh),
+        "bottom" => set_size_and_calc(&mut st.bottom, &mut st.bottom_calc, v, em, rem, vw, vh),
+        "left" => set_size_and_calc(&mut st.left, &mut st.left_calc, v, em, rem, vw, vh),
         "inset" => {
             let toks = split_ws_top_level(v);
-            let sz = |i: usize| parse_size(toks[i], em, rem, vw, vh);
+            let sz = |i: usize| parse_size_and_calc(toks[i], em, rem, vw, vh);
             match toks.len() {
                 1 => {
-                    let a = sz(0);
+                    let (a, ac) = sz(0);
                     st.top = a;
                     st.right = a;
                     st.bottom = a;
                     st.left = a;
+                    st.top_calc = ac.clone();
+                    st.right_calc = ac.clone();
+                    st.bottom_calc = ac.clone();
+                    st.left_calc = ac;
                 }
                 2 => {
-                    let (tb, lr) = (sz(0), sz(1));
+                    let ((tb, tbc), (lr, lrc)) = (sz(0), sz(1));
                     st.top = tb;
                     st.right = lr;
                     st.bottom = tb;
                     st.left = lr;
+                    st.top_calc = tbc.clone();
+                    st.right_calc = lrc.clone();
+                    st.bottom_calc = tbc;
+                    st.left_calc = lrc;
                 }
                 3 => {
-                    st.top = sz(0);
-                    let lr = sz(1);
+                    let (t, tc) = sz(0);
+                    let (lr, lrc) = sz(1);
+                    let (b, bc) = sz(2);
+                    st.top = t;
                     st.right = lr;
                     st.left = lr;
-                    st.bottom = sz(2);
+                    st.bottom = b;
+                    st.top_calc = tc;
+                    st.right_calc = lrc.clone();
+                    st.left_calc = lrc;
+                    st.bottom_calc = bc;
                 }
                 4 => {
-                    st.top = sz(0);
-                    st.right = sz(1);
-                    st.bottom = sz(2);
-                    st.left = sz(3);
+                    let (t, tc) = sz(0);
+                    let (r, rc) = sz(1);
+                    let (b, bc) = sz(2);
+                    let (l, lc) = sz(3);
+                    st.top = t;
+                    st.right = r;
+                    st.bottom = b;
+                    st.left = l;
+                    st.top_calc = tc;
+                    st.right_calc = rc;
+                    st.bottom_calc = bc;
+                    st.left_calc = lc;
                 }
                 _ => {}
             }
@@ -1304,17 +1833,53 @@ fn apply_decl(
                 st.background = c;
             }
         }
+        "background-image" => {
+            if vl == "none" {
+                st.background_image = BackgroundImage::None;
+            } else if let Some(img) = parse_background_image(v, st.color) {
+                st.background_image = img;
+            }
+        }
         "background" => {
             if vl == "none" || vl == "transparent" {
                 st.background = Color::TRANSPARENT;
+                st.background_image = BackgroundImage::None;
             } else {
-                for tok in split_ws_top_level(v) {
-                    if let Some(c) = parse_color_with_current(tok, st.color) {
-                        st.background = c;
-                        break;
+                let mut found_color = None;
+                let mut found_image = None;
+                for layer in split_top_level(v, ',') {
+                    for tok in split_ws_top_level(layer) {
+                        if found_image.is_none() {
+                            if let Some(img) = parse_background_image_token(tok, st.color) {
+                                found_image = Some(img);
+                                continue;
+                            }
+                        }
+                        if found_color.is_none() {
+                            if let Some(c) = parse_color_with_current(tok, st.color) {
+                                found_color = Some(c);
+                            }
+                        }
                     }
                 }
+                if found_color.is_some() || found_image.is_some() {
+                    st.background = found_color.unwrap_or(Color::TRANSPARENT);
+                    st.background_image = found_image.unwrap_or(BackgroundImage::None);
+                }
             }
+        }
+        "box-shadow" => {
+            if vl == "none" {
+                st.box_shadows.clear();
+            } else {
+                let shadows = parse_box_shadows(v, st.color, em, rem, vw, vh);
+                if !shadows.is_empty() {
+                    st.box_shadows = shadows;
+                }
+            }
+        }
+        "content" => {
+            st.content = parse_content(v);
         }
         "font-size" => {
             if let Some(px) = parse_len(v, em, rem, vw, vh) {
@@ -1473,12 +2038,12 @@ fn apply_decl(
                 st.border_radius = px.max(0.0);
             }
         }
-        "width" => st.width = parse_size(v, em, rem, vw, vh),
-        "max-width" => st.max_width = parse_size(v, em, rem, vw, vh),
-        "min-width" => st.min_width = parse_size(v, em, rem, vw, vh),
-        "height" => st.height = parse_size(v, em, rem, vw, vh),
-        "max-height" => st.max_height = parse_size(v, em, rem, vw, vh),
-        "min-height" => st.min_height = parse_size(v, em, rem, vw, vh),
+        "width" => set_size_and_calc(&mut st.width, &mut st.width_calc, v, em, rem, vw, vh),
+        "max-width" => set_size_and_calc(&mut st.max_width, &mut st.max_width_calc, v, em, rem, vw, vh),
+        "min-width" => set_size_and_calc(&mut st.min_width, &mut st.min_width_calc, v, em, rem, vw, vh),
+        "height" => set_size_and_calc(&mut st.height, &mut st.height_calc, v, em, rem, vw, vh),
+        "max-height" => set_size_and_calc(&mut st.max_height, &mut st.max_height_calc, v, em, rem, vw, vh),
+        "min-height" => set_size_and_calc(&mut st.min_height, &mut st.min_height_calc, v, em, rem, vw, vh),
         "flex-direction" => {
             st.flex_dir = if vl.starts_with("column") {
                 FlexDirection::Column
@@ -1492,13 +2057,20 @@ fn apply_decl(
                 st.flex_grow = g.max(0.0);
             }
         }
-        "flex" => {
-            if let Some(first) = vl.split_whitespace().next() {
-                if let Ok(g) = first.parse::<f32>() {
-                    st.flex_grow = g.max(0.0);
-                }
+        "flex-shrink" => {
+            if let Ok(s) = vl.parse::<f32>() {
+                st.flex_shrink = s.max(0.0);
             }
         }
+        "flex-basis" => {
+            set_size_and_calc(&mut st.flex_basis, &mut st.flex_basis_calc, v, em, rem, vw, vh);
+        }
+        "order" => {
+            if let Ok(ord) = vl.parse::<i32>() {
+                st.order = ord;
+            }
+        }
+        "flex" => apply_flex_shorthand(st, v, &vl, em, rem, vw, vh),
         "justify-content" => {
             st.justify = match vl.as_str() {
                 "center" => JustifyContent::Center,
@@ -1885,15 +2457,305 @@ fn parse_shorthand_edges(v: &str, em: f32, rem: f32, vw: f32, vh: f32) -> (Edges
     (edges, auto_l, auto_r)
 }
 
-fn parse_size(v: &str, em: f32, rem: f32, vw: f32, vh: f32) -> SizeVal {
+fn apply_flex_shorthand(
+    st: &mut ComputedStyle,
+    v: &str,
+    vl: &str,
+    em: f32,
+    rem: f32,
+    vw: f32,
+    vh: f32,
+) {
+    match vl {
+        "none" => {
+            st.flex_grow = 0.0;
+            st.flex_shrink = 0.0;
+            st.flex_basis = SizeVal::Auto;
+            st.flex_basis_calc = None;
+            return;
+        }
+        "auto" => {
+            st.flex_grow = 1.0;
+            st.flex_shrink = 1.0;
+            st.flex_basis = SizeVal::Auto;
+            st.flex_basis_calc = None;
+            return;
+        }
+        _ => {}
+    }
+    let toks = split_ws_top_level(v);
+    if toks.is_empty() {
+        return;
+    }
+    let mut nums: Vec<f32> = Vec::new();
+    let mut basis_tok: Option<&str> = None;
+    for tok in toks {
+        let tl = tok.to_ascii_lowercase();
+        if let Ok(n) = tl.parse::<f32>() {
+            if nums.len() < 2 {
+                nums.push(n.max(0.0));
+            } else if n == 0.0 && basis_tok.is_none() {
+                basis_tok = Some(tok);
+            } else {
+                return;
+            }
+        } else if basis_tok.is_none() {
+            basis_tok = Some(tok);
+        } else {
+            return;
+        }
+    }
+    if nums.is_empty() && basis_tok.is_none() {
+        return;
+    }
+    st.flex_grow = nums.first().copied().unwrap_or(1.0);
+    st.flex_shrink = nums.get(1).copied().unwrap_or(1.0);
+    if let Some(bt) = basis_tok {
+        if bt.eq_ignore_ascii_case("content") {
+            st.flex_basis = SizeVal::Auto;
+            st.flex_basis_calc = None;
+        } else {
+            set_size_and_calc(&mut st.flex_basis, &mut st.flex_basis_calc, bt, em, rem, vw, vh);
+        }
+    } else {
+        st.flex_basis = SizeVal::Px(0.0);
+        st.flex_basis_calc = None;
+    }
+}
+
+fn parse_background_image(v: &str, current: Color) -> Option<BackgroundImage> {
+    for layer in split_top_level(v, ',') {
+        for tok in split_ws_top_level(layer) {
+            if let Some(img) = parse_background_image_token(tok, current) {
+                return Some(img);
+            }
+        }
+    }
+    None
+}
+
+fn strip_css_fn<'a>(tok: &'a str, name: &str) -> Option<&'a str> {
+    let t = tok.trim();
+    if t.len() <= name.len() || !t[..name.len()].eq_ignore_ascii_case(name) {
+        return None;
+    }
+    let after = &t[name.len()..];
+    let close = find_matching_paren(after)?;
+    (close + 1 == after.len()).then_some(&after[..close])
+}
+
+fn parse_background_image_token(tok: &str, current: Color) -> Option<BackgroundImage> {
+    if let Some(inner) = strip_css_fn(tok, "linear-gradient(") {
+        let args: Vec<&str> = split_top_level(inner, ',').into_iter().map(str::trim).collect();
+        if args.is_empty() {
+            return None;
+        }
+        let mut angle_deg = 180.0;
+        let mut start = 0usize;
+        if let Some(a) = parse_gradient_angle_or_dir(args[0]) {
+            angle_deg = a;
+            start = 1;
+        }
+        let stops = parse_gradient_stops(&args[start..], current);
+        return (!stops.is_empty()).then_some(BackgroundImage::LinearGradient { angle_deg, stops });
+    }
+    if let Some(inner) = strip_css_fn(tok, "radial-gradient(") {
+        let args: Vec<&str> = split_top_level(inner, ',').into_iter().map(str::trim).collect();
+        if args.is_empty() {
+            return None;
+        }
+        let first_tok = split_ws_top_level(args[0]).into_iter().next().unwrap_or("");
+        let start = if parse_color_with_current(first_tok, current).is_none() { 1 } else { 0 };
+        let stops = parse_gradient_stops(&args[start..], current);
+        return (!stops.is_empty()).then_some(BackgroundImage::RadialGradient { stops });
+    }
+    if let Some(inner) = strip_css_fn(tok, "url(") {
+        let url = unquote(inner.trim()).trim().to_string();
+        return (!url.is_empty()).then_some(BackgroundImage::Url(url));
+    }
+    None
+}
+
+fn parse_gradient_angle_or_dir(arg: &str) -> Option<f32> {
+    let low = arg.trim().to_ascii_lowercase();
+    if let Some(dir) = low.strip_prefix("to ") {
+        let mut has_top = false;
+        let mut has_bottom = false;
+        let mut has_left = false;
+        let mut has_right = false;
+        for word in dir.split_whitespace() {
+            match word {
+                "top" => has_top = true,
+                "bottom" => has_bottom = true,
+                "left" => has_left = true,
+                "right" => has_right = true,
+                _ => return None,
+            }
+        }
+        return match (has_top, has_bottom, has_left, has_right) {
+            (true, false, false, false) => Some(0.0),
+            (false, false, false, true) => Some(90.0),
+            (false, true, false, false) => Some(180.0),
+            (false, false, true, false) => Some(270.0),
+            (true, false, false, true) => Some(45.0),
+            (false, true, false, true) => Some(135.0),
+            (false, true, true, false) => Some(225.0),
+            (true, false, true, false) => Some(315.0),
+            _ => None,
+        };
+    }
+    if low.ends_with("deg") || low.ends_with("rad") || low.ends_with("turn") || low.ends_with("grad")
+    {
+        return parse_angle(&low).map(|r| r.to_degrees());
+    }
+    None
+}
+
+fn parse_gradient_stops(args: &[&str], current: Color) -> Vec<GradientStop> {
+    let mut stops = Vec::with_capacity(args.len());
+    for arg in args {
+        let toks = split_ws_top_level(arg);
+        let Some(first) = toks.first() else { continue };
+        let Some(color) = parse_color_with_current(first, current) else { continue };
+        let pos = toks
+            .get(1)
+            .and_then(|p| p.strip_suffix('%'))
+            .and_then(|n| n.trim().parse::<f32>().ok())
+            .map(|p| (p / 100.0).clamp(0.0, 1.0));
+        stops.push(GradientStop { color, pos });
+    }
+    stops
+}
+
+fn parse_box_shadows(v: &str, current: Color, em: f32, rem: f32, vw: f32, vh: f32) -> Vec<BoxShadow> {
+    let mut out = Vec::new();
+    for part in split_top_level(v, ',') {
+        let mut inset = false;
+        let mut lengths = Vec::new();
+        let mut color = None;
+        for tok in split_ws_top_level(part) {
+            if tok.eq_ignore_ascii_case("inset") {
+                inset = true;
+            } else if let Some(px) = parse_len(tok, em, rem, vw, vh) {
+                lengths.push(px);
+            } else if let Some(c) = parse_color_with_current(tok, current) {
+                color = Some(c);
+            }
+        }
+        if lengths.len() >= 2 {
+            out.push(BoxShadow {
+                offset_x: lengths[0],
+                offset_y: lengths[1],
+                blur: lengths.get(2).copied().unwrap_or(0.0).max(0.0),
+                spread: lengths.get(3).copied().unwrap_or(0.0),
+                color: color.unwrap_or(current),
+                inset,
+            });
+        }
+    }
+    out
+}
+
+fn parse_content(v: &str) -> Option<String> {
+    let t = v.trim();
+    if t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("normal") {
+        return None;
+    }
+    let b = t.as_bytes();
+    if b.len() >= 2 && ((b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'')) {
+        let inner = &t[1..t.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch != '\\' {
+                out.push(ch);
+                continue;
+            }
+            match chars.peek().copied() {
+                Some('n') => {
+                    chars.next();
+                    out.push('\n');
+                }
+                Some('t') => {
+                    chars.next();
+                    out.push('\t');
+                }
+                Some(esc) if esc.is_ascii_hexdigit() => {
+                    let mut hex = String::new();
+                    for _ in 0..6 {
+                        if let Some(&h) = chars.peek() {
+                            if h.is_ascii_hexdigit() {
+                                hex.push(h);
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if matches!(chars.peek(), Some(' ')) {
+                        chars.next();
+                    }
+                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                        if let Some(decoded) = char::from_u32(code) {
+                            out.push(decoded);
+                        }
+                    }
+                }
+                Some(other) => {
+                    chars.next();
+                    out.push(other);
+                }
+                None => {}
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
+fn parse_size_and_calc(v: &str, em: f32, rem: f32, vw: f32, vh: f32) -> (SizeVal, Option<CalcExpr>) {
     let vl = v.trim().to_ascii_lowercase();
     if vl == "auto" || vl == "none" {
-        return SizeVal::Auto;
+        return (SizeVal::Auto, None);
     }
     if let Some(p) = vl.strip_suffix('%').and_then(|s| s.parse::<f32>().ok()) {
-        return SizeVal::Pct(p);
+        return (SizeVal::Pct(p), None);
     }
-    parse_len(&vl, em, rem, vw, vh).map_or(SizeVal::Auto, SizeVal::Px)
+    if let Some(expr) = parse_calc_expr(&vl, em, rem, vw, vh) {
+        if !expr.has_pct() {
+            return (SizeVal::Px(expr.eval(0.0)), None);
+        }
+        if let CalcExpr::Pct(p) = expr {
+            return (SizeVal::Pct(p), None);
+        }
+        return (SizeVal::Auto, Some(expr));
+    }
+    (parse_len(&vl, em, rem, vw, vh).map_or(SizeVal::Auto, SizeVal::Px), None)
+}
+
+fn set_size_and_calc(
+    slot: &mut SizeVal,
+    calc_slot: &mut Option<CalcExpr>,
+    v: &str,
+    em: f32,
+    rem: f32,
+    vw: f32,
+    vh: f32,
+) {
+    let (sz, calc) = parse_size_and_calc(v, em, rem, vw, vh);
+    *slot = sz;
+    *calc_slot = calc;
+}
+
+fn parse_size(v: &str, em: f32, rem: f32, vw: f32, vh: f32) -> SizeVal {
+    parse_size_and_calc(v, em, rem, vw, vh).0
+}
+
+struct ParsedCalc {
+    expr: CalcExpr,
+    scalar: Option<f32>,
 }
 
 struct CalcParser<'a> {
@@ -1913,7 +2775,24 @@ impl<'a> CalcParser<'a> {
         }
     }
 
-    fn parse_expr(&mut self) -> Option<f32> {
+    fn parse_arg_list(&mut self) -> Option<Vec<CalcExpr>> {
+        let mut args = Vec::new();
+        loop {
+            let item = self.parse_expr()?;
+            args.push(item.expr);
+            self.skip_ws();
+            match self.s.as_bytes().get(self.pos) {
+                Some(b',') => self.pos += 1,
+                Some(b')') => {
+                    self.pos += 1;
+                    return Some(args);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_expr(&mut self) -> Option<ParsedCalc> {
         let mut lhs = self.parse_term()?;
         loop {
             self.skip_ws();
@@ -1924,11 +2803,21 @@ impl<'a> CalcParser<'a> {
             match b[self.pos] {
                 b'+' => {
                     self.pos += 1;
-                    lhs += self.parse_term()?;
+                    let rhs = self.parse_term()?;
+                    let scalar = lhs.scalar.zip(rhs.scalar).map(|(a, c)| a + c);
+                    lhs = ParsedCalc {
+                        expr: CalcExpr::Add(Box::new(lhs.expr), Box::new(rhs.expr)),
+                        scalar,
+                    };
                 }
                 b'-' => {
                     self.pos += 1;
-                    lhs -= self.parse_term()?;
+                    let rhs = self.parse_term()?;
+                    let scalar = lhs.scalar.zip(rhs.scalar).map(|(a, c)| a - c);
+                    lhs = ParsedCalc {
+                        expr: CalcExpr::Sub(Box::new(lhs.expr), Box::new(rhs.expr)),
+                        scalar,
+                    };
                 }
                 _ => break,
             }
@@ -1936,7 +2825,7 @@ impl<'a> CalcParser<'a> {
         Some(lhs)
     }
 
-    fn parse_term(&mut self) -> Option<f32> {
+    fn parse_term(&mut self) -> Option<ParsedCalc> {
         let mut lhs = self.parse_factor()?;
         loop {
             self.skip_ws();
@@ -1947,15 +2836,35 @@ impl<'a> CalcParser<'a> {
             match b[self.pos] {
                 b'*' => {
                     self.pos += 1;
-                    lhs *= self.parse_factor()?;
+                    let rhs = self.parse_factor()?;
+                    if let Some(k) = rhs.scalar {
+                        let scalar = lhs.scalar.map(|a| a * k);
+                        lhs = ParsedCalc {
+                            expr: CalcExpr::Mul(Box::new(lhs.expr), k),
+                            scalar,
+                        };
+                    } else if let Some(k) = lhs.scalar {
+                        let scalar = rhs.scalar.map(|a| k * a);
+                        lhs = ParsedCalc {
+                            expr: CalcExpr::Mul(Box::new(rhs.expr), k),
+                            scalar,
+                        };
+                    } else {
+                        return None;
+                    }
                 }
                 b'/' => {
                     self.pos += 1;
                     let rhs = self.parse_factor()?;
-                    if rhs.abs() < 1e-6 {
+                    let k = rhs.scalar?;
+                    if k.abs() < 1e-6 {
                         return None;
                     }
-                    lhs /= rhs;
+                    let scalar = lhs.scalar.map(|a| a / k);
+                    lhs = ParsedCalc {
+                        expr: CalcExpr::Div(Box::new(lhs.expr), k),
+                        scalar,
+                    };
                 }
                 _ => break,
             }
@@ -1963,13 +2872,14 @@ impl<'a> CalcParser<'a> {
         Some(lhs)
     }
 
-    fn parse_factor(&mut self) -> Option<f32> {
+    fn parse_factor(&mut self) -> Option<ParsedCalc> {
         self.skip_ws();
         let b = self.s.as_bytes();
         if self.pos >= b.len() {
             return None;
         }
-        if self.s[self.pos..].starts_with("calc(") {
+        let rest = &self.s[self.pos..];
+        if rest.starts_with("calc(") {
             self.pos += 5;
             let val = self.parse_expr()?;
             self.skip_ws();
@@ -1978,6 +2888,36 @@ impl<'a> CalcParser<'a> {
             }
             self.pos += 1;
             return Some(val);
+        }
+        if rest.starts_with("min(") {
+            self.pos += 4;
+            let args = self.parse_arg_list()?;
+            return (!args.is_empty()).then_some(ParsedCalc {
+                expr: CalcExpr::Min(args),
+                scalar: None,
+            });
+        }
+        if rest.starts_with("max(") {
+            self.pos += 4;
+            let args = self.parse_arg_list()?;
+            return (!args.is_empty()).then_some(ParsedCalc {
+                expr: CalcExpr::Max(args),
+                scalar: None,
+            });
+        }
+        if rest.starts_with("clamp(") {
+            self.pos += 6;
+            let mut args = self.parse_arg_list()?;
+            if args.len() != 3 {
+                return None;
+            }
+            let hi = args.pop()?;
+            let val = args.pop()?;
+            let lo = args.pop()?;
+            return Some(ParsedCalc {
+                expr: CalcExpr::Clamp(Box::new(lo), Box::new(val), Box::new(hi)),
+                scalar: None,
+            });
         }
         if b[self.pos] == b'(' {
             self.pos += 1;
@@ -2006,29 +2946,65 @@ impl<'a> CalcParser<'a> {
             return None;
         }
         let num = self.s[start..self.pos].parse::<f32>().ok()? * sign;
+        if self.s.as_bytes().get(self.pos) == Some(&b'%') {
+            self.pos += 1;
+            return Some(ParsedCalc {
+                expr: CalcExpr::Pct(num),
+                scalar: None,
+            });
+        }
         let ustart = self.pos;
         while self.pos < b.len() && b[self.pos].is_ascii_alphabetic() {
             self.pos += 1;
         }
         let unit = &self.s[ustart..self.pos];
-        let val = match unit {
-            "" | "px" => num,
-            "rem" => num * self.rem,
-            "em" => num * self.em,
-            "pt" => num * 96.0 / 72.0,
-            "vw" => num * self.vw / 100.0,
-            "vh" => num * self.vh / 100.0,
-            _ => return None,
-        };
-        Some(val)
+        match unit {
+            "" => Some(ParsedCalc {
+                expr: CalcExpr::Px(num),
+                scalar: Some(num),
+            }),
+            "px" => Some(ParsedCalc {
+                expr: CalcExpr::Px(num),
+                scalar: None,
+            }),
+            "rem" => Some(ParsedCalc {
+                expr: CalcExpr::Px(num * self.rem),
+                scalar: None,
+            }),
+            "em" => Some(ParsedCalc {
+                expr: CalcExpr::Px(num * self.em),
+                scalar: None,
+            }),
+            "pt" => Some(ParsedCalc {
+                expr: CalcExpr::Px(num * 96.0 / 72.0),
+                scalar: None,
+            }),
+            "vw" => Some(ParsedCalc {
+                expr: CalcExpr::Px(num * self.vw / 100.0),
+                scalar: None,
+            }),
+            "vh" => Some(ParsedCalc {
+                expr: CalcExpr::Px(num * self.vh / 100.0),
+                scalar: None,
+            }),
+            _ => None,
+        }
     }
 }
 
-fn eval_calc(expr: &str, em: f32, rem: f32, vw: f32, vh: f32) -> Option<f32> {
-    let mut p = CalcParser { s: expr, pos: 0, em, rem, vw, vh };
+pub fn parse_calc_expr(v: &str, em: f32, rem: f32, vw: f32, vh: f32) -> Option<CalcExpr> {
+    let low = v.trim().to_ascii_lowercase();
+    if !(low.starts_with("calc(")
+        || low.starts_with("min(")
+        || low.starts_with("max(")
+        || low.starts_with("clamp("))
+    {
+        return None;
+    }
+    let mut p = CalcParser { s: &low, pos: 0, em, rem, vw, vh };
     let val = p.parse_expr()?;
     p.skip_ws();
-    (p.pos == expr.len()).then_some(val)
+    (p.pos == low.len()).then_some(val.expr)
 }
 
 pub fn parse_len(s: &str, em: f32, rem: f32, vw: f32, vh: f32) -> Option<f32> {
@@ -2036,8 +3012,13 @@ pub fn parse_len(s: &str, em: f32, rem: f32, vw: f32, vh: f32) -> Option<f32> {
     if t == "0" {
         return Some(0.0);
     }
-    if let Some(inner) = t.strip_prefix("calc(").and_then(|r| r.strip_suffix(')')) {
-        return eval_calc(inner, em, rem, vw, vh);
+    if t.starts_with("calc(")
+        || t.starts_with("min(")
+        || t.starts_with("max(")
+        || t.starts_with("clamp(")
+    {
+        let expr = parse_calc_expr(&t, em, rem, vw, vh)?;
+        return (!expr.has_pct()).then_some(expr.eval(0.0));
     }
     if let Some(n) = t.strip_suffix("px") {
         return n.trim().parse::<f32>().ok();
@@ -2341,5 +3322,176 @@ mod tests {
 
         let d = &styles[doc.get_element_by_id("d").unwrap().0];
         assert_eq!(d.width, SizeVal::Px(123.0));
+    }
+
+    #[test]
+    fn media_height_and_orientation() {
+        assert!(media_matches("(min-height: 500px) and (max-height: 900px)", false, 1200.0, 720.0));
+        assert!(!media_matches("(min-height: 800px)", false, 1200.0, 720.0));
+        assert!(!media_matches("(max-height: 600px)", false, 1200.0, 720.0));
+        assert!(media_matches("(orientation: landscape)", false, 1200.0, 720.0));
+        assert!(!media_matches("(orientation: portrait)", false, 1200.0, 720.0));
+        assert!(media_matches("(orientation: portrait)", false, 720.0, 1200.0));
+        assert!(media_matches("(orientation: portrait)", false, 800.0, 800.0));
+        assert!(!media_matches("(orientation: landscape)", false, 800.0, 800.0));
+    }
+
+    #[test]
+    fn gradients_and_background_image_urls() {
+        let doc = html::parse_html(
+            r#"<div id="lin"></div><div id="rad"></div><div id="u"></div><div id="dir"></div>"#,
+        );
+        let sheet = parse_css(
+            r#"
+            #lin { background: linear-gradient(90deg, #ff0000 0%, #0000ff 100%); }
+            #rad { background-image: radial-gradient(circle at center, #ffffff 0%, #000000 100%); }
+            #u { background: #112233 url("https://example.com/bg.png") no-repeat; }
+            #dir { background-image: linear-gradient(to top right, rgba(255, 0, 0, 0.5), blue); }
+            "#,
+        );
+        let styles = compute_styles(&doc, &[sheet], false, 1200.0, 800.0, None, None);
+
+        let lin = &styles[doc.get_element_by_id("lin").unwrap().0];
+        assert_eq!(
+            lin.background_image,
+            BackgroundImage::LinearGradient {
+                angle_deg: 90.0,
+                stops: vec![
+                    GradientStop { color: Color { r: 255, g: 0, b: 0, a: 255 }, pos: Some(0.0) },
+                    GradientStop { color: Color { r: 0, g: 0, b: 255, a: 255 }, pos: Some(1.0) },
+                ],
+            }
+        );
+
+        let rad = &styles[doc.get_element_by_id("rad").unwrap().0];
+        assert_eq!(
+            rad.background_image,
+            BackgroundImage::RadialGradient {
+                stops: vec![
+                    GradientStop { color: Color::WHITE, pos: Some(0.0) },
+                    GradientStop { color: Color::BLACK, pos: Some(1.0) },
+                ],
+            }
+        );
+
+        let u = &styles[doc.get_element_by_id("u").unwrap().0];
+        assert_eq!(u.background, Color { r: 0x11, g: 0x22, b: 0x33, a: 255 });
+        assert_eq!(u.background_image, BackgroundImage::Url("https://example.com/bg.png".into()));
+
+        let dir = &styles[doc.get_element_by_id("dir").unwrap().0];
+        assert_eq!(
+            dir.background_image,
+            BackgroundImage::LinearGradient {
+                angle_deg: 45.0,
+                stops: vec![
+                    GradientStop { color: Color { r: 255, g: 0, b: 0, a: 128 }, pos: None },
+                    GradientStop { color: Color { r: 0, g: 0, b: 255, a: 255 }, pos: None },
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn box_shadow_flex_and_calc_functions() {
+        let doc = html::parse_html(r#"<div id="card"></div><div id="item"></div>"#);
+        let sheet = parse_css(
+            r#"
+            #card {
+                box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3), inset 1px 2px 3px 4px #ff0000;
+                width: calc(100% - 240px);
+                max-width: min(100%, 600px);
+                font-size: clamp(12px, 2vw, 24px);
+            }
+            #item {
+                flex: 1 0 240px;
+                order: -2;
+            }
+            "#,
+        );
+        let styles = compute_styles(&doc, &[sheet], false, 800.0, 600.0, None, None);
+
+        let card = &styles[doc.get_element_by_id("card").unwrap().0];
+        assert_eq!(card.box_shadows.len(), 2);
+        assert_eq!(
+            card.box_shadows[0],
+            BoxShadow {
+                offset_x: 0.0,
+                offset_y: 4.0,
+                blur: 12.0,
+                spread: 0.0,
+                color: Color { r: 0, g: 0, b: 0, a: 77 },
+                inset: false,
+            }
+        );
+        assert_eq!(
+            card.box_shadows[1],
+            BoxShadow {
+                offset_x: 1.0,
+                offset_y: 2.0,
+                blur: 3.0,
+                spread: 4.0,
+                color: Color { r: 255, g: 0, b: 0, a: 255 },
+                inset: true,
+            }
+        );
+        assert_eq!(card.width_calc.as_ref().unwrap().eval(1000.0), 760.0);
+        assert_eq!(card.max_width_calc.as_ref().unwrap().eval(800.0), 600.0);
+        assert_eq!(card.max_width_calc.as_ref().unwrap().eval(400.0), 400.0);
+        assert_eq!(card.font_size, 16.0);
+        assert_eq!(parse_calc_expr("clamp(12px, 2vw, 24px)", 16.0, 16.0, 400.0, 600.0).unwrap().eval(0.0), 12.0);
+        assert_eq!(parse_calc_expr("clamp(12px, 2vw, 24px)", 16.0, 16.0, 2000.0, 600.0).unwrap().eval(0.0), 24.0);
+        assert_eq!(SizeVal::Pct(50.0).resolve(400.0), Some(200.0));
+        assert_eq!(SizeVal::Auto.resolve(400.0), None);
+
+        let item = &styles[doc.get_element_by_id("item").unwrap().0];
+        assert_eq!(item.flex_grow, 1.0);
+        assert_eq!(item.flex_shrink, 0.0);
+        assert_eq!(item.flex_basis, SizeVal::Px(240.0));
+        assert_eq!(item.order, -2);
+    }
+
+    #[test]
+    fn pseudo_elements_and_layer_cascade_order() {
+        let doc = html::parse_html(r#"<div id="host" class="tag">Body</div>"#);
+        let sheet = parse_css(
+            r#"
+            @layer base, theme;
+            @layer theme {
+                .tag { color: rgb(10, 20, 30); background-color: rgb(1, 2, 3) !important; }
+            }
+            @layer base {
+                .tag { color: rgb(200, 0, 0); background-color: rgb(9, 8, 7) !important; }
+            }
+            #host::before { content: "hi"; color: red; }
+            #host:after { content: ""; display: inline-block; }
+            "#,
+        );
+        let sheets = [sheet];
+        let styles = compute_styles(&doc, &sheets, false, 800.0, 600.0, None, None);
+        let host = doc.get_element_by_id("host").unwrap();
+        assert_eq!(styles[host.0].color, Color { r: 10, g: 20, b: 30, a: 255 });
+        assert_eq!(styles[host.0].background, Color { r: 9, g: 8, b: 7, a: 255 });
+        assert_eq!(styles[host.0].content, None);
+
+        let pseudos = compute_pseudo_styles(&doc, &sheets, false, 800.0, 600.0, None, None, &styles);
+        let before = pseudos.before.get(&host).unwrap();
+        assert_eq!(before.content.as_deref(), Some("hi"));
+        assert_eq!(before.color, Color { r: 255, g: 0, b: 0, a: 255 });
+
+        let after = pseudos.after.get(&host).unwrap();
+        assert_eq!(after.content.as_deref(), Some(""));
+        assert_eq!(after.display, Display::InlineBlock);
+
+        let unlayered_sheet = parse_css(
+            r#"
+            @layer base, theme;
+            #host { color: rgb(50, 60, 70); background-color: rgb(40, 40, 40) !important; }
+            @layer theme { #host { color: rgb(1, 1, 1); background-color: rgb(80, 80, 80) !important; } }
+            @layer base { #host { color: rgb(2, 2, 2); background-color: rgb(90, 90, 90) !important; } }
+            "#,
+        );
+        let s2 = compute_styles(&doc, &[unlayered_sheet], false, 800.0, 600.0, None, None);
+        assert_eq!(s2[host.0].color, Color { r: 50, g: 60, b: 70, a: 255 });
+        assert_eq!(s2[host.0].background, Color { r: 90, g: 90, b: 90, a: 255 });
     }
 }

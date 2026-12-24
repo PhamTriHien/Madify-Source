@@ -1,5 +1,9 @@
+use std::collections::HashMap;
+
 use crate::web::html;
 use crate::web::url::ParsedUrl;
+
+pub const MAX_MUTATIONS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeId(pub usize);
@@ -7,6 +11,7 @@ pub struct NodeId(pub usize);
 #[derive(Clone, Debug)]
 pub struct ElemData {
     pub tag: String,
+    pub ns: Option<String>,
     pub attrs: Vec<(String, String)>,
     pub value: String,
     pub checked: bool,
@@ -58,6 +63,7 @@ pub struct ScriptTag {
 pub enum NodeKind {
     Document,
     Fragment,
+    ShadowRoot { host: NodeId, open: bool },
     Element(ElemData),
     Text(String),
     Comment(String),
@@ -68,6 +74,46 @@ pub struct Node {
     pub parent: Option<NodeId>,
     pub children: Vec<NodeId>,
     pub kind: NodeKind,
+    pub shadow_root: Option<NodeId>,
+}
+
+#[derive(Clone, Debug)]
+pub enum DomMutation {
+    ChildList {
+        target: NodeId,
+        added: Vec<NodeId>,
+        removed: Vec<NodeId>,
+        prev_sibling: Option<NodeId>,
+        next_sibling: Option<NodeId>,
+    },
+    Attributes {
+        target: NodeId,
+        name: String,
+        old_value: Option<String>,
+    },
+    CharacterData {
+        target: NodeId,
+        old_value: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct CanvasBuffer {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u32>,
+}
+
+impl CanvasBuffer {
+    pub fn new(width: u32, height: u32) -> Self {
+        let w = width.clamp(1, 4096);
+        let h = height.clamp(1, 4096);
+        Self {
+            width: w,
+            height: h,
+            pixels: vec![0; (w as usize) * (h as usize)],
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -75,6 +121,9 @@ pub struct Document {
     pub nodes: Vec<Node>,
     pub root: NodeId,
     pub mutation_ver: u64,
+    pub mutations: Vec<DomMutation>,
+    pub mutation_logging: bool,
+    pub canvases: HashMap<NodeId, CanvasBuffer>,
 }
 
 impl Default for Document {
@@ -91,9 +140,19 @@ impl Document {
                 parent: None,
                 children: Vec::new(),
                 kind: NodeKind::Document,
+                shadow_root: None,
             }],
             root,
             mutation_ver: 0,
+            mutations: Vec::new(),
+            mutation_logging: false,
+            canvases: HashMap::new(),
+        }
+    }
+
+    fn record_mutation(&mut self, rec: DomMutation) {
+        if self.mutation_logging && self.mutations.len() < MAX_MUTATIONS {
+            self.mutations.push(rec);
         }
     }
 
@@ -103,6 +162,7 @@ impl Document {
             parent: None,
             children: Vec::new(),
             kind: NodeKind::Fragment,
+            shadow_root: None,
         });
         id
     }
@@ -130,12 +190,56 @@ impl Document {
             children: Vec::new(),
             kind: NodeKind::Element(ElemData {
                 tag: tag.to_ascii_lowercase(),
+                ns: None,
                 attrs: norm_attrs,
                 value,
                 checked,
             }),
+            shadow_root: None,
         });
         id
+    }
+
+    pub fn create_element_ns(&mut self, ns: Option<&str>, tag: &str) -> NodeId {
+        let id = NodeId(self.nodes.len());
+        self.nodes.push(Node {
+            parent: None,
+            children: Vec::new(),
+            kind: NodeKind::Element(ElemData {
+                tag: tag.to_ascii_lowercase(),
+                ns: ns.filter(|s| !s.is_empty()).map(str::to_string),
+                attrs: Vec::new(),
+                value: String::new(),
+                checked: false,
+            }),
+            shadow_root: None,
+        });
+        id
+    }
+
+    pub fn attach_shadow(&mut self, host: NodeId, open: bool) -> Option<NodeId> {
+        let node = self.nodes.get(host.0)?;
+        if !matches!(node.kind, NodeKind::Element(_)) || node.shadow_root.is_some() {
+            return None;
+        }
+        let sr_id = NodeId(self.nodes.len());
+        self.nodes.push(Node {
+            parent: None,
+            children: Vec::new(),
+            kind: NodeKind::ShadowRoot { host, open },
+            shadow_root: None,
+        });
+        self.nodes[host.0].shadow_root = Some(sr_id);
+        self.mutation_ver = self.mutation_ver.wrapping_add(1);
+        Some(sr_id)
+    }
+
+    pub fn shadow_root_of(&self, id: NodeId) -> Option<(NodeId, bool)> {
+        let sr_id = self.nodes.get(id.0)?.shadow_root?;
+        match self.nodes.get(sr_id.0)?.kind {
+            NodeKind::ShadowRoot { open, .. } => Some((sr_id, open)),
+            _ => None,
+        }
     }
 
     pub fn create_text(&mut self, text: &str) -> NodeId {
@@ -144,6 +248,7 @@ impl Document {
             parent: None,
             children: Vec::new(),
             kind: NodeKind::Text(text.to_string()),
+            shadow_root: None,
         });
         id
     }
@@ -154,6 +259,7 @@ impl Document {
             parent: None,
             children: Vec::new(),
             kind: NodeKind::Comment(text.to_string()),
+            shadow_root: None,
         });
         id
     }
@@ -170,10 +276,26 @@ impl Document {
             }
             return;
         }
-        self.detach(child);
+        if let Some((old_parent, prev, next)) = self.detach(child) {
+            self.record_mutation(DomMutation::ChildList {
+                target: old_parent,
+                added: Vec::new(),
+                removed: vec![child],
+                prev_sibling: prev,
+                next_sibling: next,
+            });
+        }
+        let prev_sibling = self.nodes[parent.0].children.last().copied();
         self.nodes[child.0].parent = Some(parent);
         self.nodes[parent.0].children.push(child);
         self.mutation_ver = self.mutation_ver.wrapping_add(1);
+        self.record_mutation(DomMutation::ChildList {
+            target: parent,
+            added: vec![child],
+            removed: Vec::new(),
+            prev_sibling,
+            next_sibling: None,
+        });
     }
 
     pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: Option<NodeId>) {
@@ -193,15 +315,34 @@ impl Document {
             return;
         };
         if let Some(pos) = self.nodes[parent.0].children.iter().position(|&c| c == ref_id) {
-            self.detach(new_child);
+            if let Some((old_parent, prev, next)) = self.detach(new_child) {
+                self.record_mutation(DomMutation::ChildList {
+                    target: old_parent,
+                    added: Vec::new(),
+                    removed: vec![new_child],
+                    prev_sibling: prev,
+                    next_sibling: next,
+                });
+            }
             let adj_pos = self.nodes[parent.0]
                 .children
                 .iter()
                 .position(|&c| c == ref_id)
                 .unwrap_or(pos);
+            let prev_sibling = adj_pos
+                .checked_sub(1)
+                .and_then(|i| self.nodes[parent.0].children.get(i).copied());
+            let next_sibling = self.nodes[parent.0].children.get(adj_pos).copied();
             self.nodes[new_child.0].parent = Some(parent);
             self.nodes[parent.0].children.insert(adj_pos, new_child);
             self.mutation_ver = self.mutation_ver.wrapping_add(1);
+            self.record_mutation(DomMutation::ChildList {
+                target: parent,
+                added: vec![new_child],
+                removed: Vec::new(),
+                prev_sibling,
+                next_sibling,
+            });
         } else {
             self.append_child(parent, new_child);
         }
@@ -219,11 +360,13 @@ impl Document {
 
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
         let new_id = match self.nodes[id.0].kind.clone() {
-            NodeKind::Document => self.create_document_fragment(),
-            NodeKind::Fragment => self.create_document_fragment(),
+            NodeKind::Document | NodeKind::Fragment | NodeKind::ShadowRoot { .. } => {
+                self.create_document_fragment()
+            }
             NodeKind::Element(e) => {
                 let nid = self.create_element(&e.tag, e.attrs);
                 if let Some(dst) = self.elem_mut(nid) {
+                    dst.ns = e.ns;
                     dst.value = e.value;
                     dst.checked = e.checked;
                 }
@@ -306,24 +449,44 @@ impl Document {
         if node == self.root {
             return;
         }
-        self.detach(node);
+        if let Some((old_parent, prev, next)) = self.detach(node) {
+            self.record_mutation(DomMutation::ChildList {
+                target: old_parent,
+                added: Vec::new(),
+                removed: vec![node],
+                prev_sibling: prev,
+                next_sibling: next,
+            });
+        }
         self.mutation_ver = self.mutation_ver.wrapping_add(1);
     }
 
+    #[cfg(test)]
     pub fn clear_children(&mut self, parent: NodeId) {
         let old = std::mem::take(&mut self.nodes[parent.0].children);
         if !old.is_empty() {
             self.mutation_ver = self.mutation_ver.wrapping_add(1);
-        }
-        for c in old {
-            self.nodes[c.0].parent = None;
+            for &c in &old {
+                self.nodes[c.0].parent = None;
+            }
+            self.record_mutation(DomMutation::ChildList {
+                target: parent,
+                added: Vec::new(),
+                removed: old,
+                prev_sibling: None,
+                next_sibling: None,
+            });
         }
     }
 
-    fn detach(&mut self, child: NodeId) {
-        if let Some(old_parent) = self.nodes[child.0].parent.take() {
-            self.nodes[old_parent.0].children.retain(|&c| c != child);
-        }
+    fn detach(&mut self, child: NodeId) -> Option<(NodeId, Option<NodeId>, Option<NodeId>)> {
+        let old_parent = self.nodes[child.0].parent.take()?;
+        let kids = &mut self.nodes[old_parent.0].children;
+        let idx = kids.iter().position(|&c| c == child)?;
+        let prev = idx.checked_sub(1).and_then(|i| kids.get(i).copied());
+        let next = kids.get(idx + 1).copied();
+        kids.remove(idx);
+        Some((old_parent, prev, next))
     }
 
     fn is_ancestor(&self, cand: NodeId, mut node: NodeId) -> bool {
@@ -356,15 +519,24 @@ impl Document {
 
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
         if let Some(e) = self.elem_mut(id) {
+            let low = name.to_ascii_lowercase();
+            let old_value = e.get_attr(&low).map(str::to_string);
             e.set_attr(name, value);
             self.mutation_ver = self.mutation_ver.wrapping_add(1);
+            self.record_mutation(DomMutation::Attributes {
+                target: id,
+                name: low,
+                old_value,
+            });
         }
     }
 
     pub fn remove_attr(&mut self, id: NodeId, name: &str) {
         let low = name.to_ascii_lowercase();
         let mut changed = false;
+        let mut old_value = None;
         if let Some(e) = self.elem_mut(id) {
+            old_value = e.get_attr(&low).map(str::to_string);
             let before = e.attrs.len();
             e.attrs.retain(|(k, _)| *k != low);
             if low == "checked" && e.checked {
@@ -381,6 +553,11 @@ impl Document {
         }
         if changed {
             self.mutation_ver = self.mutation_ver.wrapping_add(1);
+            self.record_mutation(DomMutation::Attributes {
+                target: id,
+                name: low,
+                old_value,
+            });
         }
     }
 
@@ -393,21 +570,33 @@ impl Document {
         if e.has_class(cls) {
             return;
         }
-        let mut cur = e.get_attr("class").unwrap_or("").to_string();
+        let old_value = e.get_attr("class").map(str::to_string);
+        let mut cur = old_value.clone().unwrap_or_default();
         if !cur.is_empty() {
             cur.push(' ');
         }
         cur.push_str(cls);
         e.set_attr("class", &cur);
         self.mutation_ver = self.mutation_ver.wrapping_add(1);
+        self.record_mutation(DomMutation::Attributes {
+            target: id,
+            name: "class".to_string(),
+            old_value,
+        });
     }
 
     pub fn remove_class(&mut self, id: NodeId, cls: &str) {
         let Some(e) = self.elem_mut(id) else { return };
         let Some(cur) = e.get_attr("class") else { return };
+        let old_value = Some(cur.to_string());
         let next: Vec<&str> = cur.split_whitespace().filter(|c| *c != cls).collect();
         e.set_attr("class", &next.join(" "));
         self.mutation_ver = self.mutation_ver.wrapping_add(1);
+        self.record_mutation(DomMutation::Attributes {
+            target: id,
+            name: "class".to_string(),
+            old_value,
+        });
     }
 
     pub fn toggle_class(&mut self, id: NodeId, cls: &str) -> bool {
@@ -438,32 +627,85 @@ impl Document {
         }
     }
 
+    pub fn set_text_data(&mut self, id: NodeId, data: &str) {
+        let old_value = match self.nodes.get_mut(id.0).map(|n| &mut n.kind) {
+            Some(NodeKind::Text(s) | NodeKind::Comment(s)) => {
+                if s == data {
+                    return;
+                }
+                let old = s.clone();
+                s.clear();
+                s.push_str(data);
+                old
+            }
+            _ => return,
+        };
+        self.mutation_ver = self.mutation_ver.wrapping_add(1);
+        self.record_mutation(DomMutation::CharacterData {
+            target: id,
+            old_value,
+        });
+    }
+
     pub fn set_text_content(&mut self, id: NodeId, text: &str) {
-        self.clear_children(id);
+        let removed = std::mem::take(&mut self.nodes[id.0].children);
+        for &c in &removed {
+            self.nodes[c.0].parent = None;
+        }
+        let mut added = Vec::new();
         if !text.is_empty() {
             let t = self.create_text(text);
-            self.append_child(id, t);
+            self.nodes[t.0].parent = Some(id);
+            self.nodes[id.0].children.push(t);
+            added.push(t);
         }
         self.mutation_ver = self.mutation_ver.wrapping_add(1);
+        if !removed.is_empty() || !added.is_empty() {
+            self.record_mutation(DomMutation::ChildList {
+                target: id,
+                added,
+                removed,
+                prev_sibling: None,
+                next_sibling: None,
+            });
+        }
     }
 
     pub fn set_inner_html(&mut self, id: NodeId, markup: &str) {
-        self.clear_children(id);
+        let removed = std::mem::take(&mut self.nodes[id.0].children);
+        for &c in &removed {
+            self.nodes[c.0].parent = None;
+        }
         let frag = html::parse_fragment(markup);
         let roots = frag.nodes[frag.root.0].children.clone();
+        let mut added = Vec::with_capacity(roots.len());
         for c in roots {
             let cloned = self.import_subtree(&frag, c);
-            self.append_child(id, cloned);
+            self.nodes[cloned.0].parent = Some(id);
+            self.nodes[id.0].children.push(cloned);
+            added.push(cloned);
         }
         self.mutation_ver = self.mutation_ver.wrapping_add(1);
+        if !removed.is_empty() || !added.is_empty() {
+            self.record_mutation(DomMutation::ChildList {
+                target: id,
+                added,
+                removed,
+                prev_sibling: None,
+                next_sibling: None,
+            });
+        }
     }
 
     fn import_subtree(&mut self, src: &Document, id: NodeId) -> NodeId {
         let new_id = match &src.nodes[id.0].kind {
-            NodeKind::Document | NodeKind::Fragment => self.create_element("div", Vec::new()),
+            NodeKind::Document | NodeKind::Fragment | NodeKind::ShadowRoot { .. } => {
+                self.create_element("div", Vec::new())
+            }
             NodeKind::Element(e) => {
                 let nid = self.create_element(&e.tag, e.attrs.clone());
                 if let Some(dst) = self.elem_mut(nid) {
+                    dst.ns = e.ns.clone();
                     dst.value = e.value.clone();
                     dst.checked = e.checked;
                 }
@@ -493,9 +735,58 @@ impl Document {
         out
     }
 
+    pub fn serialize_svg_xml(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        self.serialize_svg_node(id, true, &mut out);
+        out
+    }
+
+    fn serialize_svg_node(&self, id: NodeId, is_root: bool, out: &mut String) {
+        let Some(node) = self.nodes.get(id.0) else { return };
+        match &node.kind {
+            NodeKind::Document | NodeKind::Fragment | NodeKind::ShadowRoot { .. } => {
+                for &c in &node.children {
+                    self.serialize_svg_node(c, false, out);
+                }
+            }
+            NodeKind::Text(t) => escape_attr(t, out),
+            NodeKind::Comment(c) => {
+                out.push_str("<!--");
+                out.push_str(c);
+                out.push_str("-->");
+            }
+            NodeKind::Element(e) => {
+                let tag = svg_tag_name(&e.tag);
+                out.push('<');
+                out.push_str(tag);
+                if is_root && tag == "svg" && e.get_attr("xmlns").is_none() {
+                    out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+                }
+                for (k, v) in &e.attrs {
+                    out.push(' ');
+                    out.push_str(svg_attr_name(k));
+                    out.push_str("=\"");
+                    escape_attr(v, out);
+                    out.push('"');
+                }
+                if node.children.is_empty() {
+                    out.push_str("/>");
+                } else {
+                    out.push('>');
+                    for &c in &node.children {
+                        self.serialize_svg_node(c, false, out);
+                    }
+                    out.push_str("</");
+                    out.push_str(tag);
+                    out.push('>');
+                }
+            }
+        }
+    }
+
     fn serialize_node(&self, id: NodeId, out: &mut String) {
         match &self.nodes[id.0].kind {
-            NodeKind::Document | NodeKind::Fragment => {
+            NodeKind::Document | NodeKind::Fragment | NodeKind::ShadowRoot { .. } => {
                 for &c in &self.nodes[id.0].children {
                     self.serialize_node(c, out);
                 }
@@ -1455,6 +1746,54 @@ fn escape_html(s: &str, out: &mut String) {
     }
 }
 
+fn svg_tag_name(tag: &str) -> &str {
+    match tag {
+        "lineargradient" => "linearGradient",
+        "radialgradient" => "radialGradient",
+        "clippath" => "clipPath",
+        "textpath" => "textPath",
+        "foreignobject" => "foreignObject",
+        "fegaussianblur" => "feGaussianBlur",
+        "fecolormatrix" => "feColorMatrix",
+        "feblend" => "feBlend",
+        "fecomposite" => "feComposite",
+        "feflood" => "feFlood",
+        "feoffset" => "feOffset",
+        "femerge" => "feMerge",
+        "femergenode" => "feMergeNode",
+        other => other,
+    }
+}
+
+fn svg_attr_name(name: &str) -> &str {
+    match name {
+        "viewbox" => "viewBox",
+        "preserveaspectratio" => "preserveAspectRatio",
+        "gradientunits" => "gradientUnits",
+        "gradienttransform" => "gradientTransform",
+        "spreadmethod" => "spreadMethod",
+        "clippathunits" => "clipPathUnits",
+        "patternunits" => "patternUnits",
+        "patterncontentunits" => "patternContentUnits",
+        "patterntransform" => "patternTransform",
+        "markerwidth" => "markerWidth",
+        "markerheight" => "markerHeight",
+        "refx" => "refX",
+        "refy" => "refY",
+        "markerunits" => "markerUnits",
+        "stddeviation" => "stdDeviation",
+        "basefrequency" => "baseFrequency",
+        "numoctaves" => "numOctaves",
+        "stitchtiles" => "stitchTiles",
+        "tablevalues" => "tableValues",
+        "pathlength" => "pathLength",
+        "textlength" => "textLength",
+        "lengthadjust" => "lengthAdjust",
+        "startoffset" => "startOffset",
+        other => other,
+    }
+}
+
 fn escape_attr(s: &str, out: &mut String) {
     for ch in s.chars() {
         match ch {
@@ -1580,5 +1919,79 @@ mod tests {
         assert!(doc.matches_selector_with_state(p1, "p:hover", Some(lnk), None));
         assert!(doc.matches_selector_with_state(txt, "input:focus", None, Some(txt)));
         assert!(!doc.matches_selector_with_state(p2, "div:hover", Some(lnk), None));
+    }
+
+    #[test]
+    fn namespaces_shadow_dom_mutations_canvas_and_svg() {
+        let mut doc = Document::new();
+        let svg_ns = "http://www.w3.org/2000/svg";
+        let svg = doc.create_element_ns(Some(svg_ns), "svg");
+        assert_eq!(doc.elem(svg).unwrap().ns.as_deref(), Some(svg_ns));
+        let cloned_svg = doc.clone_node(svg, false);
+        assert_eq!(doc.elem(cloned_svg).unwrap().ns.as_deref(), Some(svg_ns));
+        let empty_ns_div = doc.create_element_ns(Some(""), "div");
+        assert_eq!(doc.elem(empty_ns_div).unwrap().ns, None);
+
+        let host_open = doc.create_element("div", Vec::new());
+        let host_closed = doc.create_element("div", Vec::new());
+        let txt = doc.create_text("hello");
+        assert_eq!(doc.attach_shadow(txt, true), None);
+        let sr_open = doc.attach_shadow(host_open, true).unwrap();
+        assert_eq!(doc.shadow_root_of(host_open), Some((sr_open, true)));
+        assert_eq!(doc.attach_shadow(host_open, false), None);
+        let sr_closed = doc.attach_shadow(host_closed, false).unwrap();
+        assert_eq!(doc.shadow_root_of(host_closed), Some((sr_closed, false)));
+
+        let span = doc.create_element("span", Vec::new());
+        doc.append_child(host_open, span);
+        assert!(doc.mutations.is_empty());
+
+        doc.mutation_logging = true;
+        let p = doc.create_element("p", Vec::new());
+        doc.append_child(host_open, p);
+        let em = doc.create_element("em", Vec::new());
+        doc.insert_before(host_open, em, Some(p));
+        doc.set_attr(p, "data-k", "1");
+        doc.add_class(p, "a");
+        doc.remove_class(p, "a");
+        doc.remove_attr(p, "data-k");
+        doc.set_text_data(txt, "world");
+        doc.set_text_content(p, "inside");
+        doc.set_inner_html(p, "<b>bold</b>");
+        doc.remove_node(em);
+        doc.clear_children(host_open);
+
+        assert!(doc.mutations.iter().any(|m| matches!(m, DomMutation::ChildList { target, added, .. } if *target == host_open && added == &vec![p])));
+        assert!(doc.mutations.iter().any(|m| matches!(m, DomMutation::Attributes { target, name, old_value } if *target == p && name == "data-k" && old_value.is_none())));
+        assert!(doc.mutations.iter().any(|m| matches!(m, DomMutation::Attributes { target, name, old_value } if *target == p && name == "class" && old_value.as_deref() == Some("a"))));
+        assert!(doc.mutations.iter().any(|m| matches!(m, DomMutation::CharacterData { target, old_value } if *target == txt && old_value == "hello")));
+        assert!(doc.mutations.iter().any(|m| matches!(m, DomMutation::ChildList { target, removed, .. } if *target == host_open && removed == &vec![em])));
+
+        let cb = CanvasBuffer::new(10, 0);
+        assert_eq!((cb.width, cb.height, cb.pixels.len()), (10, 1, 10));
+        let cb_max = CanvasBuffer::new(9000, 2);
+        assert_eq!((cb_max.width, cb_max.height, cb_max.pixels.len()), (4096, 2, 8192));
+        doc.canvases.insert(host_open, cb);
+        assert!(doc.canvases.contains_key(&host_open));
+
+        doc.set_attr(svg, "viewBox", "0 0 100 100");
+        let defs = doc.create_element_ns(Some(svg_ns), "defs");
+        let grad = doc.create_element_ns(Some(svg_ns), "linearGradient");
+        doc.set_attr(grad, "gradientUnits", "userSpaceOnUse");
+        let stop = doc.create_element_ns(Some(svg_ns), "stop");
+        doc.set_attr(stop, "xlink:href", "#base");
+        let title = doc.create_element_ns(Some(svg_ns), "title");
+        let title_text = doc.create_text("A < B & \"C\"");
+        doc.append_child(title, title_text);
+        doc.append_child(grad, stop);
+        doc.append_child(defs, grad);
+        doc.append_child(svg, defs);
+        doc.append_child(svg, title);
+
+        let xml = doc.serialize_svg_xml(svg);
+        assert_eq!(
+            xml,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><defs><linearGradient gradientUnits=\"userSpaceOnUse\"><stop xlink:href=\"#base\"/></linearGradient></defs><title>A &lt; B &amp; &quot;C&quot;</title></svg>"
+        );
     }
 }

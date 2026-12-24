@@ -1,9 +1,19 @@
 use crate::gfx::{Canvas, Image, Surface};
-use crate::web::css::{Color, Position, TextDeco};
+use crate::web::css::{BackgroundImage, Color, GradientStop, Overflow, Position, TextDeco};
+use crate::web::dom::{CanvasBuffer, NodeId};
 use crate::web::font::WebFontRegistry;
-use crate::web::layout::{paint_child_order, sticky_delta, BoxKind, LayoutBox, Mat2D, RectF, TextMetrics};
+use crate::web::layout::{
+    collect_stacking_layers, is_promoted_child, sticky_delta, BoxKind, LayoutBox, Mat2D, RectF,
+    TextMetrics,
+};
+use crate::web::os_d2d::{
+    draw_linear_gradient_bgra, draw_radial_gradient_bgra, draw_rounded_shadow_bgra, rasterize_svg,
+    DWriteTextMeasurer,
+};
 use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::RECT;
@@ -14,6 +24,9 @@ use windows::Win32::Graphics::Gdi::{
     DT_TOP, DT_VCENTER, DT_WORDBREAK, FW_BOLD, FW_NORMAL, HDC, HFONT, OUT_DEFAULT_PRECIS,
     TRANSPARENT,
 };
+
+const MAX_D2D_DIM: u32 = 2048;
+const MAX_RASTER_CACHE: usize = 128;
 
 pub struct GdiMetrics<'a> {
     dc: HDC,
@@ -71,6 +84,46 @@ impl TextMetrics for GdiMetrics<'_> {
             SelectObject(self.dc, old);
             (r.right.max(0) as f32, r.bottom.max(font_px as i32) as f32)
         }
+    }
+}
+
+pub struct SmartMetrics<'a> {
+    gdi: GdiMetrics<'a>,
+    dw: Option<DWriteTextMeasurer>,
+}
+
+impl<'a> SmartMetrics<'a> {
+    pub fn new(webfonts: &'a WebFontRegistry) -> Self {
+        Self {
+            gdi: GdiMetrics::new(webfonts),
+            dw: DWriteTextMeasurer::new(),
+        }
+    }
+}
+
+impl TextMetrics for SmartMetrics<'_> {
+    fn measure(
+        &self,
+        text: &str,
+        font_px: f32,
+        bold: bool,
+        italic: bool,
+        mono: bool,
+        families: &[String],
+    ) -> (f32, f32) {
+        let has_webfont = families
+            .iter()
+            .any(|fam| self.gdi.webfonts.resolve(fam, bold, italic).is_some());
+        if has_webfont {
+            return self.gdi.measure(text, font_px, bold, italic, mono, families);
+        }
+        if let Some(ref dw) = self.dw {
+            let (w, h) = dw.measure(text, font_px, bold, italic, mono, families);
+            if w > 0.0 || text.is_empty() {
+                return (w, h);
+            }
+        }
+        self.gdi.measure(text, font_px, bold, italic, mono, families)
     }
 }
 
@@ -144,6 +197,9 @@ unsafe fn make_font(
 pub struct FontCache {
     pub webfonts: WebFontRegistry,
     fonts: HashMap<(String, u16, bool, bool, bool, bool), HFONT>,
+    svg_cache: HashMap<(u64, u32, u32), (u32, u32, Vec<u32>)>,
+    grad_cache: HashMap<(u64, u32, u32), Vec<u32>>,
+    shadow_cache: HashMap<(u64, u32, u32), (u32, u32, Vec<u32>)>,
 }
 
 impl Default for FontCache {
@@ -151,6 +207,9 @@ impl Default for FontCache {
         Self {
             webfonts: WebFontRegistry::default(),
             fonts: HashMap::new(),
+            svg_cache: HashMap::new(),
+            grad_cache: HashMap::new(),
+            shadow_cache: HashMap::new(),
         }
     }
 }
@@ -187,6 +246,9 @@ impl FontCache {
 
     pub fn clear_all(&mut self) {
         self.clear_hfonts();
+        self.svg_cache.clear();
+        self.grad_cache.clear();
+        self.shadow_cache.clear();
         self.webfonts.clear();
     }
 }
@@ -209,8 +271,16 @@ pub struct QuickTip<'a> {
     pub text: &'a str,
 }
 
+struct PaintEnv<'a> {
+    images: &'a HashMap<String, Rc<Image>>,
+    vw: f32,
+    vh: f32,
+    canvases: Option<&'a HashMap<NodeId, CanvasBuffer>>,
+    media_states: Option<&'a HashMap<NodeId, (bool, f64, f64, bool)>>,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn render_page(
+pub fn render_page_ext(
     c: &Canvas,
     root: &LayoutBox,
     images: &HashMap<String, Rc<Image>>,
@@ -224,12 +294,15 @@ pub fn render_page(
     find_matches: &[(RectF, bool)],
     find_bar: Option<&FindOverlay<'_>>,
     quick_tip: Option<&QuickTip<'_>>,
+    paper_rgb: u32,
     fonts: &mut FontCache,
+    canvases: Option<&HashMap<NodeId, CanvasBuffer>>,
+    media_states: Option<&HashMap<NodeId, (bool, f64, f64, bool)>>,
 ) {
     let bg = if root.style.background.is_visible() {
         root.style.background.rgb()
     } else {
-        0xffffff
+        paper_rgb
     };
     let full = RECT { left: 0, top: 0, right: vw, bottom: vh };
     c.fill(&full, bg);
@@ -247,7 +320,14 @@ pub fn render_page(
         }
     }
 
-    paint_box(c, root, images, vw as f32, vh as f32, scroll_x, scroll_y, false, 0.0, fonts);
+    let env = PaintEnv {
+        images,
+        vw: vw as f32,
+        vh: vh as f32,
+        canvases,
+        media_states,
+    };
+    paint_box(c, &env, root, scroll_x, scroll_y, 0.0, true, fonts);
 
     for &(m, active) in find_matches {
         let mr = RECT {
@@ -303,39 +383,40 @@ pub fn render_page(
 #[allow(clippy::too_many_arguments)]
 fn paint_box(
     c: &Canvas,
+    env: &PaintEnv<'_>,
     b: &LayoutBox,
-    images: &HashMap<String, Rc<Image>>,
-    vw: f32,
-    vh: f32,
     scroll_x: f32,
     scroll_y: f32,
-    in_fixed: bool,
     sticky_off: f32,
+    as_sc: bool,
     fonts: &mut FontCache,
 ) {
     if b.style.opacity <= 0.001 {
         return;
     }
-    let now_fixed = in_fixed || b.style.position == Position::Fixed;
-    let eff_scroll_x = if now_fixed { 0.0 } else { scroll_x };
-    let eff_scroll_y = if now_fixed { 0.0 } else { scroll_y };
-    let next_sticky = sticky_off + sticky_delta(b, eff_scroll_y);
+    let is_fixed = b.style.position == Position::Fixed;
+    let (eff_sx, eff_sy, next_sticky) = if is_fixed {
+        (0.0, 0.0, 0.0)
+    } else {
+        (scroll_x, scroll_y, sticky_off + sticky_delta(b, scroll_y))
+    };
     let screen_rect = RectF {
-        x: b.rect.x - eff_scroll_x,
-        y: b.rect.y - eff_scroll_y + next_sticky,
+        x: b.rect.x - eff_sx,
+        y: b.rect.y - eff_sy + next_sticky,
         w: b.rect.w,
         h: b.rect.h,
     };
 
     let can_cull = !b.has_special_desc
         && b.style.transform.is_empty()
-        && !now_fixed
+        && b.style.box_shadows.is_empty()
+        && !is_fixed
         && b.style.position == Position::Static;
     let can_cull_x = can_cull && (b.children.is_empty() || b.style.clips_overflow());
-    if can_cull && (screen_rect.y + screen_rect.h < -40.0 || screen_rect.y > vh + 40.0) {
+    if can_cull && (screen_rect.y + screen_rect.h < -40.0 || screen_rect.y > env.vh + 40.0) {
         return;
     }
-    if can_cull_x && (screen_rect.x + screen_rect.w < -40.0 || screen_rect.x > vw + 40.0) {
+    if can_cull_x && (screen_rect.x + screen_rect.w < -40.0 || screen_rect.x > env.vw + 40.0) {
         return;
     }
 
@@ -367,8 +448,8 @@ fn paint_box(
         };
         let bx = (bounds.x.floor() as i32).max(0);
         let by = (bounds.y.floor() as i32).max(0);
-        let br = ((bounds.x + bounds.w).ceil() as i32).min(vw.ceil() as i32);
-        let bb = ((bounds.y + bounds.h).ceil() as i32).min(vh.ceil() as i32);
+        let br = ((bounds.x + bounds.w).ceil() as i32).min(env.vw.ceil() as i32);
+        let bb = ((bounds.y + bounds.h).ceil() as i32).min(env.vh.ceil() as i32);
         let tw = br - bx;
         let th = bb - by;
         if tw > 0 && th > 0 {
@@ -380,7 +461,7 @@ fn paint_box(
                 if let Some(m) = mat {
                     tc.concat_transform(&m.0);
                 }
-                paint_box_contents(&tc, b, screen_rect, images, vw, vh, scroll_x, scroll_y, now_fixed, next_sticky, fonts);
+                paint_box_contents(&tc, env, b, screen_rect, eff_sx, eff_sy, next_sticky, as_sc, fonts);
             }
             let alpha = (b.style.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
             c.alpha_blend_surface(&tmp, bx, by, tw, th, alpha);
@@ -394,7 +475,7 @@ fn paint_box(
         st
     });
 
-    paint_box_contents(c, b, screen_rect, images, vw, vh, scroll_x, scroll_y, now_fixed, next_sticky, fonts);
+    paint_box_contents(c, env, b, screen_rect, eff_sx, eff_sy, next_sticky, as_sc, fonts);
 
     if let Some(st) = tf_state {
         c.restore_state(st);
@@ -402,17 +483,486 @@ fn paint_box(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_box_contents(
+fn paint_stacking_path(
+    c: &Canvas,
+    env: &PaintEnv<'_>,
+    sc: &LayoutBox,
+    path: &[usize],
+    child_sx: f32,
+    child_sy: f32,
+    sticky_off: f32,
+    fonts: &mut FontCache,
+) {
+    let mut cur = sc;
+    let mut sx = child_sx;
+    let mut sy = child_sy;
+    let mut st = sticky_off;
+    let mut saved: Vec<(i32, u32)> = Vec::new();
+    for &idx in &path[..path.len().saturating_sub(1)] {
+        let Some(anc) = cur.children.get(idx) else {
+            for s in saved.into_iter().rev() {
+                c.restore_state(s);
+            }
+            return;
+        };
+        let (eff_sx, eff_sy, next_st) = if anc.style.position == Position::Fixed {
+            (0.0, 0.0, 0.0)
+        } else {
+            (sx, sy, st + sticky_delta(anc, sy))
+        };
+        if anc.style.clips_overflow() {
+            let sr = RectF {
+                x: anc.rect.x - eff_sx,
+                y: anc.rect.y - eff_sy + next_st,
+                w: anc.rect.w,
+                h: anc.rect.h,
+            };
+            let r = RECT {
+                left: sr.x.round() as i32,
+                top: sr.y.round() as i32,
+                right: (sr.x + sr.w).round() as i32,
+                bottom: (sr.y + sr.h).round() as i32,
+            };
+            let rad = anc.style.border_radius.round() as i32;
+            let state = c.save_state();
+            if rad > 0 {
+                c.clip_round(&r, rad);
+            } else {
+                c.clip_rect(r.left, r.top, r.right - r.left, r.bottom - r.top);
+            }
+            saved.push(state);
+        }
+        sx = eff_sx + anc.scroll_x;
+        sy = eff_sy + anc.scroll_y;
+        st = next_st;
+        cur = anc;
+    }
+    if let Some(&last) = path.last() {
+        if let Some(target) = cur.children.get(last) {
+            paint_box(c, env, target, sx, sy, st, target.style.is_stacking_context(), fonts);
+        }
+    }
+    for s in saved.into_iter().rev() {
+        c.restore_state(s);
+    }
+}
+
+fn normalize_gradient_stops(stops: &[GradientStop]) -> Vec<(f32, u32, u8)> {
+    if stops.is_empty() {
+        return Vec::new();
+    }
+    let n = stops.len();
+    let mut positions: Vec<Option<f32>> = stops.iter().map(|s| s.pos.map(|p| p.clamp(0.0, 1.0))).collect();
+    if positions[0].is_none() {
+        positions[0] = Some(0.0);
+    }
+    if n > 1 && positions[n - 1].is_none() {
+        positions[n - 1] = Some(1.0);
+    }
+    let mut i = 0;
+    while i < n {
+        if positions[i].is_some() {
+            i += 1;
+            continue;
+        }
+        let start = i - 1;
+        let mut end = i;
+        while end < n && positions[end].is_none() {
+            end += 1;
+        }
+        let p0 = positions[start].unwrap_or(0.0);
+        let p1 = positions.get(end).copied().flatten().unwrap_or(1.0);
+        let span = (end - start) as f32;
+        for (offset, pos) in positions[start + 1..end].iter_mut().enumerate() {
+            *pos = Some(p0 + (p1 - p0) * ((offset + 1) as f32 / span));
+        }
+        i = end;
+    }
+    let mut prev = 0.0f32;
+    let mut out = Vec::with_capacity(n.max(2));
+    for (stop, opt_p) in stops.iter().zip(positions.into_iter()) {
+        let p = opt_p.unwrap_or(prev).clamp(prev, 1.0);
+        prev = p;
+        out.push((p, stop.color.rgb(), stop.color.a));
+    }
+    if out.len() == 1 {
+        let (_, rgb, a) = out[0];
+        out[0].0 = 0.0;
+        out.push((1.0, rgb, a));
+    }
+    out
+}
+
+fn hash_bytes<T: Hash>(val: T) -> u64 {
+    let mut h = DefaultHasher::new();
+    val.hash(&mut h);
+    h.finish()
+}
+
+fn paint_box_shadows(
     c: &Canvas,
     b: &LayoutBox,
+    r: &RECT,
+    inset: bool,
+    fonts: &mut FontCache,
+) {
+    let bw = r.right - r.left;
+    let bh = r.bottom - r.top;
+    if bw <= 0 || bh <= 0 || b.style.box_shadows.is_empty() {
+        return;
+    }
+    let rad = b.style.border_radius.max(0.0);
+    let rad_i = rad.round() as i32;
+    for sh in b.style.box_shadows.iter().rev() {
+        if sh.inset != inset || sh.color.a == 0 {
+            continue;
+        }
+        let blur = sh.blur.max(0.0);
+        let key = (
+            hash_bytes((
+                rad.to_bits(),
+                blur.to_bits(),
+                sh.spread.to_bits(),
+                sh.color.argb(),
+                inset,
+            )),
+            bw as u32,
+            bh as u32,
+        );
+        if !fonts.shadow_cache.contains_key(&key) {
+            if let Some(entry) = draw_rounded_shadow_bgra(
+                bw as u32,
+                bh as u32,
+                rad,
+                blur,
+                sh.spread,
+                sh.color.rgb(),
+                sh.color.a,
+                inset,
+            ) {
+                if fonts.shadow_cache.len() >= MAX_RASTER_CACHE {
+                    fonts.shadow_cache.clear();
+                }
+                fonts.shadow_cache.insert(key, entry);
+            }
+        }
+        if let Some((sw, sh_h, ref pixels)) = fonts.shadow_cache.get(&key) {
+            let ox = sh.offset_x.round() as i32;
+            let oy = sh.offset_y.round() as i32;
+            let (dx, dy) = if inset {
+                (r.left + ox, r.top + oy)
+            } else {
+                let pad_x = ((*sw as f32 - bw as f32) * 0.5).round() as i32;
+                let pad_y = ((*sh_h as f32 - bh as f32) * 0.5).round() as i32;
+                (r.left + ox - pad_x, r.top + oy - pad_y)
+            };
+            c.blit_bgra(dx, dy, *sw as i32, *sh_h as i32, *sw, *sh_h, pixels);
+        } else if !inset {
+            let ox = sh.offset_x.round() as i32;
+            let oy = sh.offset_y.round() as i32;
+            let sp = sh.spread.round() as i32;
+            let fb = RECT {
+                left: r.left + ox - sp,
+                top: r.top + oy - sp,
+                right: r.right + ox + sp,
+                bottom: r.bottom + oy + sp,
+            };
+            c.round(&fb, (rad_i + sp).max(0), sh.color.argb());
+        }
+    }
+}
+
+fn paint_background_image(
+    c: &Canvas,
+    env: &PaintEnv<'_>,
+    b: &LayoutBox,
+    r: &RECT,
+    rad: i32,
+    fonts: &mut FontCache,
+) {
+    let bw = r.right - r.left;
+    let bh = r.bottom - r.top;
+    if bw <= 0 || bh <= 0 {
+        return;
+    }
+    match &b.style.background_image {
+        BackgroundImage::None => {}
+        BackgroundImage::Url(url) => {
+            if let Some(img) = env.images.get(url) {
+                if rad > 0 {
+                    c.image_round(img, r, rad);
+                } else {
+                    c.image(img, r);
+                }
+            }
+        }
+        BackgroundImage::LinearGradient { angle_deg, stops } => {
+            let norm = normalize_gradient_stops(stops);
+            if norm.is_empty() {
+                return;
+            }
+            let rw = (bw as u32).clamp(1, MAX_D2D_DIM);
+            let rh = (bh as u32).clamp(1, MAX_D2D_DIM);
+            let radius = b.style.border_radius.max(0.0);
+            let mut h = DefaultHasher::new();
+            0u8.hash(&mut h);
+            angle_deg.to_bits().hash(&mut h);
+            radius.to_bits().hash(&mut h);
+            for &(p, rgb, a) in &norm {
+                p.to_bits().hash(&mut h);
+                rgb.hash(&mut h);
+                a.hash(&mut h);
+            }
+            let key = (h.finish(), rw, rh);
+            if !fonts.grad_cache.contains_key(&key) {
+                if let Some(pixels) = draw_linear_gradient_bgra(rw, rh, *angle_deg, radius, &norm) {
+                    if fonts.grad_cache.len() >= MAX_RASTER_CACHE {
+                        fonts.grad_cache.clear();
+                    }
+                    fonts.grad_cache.insert(key, pixels);
+                }
+            }
+            if let Some(pixels) = fonts.grad_cache.get(&key) {
+                c.blit_bgra(r.left, r.top, bw, bh, rw, rh, pixels);
+            }
+        }
+        BackgroundImage::RadialGradient { stops } => {
+            let norm = normalize_gradient_stops(stops);
+            if norm.is_empty() {
+                return;
+            }
+            let rw = (bw as u32).clamp(1, MAX_D2D_DIM);
+            let rh = (bh as u32).clamp(1, MAX_D2D_DIM);
+            let radius = b.style.border_radius.max(0.0);
+            let mut h = DefaultHasher::new();
+            1u8.hash(&mut h);
+            radius.to_bits().hash(&mut h);
+            for &(p, rgb, a) in &norm {
+                p.to_bits().hash(&mut h);
+                rgb.hash(&mut h);
+                a.hash(&mut h);
+            }
+            let key = (h.finish(), rw, rh);
+            if !fonts.grad_cache.contains_key(&key) {
+                if let Some(pixels) = draw_radial_gradient_bgra(rw, rh, radius, &norm) {
+                    if fonts.grad_cache.len() >= MAX_RASTER_CACHE {
+                        fonts.grad_cache.clear();
+                    }
+                    fonts.grad_cache.insert(key, pixels);
+                }
+            }
+            if let Some(pixels) = fonts.grad_cache.get(&key) {
+                c.blit_bgra(r.left, r.top, bw, bh, rw, rh, pixels);
+            }
+        }
+    }
+}
+
+fn format_media_time(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "0:00".to_string();
+    }
+    let total = secs.floor() as u64;
+    let m = total / 60;
+    let s = total % 60;
+    if m >= 60 {
+        format!("{}:{:02}:{:02}", m / 60, m % 60, s)
+    } else {
+        format!("{}:{:02}", m, s)
+    }
+}
+
+fn draw_play_pause_icon(c: &Canvas, cx: i32, cy: i32, playing: bool, color: u32) {
+    if playing {
+        c.shade(&RECT { left: cx - 5, top: cy - 5, right: cx - 2, bottom: cy + 5 }, color);
+        c.shade(&RECT { left: cx + 2, top: cy - 5, right: cx + 5, bottom: cy + 5 }, color);
+    } else {
+        for col in 0..9 {
+            let half = (8 - col) / 2;
+            c.shade(
+                &RECT {
+                    left: cx - 4 + col,
+                    top: cy - half,
+                    right: cx - 3 + col,
+                    bottom: cy + half + 1,
+                },
+                color,
+            );
+        }
+    }
+}
+
+fn draw_mute_icon(c: &Canvas, cx: i32, cy: i32, muted: bool, color: u32) {
+    c.shade(&RECT { left: cx - 6, top: cy - 3, right: cx - 2, bottom: cy + 3 }, color);
+    c.shade(&RECT { left: cx - 2, top: cy - 5, right: cx, bottom: cy + 5 }, color);
+    if muted {
+        let mut i = -4;
+        while i <= 4 {
+            c.shade(&RECT { left: cx + 3 + i / 2, top: cy + i / 2, right: cx + 5 + i / 2, bottom: cy + i / 2 + 2 }, 0xffff_6b6b);
+            i += 2;
+        }
+        c.shade(&RECT { left: cx + 2, top: cy - 3, right: cx + 4, bottom: cy + 3 }, 0xffff_6b6b);
+    } else {
+        c.shade(&RECT { left: cx + 2, top: cy - 3, right: cx + 3, bottom: cy + 3 }, color);
+        c.shade(&RECT { left: cx + 4, top: cy - 5, right: cx + 5, bottom: cy + 5 }, color);
+    }
+}
+
+fn draw_video_box(
+    c: &Canvas,
+    env: &PaintEnv<'_>,
+    node: NodeId,
+    poster: Option<&str>,
+    r: &RECT,
+    rad: i32,
+    fonts: &mut FontCache,
+) {
+    let bw = r.right - r.left;
+    let bh = r.bottom - r.top;
+    if bw <= 0 || bh <= 0 {
+        return;
+    }
+    if rad > 0 {
+        c.round(r, rad, 0xff10_1014);
+    } else {
+        c.shade(r, 0xff10_1014);
+    }
+    if let Some(poster_url) = poster {
+        if let Some(img) = env.images.get(poster_url) {
+            if rad > 0 {
+                c.image_round(img, r, rad);
+            } else {
+                c.image(img, r);
+            }
+        }
+    }
+    let (playing, pos, dur, muted) = env
+        .media_states
+        .and_then(|m| m.get(&node).copied())
+        .unwrap_or((false, 0.0, 0.0, false));
+    if bh < 36 || bw < 80 {
+        return;
+    }
+    let bar_h = 34.min(bh / 2).max(24);
+    let bar = RECT {
+        left: r.left,
+        top: r.bottom - bar_h,
+        right: r.right,
+        bottom: r.bottom,
+    };
+    c.shade(&bar, 0xcc14_141a);
+    let cy = (bar.top + bar.bottom) / 2;
+    draw_play_pause_icon(c, bar.left + 18, cy, playing, 0xffff_ffff);
+
+    let right_icons_w = if bw >= 180 { 52 } else { 28 };
+    let time_w = if bw >= 260 { 84 } else { 0 };
+    let track_l = bar.left + 36;
+    let track_r = (bar.right - right_icons_w - time_w - 8).max(track_l + 16);
+    let track = RECT { left: track_l, top: cy - 2, right: track_r, bottom: cy + 2 };
+    c.round(&track, 2, 0x66ff_ffff);
+    let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
+    let fill_w = ((track.right - track.left) as f64 * frac).round() as i32;
+    if fill_w > 0 {
+        c.round(&RECT { right: (track.left + fill_w).min(track.right), ..track }, 2, 0xff4f_8cff);
+    }
+
+    if time_w > 0 {
+        let label = format!("{} / {}", format_media_time(pos), format_media_time(dur));
+        let font = fonts.get(&[], 11.0, false, false, false, false, false);
+        let trc = RECT {
+            left: track_r + 6,
+            top: bar.top,
+            right: bar.right - right_icons_w - 2,
+            bottom: bar.bottom,
+        };
+        draw_text_flags(
+            c,
+            &label,
+            &trc,
+            font,
+            Color { r: 220, g: 220, b: 230, a: 255 },
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    }
+
+    draw_mute_icon(c, bar.right - if bw >= 180 { 40 } else { 16 }, cy, muted, 0xffe8_e8f0);
+    if bw >= 180 {
+        let fx = bar.right - 16;
+        c.ring(
+            &RECT { left: fx - 5, top: cy - 4, right: fx + 5, bottom: cy + 4 },
+            1,
+            1,
+            0xffe8_e8f0,
+            0xffe8_e8f0,
+        );
+    }
+}
+
+fn draw_audio_box(
+    c: &Canvas,
+    env: &PaintEnv<'_>,
+    node: NodeId,
+    r: &RECT,
+    fonts: &mut FontCache,
+) {
+    let bw = r.right - r.left;
+    let bh = r.bottom - r.top;
+    if bw <= 0 || bh <= 0 {
+        return;
+    }
+    let pill_rad = (bh / 2).min(20);
+    c.round(r, pill_rad, 0xff1e_1e26);
+    c.ring(r, pill_rad, 1, 0xff3a_3a46, 0xff3a_3a46);
+    let (playing, pos, dur, muted) = env
+        .media_states
+        .and_then(|m| m.get(&node).copied())
+        .unwrap_or((false, 0.0, 0.0, false));
+    let cy = (r.top + r.bottom) / 2;
+    draw_play_pause_icon(c, r.left + 20, cy, playing, 0xffff_ffff);
+
+    let time_w = if bw >= 200 { 80 } else { 0 };
+    let track_l = r.left + 38;
+    let track_r = (r.right - 34 - time_w).max(track_l + 12);
+    if bw >= 80 {
+        let track = RECT { left: track_l, top: cy - 2, right: track_r, bottom: cy + 2 };
+        c.round(&track, 2, 0x55ff_ffff);
+        let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
+        let fill_w = ((track.right - track.left) as f64 * frac).round() as i32;
+        if fill_w > 0 {
+            c.round(&RECT { right: (track.left + fill_w).min(track.right), ..track }, 2, 0xff4f_8cff);
+        }
+    }
+    if time_w > 0 {
+        let label = format!("{} / {}", format_media_time(pos), format_media_time(dur));
+        let font = fonts.get(&[], 11.0, false, false, false, false, false);
+        let trc = RECT {
+            left: track_r + 6,
+            top: r.top,
+            right: r.right - 30,
+            bottom: r.bottom,
+        };
+        draw_text_flags(
+            c,
+            &label,
+            &trc,
+            font,
+            Color { r: 220, g: 220, b: 230, a: 255 },
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    }
+    draw_mute_icon(c, r.right - 18, cy, muted, 0xffe8_e8f0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_box_contents(
+    c: &Canvas,
+    env: &PaintEnv<'_>,
+    b: &LayoutBox,
     sr: RectF,
-    images: &HashMap<String, Rc<Image>>,
-    vw: f32,
-    vh: f32,
-    scroll_x: f32,
-    scroll_y: f32,
-    now_fixed: bool,
+    eff_sx: f32,
+    eff_sy: f32,
     next_sticky: f32,
+    as_sc: bool,
     fonts: &mut FontCache,
 ) {
     let r = RECT {
@@ -422,13 +972,28 @@ fn paint_box_contents(
         bottom: (sr.y + sr.h).round() as i32,
     };
     let rad = b.style.border_radius.round() as i32;
+    let is_bg_box = !matches!(b.kind, BoxKind::TextRun { .. } | BoxKind::Hr);
 
-    if !matches!(b.kind, BoxKind::TextRun { .. } | BoxKind::Hr) && b.style.background.is_visible() {
-        let argb = b.style.background.argb();
-        if rad > 0 {
-            c.round(&r, rad, argb);
-        } else {
-            c.shade(&r, argb);
+    if is_bg_box {
+        paint_box_shadows(c, b, &r, false, fonts);
+        if b.style.background.is_visible() {
+            let argb = b.style.background.argb();
+            if rad > 0 {
+                c.round(&r, rad, argb);
+            } else {
+                c.shade(&r, argb);
+            }
+        }
+        paint_background_image(c, env, b, &r, rad, fonts);
+        if b.style.box_shadows.iter().any(|sh| sh.inset && sh.color.a > 0) {
+            let st = c.save_state();
+            if rad > 0 {
+                c.clip_round(&r, rad);
+            } else {
+                c.clip_rect(r.left, r.top, r.right - r.left, r.bottom - r.top);
+            }
+            paint_box_shadows(c, b, &r, true, fonts);
+            c.restore_state(st);
         }
     }
 
@@ -476,7 +1041,7 @@ fn paint_box_contents(
             draw_text_raw(c, text, &r, font, b.style.color);
         }
         BoxKind::Image { src, alt, .. } => {
-            if let Some(img) = images.get(src) {
+            if let Some(img) = env.images.get(src) {
                 if rad > 0 {
                     c.image_round(img, &r, rad);
                 } else {
@@ -489,6 +1054,45 @@ fn paint_box_contents(
                     draw_text_raw(c, alt, &RECT { left: r.left + 4, right: r.right - 4, ..r }, font, Color { r: 100, g: 100, b: 110, a: 255 });
                 }
             }
+        }
+        BoxKind::Svg { xml } => {
+            let tw = r.right - r.left;
+            let th = r.bottom - r.top;
+            if tw > 0 && th > 0 && !xml.is_empty() {
+                let rw = (tw as u32).clamp(1, MAX_D2D_DIM);
+                let rh = (th as u32).clamp(1, MAX_D2D_DIM);
+                let key = (hash_bytes(xml), rw, rh);
+                if !fonts.svg_cache.contains_key(&key) {
+                    if let Some(entry) = rasterize_svg(xml, rw, rh) {
+                        if fonts.svg_cache.len() >= MAX_RASTER_CACHE {
+                            fonts.svg_cache.clear();
+                        }
+                        fonts.svg_cache.insert(key, entry);
+                    }
+                }
+                if let Some((sw, sh, ref pixels)) = fonts.svg_cache.get(&key) {
+                    c.blit_bgra(r.left, r.top, tw, th, *sw, *sh, pixels);
+                }
+            }
+        }
+        BoxKind::Canvas { node } => {
+            if let Some(cb) = env.canvases.and_then(|m| m.get(node)) {
+                c.blit_bgra(
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    cb.width,
+                    cb.height,
+                    &cb.pixels,
+                );
+            }
+        }
+        BoxKind::Video { node, poster, .. } => {
+            draw_video_box(c, env, *node, poster.as_deref(), &r, rad, fonts);
+        }
+        BoxKind::Audio { node, .. } => {
+            draw_audio_box(c, env, *node, &r, fonts);
         }
         BoxKind::Input { value, placeholder, password, focused, multiline } => {
             let border = if *focused { 0xff0b_57d0 } else { 0xff88_8892 };
@@ -578,9 +1182,75 @@ fn paint_box_contents(
         None
     };
 
-    let order = paint_child_order(&b.children);
-    for idx in order {
-        paint_box(c, &b.children[idx], images, vw, vh, scroll_x, scroll_y, now_fixed, next_sticky, fonts);
+    let child_sx = eff_sx + b.scroll_x;
+    let child_sy = eff_sy + b.scroll_y;
+    if as_sc {
+        let layers = collect_stacking_layers(b);
+        for path in &layers.neg {
+            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, fonts);
+        }
+        for ch in &b.children {
+            if is_promoted_child(ch) {
+                continue;
+            }
+            paint_box(c, env, ch, child_sx, child_sy, next_sticky, false, fonts);
+        }
+        for path in &layers.zero {
+            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, fonts);
+        }
+        for path in &layers.pos {
+            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, fonts);
+        }
+    } else {
+        for ch in &b.children {
+            if is_promoted_child(ch) {
+                continue;
+            }
+            paint_box(c, env, ch, child_sx, child_sy, next_sticky, false, fonts);
+        }
+    }
+
+    let inner_w = r.right - r.left;
+    let inner_h = r.bottom - r.top;
+    let has_v = matches!(b.style.overflow_y, Overflow::Auto | Overflow::Scroll)
+        && b.scroll_content_h > b.rect.h + 1.0
+        && inner_h > 12
+        && inner_w > 10;
+    let has_h = matches!(b.style.overflow_x, Overflow::Auto | Overflow::Scroll)
+        && b.scroll_content_w > b.rect.w + 1.0
+        && inner_w > 12
+        && inner_h > 10;
+    if has_v {
+        let track_h = if has_h { (inner_h - 8).max(12) } else { inner_h };
+        let ratio = (b.rect.h / b.scroll_content_h).clamp(0.08, 1.0);
+        let thumb_h = (track_h as f32 * ratio).max(14.0).min(track_h as f32) as i32;
+        let max_sy = (b.scroll_content_h - b.rect.h).max(1.0);
+        let thumb_y = ((b.scroll_y / max_sy).clamp(0.0, 1.0) * (track_h - thumb_h) as f32) as i32;
+        let sb = RECT {
+            left: r.right - 7,
+            top: r.top + thumb_y + 2,
+            right: r.right - 2,
+            bottom: (r.top + thumb_y + thumb_h - 2).min(r.top + track_h),
+        };
+        if sb.bottom > sb.top {
+            c.round(&sb, 2, 0x6688_8888);
+        }
+    }
+    if has_h {
+        let track_w = if has_v { (inner_w - 8).max(12) } else { inner_w };
+        let ratio = (b.rect.w / b.scroll_content_w).clamp(0.08, 1.0);
+        let thumb_w = (track_w as f32 * ratio).max(14.0).min(track_w as f32) as i32;
+        let max_sx = (b.scroll_content_w - b.rect.w).max(1.0);
+        let thumb_x = ((b.scroll_x / max_sx).clamp(0.0, 1.0) * (track_w - thumb_w) as f32) as i32;
+        let sb = RECT {
+            left: r.left + thumb_x + 2,
+            top: r.bottom - 7,
+            right: (r.left + thumb_x + thumb_w - 2).min(r.left + track_w),
+            bottom: r.bottom - 2,
+        };
+        if sb.right > sb.left {
+            c.round(&sb, 2, 0x6688_8888);
+        }
     }
 
     if let Some(st) = clip_state {

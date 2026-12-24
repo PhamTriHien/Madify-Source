@@ -1,6 +1,7 @@
 // Penyesuai Madify untuk ekstensi. Di WebView2 setiap tab adalah "jendela" tersendiri dan popup ekstensi
 // dihitung sebagai tab, jadi tanpa ini ekstensi mengira popup-nya sendiri adalah halaman yang sedang dibuka.
 (() => {
+  if (globalThis.__madify_native_ext__) return;
   if (self.location.protocol !== 'chrome-extension:') return;
   const c = globalThis.chrome;
   if (!c?.runtime?.getManifest || c.runtime.__madify) return;

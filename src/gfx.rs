@@ -467,6 +467,48 @@ impl Canvas {
         }
     }
 
+    pub fn blit_bgra(
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        src_w: u32,
+        src_h: u32,
+        pixels: &[u32],
+    ) {
+        if w <= 0
+            || h <= 0
+            || src_w == 0
+            || src_h == 0
+            || pixels.len() != (src_w as usize).saturating_mul(src_h as usize)
+        {
+            return;
+        }
+        let src = Surface::from_pixels(self.dc, pixels, src_w as i32, src_h as i32);
+        let bf = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            let _ = GdiAlphaBlend(
+                self.dc,
+                x,
+                y,
+                w,
+                h,
+                src.dc,
+                0,
+                0,
+                src_w as i32,
+                src_h as i32,
+                bf,
+            );
+        }
+    }
+
     /// Gambar memenuhi area tanpa mengubah rasio (seperti "cover").
     pub fn cover(&self, img: &Image, w: i32, h: i32) {
         let (iw, ih) = img.size();

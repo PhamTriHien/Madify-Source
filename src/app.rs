@@ -143,6 +143,8 @@ pub enum Ev {
     CloseOthers(u64),
     Duplicate(u64),
     Mute(u64),
+    Audio(u64, bool),
+    PageFullscreen(u64, bool),
     Pin(u64),
     Group(u64, u8),
     GroupMenu(u64),
@@ -1626,6 +1628,30 @@ impl App {
                     self.sync_ext_tabs();
                 }
             }
+            Ev::Audio(id, playing) => {
+                if let Some(i) = self.index(id) {
+                    if self.tabs[i].audio != playing {
+                        self.tabs[i].audio = playing;
+                        self.sync_ext_tabs();
+                    } else {
+                        paint = false;
+                    }
+                } else {
+                    paint = false;
+                }
+            }
+            Ev::PageFullscreen(id, on) => {
+                if (!on || self.tabs.get(self.active).is_some_and(|t| t.id == id)) && self.page_full != on {
+                    self.page_full = on;
+                    self.peek = false;
+                    self.sync();
+                    if let Some(v) = self.tabs.get(self.active).filter(|t| t.page == Page::Web).and_then(|t| t.view.as_ref()) {
+                        v.focus();
+                    }
+                } else {
+                    paint = false;
+                }
+            }
             Ev::GroupMenu(id) => {
                 if self.index(id).is_some() {
                     self.modals.push(Modal::GroupMenu(id));
@@ -1751,13 +1777,14 @@ impl App {
                 self.save_all();
             }
             Ev::ClearData => {
-                if let Some(v) = self.tabs.iter().filter(|t| t.burn.is_none()).find_map(|t| t.view.as_ref()) {
+                for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
                     v.clear_data();
-                } else if let Some(env) = &self.env {
-                    env.jar.clear();
-                } else {
-                    let _ = std::fs::remove_file(self.dir.join("cookies.json"));
                 }
+                if let Some(env) = &self.env {
+                    env.jar.clear();
+                }
+                let _ = std::fs::remove_file(self.dir.join("cookies.json"));
+                let _ = std::fs::remove_file(self.dir.join("local_storage.json"));
                 self.modals.push(Modal::Msg(tr("Cookie, cache, dan data situs dihapus.").into()));
             }
             Ev::Cmd(c) => self.command(c),

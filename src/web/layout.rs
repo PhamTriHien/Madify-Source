@@ -1,7 +1,7 @@
 use crate::web::css::{
-    AlignItems, Clear, ComputedStyle, CursorKind, Display, Edges, FlexDirection, Float,
-    GridPlacement, GridTrack, JustifyContent, Position, SizeVal, TextAlign, TransformOp,
-    WhiteSpace,
+    AlignItems, CalcExpr, Clear, ComputedStyle, CursorKind, Display, Edges, FlexDirection, Float,
+    GridPlacement, GridTrack, JustifyContent, Overflow, Position, PseudoStyles, SizeVal,
+    TextAlign, TransformOp, WhiteSpace,
 };
 use crate::web::dom::{Document, NodeId, NodeKind};
 use std::collections::HashMap;
@@ -118,6 +118,10 @@ pub enum BoxKind {
     Container,
     TextRun { text: String, link_href: Option<String>, link_node: Option<NodeId> },
     Image { src: String, alt: String, link_href: Option<String>, link_node: Option<NodeId> },
+    Svg { xml: String },
+    Video { node: NodeId, src: String, poster: Option<String> },
+    Audio { node: NodeId, src: String },
+    Canvas { node: NodeId },
     Input { value: String, placeholder: String, password: bool, focused: bool, multiline: bool },
     Button { label: String },
     Checkbox { checked: bool },
@@ -133,7 +137,44 @@ pub struct LayoutBox {
     pub kind: BoxKind,
     pub sticky_bounds: Option<RectF>,
     pub has_special_desc: bool,
+    pub scroll_content_w: f32,
+    pub scroll_content_h: f32,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
     pub children: Vec<LayoutBox>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StackingLayers {
+    pub neg: Vec<Vec<usize>>,
+    pub zero: Vec<Vec<usize>>,
+    pub pos: Vec<Vec<usize>>,
+}
+
+struct BuildCtx<'a> {
+    focused: Option<NodeId>,
+    metrics: &'a dyn TextMetrics,
+    img_sizes: &'a HashMap<String, (u32, u32)>,
+    box_scrolls: &'a HashMap<NodeId, (f32, f32)>,
+    pseudos: Option<&'a PseudoStyles>,
+}
+
+impl LayoutBox {
+    fn leaf(node: NodeId, rect: RectF, style: ComputedStyle, kind: BoxKind) -> Self {
+        Self {
+            node,
+            rect,
+            style,
+            kind,
+            sticky_bounds: None,
+            has_special_desc: false,
+            scroll_content_w: 0.0,
+            scroll_content_h: 0.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            children: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -141,6 +182,7 @@ pub struct HitInfo {
     pub node: NodeId,
     pub link_href: Option<String>,
     pub link_node: Option<NodeId>,
+    pub image_src: Option<String>,
     pub cursor: CursorKind,
     pub is_input: bool,
     pub is_button: bool,
@@ -162,7 +204,14 @@ pub fn sticky_delta(b: &LayoutBox, scroll_y: f32) -> f32 {
         return 0.0;
     }
     let Some(bounds) = b.sticky_bounds else { return 0.0 };
-    if let SizeVal::Px(top_off) = b.style.top {
+    let top_opt = if let Some(ref expr) = b.style.top_calc {
+        Some(expr.eval(bounds.h))
+    } else if let SizeVal::Px(top_off) = b.style.top {
+        Some(top_off)
+    } else {
+        None
+    };
+    if let Some(top_off) = top_opt {
         let want = scroll_y + top_off - b.rect.y;
         let max_d = (bounds.y + bounds.h - b.rect.h - b.rect.y).max(0.0);
         want.clamp(0.0, max_d)
@@ -171,39 +220,61 @@ pub fn sticky_delta(b: &LayoutBox, scroll_y: f32) -> f32 {
     }
 }
 
-pub fn paint_child_order(children: &[LayoutBox]) -> Vec<usize> {
-    let mut neg: Vec<(i32, usize)> = Vec::new();
-    let mut flow: Vec<usize> = Vec::new();
-    let mut zero: Vec<usize> = Vec::new();
-    let mut pos: Vec<(i32, usize)> = Vec::new();
-
-    for (i, c) in children.iter().enumerate() {
-        let positioned = c.style.position != Position::Static;
-        if let Some(z) = c.style.z_index.filter(|_| positioned || c.style.is_stacking_context()) {
-            if z < 0 {
-                neg.push((z, i));
-            } else if z > 0 {
-                pos.push((z, i));
-            } else {
-                zero.push(i);
-            }
-        } else if positioned || c.style.is_stacking_context() {
-            zero.push(i);
-        } else {
-            flow.push(i);
-        }
-    }
-    neg.sort_by_key(|&(z, i)| (z, i));
-    pos.sort_by_key(|&(z, i)| (z, i));
-
-    let mut out = Vec::with_capacity(children.len());
-    out.extend(neg.into_iter().map(|(_, i)| i));
-    out.extend(flow);
-    out.extend(zero);
-    out.extend(pos.into_iter().map(|(_, i)| i));
-    out
+#[inline]
+pub fn is_promoted_child(b: &LayoutBox) -> bool {
+    b.style.position != Position::Static || b.style.is_stacking_context()
 }
 
+pub fn collect_stacking_layers(sc: &LayoutBox) -> StackingLayers {
+    fn walk(
+        cur: &LayoutBox,
+        prefix: &mut Vec<usize>,
+        seq: &mut usize,
+        neg: &mut Vec<(i32, usize, Vec<usize>)>,
+        zero: &mut Vec<Vec<usize>>,
+        pos: &mut Vec<(i32, usize, Vec<usize>)>,
+    ) {
+        for (i, ch) in cur.children.iter().enumerate() {
+            prefix.push(i);
+            let positioned = ch.style.position != Position::Static;
+            let creates_sc = ch.style.is_stacking_context();
+            if creates_sc {
+                let z = ch.style.z_index.unwrap_or(0);
+                let order = *seq;
+                *seq += 1;
+                if z < 0 {
+                    neg.push((z, order, prefix.clone()));
+                } else if z > 0 {
+                    pos.push((z, order, prefix.clone()));
+                } else {
+                    zero.push(prefix.clone());
+                }
+            } else if positioned {
+                zero.push(prefix.clone());
+                walk(ch, prefix, seq, neg, zero, pos);
+            } else {
+                walk(ch, prefix, seq, neg, zero, pos);
+            }
+            prefix.pop();
+        }
+    }
+
+    let mut prefix = Vec::new();
+    let mut seq = 0usize;
+    let mut neg = Vec::new();
+    let mut zero = Vec::new();
+    let mut pos = Vec::new();
+    walk(sc, &mut prefix, &mut seq, &mut neg, &mut zero, &mut pos);
+    neg.sort_by_key(|&(z, order, _)| (z, order));
+    pos.sort_by_key(|&(z, order, _)| (z, order));
+    StackingLayers {
+        neg: neg.into_iter().map(|(_, _, p)| p).collect(),
+        zero,
+        pos: pos.into_iter().map(|(_, _, p)| p).collect(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn build_layout(
     doc: &Document,
     styles: &[ComputedStyle],
@@ -214,12 +285,47 @@ pub fn build_layout(
     metrics: &dyn TextMetrics,
     img_sizes: &HashMap<String, (u32, u32)>,
 ) -> (LayoutBox, f32) {
+    let empty_scrolls = HashMap::new();
+    build_layout_ext(
+        doc,
+        styles,
+        viewport_w,
+        viewport_h,
+        zoom,
+        focused,
+        metrics,
+        img_sizes,
+        &empty_scrolls,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_layout_ext(
+    doc: &Document,
+    styles: &[ComputedStyle],
+    viewport_w: f32,
+    viewport_h: f32,
+    zoom: f32,
+    focused: Option<NodeId>,
+    metrics: &dyn TextMetrics,
+    img_sizes: &HashMap<String, (u32, u32)>,
+    box_scrolls: &HashMap<NodeId, (f32, f32)>,
+    pseudos: Option<&PseudoStyles>,
+) -> (LayoutBox, f32) {
     let z = zoom.max(0.25);
     let eff_w = (viewport_w / z).max(120.0);
     let eff_h = (viewport_h / z).max(120.0);
     let root_node = doc.body().unwrap_or(doc.root);
     let root_style = styles.get(root_node.0).cloned().unwrap_or_default();
     let vp_rect = RectF { x: 0.0, y: 0.0, w: eff_w, h: eff_h };
+    let ctx = BuildCtx {
+        focused,
+        metrics,
+        img_sizes,
+        box_scrolls,
+        pseudos,
+    };
     let mut root_box = layout_block(
         doc,
         styles,
@@ -233,9 +339,7 @@ pub fn build_layout(
         vp_rect,
         None,
         None,
-        focused,
-        metrics,
-        img_sizes,
+        &ctx,
     );
     if root_box.rect.w < eff_w {
         root_box.rect.w = eff_w;
@@ -268,11 +372,37 @@ fn scale_size(s: SizeVal, z: f32) -> SizeVal {
     }
 }
 
+fn scale_calc(e: &mut CalcExpr, z: f32) {
+    match e {
+        CalcExpr::Px(px) => *px *= z,
+        CalcExpr::Pct(_) => {}
+        CalcExpr::Add(a, b) | CalcExpr::Sub(a, b) => {
+            scale_calc(a, z);
+            scale_calc(b, z);
+        }
+        CalcExpr::Mul(a, _) | CalcExpr::Div(a, _) => scale_calc(a, z),
+        CalcExpr::Min(items) | CalcExpr::Max(items) => {
+            for it in items {
+                scale_calc(it, z);
+            }
+        }
+        CalcExpr::Clamp(lo, val, hi) => {
+            scale_calc(lo, z);
+            scale_calc(val, z);
+            scale_calc(hi, z);
+        }
+    }
+}
+
 fn scale_box(b: &mut LayoutBox, z: f32) {
     b.rect.x *= z;
     b.rect.y *= z;
     b.rect.w *= z;
     b.rect.h *= z;
+    b.scroll_content_w *= z;
+    b.scroll_content_h *= z;
+    b.scroll_x *= z;
+    b.scroll_y *= z;
     if let Some(sb) = &mut b.sticky_bounds {
         sb.x *= z;
         sb.y *= z;
@@ -289,6 +419,16 @@ fn scale_box(b: &mut LayoutBox, z: f32) {
     b.style.right = scale_size(b.style.right, z);
     b.style.bottom = scale_size(b.style.bottom, z);
     b.style.left = scale_size(b.style.left, z);
+    for c in [
+        &mut b.style.top_calc,
+        &mut b.style.right_calc,
+        &mut b.style.bottom_calc,
+        &mut b.style.left_calc,
+    ] {
+        if let Some(expr) = c.as_mut() {
+            scale_calc(expr, z);
+        }
+    }
     b.style.transform_origin = (scale_size(b.style.transform_origin.0, z), scale_size(b.style.transform_origin.1, z));
     for op in &mut b.style.transform {
         if let TransformOp::Translate(tx, ty) = op {
@@ -305,30 +445,93 @@ fn scale_edges(e: Edges, z: f32) -> Edges {
     Edges { top: e.top * z, right: e.right * z, bottom: e.bottom * z, left: e.left * z }
 }
 
+fn effective_children(doc: &Document, id: NodeId) -> &[NodeId] {
+    if let Some(sr) = doc.nodes[id.0].shadow_root {
+        &doc.nodes[sr.0].children
+    } else {
+        &doc.nodes[id.0].children
+    }
+}
+
+#[inline]
+fn is_scrollable_axis(ov: Overflow) -> bool {
+    matches!(ov, Overflow::Auto | Overflow::Scroll)
+}
+
+#[inline]
+fn is_scrollable_style(st: &ComputedStyle) -> bool {
+    is_scrollable_axis(st.overflow_x) || is_scrollable_axis(st.overflow_y)
+}
+
+fn resolve_len_calc(v: SizeVal, calc: Option<&CalcExpr>, basis: f32) -> Option<f32> {
+    if let Some(expr) = calc {
+        Some(expr.eval(basis))
+    } else {
+        match v {
+            SizeVal::Px(px) => Some(px),
+            SizeVal::Pct(p) => Some(basis * p / 100.0),
+            SizeVal::Auto => None,
+        }
+    }
+}
+
+fn resolve_opt_len_calc(v: SizeVal, calc: Option<&CalcExpr>, basis: Option<f32>) -> Option<f32> {
+    if let Some(expr) = calc {
+        if expr.has_pct() {
+            basis.map(|b| expr.eval(b))
+        } else {
+            Some(expr.eval(0.0))
+        }
+    } else {
+        resolve_opt_len(v, basis)
+    }
+}
+
 fn resolve_width(avail: f32, st: &ComputedStyle) -> f32 {
     let pad_b = st.padding.left + st.padding.right + st.border_width.left + st.border_width.right;
     let margin_x = if st.margin_auto_left { 0.0 } else { st.margin.left }
         + if st.margin_auto_right { 0.0 } else { st.margin.right };
-    let mut w = match st.width {
-        SizeVal::Px(px) => {
-            if st.box_sizing_border {
-                px.max(pad_b)
-            } else {
-                px + pad_b
-            }
+    let mut w = if let Some(expr) = st.width_calc.as_ref() {
+        let px = expr.eval(avail);
+        if st.box_sizing_border {
+            px.max(pad_b)
+        } else if expr.has_pct() {
+            px
+        } else {
+            px + pad_b
         }
-        SizeVal::Pct(pct) => avail * pct / 100.0,
-        SizeVal::Auto => (avail - margin_x).max(0.0),
+    } else {
+        match st.width {
+            SizeVal::Px(px) => {
+                if st.box_sizing_border {
+                    px.max(pad_b)
+                } else {
+                    px + pad_b
+                }
+            }
+            SizeVal::Pct(pct) => avail * pct / 100.0,
+            SizeVal::Auto => (avail - margin_x).max(0.0),
+        }
     };
-    match st.max_width {
-        SizeVal::Px(px) => w = w.min(if st.box_sizing_border { px } else { px + pad_b }),
-        SizeVal::Pct(pct) => w = w.min(avail * pct / 100.0),
-        SizeVal::Auto => {}
+    if let Some(expr) = st.max_width_calc.as_ref() {
+        let px = expr.eval(avail);
+        w = w.min(if st.box_sizing_border || expr.has_pct() { px } else { px + pad_b });
+    } else {
+        match st.max_width {
+            SizeVal::Px(px) => w = w.min(if st.box_sizing_border { px } else { px + pad_b }),
+            SizeVal::Pct(pct) => w = w.min(avail * pct / 100.0),
+            SizeVal::Auto => {}
+        }
     }
-    match st.min_width {
-        SizeVal::Px(px) => w = w.max(if st.box_sizing_border { px } else { px + pad_b }),
-        SizeVal::Pct(pct) => w = w.max(avail * pct / 100.0),
-        SizeVal::Auto => {}
+    if let Some(expr) = st.min_width_calc.as_ref() {
+        let px = expr.eval(avail);
+        w = w.max(if st.box_sizing_border || expr.has_pct() { px } else { px + pad_b });
+    } else {
+        match st.min_width {
+            SizeVal::Px(px) => w = w.max(if st.box_sizing_border { px } else { px + pad_b }),
+            SizeVal::Pct(pct) => w = w.max(avail * pct / 100.0),
+            SizeVal::Auto => {}
+        }
     }
     w.max(0.0)
 }
@@ -372,6 +575,171 @@ fn clear_y(floats: &[FloatRect], cur_y: f32, clear: Clear) -> f32 {
     y
 }
 
+fn parse_attr_len(val: &str) -> Option<f32> {
+    let s = val.trim();
+    let num = s.strip_suffix("px").or_else(|| s.strip_suffix("PX")).unwrap_or(s).trim();
+    if num.is_empty() || num.ends_with('%') {
+        return None;
+    }
+    num.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn svg_intrinsic_size(doc: &Document, id: NodeId) -> (f32, f32) {
+    let Some(e) = doc.elem(id) else {
+        return (24.0, 24.0);
+    };
+    let attr_w = e.get_attr("width").and_then(parse_attr_len);
+    let attr_h = e.get_attr("height").and_then(parse_attr_len);
+    let vb = e.get_attr("viewBox").and_then(|s| {
+        let nums: Vec<f32> = s
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|p| !p.is_empty())
+            .filter_map(|p| p.parse::<f32>().ok())
+            .collect();
+        if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+            Some((nums[2], nums[3]))
+        } else {
+            None
+        }
+    });
+    match (attr_w, attr_h, vb) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some((vw, vh))) => (w, (w * vh / vw).max(1.0)),
+        (None, Some(h), Some((vw, vh))) => ((h * vw / vh).max(1.0), h),
+        (Some(w), None, None) => (w, w),
+        (None, Some(h), None) => (h, h),
+        (None, None, Some((vw, vh))) => (vw, vh),
+        (None, None, None) => (24.0, 24.0),
+    }
+}
+
+fn canvas_intrinsic_size(doc: &Document, id: NodeId) -> (f32, f32) {
+    if let Some(cb) = doc.canvases.get(&id) {
+        return (cb.width as f32, cb.height as f32);
+    }
+    let e = doc.elem(id);
+    let w = e
+        .and_then(|el| el.get_attr("width"))
+        .and_then(parse_attr_len)
+        .map(|v| v.clamp(1.0, 4096.0))
+        .unwrap_or(300.0);
+    let h = e
+        .and_then(|el| el.get_attr("height"))
+        .and_then(parse_attr_len)
+        .map(|v| v.clamp(1.0, 4096.0))
+        .unwrap_or(150.0);
+    (w, h)
+}
+
+fn media_src(doc: &Document, id: NodeId) -> String {
+    if let Some(s) = doc.elem(id).and_then(|e| e.get_attr("src")).map(str::trim).filter(|s| !s.is_empty()) {
+        return s.to_string();
+    }
+    for &cid in effective_children(doc, id) {
+        if let Some(ce) = doc.elem(cid) {
+            if ce.tag == "source" {
+                if let Some(s) = ce.get_attr("src").map(str::trim).filter(|s| !s.is_empty()) {
+                    return s.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn compute_replaced_size(
+    st: &ComputedStyle,
+    nat_w: f32,
+    nat_h: f32,
+    avail_w: f32,
+    avail_h: Option<f32>,
+) -> (f32, f32) {
+    let w_opt = resolve_opt_len_calc(st.width, st.width_calc.as_ref(), Some(avail_w));
+    let h_opt = resolve_opt_len_calc(st.height, st.height_calc.as_ref(), avail_h);
+    let (mut w, mut h) = match (w_opt, h_opt) {
+        (Some(ew), Some(eh)) => (ew, eh),
+        (Some(ew), None) => {
+            if nat_w > 0.0 && nat_h > 0.0 {
+                (ew, ew * nat_h / nat_w)
+            } else {
+                (ew, nat_h.max(1.0))
+            }
+        }
+        (None, Some(eh)) => {
+            if nat_w > 0.0 && nat_h > 0.0 {
+                (eh * nat_w / nat_h, eh)
+            } else {
+                (nat_w.max(1.0), eh)
+            }
+        }
+        (None, None) => (nat_w, nat_h),
+    };
+    if let Some(mw) = resolve_opt_len_calc(st.max_width, st.max_width_calc.as_ref(), Some(avail_w)) {
+        if w > mw && w > 0.0 {
+            let ratio = mw / w;
+            w = mw;
+            if h_opt.is_none() {
+                h *= ratio;
+            }
+        }
+    }
+    if let Some(mn) = resolve_opt_len_calc(st.min_width, st.min_width_calc.as_ref(), Some(avail_w)) {
+        w = w.max(mn);
+    }
+    if let Some(mh) = resolve_opt_len_calc(st.max_height, st.max_height_calc.as_ref(), avail_h) {
+        h = h.min(mh);
+    }
+    if let Some(mnh) = resolve_opt_len_calc(st.min_height, st.min_height_calc.as_ref(), avail_h) {
+        h = h.max(mnh);
+    }
+    (w.max(0.0), h.max(0.0))
+}
+
+fn replaced_kind_and_size(
+    doc: &Document,
+    id: NodeId,
+    st: &ComputedStyle,
+    tag: &str,
+    avail_w: f32,
+    avail_h: Option<f32>,
+) -> Option<(BoxKind, f32, f32)> {
+    match tag {
+        "svg" => {
+            let (nw, nh) = svg_intrinsic_size(doc, id);
+            let (w, h) = compute_replaced_size(st, nw, nh, avail_w, avail_h);
+            Some((BoxKind::Svg { xml: doc.serialize_svg_xml(id) }, w, h))
+        }
+        "video" => {
+            let e = doc.elem(id)?;
+            let src = media_src(doc, id);
+            let poster = e
+                .get_attr("poster")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let nw = e.get_attr("width").and_then(parse_attr_len).unwrap_or(320.0);
+            let nh = e.get_attr("height").and_then(parse_attr_len).unwrap_or(if e.get_attr("width").is_some() {
+                nw * 9.0 / 16.0
+            } else {
+                180.0
+            });
+            let (w, h) = compute_replaced_size(st, nw, nh, avail_w, avail_h);
+            Some((BoxKind::Video { node: id, src, poster }, w, h))
+        }
+        "audio" => {
+            let src = media_src(doc, id);
+            let (w, h) = compute_replaced_size(st, 300.0, 40.0, avail_w, avail_h);
+            Some((BoxKind::Audio { node: id, src }, w, h))
+        }
+        "canvas" => {
+            let (nw, nh) = canvas_intrinsic_size(doc, id);
+            let (w, h) = compute_replaced_size(st, nw, nh, avail_w, avail_h);
+            Some((BoxKind::Canvas { node: id }, w, h))
+        }
+        _ => None,
+    }
+}
+
 fn compute_img_size(
     st: &ComputedStyle,
     src: &str,
@@ -384,8 +752,8 @@ fn compute_img_size(
         .copied()
         .filter(|&(iw, ih)| iw > 0 && ih > 0)
         .map(|(iw, ih)| (iw as f32, ih as f32));
-    let w_opt = resolve_opt_len(st.width, Some(avail_w));
-    let h_opt = resolve_opt_len(st.height, avail_h);
+    let w_opt = resolve_opt_len_calc(st.width, st.width_calc.as_ref(), Some(avail_w));
+    let h_opt = resolve_opt_len_calc(st.height, st.height_calc.as_ref(), avail_h);
     let (mut w, mut h) = match (w_opt, h_opt) {
         (Some(ew), Some(eh)) => (ew, eh),
         (Some(ew), None) => match nat {
@@ -398,7 +766,7 @@ fn compute_img_size(
         },
         (None, None) => nat.unwrap_or((120.0, 80.0)),
     };
-    if let Some(mw) = resolve_opt_len(st.max_width, Some(avail_w)) {
+    if let Some(mw) = resolve_opt_len_calc(st.max_width, st.max_width_calc.as_ref(), Some(avail_w)) {
         if w > mw && w > 0.0 {
             let ratio = mw / w;
             w = mw;
@@ -408,6 +776,108 @@ fn compute_img_size(
         }
     }
     (w.max(0.0), h.max(0.0))
+}
+
+fn pseudo_visible_content(pst: &ComputedStyle) -> Option<&str> {
+    let s = pst.content.as_deref()?;
+    if pst.display == Display::None {
+        return None;
+    }
+    let has_box = pst.background.is_visible()
+        || pst.border_width.top > 0.0
+        || pst.border_width.right > 0.0
+        || pst.border_width.bottom > 0.0
+        || pst.border_width.left > 0.0
+        || !matches!(pst.width, SizeVal::Auto)
+        || !matches!(pst.height, SizeVal::Auto)
+        || pst.width_calc.is_some()
+        || pst.height_calc.is_some();
+    if !s.is_empty() || has_box {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn build_pseudo_box(
+    host: NodeId,
+    pst: &ComputedStyle,
+    text: &str,
+    x: f32,
+    y: f32,
+    avail_w: f32,
+    avail_h: Option<f32>,
+    link_href: Option<&str>,
+    link_node: Option<NodeId>,
+    metrics: &dyn TextMetrics,
+) -> LayoutBox {
+    let pad_x = pst.padding.left + pst.padding.right + pst.border_width.left + pst.border_width.right;
+    let pad_y = pst.padding.top + pst.padding.bottom + pst.border_width.top + pst.border_width.bottom;
+    let lh = pst.font_size * pst.line_height;
+    let (tw, _) = metrics.measure(
+        text,
+        pst.font_size,
+        pst.font_bold,
+        pst.font_italic,
+        pst.font_mono,
+        &pst.font_family,
+    );
+    let is_block = !matches!(pst.display, Display::Inline | Display::InlineBlock);
+    let box_w = if pst.width_calc.is_some() || !matches!(pst.width, SizeVal::Auto) || is_block {
+        resolve_width(avail_w, pst)
+    } else {
+        tw + pad_x
+    };
+    let box_h = if let Some(eh) = resolve_opt_len_calc(pst.height, pst.height_calc.as_ref(), avail_h) {
+        if pst.box_sizing_border { eh } else { eh + pad_y }
+    } else {
+        (if text.is_empty() { 0.0 } else { lh }) + pad_y
+    };
+    let bx = x + pst.margin.left;
+    let by = y + pst.margin.top;
+    let mut b = LayoutBox::leaf(
+        host,
+        RectF { x: bx, y: by, w: box_w.max(0.0), h: box_h.max(0.0) },
+        pst.clone(),
+        BoxKind::Container,
+    );
+    if !text.is_empty() {
+        b.children.push(LayoutBox::leaf(
+            host,
+            RectF {
+                x: bx + pst.border_width.left + pst.padding.left,
+                y: by + pst.border_width.top + pst.padding.top,
+                w: tw,
+                h: lh,
+            },
+            pst.clone(),
+            BoxKind::TextRun {
+                text: text.to_string(),
+                link_href: link_href.map(String::from),
+                link_node,
+            },
+        ));
+    }
+    b
+}
+
+fn subtree_max_extent(b: &LayoutBox, origin_x: f32, origin_y: f32, max_r: &mut f32, max_b: &mut f32) {
+    if b.style.position == Position::Fixed {
+        return;
+    }
+    let rr = b.rect.x + b.rect.w - origin_x;
+    let rb = b.rect.y + b.rect.h - origin_y;
+    if rr > *max_r {
+        *max_r = rr;
+    }
+    if rb > *max_b {
+        *max_b = rb;
+    }
+    if !b.style.clips_overflow() {
+        for c in &b.children {
+            subtree_max_extent(c, origin_x, origin_y, max_r, max_b);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -424,9 +894,7 @@ fn layout_block(
     vp: RectF,
     link_href: Option<&str>,
     link_node: Option<NodeId>,
-    focused: Option<NodeId>,
-    metrics: &dyn TextMetrics,
-    img_sizes: &HashMap<String, (u32, u32)>,
+    ctx: &BuildCtx<'_>,
 ) -> LayoutBox {
     let box_w = resolve_width(avail_w, st);
     let bx = if st.margin_auto_left && st.margin_auto_right && box_w < avail_w {
@@ -440,7 +908,7 @@ fn layout_block(
     let inner_x = bx + st.border_width.left + st.padding.left;
     let inner_y = by + st.border_width.top + st.padding.top;
     let inner_w = (box_w - st.padding.left - st.padding.right - st.border_width.left - st.border_width.right).max(0.0);
-    let my_avail_h = resolve_opt_len(st.height, avail_h).map(|h| {
+    let my_avail_h = resolve_opt_len_calc(st.height, st.height_calc.as_ref(), avail_h).map(|h| {
         if st.box_sizing_border {
             (h - st.padding.top - st.padding.bottom - st.border_width.top - st.border_width.bottom).max(0.0)
         } else {
@@ -461,22 +929,19 @@ fn layout_block(
     };
 
     if elem_tag == "hr" {
-        return LayoutBox {
-            node: id,
-            rect: RectF { x: bx, y: by, w: box_w, h: 1.0_f32.max(st.border_width.top) },
-            style: st.clone(),
-            kind: BoxKind::Hr,
-            sticky_bounds: None,
-            has_special_desc: false,
-            children: Vec::new(),
-        };
+        return LayoutBox::leaf(
+            id,
+            RectF { x: bx, y: by, w: box_w, h: 1.0_f32.max(st.border_width.top) },
+            st.clone(),
+            BoxKind::Hr,
+        );
     }
 
     if elem_tag == "img" {
         let e = doc.elem(id).unwrap();
         let src = e.get_attr("src").unwrap_or("").to_string();
         let alt = e.get_attr("alt").unwrap_or("").to_string();
-        let (iw, ih) = compute_img_size(st, &src, avail_w, avail_h, img_sizes);
+        let (iw, ih) = compute_img_size(st, &src, avail_w, avail_h, ctx.img_sizes);
         let pad_x = st.padding.left + st.padding.right + st.border_width.left + st.border_width.right;
         let pad_y = st.padding.top + st.padding.bottom + st.border_width.top + st.border_width.bottom;
         let full_w = iw + pad_x;
@@ -488,20 +953,32 @@ fn layout_block(
         } else {
             x + st.margin.left
         };
-        return LayoutBox {
-            node: id,
-            rect: RectF { x: ix, y: by, w: full_w, h: full_h },
-            style: st.clone(),
-            kind: BoxKind::Image {
+        return LayoutBox::leaf(
+            id,
+            RectF { x: ix, y: by, w: full_w, h: full_h },
+            st.clone(),
+            BoxKind::Image {
                 src,
                 alt,
                 link_href: cur_href.map(String::from),
                 link_node: cur_link,
             },
-            sticky_bounds: None,
-            has_special_desc: false,
-            children: Vec::new(),
+        );
+    }
+
+    if let Some((kind, rw, rh)) = replaced_kind_and_size(doc, id, st, elem_tag, avail_w, avail_h) {
+        let pad_x = st.padding.left + st.padding.right + st.border_width.left + st.border_width.right;
+        let pad_y = st.padding.top + st.padding.bottom + st.border_width.top + st.border_width.bottom;
+        let full_w = rw + pad_x;
+        let full_h = rh + pad_y;
+        let ix = if st.margin_auto_left && st.margin_auto_right && full_w < avail_w {
+            x + (avail_w - full_w) * 0.5
+        } else if st.margin_auto_left && full_w < avail_w {
+            x + (avail_w - full_w) - st.margin.right
+        } else {
+            x + st.margin.left
         };
+        return LayoutBox::leaf(id, RectF { x: ix, y: by, w: full_w, h: full_h }, st.clone(), kind);
     }
 
     let establishes_cb = st.position != Position::Static || !st.transform.is_empty();
@@ -513,40 +990,76 @@ fn layout_block(
     let mut floats: Vec<FloatRect> = Vec::new();
     let mut cur_y = inner_y;
 
+    let before_pseudo = ctx
+        .pseudos
+        .and_then(|p| p.before.get(&id))
+        .and_then(|pst| pseudo_visible_content(pst).map(|s| (pst, s)));
+    let after_pseudo = ctx
+        .pseudos
+        .and_then(|p| p.after.get(&id))
+        .and_then(|pst| pseudo_visible_content(pst).map(|s| (pst, s)));
+
     if st.display == Display::Flex {
         let h = layout_flex(
             doc, styles, id, st, inner_x, inner_y, inner_w, my_avail_h, child_cb, vp,
-            cur_href, cur_link, focused, metrics, img_sizes, &mut children, &mut deferred_abs,
+            cur_href, cur_link, ctx, before_pseudo, after_pseudo, &mut children, &mut deferred_abs,
         );
         cur_y += h;
     } else if st.display == Display::Grid {
         let h = layout_grid(
             doc, styles, id, st, inner_x, inner_y, inner_w, my_avail_h, child_cb, vp,
-            cur_href, cur_link, focused, metrics, img_sizes, &mut children, &mut deferred_abs,
+            cur_href, cur_link, ctx, &mut children, &mut deferred_abs,
         );
         cur_y += h;
     } else if st.display == Display::Table {
         let h = layout_table(
             doc, styles, id, inner_x, inner_y, inner_w, child_cb, vp,
-            cur_href, cur_link, focused, metrics, img_sizes, &mut children,
+            cur_href, cur_link, ctx, &mut children,
         );
         cur_y += h;
     } else {
-        let child_ids = &doc.nodes[id.0].children;
+        let child_ids = effective_children(doc, id);
         let mut inline_run: Vec<InlineItem> = Vec::new();
         let flush_inlines = |items: &mut Vec<InlineItem>, cy: &mut f32, fl: &[FloatRect], out: &mut Vec<LayoutBox>| {
             if items.is_empty() {
                 return;
             }
             let (lx, lw) = float_span_at(fl, *cy, inner_x, inner_w);
-            let h = wrap_inline_items(items, lx, *cy, lw, st.text_align, metrics, out);
+            let h = wrap_inline_items(items, lx, *cy, lw, st.text_align, ctx.metrics, out);
             *cy += h;
             items.clear();
         };
         let mut prev_mb = 0.0f32;
+
+        if let Some((pst, ptext)) = before_pseudo {
+            if pst.display == Display::Inline
+                && !pst.background.is_visible()
+                && pst.border_width.top <= 0.0
+                && pst.border_width.right <= 0.0
+                && pst.border_width.bottom <= 0.0
+                && pst.border_width.left <= 0.0
+            {
+                inline_run.push(InlineItem::Text {
+                    node: id,
+                    text: ptext.to_string(),
+                    style: pst.clone(),
+                    link_href: cur_href.map(String::from),
+                    link_node: cur_link,
+                });
+            } else if pst.display == Display::InlineBlock {
+                let pb = build_pseudo_box(id, pst, ptext, 0.0, 0.0, inner_w, my_avail_h, cur_href, cur_link, ctx.metrics);
+                inline_run.push(InlineItem::Leaf(pb));
+            } else {
+                let pb = build_pseudo_box(id, pst, ptext, inner_x, cur_y, inner_w, my_avail_h, cur_href, cur_link, ctx.metrics);
+                prev_mb = pst.margin.bottom;
+                cur_y = pb.rect.y + pb.rect.h + pst.margin.bottom;
+                children.push(pb);
+            }
+        }
+
         for &cid in child_ids {
             match &doc.nodes[cid.0].kind {
-                NodeKind::Comment(_) | NodeKind::Fragment => continue,
+                NodeKind::Comment(_) | NodeKind::Fragment | NodeKind::ShadowRoot { .. } => continue,
                 NodeKind::Text(txt) => {
                     let s = if st.white_space == WhiteSpace::Pre { txt.clone() } else { collapse_ws(txt) };
                     if !s.is_empty() && !(s == " " && inline_run.is_empty()) {
@@ -570,9 +1083,10 @@ fn layout_block(
                     }
                     if cst.float != Float::None {
                         flush_inlines(&mut inline_run, &mut cur_y, &floats, &mut children);
-                        let est_w = match cst.width {
-                            SizeVal::Auto => (inner_w * 0.5).max(80.0),
-                            _ => resolve_width(inner_w, cst),
+                        let est_w = if cst.width_calc.is_none() && matches!(cst.width, SizeVal::Auto) {
+                            (inner_w * 0.5).max(80.0)
+                        } else {
+                            resolve_width(inner_w, cst)
                         };
                         let mut fy = cur_y;
                         let mut fx = inner_x;
@@ -595,7 +1109,7 @@ fn layout_block(
                         }
                         let fbox = layout_block(
                             doc, styles, cid, cst, fx, fy, est_w, my_avail_h, child_cb, vp,
-                            cur_href, cur_link, focused, metrics, img_sizes,
+                            cur_href, cur_link, ctx,
                         );
                         floats.push(FloatRect {
                             x: fbox.rect.x,
@@ -618,7 +1132,7 @@ fn layout_block(
                     }
                     if is_control_or_inline(e.tag.as_str(), cst.display) {
                         collect_inline_elem(
-                            doc, styles, cid, cst, child_cb, vp, cur_href, cur_link, focused, metrics, img_sizes, &mut inline_run,
+                            doc, styles, cid, cst, child_cb, vp, cur_href, cur_link, ctx, &mut inline_run,
                         );
                     } else {
                         flush_inlines(&mut inline_run, &mut cur_y, &floats, &mut children);
@@ -632,21 +1146,18 @@ fn layout_block(
                         cur_y += combined - prev_mb - cst.margin.top;
                         let mut cbox = layout_block(
                             doc, styles, cid, cst, inner_x, cur_y, inner_w, my_avail_h, child_cb, vp,
-                            cur_href, cur_link, focused, metrics, img_sizes,
+                            cur_href, cur_link, ctx,
                         );
                         if cst.display == Display::ListItem {
                             let bullet_y = cbox.rect.y + cst.padding.top;
                             cbox.children.insert(
                                 0,
-                                LayoutBox {
-                                    node: cid,
-                                    rect: RectF { x: cbox.rect.x - 16.0, y: bullet_y, w: 12.0, h: cst.font_size * cst.line_height },
-                                    style: cst.clone(),
-                                    kind: BoxKind::TextRun { text: "•".into(), link_href: None, link_node: None },
-                                    sticky_bounds: None,
-                                    has_special_desc: false,
-                                    children: Vec::new(),
-                                },
+                                LayoutBox::leaf(
+                                    cid,
+                                    RectF { x: cbox.rect.x - 16.0, y: bullet_y, w: 12.0, h: cst.font_size * cst.line_height },
+                                    cst.clone(),
+                                    BoxKind::TextRun { text: "•".into(), link_href: None, link_node: None },
+                                ),
                             );
                         }
                         prev_mb = cst.margin.bottom;
@@ -657,7 +1168,36 @@ fn layout_block(
                 NodeKind::Document => {}
             }
         }
-        flush_inlines(&mut inline_run, &mut cur_y, &floats, &mut children);
+
+        if let Some((pst, ptext)) = after_pseudo {
+            if pst.display == Display::Inline
+                && !pst.background.is_visible()
+                && pst.border_width.top <= 0.0
+                && pst.border_width.right <= 0.0
+                && pst.border_width.bottom <= 0.0
+                && pst.border_width.left <= 0.0
+            {
+                inline_run.push(InlineItem::Text {
+                    node: id,
+                    text: ptext.to_string(),
+                    style: pst.clone(),
+                    link_href: cur_href.map(String::from),
+                    link_node: cur_link,
+                });
+                flush_inlines(&mut inline_run, &mut cur_y, &floats, &mut children);
+            } else if pst.display == Display::InlineBlock {
+                let pb = build_pseudo_box(id, pst, ptext, 0.0, 0.0, inner_w, my_avail_h, cur_href, cur_link, ctx.metrics);
+                inline_run.push(InlineItem::Leaf(pb));
+                flush_inlines(&mut inline_run, &mut cur_y, &floats, &mut children);
+            } else {
+                flush_inlines(&mut inline_run, &mut cur_y, &floats, &mut children);
+                let pb = build_pseudo_box(id, pst, ptext, inner_x, cur_y, inner_w, my_avail_h, cur_href, cur_link, ctx.metrics);
+                cur_y = pb.rect.y + pb.rect.h + pst.margin.bottom;
+                children.push(pb);
+            }
+        } else {
+            flush_inlines(&mut inline_run, &mut cur_y, &floats, &mut children);
+        }
     }
 
     if !floats.is_empty() && (st.clips_overflow() || doc.body() == Some(id)) {
@@ -670,7 +1210,7 @@ fn layout_block(
     if let Some(eh) = my_avail_h {
         content_h = eh;
     }
-    if let Some(min_h) = resolve_opt_len(st.min_height, avail_h) {
+    if let Some(min_h) = resolve_opt_len_calc(st.min_height, st.min_height_calc.as_ref(), avail_h) {
         let mh = if st.box_sizing_border {
             (min_h - st.padding.top - st.padding.bottom - st.border_width.top - st.border_width.bottom).max(0.0)
         } else {
@@ -678,7 +1218,7 @@ fn layout_block(
         };
         content_h = content_h.max(mh);
     }
-    if let Some(max_h) = resolve_opt_len(st.max_height, avail_h) {
+    if let Some(max_h) = resolve_opt_len_calc(st.max_height, st.max_height_calc.as_ref(), avail_h) {
         let mh = if st.box_sizing_border {
             (max_h - st.padding.top - st.padding.bottom - st.border_width.top - st.border_width.bottom).max(0.0)
         } else {
@@ -699,9 +1239,41 @@ fn layout_block(
 
     for cid in deferred_abs {
         let cst = &styles[cid.0];
-        let oop = layout_out_of_flow(doc, styles, cid, cst, resolved_cb, vp, cur_href, cur_link, focused, metrics, img_sizes);
+        let oop = layout_out_of_flow(doc, styles, cid, cst, resolved_cb, vp, cur_href, cur_link, ctx);
         children.push(oop);
     }
+
+    let (scroll_content_w, scroll_content_h, scroll_x, scroll_y) = if is_scrollable_style(st) {
+        let mut max_r = 0.0f32;
+        let mut max_b = 0.0f32;
+        for ch in &children {
+            subtree_max_extent(ch, final_rect.x, final_rect.y, &mut max_r, &mut max_b);
+        }
+        let sc_w = if children.is_empty() {
+            final_rect.w
+        } else {
+            (max_r + st.padding.right).max(final_rect.w)
+        };
+        let sc_h = if children.is_empty() {
+            final_rect.h
+        } else {
+            (max_b + st.padding.bottom).max(final_rect.h)
+        };
+        let max_sx = if is_scrollable_axis(st.overflow_x) {
+            (sc_w - final_rect.w).max(0.0)
+        } else {
+            0.0
+        };
+        let max_sy = if is_scrollable_axis(st.overflow_y) {
+            (sc_h - final_rect.h).max(0.0)
+        } else {
+            0.0
+        };
+        let (req_sx, req_sy) = ctx.box_scrolls.get(&id).copied().unwrap_or((0.0, 0.0));
+        (sc_w, sc_h, req_sx.clamp(0.0, max_sx), req_sy.clamp(0.0, max_sy))
+    } else {
+        (0.0, 0.0, 0.0, 0.0)
+    };
 
     let mut result = LayoutBox {
         node: id,
@@ -710,15 +1282,19 @@ fn layout_block(
         kind: BoxKind::Container,
         sticky_bounds: (st.position == Position::Sticky).then_some(containing_cb),
         has_special_desc: false,
+        scroll_content_w,
+        scroll_content_h,
+        scroll_x,
+        scroll_y,
         children,
     };
 
     if st.position == Position::Relative {
-        let dx = resolve_opt_len(st.left, Some(avail_w))
-            .or_else(|| resolve_opt_len(st.right, Some(avail_w)).map(|r| -r))
+        let dx = resolve_opt_len_calc(st.left, st.left_calc.as_ref(), Some(avail_w))
+            .or_else(|| resolve_opt_len_calc(st.right, st.right_calc.as_ref(), Some(avail_w)).map(|r| -r))
             .unwrap_or(0.0);
-        let dy = resolve_opt_len(st.top, avail_h)
-            .or_else(|| resolve_opt_len(st.bottom, avail_h).map(|b| -b))
+        let dy = resolve_opt_len_calc(st.top, st.top_calc.as_ref(), avail_h)
+            .or_else(|| resolve_opt_len_calc(st.bottom, st.bottom_calc.as_ref(), avail_h).map(|b| -b))
             .unwrap_or(0.0);
         if dx != 0.0 || dy != 0.0 {
             shift_box(&mut result, dx, dy);
@@ -737,29 +1313,27 @@ fn layout_out_of_flow(
     vp: RectF,
     link_href: Option<&str>,
     link_node: Option<NodeId>,
-    focused: Option<NodeId>,
-    metrics: &dyn TextMetrics,
-    img_sizes: &HashMap<String, (u32, u32)>,
+    ctx: &BuildCtx<'_>,
 ) -> LayoutBox {
     let cb = if st.position == Position::Fixed { vp } else { parent_cb };
-    let left_o = resolve_opt_len(st.left, Some(cb.w));
-    let right_o = resolve_opt_len(st.right, Some(cb.w));
-    let top_o = resolve_opt_len(st.top, Some(cb.h));
-    let bottom_o = resolve_opt_len(st.bottom, Some(cb.h));
+    let left_o = resolve_opt_len_calc(st.left, st.left_calc.as_ref(), Some(cb.w));
+    let right_o = resolve_opt_len_calc(st.right, st.right_calc.as_ref(), Some(cb.w));
+    let top_o = resolve_opt_len_calc(st.top, st.top_calc.as_ref(), Some(cb.h));
+    let bottom_o = resolve_opt_len_calc(st.bottom, st.bottom_calc.as_ref(), Some(cb.h));
 
-    let avail_w = match (st.width, left_o, right_o) {
-        (SizeVal::Auto, Some(l), Some(r)) => (cb.w - l - r).max(0.0),
+    let avail_w = match (st.width_calc.is_none(), st.width, left_o, right_o) {
+        (true, SizeVal::Auto, Some(l), Some(r)) => (cb.w - l - r).max(0.0),
         _ => cb.w,
     };
     let mut tmp_style = st.clone();
-    if matches!(st.height, SizeVal::Auto) {
+    if st.height_calc.is_none() && matches!(st.height, SizeVal::Auto) {
         if let (Some(t), Some(b)) = (top_o, bottom_o) {
             tmp_style.height = SizeVal::Px((cb.h - t - b).max(0.0));
         }
     }
 
     let mut b = layout_block(
-        doc, styles, id, &tmp_style, 0.0, 0.0, avail_w, Some(cb.h), cb, vp, link_href, link_node, focused, metrics, img_sizes,
+        doc, styles, id, &tmp_style, 0.0, 0.0, avail_w, Some(cb.h), cb, vp, link_href, link_node, ctx,
     );
     b.style = st.clone();
     let target_x = if let Some(l) = left_o {
@@ -785,6 +1359,7 @@ fn layout_out_of_flow(
 enum FlexItem {
     Elem(NodeId),
     Text(NodeId, String),
+    Pseudo(NodeId, ComputedStyle, String),
 }
 
 fn intrinsic_width(
@@ -802,6 +1377,22 @@ fn intrinsic_width(
             "img" => {
                 let src = e.get_attr("src").unwrap_or("");
                 return (compute_img_size(st, src, avail_w, None, img_sizes).0 + pad_b).min(avail_w.max(0.0));
+            }
+            "svg" => {
+                let (nw, nh) = svg_intrinsic_size(doc, id);
+                return (compute_replaced_size(st, nw, nh, avail_w, None).0 + pad_b).min(avail_w.max(0.0));
+            }
+            "video" => {
+                let nw = e.get_attr("width").and_then(parse_attr_len).unwrap_or(320.0);
+                let nh = e.get_attr("height").and_then(parse_attr_len).unwrap_or(180.0);
+                return (compute_replaced_size(st, nw, nh, avail_w, None).0 + pad_b).min(avail_w.max(0.0));
+            }
+            "audio" => {
+                return (compute_replaced_size(st, 300.0, 40.0, avail_w, None).0 + pad_b).min(avail_w.max(0.0));
+            }
+            "canvas" => {
+                let (nw, nh) = canvas_intrinsic_size(doc, id);
+                return (compute_replaced_size(st, nw, nh, avail_w, None).0 + pad_b).min(avail_w.max(0.0));
             }
             "input" => {
                 let kind = e.get_attr("type").unwrap_or("text").to_ascii_lowercase();
@@ -823,7 +1414,8 @@ fn intrinsic_width(
             _ => {}
         }
     }
-    let has_block_child = doc.nodes[id.0].children.iter().any(|&c| {
+    let ch_ids = effective_children(doc, id);
+    let has_block_child = ch_ids.iter().any(|&c| {
         matches!(doc.nodes[c.0].kind, NodeKind::Element(_))
             && styles[c.0].display != Display::None
             && !matches!(styles[c.0].display, Display::Inline | Display::InlineBlock)
@@ -832,7 +1424,7 @@ fn intrinsic_width(
         if st.display == Display::Flex && st.flex_dir == FlexDirection::Row {
             let mut sum = 0.0f32;
             let mut cnt = 0usize;
-            for &c in &doc.nodes[id.0].children {
+            for &c in ch_ids {
                 if styles[c.0].display == Display::None
                     || matches!(styles[c.0].position, Position::Absolute | Position::Fixed)
                 {
@@ -840,15 +1432,21 @@ fn intrinsic_width(
                 }
                 match &doc.nodes[c.0].kind {
                     NodeKind::Element(_) => {
-                        let cw = match styles[c.0].width {
-                            SizeVal::Px(px) => {
-                                let cpb = styles[c.0].padding.left
-                                    + styles[c.0].padding.right
-                                    + styles[c.0].border_width.left
-                                    + styles[c.0].border_width.right;
-                                if styles[c.0].box_sizing_border { px.max(cpb) } else { px + cpb }
+                        let cst = &styles[c.0];
+                        let cw = if let Some(expr) = cst.width_calc.as_ref() {
+                            let px = expr.eval(avail_w);
+                            if cst.box_sizing_border || expr.has_pct() { px } else { px + cst.padding.left + cst.padding.right + cst.border_width.left + cst.border_width.right }
+                        } else {
+                            match cst.width {
+                                SizeVal::Px(px) => {
+                                    let cpb = cst.padding.left
+                                        + cst.padding.right
+                                        + cst.border_width.left
+                                        + cst.border_width.right;
+                                    if cst.box_sizing_border { px.max(cpb) } else { px + cpb }
+                                }
+                                _ => intrinsic_width(doc, styles, c, metrics, img_sizes, avail_w),
                             }
-                            _ => intrinsic_width(doc, styles, c, metrics, img_sizes, avail_w),
                         };
                         sum += cw;
                         cnt += 1;
@@ -866,8 +1464,7 @@ fn intrinsic_width(
             }
             sum + st.col_gap * cnt.saturating_sub(1) as f32
         } else {
-            doc.nodes[id.0]
-                .children
+            ch_ids
                 .iter()
                 .filter_map(|&c| {
                     if !matches!(doc.nodes[c.0].kind, NodeKind::Element(_)) || styles[c.0].display == Display::None {
@@ -893,39 +1490,43 @@ fn layout_flex_item(
     parent_st: &ComputedStyle,
     item: &FlexItem,
     item_w: f32,
+    basis_h: Option<f32>,
     avail_h: Option<f32>,
     cb: RectF,
     vp: RectF,
     link_href: Option<&str>,
     link_node: Option<NodeId>,
-    focused: Option<NodeId>,
-    metrics: &dyn TextMetrics,
-    img_sizes: &HashMap<String, (u32, u32)>,
+    ctx: &BuildCtx<'_>,
 ) -> LayoutBox {
     match item {
         FlexItem::Text(tid, text) => {
-            let (tw, _) = metrics.measure(text, parent_st.font_size, parent_st.font_bold, parent_st.font_italic, parent_st.font_mono, &parent_st.font_family);
+            let (tw, _) = ctx.metrics.measure(text, parent_st.font_size, parent_st.font_bold, parent_st.font_italic, parent_st.font_mono, &parent_st.font_family);
             let lh = parent_st.font_size * parent_st.line_height;
-            LayoutBox {
-                node: *tid,
-                rect: RectF { x: 0.0, y: 0.0, w: tw.min(item_w.max(tw)), h: lh },
-                style: parent_st.clone(),
-                kind: BoxKind::TextRun {
+            LayoutBox::leaf(
+                *tid,
+                RectF { x: 0.0, y: 0.0, w: tw.min(item_w.max(tw)), h: lh },
+                parent_st.clone(),
+                BoxKind::TextRun {
                     text: text.clone(),
                     link_href: link_href.map(String::from),
                     link_node,
                 },
-                sticky_bounds: None,
-                has_special_desc: false,
-                children: Vec::new(),
-            }
+            )
+        }
+        FlexItem::Pseudo(host, pst, text) => {
+            build_pseudo_box(*host, pst, text, 0.0, 0.0, item_w.max(0.0), avail_h, link_href, link_node, ctx.metrics)
         }
         FlexItem::Elem(cid) => {
             let cst = &styles[cid.0];
             let mut tmp = cst.clone();
             tmp.width = SizeVal::Px(item_w.max(0.0));
+            tmp.width_calc = None;
+            if let Some(bh) = basis_h {
+                tmp.height = SizeVal::Px(bh.max(0.0));
+                tmp.height_calc = None;
+            }
             tmp.box_sizing_border = true;
-            let mut b = layout_block(doc, styles, *cid, &tmp, 0.0, 0.0, item_w.max(0.0), avail_h, cb, vp, link_href, link_node, focused, metrics, img_sizes);
+            let mut b = layout_block(doc, styles, *cid, &tmp, 0.0, 0.0, item_w.max(0.0), avail_h, cb, vp, link_href, link_node, ctx);
             b.style = cst.clone();
             b
         }
@@ -946,25 +1547,46 @@ fn flex_base_width(
             let (tw, _) = metrics.measure(s, parent_st.font_size, parent_st.font_bold, parent_st.font_italic, parent_st.font_mono, &parent_st.font_family);
             tw.min(iw)
         }
+        FlexItem::Pseudo(_, pst, s) => {
+            let pad_b = pst.padding.left + pst.padding.right + pst.border_width.left + pst.border_width.right;
+            let (tw, _) = metrics.measure(s, pst.font_size, pst.font_bold, pst.font_italic, pst.font_mono, &pst.font_family);
+            (tw + pad_b).min(iw)
+        }
         FlexItem::Elem(cid) => {
             let cst = &styles[cid.0];
             let pad_b = cst.padding.left + cst.padding.right + cst.border_width.left + cst.border_width.right;
-            let mut w = match cst.width {
-                SizeVal::Px(px) => {
-                    if cst.box_sizing_border {
-                        px.max(pad_b)
-                    } else {
-                        px + pad_b
-                    }
+            let mut w = if cst.flex_basis_calc.is_some() || !matches!(cst.flex_basis, SizeVal::Auto) {
+                let raw = resolve_len_calc(cst.flex_basis, cst.flex_basis_calc.as_ref(), iw).unwrap_or(0.0);
+                if cst.box_sizing_border || matches!(cst.flex_basis, SizeVal::Pct(_)) || cst.flex_basis_calc.as_ref().is_some_and(CalcExpr::has_pct) {
+                    raw.max(pad_b)
+                } else {
+                    raw + pad_b
                 }
-                SizeVal::Pct(p) => (iw * p / 100.0).max(pad_b),
-                SizeVal::Auto => intrinsic_width(doc, styles, *cid, metrics, img_sizes, iw),
+            } else if let Some(expr) = cst.width_calc.as_ref() {
+                let px = expr.eval(iw);
+                if cst.box_sizing_border || expr.has_pct() {
+                    px.max(pad_b)
+                } else {
+                    px + pad_b
+                }
+            } else {
+                match cst.width {
+                    SizeVal::Px(px) => {
+                        if cst.box_sizing_border {
+                            px.max(pad_b)
+                        } else {
+                            px + pad_b
+                        }
+                    }
+                    SizeVal::Pct(p) => (iw * p / 100.0).max(pad_b),
+                    SizeVal::Auto => intrinsic_width(doc, styles, *cid, metrics, img_sizes, iw),
+                }
             };
-            if let Some(mw) = resolve_opt_len(cst.max_width, Some(iw)) {
-                w = w.min(if cst.box_sizing_border { mw } else { mw + pad_b });
+            if let Some(mw) = resolve_opt_len_calc(cst.max_width, cst.max_width_calc.as_ref(), Some(iw)) {
+                w = w.min(if cst.box_sizing_border || cst.max_width_calc.as_ref().is_some_and(CalcExpr::has_pct) { mw } else { mw + pad_b });
             }
-            if let Some(mn) = resolve_opt_len(cst.min_width, Some(iw)) {
-                w = w.max(if cst.box_sizing_border { mn } else { mn + pad_b });
+            if let Some(mn) = resolve_opt_len_calc(cst.min_width, cst.min_width_calc.as_ref(), Some(iw)) {
+                w = w.max(if cst.box_sizing_border || cst.min_width_calc.as_ref().is_some_and(CalcExpr::has_pct) { mn } else { mn + pad_b });
             }
             w.max(0.0)
         }
@@ -985,14 +1607,17 @@ fn layout_flex(
     vp: RectF,
     link_href: Option<&str>,
     link_node: Option<NodeId>,
-    focused: Option<NodeId>,
-    metrics: &dyn TextMetrics,
-    img_sizes: &HashMap<String, (u32, u32)>,
+    ctx: &BuildCtx<'_>,
+    before_pseudo: Option<(&ComputedStyle, &str)>,
+    after_pseudo: Option<(&ComputedStyle, &str)>,
     out: &mut Vec<LayoutBox>,
     deferred_abs: &mut Vec<NodeId>,
 ) -> f32 {
     let mut items = Vec::new();
-    for &c in &doc.nodes[id.0].children {
+    if let Some((pst, ptext)) = before_pseudo {
+        items.push(FlexItem::Pseudo(id, pst.clone(), ptext.to_string()));
+    }
+    for &c in effective_children(doc, id) {
         match &doc.nodes[c.0].kind {
             NodeKind::Text(t) => {
                 let s = if st.white_space == WhiteSpace::Pre { t.clone() } else { collapse_ws(t) };
@@ -1013,38 +1638,82 @@ fn layout_flex(
             _ => {}
         }
     }
+    if let Some((pst, ptext)) = after_pseudo {
+        items.push(FlexItem::Pseudo(id, pst.clone(), ptext.to_string()));
+    }
     if items.is_empty() {
         return 0.0;
     }
 
+    items.sort_by_key(|it| match it {
+        FlexItem::Elem(cid) => styles[cid.0].order,
+        FlexItem::Pseudo(_, pst, _) => pst.order,
+        FlexItem::Text(_, _) => 0,
+    });
+
     if st.flex_dir == FlexDirection::Column {
         let mut boxes = Vec::with_capacity(items.len());
         let mut grows = Vec::with_capacity(items.len());
+        let mut shrinks = Vec::with_capacity(items.len());
         for item in &items {
-            let (grow, item_w) = match item {
+            let (grow, shrink, item_w, basis_h) = match item {
                 FlexItem::Text(_, _) => (
                     0.0,
-                    flex_base_width(doc, styles, st, item, iw, metrics, img_sizes),
+                    1.0,
+                    flex_base_width(doc, styles, st, item, iw, ctx.metrics, ctx.img_sizes),
+                    None,
+                ),
+                FlexItem::Pseudo(_, pst, _) => (
+                    pst.flex_grow.max(0.0),
+                    pst.flex_shrink.max(0.0),
+                    flex_base_width(doc, styles, st, item, iw, ctx.metrics, ctx.img_sizes),
+                    None,
                 ),
                 FlexItem::Elem(cid) => {
                     let cst = &styles[cid.0];
                     let al = cst.align_self.unwrap_or(st.align);
-                    let w = if matches!(cst.width, SizeVal::Auto) && al == AlignItems::Stretch {
+                    let w = if cst.width_calc.is_none() && matches!(cst.width, SizeVal::Auto) && al == AlignItems::Stretch {
                         iw
                     } else {
-                        flex_base_width(doc, styles, st, item, iw, metrics, img_sizes)
+                        flex_base_width(doc, styles, st, item, iw, ctx.metrics, ctx.img_sizes)
                     };
-                    (cst.flex_grow.max(0.0), w)
+                    let bh = if cst.flex_basis_calc.is_some() || !matches!(cst.flex_basis, SizeVal::Auto) {
+                        resolve_opt_len_calc(cst.flex_basis, cst.flex_basis_calc.as_ref(), avail_h)
+                    } else {
+                        None
+                    };
+                    (cst.flex_grow.max(0.0), cst.flex_shrink.max(0.0), w, bh)
                 }
             };
-            let b = layout_flex_item(doc, styles, st, item, item_w, avail_h, cb, vp, link_href, link_node, focused, metrics, img_sizes);
+            let b = layout_flex_item(doc, styles, st, item, item_w, basis_h, avail_h, cb, vp, link_href, link_node, ctx);
             grows.push(grow);
+            shrinks.push(shrink);
             boxes.push(b);
         }
         let gap_total = st.row_gap * boxes.len().saturating_sub(1) as f32;
         let used_h: f32 = boxes.iter().map(|b| b.rect.h).sum();
+        let mut free_h = if let Some(h) = avail_h {
+            let overflow_h = (used_h + gap_total - h).max(0.0);
+            if overflow_h > 0.0 {
+                let shrink_weighted: f32 = boxes
+                    .iter()
+                    .zip(shrinks.iter())
+                    .map(|(b, &s)| s * b.rect.h)
+                    .sum();
+                if shrink_weighted > 0.0 {
+                    for (b, &s) in boxes.iter_mut().zip(shrinks.iter()) {
+                        let bh = b.rect.h;
+                        b.rect.h = (bh - overflow_h * (s * bh) / shrink_weighted).max(0.0);
+                    }
+                }
+                0.0
+            } else {
+                (h - used_h - gap_total).max(0.0)
+            }
+        } else {
+            0.0
+        };
         let grow_sum: f32 = grows.iter().sum();
-        let mut free_h = avail_h.map_or(0.0, |h| (h - used_h - gap_total).max(0.0));
         if grow_sum > 0.0 && free_h > 0.0 {
             for (b, &g) in boxes.iter_mut().zip(grows.iter()) {
                 if g > 0.0 {
@@ -1071,7 +1740,7 @@ fn layout_flex(
                 AlignItems::End => iw - b.rect.w,
                 _ => 0.0,
             };
-            if align == AlignItems::Stretch && matches!(b.style.width, SizeVal::Auto) {
+            if align == AlignItems::Stretch && b.style.width_calc.is_none() && matches!(b.style.width, SizeVal::Auto) {
                 b.rect.w = iw;
             }
             let (ox, oy) = (b.rect.x, b.rect.y);
@@ -1085,7 +1754,7 @@ fn layout_flex(
     let col_gap = st.col_gap;
     let base_widths: Vec<f32> = items
         .iter()
-        .map(|it| flex_base_width(doc, styles, st, it, iw, metrics, img_sizes))
+        .map(|it| flex_base_width(doc, styles, st, it, iw, ctx.metrics, ctx.img_sizes))
         .collect();
 
     let mut lines: Vec<Vec<(usize, f32)>> = Vec::new();
@@ -1116,27 +1785,51 @@ fn layout_flex(
         }
         let line_gap_total = col_gap * line_spec.len().saturating_sub(1) as f32;
         let base_sum: f32 = line_spec.iter().map(|&(_, bw)| bw).sum();
-        let grow_sum: f32 = line_spec
-            .iter()
-            .map(|&(i, _)| match &items[i] {
-                FlexItem::Elem(cid) => styles[cid.0].flex_grow.max(0.0),
-                FlexItem::Text(_, _) => 0.0,
-            })
-            .sum();
+        let overflow = (base_sum + line_gap_total - iw).max(0.0);
+        let shrink_weighted: f32 = if overflow > 0.0 {
+            line_spec
+                .iter()
+                .map(|&(i, bw)| {
+                    let s = match &items[i] {
+                        FlexItem::Elem(cid) => styles[cid.0].flex_shrink.max(0.0),
+                        FlexItem::Pseudo(_, pst, _) => pst.flex_shrink.max(0.0),
+                        FlexItem::Text(_, _) => 1.0,
+                    };
+                    s * bw
+                })
+                .sum()
+        } else {
+            0.0
+        };
+        let grow_sum: f32 = if overflow == 0.0 {
+            line_spec
+                .iter()
+                .map(|&(i, _)| match &items[i] {
+                    FlexItem::Elem(cid) => styles[cid.0].flex_grow.max(0.0),
+                    FlexItem::Pseudo(_, pst, _) => pst.flex_grow.max(0.0),
+                    FlexItem::Text(_, _) => 0.0,
+                })
+                .sum()
+        } else {
+            0.0
+        };
         let grow_free = (iw - base_sum - line_gap_total).max(0.0);
 
         let mut boxes = Vec::with_capacity(line_spec.len());
         for (i, bw) in line_spec {
-            let g = match &items[i] {
-                FlexItem::Elem(cid) => styles[cid.0].flex_grow.max(0.0),
-                FlexItem::Text(_, _) => 0.0,
+            let (g, s) = match &items[i] {
+                FlexItem::Elem(cid) => (styles[cid.0].flex_grow.max(0.0), styles[cid.0].flex_shrink.max(0.0)),
+                FlexItem::Pseudo(_, pst, _) => (pst.flex_grow.max(0.0), pst.flex_shrink.max(0.0)),
+                FlexItem::Text(_, _) => (0.0, 1.0),
             };
-            let target_w = if grow_sum > 0.0 && g > 0.0 {
+            let target_w = if overflow > 0.0 && shrink_weighted > 0.0 {
+                (bw - overflow * (s * bw) / shrink_weighted).max(0.0)
+            } else if grow_sum > 0.0 && g > 0.0 {
                 bw + grow_free * g / grow_sum
             } else {
                 bw
             };
-            boxes.push(layout_flex_item(doc, styles, st, &items[i], target_w, avail_h, cb, vp, link_href, link_node, focused, metrics, img_sizes));
+            boxes.push(layout_flex_item(doc, styles, st, &items[i], target_w, None, avail_h, cb, vp, link_href, link_node, ctx));
         }
 
         let used: f32 = boxes.iter().map(|b| b.rect.w).sum();
@@ -1188,14 +1881,12 @@ fn layout_grid(
     vp: RectF,
     link_href: Option<&str>,
     link_node: Option<NodeId>,
-    focused: Option<NodeId>,
-    metrics: &dyn TextMetrics,
-    img_sizes: &HashMap<String, (u32, u32)>,
+    ctx: &BuildCtx<'_>,
     out: &mut Vec<LayoutBox>,
     deferred_abs: &mut Vec<NodeId>,
 ) -> f32 {
     let mut kids = Vec::new();
-    for &c in &doc.nodes[id.0].children {
+    for &c in effective_children(doc, id) {
         if !matches!(doc.nodes[c.0].kind, NodeKind::Element(_)) || styles[c.0].display == Display::None {
             continue;
         }
@@ -1340,7 +2031,7 @@ fn layout_grid(
         let active_span = (*c0..*c0 + *cspan).filter(|&c| !collapsed[c]).count();
         let cell_w: f32 = col_widths[*c0..*c0 + *cspan].iter().sum::<f32>()
             + st.col_gap * active_span.saturating_sub(1) as f32;
-        let b = layout_block(doc, styles, *cid, cst, 0.0, 0.0, cell_w, avail_h, cb, vp, link_href, link_node, focused, metrics, img_sizes);
+        let b = layout_block(doc, styles, *cid, cst, 0.0, 0.0, cell_w, avail_h, cb, vp, link_href, link_node, ctx);
         if *rspan == 1 {
             row_heights[*r0] = row_heights[*r0].max(b.rect.h + cst.margin.top + cst.margin.bottom);
         }
@@ -1523,18 +2214,16 @@ fn layout_table(
     vp: RectF,
     link_href: Option<&str>,
     link_node: Option<NodeId>,
-    focused: Option<NodeId>,
-    metrics: &dyn TextMetrics,
-    img_sizes: &HashMap<String, (u32, u32)>,
+    ctx: &BuildCtx<'_>,
     out: &mut Vec<LayoutBox>,
 ) -> f32 {
     let mut tr_ids = Vec::new();
-    for &child in &doc.nodes[table.0].children {
+    for &child in effective_children(doc, table) {
         let Some(e) = doc.elem(child) else { continue };
         match e.tag.as_str() {
             "tr" => tr_ids.push(child),
             "thead" | "tbody" | "tfoot" => {
-                for &sub in &doc.nodes[child.0].children {
+                for &sub in effective_children(doc, child) {
                     if doc.elem(sub).is_some_and(|se| se.tag == "tr") {
                         tr_ids.push(sub);
                     }
@@ -1545,8 +2234,7 @@ fn layout_table(
     }
     let mut rows = Vec::new();
     for id in tr_ids {
-        let cells: Vec<NodeId> = doc.nodes[id.0]
-            .children
+        let cells: Vec<NodeId> = effective_children(doc, id)
             .iter()
             .copied()
             .filter(|&c| doc.elem(c).is_some_and(|e| matches!(e.tag.as_str(), "td" | "th")))
@@ -1558,26 +2246,98 @@ fn layout_table(
     if rows.is_empty() {
         return 0.0;
     }
-    let cols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
-    let col_w = (iw / cols as f32).max(24.0);
+
+    let parse_span = |cid: NodeId, attr: &str| -> usize {
+        doc.elem(cid)
+            .and_then(|e| e.get_attr(attr))
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 64)
+    };
+
+    let mut occ: Vec<Vec<bool>> = Vec::new();
+    let mut placed: Vec<(NodeId, usize, usize, usize, usize)> = Vec::new();
+    let mut num_cols = 1usize;
+    let mut num_rows = rows.len();
+
+    for (r, cells) in rows.iter().enumerate() {
+        let mut c = 0usize;
+        for &cid in cells {
+            while occ.get(r).and_then(|row| row.get(c)).copied().unwrap_or(false) {
+                c += 1;
+            }
+            let cspan = parse_span(cid, "colspan");
+            let rspan = parse_span(cid, "rowspan");
+            num_cols = num_cols.max(c + cspan);
+            num_rows = num_rows.max(r + rspan);
+            if occ.len() < r + rspan {
+                occ.resize_with(r + rspan, Vec::new);
+            }
+            for row in occ.iter_mut().skip(r).take(rspan) {
+                if row.len() < c + cspan {
+                    row.resize(c + cspan, false);
+                }
+                for slot in row.iter_mut().skip(c).take(cspan) {
+                    *slot = true;
+                }
+            }
+            placed.push((cid, r, c, rspan, cspan));
+            c += cspan;
+        }
+    }
+
+    let col_w = (iw / num_cols.max(1) as f32).max(24.0);
+    let mut laid = Vec::with_capacity(placed.len());
+    let mut row_heights = vec![0.0f32; num_rows];
+
+    for &(cid, r, c, rspan, cspan) in &placed {
+        let cst = &styles[cid.0];
+        let cell_w = col_w * cspan as f32;
+        let b = layout_block(
+            doc,
+            styles,
+            cid,
+            cst,
+            ix + c as f32 * col_w,
+            0.0,
+            cell_w,
+            None,
+            cb,
+            vp,
+            link_href,
+            link_node,
+            ctx,
+        );
+        if rspan == 1 {
+            row_heights[r] = row_heights[r].max(b.rect.h);
+        }
+        laid.push((b, r, c, rspan, cspan));
+    }
+
+    for &(ref b, r, _c, rspan, _cspan) in &laid {
+        if rspan > 1 {
+            let span_h: f32 = row_heights[r..r + rspan].iter().sum();
+            if b.rect.h > span_h {
+                let extra = (b.rect.h - span_h) / rspan as f32;
+                for rh in &mut row_heights[r..r + rspan] {
+                    *rh += extra;
+                }
+            }
+        }
+    }
+
+    let mut row_y = vec![iy; num_rows];
     let mut cy = iy;
-    for cells in rows {
-        let mut row_boxes = Vec::new();
-        let mut row_h = 0.0f32;
-        for (ci, cid) in cells.iter().enumerate() {
-            let cst = &styles[cid.0];
-            let b = layout_block(
-                doc, styles, *cid, cst, ix + ci as f32 * col_w, cy, col_w, None, cb, vp,
-                link_href, link_node, focused, metrics, img_sizes,
-            );
-            row_h = row_h.max(b.rect.h);
-            row_boxes.push(b);
-        }
-        for mut b in row_boxes {
-            b.rect.h = row_h;
-            out.push(b);
-        }
-        cy += row_h;
+    for (r, &rh) in row_heights.iter().enumerate() {
+        row_y[r] = cy;
+        cy += rh;
+    }
+
+    for (mut b, r, _c, rspan, _cspan) in laid {
+        let dy = row_y[r] - b.rect.y;
+        shift_box(&mut b, 0.0, dy);
+        b.rect.h = row_heights[r..r + rspan].iter().sum();
+        out.push(b);
     }
     (cy - iy).max(0.0)
 }
@@ -1595,10 +2355,10 @@ fn shift_box(b: &mut LayoutBox, dx: f32, dy: f32) {
 }
 
 fn is_control_or_inline(tag: &str, d: Display) -> bool {
-    if tag == "img" && d == Display::Block {
+    if matches!(tag, "img" | "svg" | "video" | "audio" | "canvas") && d == Display::Block {
         return false;
     }
-    matches!(tag, "img" | "input" | "button" | "textarea" | "select")
+    matches!(tag, "img" | "svg" | "video" | "audio" | "canvas" | "input" | "button" | "textarea" | "select")
         || matches!(d, Display::Inline | Display::InlineBlock)
 }
 
@@ -1618,26 +2378,31 @@ fn collect_inline_elem(
     vp: RectF,
     parent_href: Option<&str>,
     parent_link: Option<NodeId>,
-    focused: Option<NodeId>,
-    metrics: &dyn TextMetrics,
-    img_sizes: &HashMap<String, (u32, u32)>,
+    ctx: &BuildCtx<'_>,
     out: &mut Vec<InlineItem>,
 ) {
     let Some(e) = doc.elem(id) else { return };
     let href = if e.tag == "a" { e.get_attr("href").or(parent_href) } else { parent_href };
     let lnode = if e.tag == "a" && e.get_attr("href").is_some() { Some(id) } else { parent_link };
 
-    if st.display == Display::InlineBlock && !matches!(e.tag.as_str(), "img" | "input" | "button" | "textarea" | "select") {
-        let est_w = match st.width {
-            SizeVal::Px(v) => v + st.padding.left + st.padding.right + st.border_width.left + st.border_width.right,
-            SizeVal::Pct(p) => (cb.w * p / 100.0).max(20.0),
-            SizeVal::Auto => {
-                let txt = doc.text_content(id);
-                let (tw, _) = metrics.measure(&txt, st.font_size, st.font_bold, st.font_italic, st.font_mono, &st.font_family);
-                (tw + st.padding.left + st.padding.right + st.border_width.left + st.border_width.right + 4.0).min(cb.w.max(60.0))
+    if st.display == Display::InlineBlock
+        && !matches!(e.tag.as_str(), "img" | "svg" | "video" | "audio" | "canvas" | "input" | "button" | "textarea" | "select")
+    {
+        let est_w = if let Some(expr) = st.width_calc.as_ref() {
+            let px = expr.eval(cb.w);
+            if st.box_sizing_border || expr.has_pct() { px } else { px + st.padding.left + st.padding.right + st.border_width.left + st.border_width.right }
+        } else {
+            match st.width {
+                SizeVal::Px(v) => v + st.padding.left + st.padding.right + st.border_width.left + st.border_width.right,
+                SizeVal::Pct(p) => (cb.w * p / 100.0).max(20.0),
+                SizeVal::Auto => {
+                    let txt = doc.text_content(id);
+                    let (tw, _) = ctx.metrics.measure(&txt, st.font_size, st.font_bold, st.font_italic, st.font_mono, &st.font_family);
+                    (tw + st.padding.left + st.padding.right + st.border_width.left + st.border_width.right + 4.0).min(cb.w.max(60.0))
+                }
             }
         };
-        let b = layout_block(doc, styles, id, st, 0.0, 0.0, est_w, None, cb, vp, href, lnode, focused, metrics, img_sizes);
+        let b = layout_block(doc, styles, id, st, 0.0, 0.0, est_w, None, cb, vp, href, lnode, ctx);
         out.push(InlineItem::Leaf(b));
         return;
     }
@@ -1646,16 +2411,24 @@ fn collect_inline_elem(
         "img" => {
             let src = e.get_attr("src").unwrap_or("").to_string();
             let alt = e.get_attr("alt").unwrap_or("").to_string();
-            let (w, h) = compute_img_size(st, &src, cb.w, None, img_sizes);
-            out.push(InlineItem::Leaf(LayoutBox {
-                node: id,
-                rect: RectF { x: 0.0, y: 0.0, w, h },
-                style: st.clone(),
-                kind: BoxKind::Image { src, alt, link_href: href.map(String::from), link_node: lnode },
-                sticky_bounds: None,
-                has_special_desc: false,
-                children: Vec::new(),
-            }));
+            let (w, h) = compute_img_size(st, &src, cb.w, None, ctx.img_sizes);
+            out.push(InlineItem::Leaf(LayoutBox::leaf(
+                id,
+                RectF { x: 0.0, y: 0.0, w, h },
+                st.clone(),
+                BoxKind::Image { src, alt, link_href: href.map(String::from), link_node: lnode },
+            )));
+            return;
+        }
+        "svg" | "video" | "audio" | "canvas" => {
+            if let Some((kind, w, h)) = replaced_kind_and_size(doc, id, st, e.tag.as_str(), cb.w, None) {
+                out.push(InlineItem::Leaf(LayoutBox::leaf(
+                    id,
+                    RectF { x: 0.0, y: 0.0, w, h },
+                    st.clone(),
+                    kind,
+                )));
+            }
             return;
         }
         "input" => {
@@ -1664,67 +2437,55 @@ fn collect_inline_elem(
                 return;
             }
             if kind == "checkbox" || kind == "radio" {
-                out.push(InlineItem::Leaf(LayoutBox {
-                    node: id,
-                    rect: RectF { x: 0.0, y: 0.0, w: 18.0, h: 18.0 },
-                    style: st.clone(),
-                    kind: BoxKind::Checkbox { checked: e.checked },
-                    sticky_bounds: None,
-                    has_special_desc: false,
-                    children: Vec::new(),
-                }));
+                out.push(InlineItem::Leaf(LayoutBox::leaf(
+                    id,
+                    RectF { x: 0.0, y: 0.0, w: 18.0, h: 18.0 },
+                    st.clone(),
+                    BoxKind::Checkbox { checked: e.checked },
+                )));
                 return;
             }
             if kind == "submit" || kind == "button" || kind == "reset" {
                 let label = if e.value.is_empty() { "Submit".to_string() } else { e.value.clone() };
-                let (tw, th) = metrics.measure(&label, st.font_size, false, false, false, &st.font_family);
-                out.push(InlineItem::Leaf(LayoutBox {
-                    node: id,
-                    rect: RectF { x: 0.0, y: 0.0, w: (tw + 24.0).max(56.0), h: th + 12.0 },
-                    style: st.clone(),
-                    kind: BoxKind::Button { label },
-                    sticky_bounds: None,
-                    has_special_desc: false,
-                    children: Vec::new(),
-                }));
+                let (tw, th) = ctx.metrics.measure(&label, st.font_size, false, false, false, &st.font_family);
+                out.push(InlineItem::Leaf(LayoutBox::leaf(
+                    id,
+                    RectF { x: 0.0, y: 0.0, w: (tw + 24.0).max(56.0), h: th + 12.0 },
+                    st.clone(),
+                    BoxKind::Button { label },
+                )));
                 return;
             }
-            let w = match st.width { SizeVal::Px(v) => v, _ => 210.0 };
-            out.push(InlineItem::Leaf(LayoutBox {
-                node: id,
-                rect: RectF { x: 0.0, y: 0.0, w, h: st.font_size * 1.4 + 10.0 },
-                style: st.clone(),
-                kind: BoxKind::Input {
+            let w = resolve_opt_len_calc(st.width, st.width_calc.as_ref(), Some(cb.w)).unwrap_or(210.0);
+            out.push(InlineItem::Leaf(LayoutBox::leaf(
+                id,
+                RectF { x: 0.0, y: 0.0, w, h: st.font_size * 1.4 + 10.0 },
+                st.clone(),
+                BoxKind::Input {
                     value: e.value.clone(),
                     placeholder: e.get_attr("placeholder").unwrap_or("").to_string(),
                     password: kind == "password",
-                    focused: focused == Some(id),
+                    focused: ctx.focused == Some(id),
                     multiline: false,
                 },
-                sticky_bounds: None,
-                has_special_desc: false,
-                children: Vec::new(),
-            }));
+            )));
             return;
         }
         "textarea" => {
-            let w = match st.width { SizeVal::Px(v) => v, _ => 280.0 };
-            let h = match st.height { SizeVal::Px(v) => v, _ => 76.0 };
-            out.push(InlineItem::Leaf(LayoutBox {
-                node: id,
-                rect: RectF { x: 0.0, y: 0.0, w, h },
-                style: st.clone(),
-                kind: BoxKind::Input {
+            let w = resolve_opt_len_calc(st.width, st.width_calc.as_ref(), Some(cb.w)).unwrap_or(280.0);
+            let h = resolve_opt_len_calc(st.height, st.height_calc.as_ref(), None).unwrap_or(76.0);
+            out.push(InlineItem::Leaf(LayoutBox::leaf(
+                id,
+                RectF { x: 0.0, y: 0.0, w, h },
+                st.clone(),
+                BoxKind::Input {
                     value: e.value.clone(),
                     placeholder: e.get_attr("placeholder").unwrap_or("").to_string(),
                     password: false,
-                    focused: focused == Some(id),
+                    focused: ctx.focused == Some(id),
                     multiline: true,
                 },
-                sticky_bounds: None,
-                has_special_desc: false,
-                children: Vec::new(),
-            }));
+            )));
             return;
         }
         "select" => {
@@ -1741,53 +2502,52 @@ fn collect_inline_elem(
             .or_else(|| options.iter().find(|(_, _, sel)| *sel).map(|(_, text, _)| text.clone()))
             .or_else(|| options.first().map(|(_, text, _)| text.clone()))
             .unwrap_or_default();
-            let w = match st.width {
-                SizeVal::Px(v) => v,
-                _ => {
-                    let max_w = options
-                        .iter()
-                        .map(|(_, text, _)| {
-                            metrics
-                                .measure(text, st.font_size, false, false, false, &st.font_family)
-                                .0
-                        })
-                        .fold(0.0_f32, f32::max);
-                    (max_w + 36.0).clamp(90.0, 280.0)
-                }
-            };
-            let h = match st.height {
-                SizeVal::Px(v) => v,
-                _ => st.font_size * 1.4 + 10.0,
-            };
-            out.push(InlineItem::Leaf(LayoutBox {
-                node: id,
-                rect: RectF { x: 0.0, y: 0.0, w, h },
-                style: st.clone(),
-                kind: BoxKind::Select { selected_label },
-                sticky_bounds: None,
-                has_special_desc: false,
-                children: Vec::new(),
-            }));
+            let w = resolve_opt_len_calc(st.width, st.width_calc.as_ref(), Some(cb.w)).unwrap_or_else(|| {
+                let max_w = options
+                    .iter()
+                    .map(|(_, text, _)| {
+                        ctx.metrics
+                            .measure(text, st.font_size, false, false, false, &st.font_family)
+                            .0
+                    })
+                    .fold(0.0_f32, f32::max);
+                (max_w + 36.0).clamp(90.0, 280.0)
+            });
+            let h = resolve_opt_len_calc(st.height, st.height_calc.as_ref(), None)
+                .unwrap_or(st.font_size * 1.4 + 10.0);
+            out.push(InlineItem::Leaf(LayoutBox::leaf(
+                id,
+                RectF { x: 0.0, y: 0.0, w, h },
+                st.clone(),
+                BoxKind::Select { selected_label },
+            )));
             return;
         }
         "button" => {
             let label = doc.text_content(id).trim().to_string();
-            let (tw, th) = metrics.measure(&label, st.font_size, st.font_bold, false, false, &st.font_family);
-            out.push(InlineItem::Leaf(LayoutBox {
-                node: id,
-                rect: RectF { x: 0.0, y: 0.0, w: (tw + 24.0).max(52.0), h: th + 12.0 },
-                style: st.clone(),
-                kind: BoxKind::Button { label },
-                sticky_bounds: None,
-                has_special_desc: false,
-                children: Vec::new(),
-            }));
+            let (tw, th) = ctx.metrics.measure(&label, st.font_size, st.font_bold, false, false, &st.font_family);
+            out.push(InlineItem::Leaf(LayoutBox::leaf(
+                id,
+                RectF { x: 0.0, y: 0.0, w: (tw + 24.0).max(52.0), h: th + 12.0 },
+                st.clone(),
+                BoxKind::Button { label },
+            )));
             return;
         }
         _ => {}
     }
 
-    for &cid in &doc.nodes[id.0].children {
+    if let Some((pst, ptext)) = ctx.pseudos.and_then(|p| p.before.get(&id)).and_then(|ps| pseudo_visible_content(ps).map(|s| (ps, s))) {
+        out.push(InlineItem::Text {
+            node: id,
+            text: ptext.to_string(),
+            style: pst.clone(),
+            link_href: href.map(String::from),
+            link_node: lnode,
+        });
+    }
+
+    for &cid in effective_children(doc, id) {
         match &doc.nodes[cid.0].kind {
             NodeKind::Text(t) => {
                 let s = if st.white_space == WhiteSpace::Pre { t.clone() } else { collapse_ws(t) };
@@ -1809,11 +2569,21 @@ fn collect_inline_elem(
                 if ce.tag == "br" {
                     out.push(InlineItem::Break { line_h: st.font_size * st.line_height });
                 } else {
-                    collect_inline_elem(doc, styles, cid, cst, cb, vp, href, lnode, focused, metrics, img_sizes, out);
+                    collect_inline_elem(doc, styles, cid, cst, cb, vp, href, lnode, ctx, out);
                 }
             }
             _ => {}
         }
+    }
+
+    if let Some((pst, ptext)) = ctx.pseudos.and_then(|p| p.after.get(&id)).and_then(|ps| pseudo_visible_content(ps).map(|s| (ps, s))) {
+        out.push(InlineItem::Text {
+            node: id,
+            text: ptext.to_string(),
+            style: pst.clone(),
+            link_href: href.map(String::from),
+            link_node: lnode,
+        });
     }
 }
 
@@ -1869,15 +2639,12 @@ fn wrap_inline_items(
                         }
                         if !seg.is_empty() {
                             let (tw, _) = metrics.measure(seg, style.font_size, style.font_bold, style.font_italic, style.font_mono, &style.font_family);
-                            cur_line.push(LayoutBox {
-                                node: *node,
-                                rect: RectF { x: cur_w, y: 0.0, w: tw, h: lh },
-                                style: style.clone(),
-                                kind: BoxKind::TextRun { text: seg.to_string(), link_href: link_href.clone(), link_node: *link_node },
-                                sticky_bounds: None,
-                                has_special_desc: false,
-                                children: Vec::new(),
-                            });
+                            cur_line.push(LayoutBox::leaf(
+                                *node,
+                                RectF { x: cur_w, y: 0.0, w: tw, h: lh },
+                                style.clone(),
+                                BoxKind::TextRun { text: seg.to_string(), link_href: link_href.clone(), link_node: *link_node },
+                            ));
                             cur_w += tw;
                             cur_h = cur_h.max(lh);
                         }
@@ -1888,15 +2655,12 @@ fn wrap_inline_items(
                 if style.white_space == WhiteSpace::NoWrap {
                     if !text.is_empty() && !(cur_line.is_empty() && text == " ") {
                         let (tw, _) = metrics.measure(text, style.font_size, style.font_bold, style.font_italic, style.font_mono, &style.font_family);
-                        cur_line.push(LayoutBox {
-                            node: *node,
-                            rect: RectF { x: cur_w, y: 0.0, w: tw, h: lh },
-                            style: style.clone(),
-                            kind: BoxKind::TextRun { text: text.clone(), link_href: link_href.clone(), link_node: *link_node },
-                            sticky_bounds: None,
-                            has_special_desc: false,
-                            children: Vec::new(),
-                        });
+                        cur_line.push(LayoutBox::leaf(
+                            *node,
+                            RectF { x: cur_w, y: 0.0, w: tw, h: lh },
+                            style.clone(),
+                            BoxKind::TextRun { text: text.clone(), link_href: link_href.clone(), link_node: *link_node },
+                        ));
                         cur_w += tw;
                         cur_h = cur_h.max(lh);
                     }
@@ -1911,15 +2675,49 @@ fn wrap_inline_items(
                     if cur_line.is_empty() && token == " " {
                         continue;
                     }
-                    cur_line.push(LayoutBox {
-                        node: *node,
-                        rect: RectF { x: cur_w, y: 0.0, w: tw, h: lh },
-                        style: style.clone(),
-                        kind: BoxKind::TextRun { text: token.to_string(), link_href: link_href.clone(), link_node: *link_node },
-                        sticky_bounds: None,
-                        has_special_desc: false,
-                        children: Vec::new(),
-                    });
+                    if token != " " && tw > avail && token.chars().count() > 24 {
+                        let mut rest = token;
+                        while !rest.is_empty() {
+                            let mut split_at = 0usize;
+                            let mut chunk_w = 0.0f32;
+                            for (idx, ch) in rest.char_indices() {
+                                let next_end = idx + ch.len_utf8();
+                                let (cw, _) = metrics.measure(
+                                    &rest[..next_end],
+                                    style.font_size,
+                                    style.font_bold,
+                                    style.font_italic,
+                                    style.font_mono,
+                                    &style.font_family,
+                                );
+                                if split_at > 0 && cw > avail {
+                                    break;
+                                }
+                                split_at = next_end;
+                                chunk_w = cw;
+                            }
+                            let chunk = &rest[..split_at];
+                            cur_line.push(LayoutBox::leaf(
+                                *node,
+                                RectF { x: cur_w, y: 0.0, w: chunk_w, h: lh },
+                                style.clone(),
+                                BoxKind::TextRun { text: chunk.to_string(), link_href: link_href.clone(), link_node: *link_node },
+                            ));
+                            cur_w += chunk_w;
+                            cur_h = cur_h.max(lh);
+                            rest = &rest[split_at..];
+                            if !rest.is_empty() {
+                                commit_line(&mut lines, &mut cur_line, &mut cur_w, &mut cur_h, lh);
+                            }
+                        }
+                        continue;
+                    }
+                    cur_line.push(LayoutBox::leaf(
+                        *node,
+                        RectF { x: cur_w, y: 0.0, w: tw, h: lh },
+                        style.clone(),
+                        BoxKind::TextRun { text: token.to_string(), link_href: link_href.clone(), link_node: *link_node },
+                    ));
                     cur_w += tw;
                     cur_h = cur_h.max(lh);
                 }
@@ -1947,21 +2745,38 @@ fn wrap_inline_items(
     (cy - start_y).max(0.0)
 }
 
+#[inline]
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3000..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xFF00..=0xFFEF
+    )
+}
+
 fn split_words(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b' ' {
-            out.push(&s[i..i + 1]);
-            i += 1;
-        } else {
-            let start = i;
-            while i < b.len() && b[i] != b' ' {
-                i += 1;
+    let mut word_start: Option<usize> = None;
+    for (i, ch) in s.char_indices() {
+        if ch == ' ' {
+            if let Some(ws) = word_start.take() {
+                out.push(&s[ws..i]);
             }
-            out.push(&s[start..i]);
+            out.push(&s[i..i + 1]);
+        } else if is_cjk_char(ch) {
+            if let Some(ws) = word_start.take() {
+                out.push(&s[ws..i]);
+            }
+            out.push(&s[i..i + ch.len_utf8()]);
+        } else if word_start.is_none() {
+            word_start = Some(i);
         }
+    }
+    if let Some(ws) = word_start {
+        out.push(&s[ws..]);
     }
     out
 }
@@ -2066,8 +2881,197 @@ fn collect_find_matches(b: &LayoutBox, q: &str, q_chars: usize, out: &mut Vec<Re
     }
 }
 
+fn resolve_stacking_path<'a>(
+    sc: &'a LayoutBox,
+    path: &[usize],
+    vx: f32,
+    vy: f32,
+    child_sx: f32,
+    child_sy: f32,
+    sticky_off: f32,
+) -> Option<(&'a LayoutBox, f32, f32, f32)> {
+    let mut cur = sc;
+    let mut sx = child_sx;
+    let mut sy = child_sy;
+    let mut st = sticky_off;
+    for &idx in &path[..path.len().saturating_sub(1)] {
+        let anc = cur.children.get(idx)?;
+        let (eff_sx, eff_sy, next_st) = if anc.style.position == Position::Fixed {
+            (0.0, 0.0, 0.0)
+        } else {
+            (sx, sy, st + sticky_delta(anc, sy))
+        };
+        if anc.style.clips_overflow() {
+            let sr = RectF {
+                x: anc.rect.x - eff_sx,
+                y: anc.rect.y - eff_sy + next_st,
+                w: anc.rect.w,
+                h: anc.rect.h,
+            };
+            if !sr.contains(vx, vy) {
+                return None;
+            }
+        }
+        sx = eff_sx + anc.scroll_x;
+        sy = eff_sy + anc.scroll_y;
+        st = next_st;
+        cur = anc;
+    }
+    let last = *path.last()?;
+    let target = cur.children.get(last)?;
+    Some((target, sx, sy, st))
+}
+
+pub fn find_scrollable_at(
+    root: &LayoutBox,
+    vx: f32,
+    vy: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+    vh: f32,
+) -> Option<(NodeId, f32, f32, f32, f32)> {
+    find_scrollable_inner(root, vx, vy, scroll_x, scroll_y, 0.0, vh, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_scrollable_inner(
+    root: &LayoutBox,
+    vx: f32,
+    vy: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+    sticky_off: f32,
+    vh: f32,
+    as_sc: bool,
+) -> Option<(NodeId, f32, f32, f32, f32)> {
+    let (eff_sx, eff_sy, next_sticky) = if root.style.position == Position::Fixed {
+        (0.0, 0.0, 0.0)
+    } else {
+        (scroll_x, scroll_y, sticky_off + sticky_delta(root, scroll_y))
+    };
+    let screen_rect = RectF {
+        x: root.rect.x - eff_sx,
+        y: root.rect.y - eff_sy + next_sticky,
+        w: root.rect.w,
+        h: root.rect.h,
+    };
+    let (lx, ly) = if !root.style.transform.is_empty() {
+        let inv = Mat2D::for_box(screen_rect, &root.style).invert()?;
+        inv.apply(vx, vy)
+    } else {
+        (vx, vy)
+    };
+    if root.style.clips_overflow() && !screen_rect.contains(lx, ly) {
+        return None;
+    }
+
+    let child_sx = eff_sx + root.scroll_x;
+    let child_sy = eff_sy + root.scroll_y;
+    if as_sc {
+        let layers = collect_stacking_layers(root);
+        for path in layers.pos.iter().rev() {
+            if let Some((target, psx, psy, pst)) =
+                resolve_stacking_path(root, path, lx, ly, child_sx, child_sy, next_sticky)
+            {
+                if let Some(hit) = find_scrollable_inner(
+                    target, lx, ly, psx, psy, pst, vh, target.style.is_stacking_context(),
+                ) {
+                    return Some(hit);
+                }
+            }
+        }
+        for path in layers.zero.iter().rev() {
+            if let Some((target, psx, psy, pst)) =
+                resolve_stacking_path(root, path, lx, ly, child_sx, child_sy, next_sticky)
+            {
+                if let Some(hit) = find_scrollable_inner(
+                    target, lx, ly, psx, psy, pst, vh, target.style.is_stacking_context(),
+                ) {
+                    return Some(hit);
+                }
+            }
+        }
+        for ch in root.children.iter().rev() {
+            if is_promoted_child(ch) {
+                continue;
+            }
+            if let Some(hit) = find_scrollable_inner(ch, lx, ly, child_sx, child_sy, next_sticky, vh, false) {
+                return Some(hit);
+            }
+        }
+        for path in layers.neg.iter().rev() {
+            if let Some((target, psx, psy, pst)) =
+                resolve_stacking_path(root, path, lx, ly, child_sx, child_sy, next_sticky)
+            {
+                if let Some(hit) = find_scrollable_inner(
+                    target, lx, ly, psx, psy, pst, vh, target.style.is_stacking_context(),
+                ) {
+                    return Some(hit);
+                }
+            }
+        }
+    } else {
+        for ch in root.children.iter().rev() {
+            if is_promoted_child(ch) {
+                continue;
+            }
+            if let Some(hit) = find_scrollable_inner(ch, lx, ly, child_sx, child_sy, next_sticky, vh, false) {
+                return Some(hit);
+            }
+        }
+    }
+
+    let max_sx = if is_scrollable_axis(root.style.overflow_x) && root.scroll_content_w > root.rect.w + 1.0 {
+        (root.scroll_content_w - root.rect.w).max(0.0)
+    } else {
+        0.0
+    };
+    let max_sy = if is_scrollable_axis(root.style.overflow_y) && root.scroll_content_h > root.rect.h + 1.0 {
+        (root.scroll_content_h - root.rect.h).max(0.0)
+    } else {
+        0.0
+    };
+    if (max_sx > 0.0 || max_sy > 0.0) && screen_rect.contains(lx, ly) {
+        return Some((root.node, max_sx, max_sy, root.scroll_x, root.scroll_y));
+    }
+    None
+}
+
+pub fn collect_media_boxes(
+    root: &LayoutBox,
+    out: &mut Vec<(NodeId, String, bool, RectF, f32, f32)>,
+) {
+    fn walk(
+        b: &LayoutBox,
+        acc_sx: f32,
+        acc_sy: f32,
+        out: &mut Vec<(NodeId, String, bool, RectF, f32, f32)>,
+    ) {
+        let (eff_sx, eff_sy) = if b.style.position == Position::Fixed {
+            (0.0, 0.0)
+        } else {
+            (acc_sx, acc_sy)
+        };
+        match &b.kind {
+            BoxKind::Video { node, src, .. } => {
+                out.push((*node, src.clone(), true, b.rect, eff_sx, eff_sy));
+            }
+            BoxKind::Audio { node, src } => {
+                out.push((*node, src.clone(), false, b.rect, eff_sx, eff_sy));
+            }
+            _ => {}
+        }
+        let next_sx = eff_sx + b.scroll_x;
+        let next_sy = eff_sy + b.scroll_y;
+        for c in &b.children {
+            walk(c, next_sx, next_sy, out);
+        }
+    }
+    walk(root, 0.0, 0.0, out);
+}
+
 pub fn hit_test(root: &LayoutBox, vx: f32, vy: f32, scroll_x: f32, scroll_y: f32, vh: f32) -> Option<HitInfo> {
-    hit_test_inner(root, vx, vy, scroll_x, scroll_y, false, 0.0, vh)
+    hit_test_inner(root, vx, vy, scroll_x, scroll_y, 0.0, vh, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2077,17 +3081,18 @@ fn hit_test_inner(
     vy: f32,
     scroll_x: f32,
     scroll_y: f32,
-    in_fixed: bool,
     sticky_off: f32,
     vh: f32,
+    as_sc: bool,
 ) -> Option<HitInfo> {
-    let now_fixed = in_fixed || root.style.position == Position::Fixed;
-    let eff_scroll_x = if now_fixed { 0.0 } else { scroll_x };
-    let eff_scroll_y = if now_fixed { 0.0 } else { scroll_y };
-    let next_sticky = sticky_off + sticky_delta(root, eff_scroll_y);
+    let (eff_sx, eff_sy, next_sticky) = if root.style.position == Position::Fixed {
+        (0.0, 0.0, 0.0)
+    } else {
+        (scroll_x, scroll_y, sticky_off + sticky_delta(root, scroll_y))
+    };
     let screen_rect = RectF {
-        x: root.rect.x - eff_scroll_x,
-        y: root.rect.y - eff_scroll_y + next_sticky,
+        x: root.rect.x - eff_sx,
+        y: root.rect.y - eff_sy + next_sticky,
         w: root.rect.w,
         h: root.rect.h,
     };
@@ -2103,10 +3108,59 @@ fn hit_test_inner(
         return None;
     }
 
-    let order = paint_child_order(&root.children);
-    for idx in order.into_iter().rev() {
-        if let Some(h) = hit_test_inner(&root.children[idx], lx, ly, scroll_x, scroll_y, now_fixed, next_sticky, vh) {
-            return Some(h);
+    let child_sx = eff_sx + root.scroll_x;
+    let child_sy = eff_sy + root.scroll_y;
+    if as_sc {
+        let layers = collect_stacking_layers(root);
+        for path in layers.pos.iter().rev() {
+            if let Some((target, psx, psy, pst)) =
+                resolve_stacking_path(root, path, lx, ly, child_sx, child_sy, next_sticky)
+            {
+                if let Some(h) = hit_test_inner(
+                    target, lx, ly, psx, psy, pst, vh, target.style.is_stacking_context(),
+                ) {
+                    return Some(h);
+                }
+            }
+        }
+        for path in layers.zero.iter().rev() {
+            if let Some((target, psx, psy, pst)) =
+                resolve_stacking_path(root, path, lx, ly, child_sx, child_sy, next_sticky)
+            {
+                if let Some(h) = hit_test_inner(
+                    target, lx, ly, psx, psy, pst, vh, target.style.is_stacking_context(),
+                ) {
+                    return Some(h);
+                }
+            }
+        }
+        for ch in root.children.iter().rev() {
+            if is_promoted_child(ch) {
+                continue;
+            }
+            if let Some(h) = hit_test_inner(ch, lx, ly, child_sx, child_sy, next_sticky, vh, false) {
+                return Some(h);
+            }
+        }
+        for path in layers.neg.iter().rev() {
+            if let Some((target, psx, psy, pst)) =
+                resolve_stacking_path(root, path, lx, ly, child_sx, child_sy, next_sticky)
+            {
+                if let Some(h) = hit_test_inner(
+                    target, lx, ly, psx, psy, pst, vh, target.style.is_stacking_context(),
+                ) {
+                    return Some(h);
+                }
+            }
+        }
+    } else {
+        for ch in root.children.iter().rev() {
+            if is_promoted_child(ch) {
+                continue;
+            }
+            if let Some(h) = hit_test_inner(ch, lx, ly, child_sx, child_sy, next_sticky, vh, false) {
+                return Some(h);
+            }
         }
     }
 
@@ -2118,17 +3172,41 @@ fn hit_test_inner(
             node: root.node,
             link_href: link_href.clone(),
             link_node: *link_node,
+            image_src: None,
             cursor: if link_href.is_some() { CursorKind::Pointer } else { CursorKind::Text },
             is_input: false,
             is_button: false,
             is_checkbox: false,
             is_select: false,
         }),
-        BoxKind::Image { link_href, link_node, .. } => Some(HitInfo {
+        BoxKind::Image { src, link_href, link_node, .. } => Some(HitInfo {
             node: root.node,
             link_href: link_href.clone(),
             link_node: *link_node,
+            image_src: Some(src.clone()),
             cursor: if link_href.is_some() { CursorKind::Pointer } else { CursorKind::Default },
+            is_input: false,
+            is_button: false,
+            is_checkbox: false,
+            is_select: false,
+        }),
+        BoxKind::Video { node, .. } | BoxKind::Audio { node, .. } => Some(HitInfo {
+            node: *node,
+            link_href: None,
+            link_node: None,
+            image_src: None,
+            cursor: CursorKind::Pointer,
+            is_input: false,
+            is_button: false,
+            is_checkbox: false,
+            is_select: false,
+        }),
+        BoxKind::Svg { .. } | BoxKind::Canvas { .. } => Some(HitInfo {
+            node: root.node,
+            link_href: None,
+            link_node: None,
+            image_src: None,
+            cursor: root.style.cursor,
             is_input: false,
             is_button: false,
             is_checkbox: false,
@@ -2138,6 +3216,7 @@ fn hit_test_inner(
             node: root.node,
             link_href: None,
             link_node: None,
+            image_src: None,
             cursor: CursorKind::Text,
             is_input: true,
             is_button: false,
@@ -2148,6 +3227,7 @@ fn hit_test_inner(
             node: root.node,
             link_href: None,
             link_node: None,
+            image_src: None,
             cursor: CursorKind::Pointer,
             is_input: false,
             is_button: true,
@@ -2158,6 +3238,7 @@ fn hit_test_inner(
             node: root.node,
             link_href: None,
             link_node: None,
+            image_src: None,
             cursor: CursorKind::Pointer,
             is_input: false,
             is_button: false,
@@ -2168,6 +3249,7 @@ fn hit_test_inner(
             node: root.node,
             link_href: None,
             link_node: None,
+            image_src: None,
             cursor: CursorKind::Pointer,
             is_input: false,
             is_button: false,
@@ -2178,6 +3260,7 @@ fn hit_test_inner(
             node: root.node,
             link_href: None,
             link_node: None,
+            image_src: None,
             cursor: root.style.cursor,
             is_input: false,
             is_button: false,
@@ -2453,5 +3536,235 @@ mod tests {
             hit_test(&root, 950.0, wide.rect.y + 5.0, 400.0, 0.0, 600.0).unwrap().node,
             wide_id
         );
+    }
+
+    #[test]
+    fn flex_shrink_basis_and_order() {
+        let doc = html::parse_html(
+            r#"<body style="margin:0;">
+            <div id="row" style="display:flex; width:300px;">
+              <div id="a" style="flex-basis:200px; flex-shrink:1; order:2; height:20px;"></div>
+              <div id="b" style="flex-basis:200px; flex-shrink:3; order:1; height:20px;"></div>
+            </div>
+            <div id="noshrink" style="display:flex; width:300px;">
+              <div id="ns1" style="flex-basis:200px; flex-shrink:0; height:20px;"></div>
+              <div id="ns2" style="flex-basis:200px; flex-shrink:1; height:20px;"></div>
+            </div>
+            <div id="col" style="display:flex; flex-direction:column; width:100px; height:100px;">
+              <div id="c1" style="flex-basis:100px; flex-shrink:1;"></div>
+              <div id="c2" style="flex-basis:100px; flex-shrink:1;"></div>
+            </div>
+            </body>"#,
+        );
+        let styles = css::compute_styles(&doc, &[], false, 1000.0, 600.0, None, None);
+        let (root, _) = build_layout(&doc, &styles, 1000.0, 600.0, 1.0, None, &FixedMetrics, &HashMap::new());
+        let find = |id: &str| root.children.iter().find(|b| b.node == doc.get_element_by_id(id).unwrap()).unwrap();
+
+        let row = find("row");
+        assert_eq!(row.children[0].node, doc.get_element_by_id("b").unwrap());
+        assert_eq!(row.children[1].node, doc.get_element_by_id("a").unwrap());
+        assert!((row.children[0].rect.w - 125.0).abs() < 1.0);
+        assert!((row.children[1].rect.w - 175.0).abs() < 1.0);
+
+        let ns = find("noshrink");
+        assert!((ns.children[0].rect.w - 200.0).abs() < 1.0);
+        assert!((ns.children[1].rect.w - 100.0).abs() < 1.0);
+
+        let col = find("col");
+        assert!((col.children[0].rect.h - 50.0).abs() < 1.0);
+        assert!((col.children[1].rect.h - 50.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn table_colspan_and_rowspan() {
+        let doc = html::parse_html(
+            r#"<body style="margin:0;">
+            <table id="t" style="width:300px;">
+              <tr>
+                <td id="r1c1" rowspan="2" style="height:20px;">A</td>
+                <td id="r1c2" colspan="2" style="height:30px;">B</td>
+              </tr>
+              <tr>
+                <td id="r2c2" style="height:40px;">C</td>
+                <td id="r2c3" style="height:20px;">D</td>
+              </tr>
+            </table>
+            </body>"#,
+        );
+        let styles = css::compute_styles(&doc, &[], false, 1000.0, 600.0, None, None);
+        let (root, _) = build_layout(&doc, &styles, 1000.0, 600.0, 1.0, None, &FixedMetrics, &HashMap::new());
+        let t = &root.children[0];
+        let by_id = |id: &str| t.children.iter().find(|b| b.node == doc.get_element_by_id(id).unwrap()).unwrap();
+
+        let r1c1 = by_id("r1c1");
+        let r1c2 = by_id("r1c2");
+        let r2c2 = by_id("r2c2");
+        let r2c3 = by_id("r2c3");
+        assert!((r1c1.rect.w - 100.0).abs() < 1.0);
+        assert!((r1c2.rect.w - 200.0).abs() < 1.0);
+        assert!((r1c2.rect.x - 100.0).abs() < 1.0);
+        assert!((r2c2.rect.x - 100.0).abs() < 1.0);
+        assert!((r2c3.rect.x - 200.0).abs() < 1.0);
+        assert!((r1c1.rect.h - (r1c2.rect.h + r2c2.rect.h)).abs() < 1.0);
+        assert!((r2c2.rect.y - (r1c2.rect.y + r1c2.rect.h)).abs() < 1.0);
+    }
+
+    #[test]
+    fn cjk_split_words_and_long_url_wrapping() {
+        assert_eq!(split_words("Hello世界World"), vec!["Hello", "世", "界", "World"]);
+        let doc = html::parse_html(
+            r#"<body style="margin:0;">
+            <p id="cjk" style="width:70px;">你好世界测试文字</p>
+            <p id="url" style="width:120px;">https://example.com/very/long/unbroken/path/segment</p>
+            </body>"#,
+        );
+        let styles = css::compute_styles(&doc, &[], false, 1000.0, 600.0, None, None);
+        let (root, _) = build_layout(&doc, &styles, 1000.0, 600.0, 1.0, None, &FixedMetrics, &HashMap::new());
+        let cjk = root.children.iter().find(|b| b.node == doc.get_element_by_id("cjk").unwrap()).unwrap();
+        assert!(cjk.children.iter().any(|c| c.rect.y > cjk.children[0].rect.y + 1.0));
+        let url = root.children.iter().find(|b| b.node == doc.get_element_by_id("url").unwrap()).unwrap();
+        assert!(url.children.len() > 1);
+        assert!(url.children.iter().any(|c| c.rect.y > url.children[0].rect.y + 1.0));
+    }
+
+    #[test]
+    fn pseudo_before_after_boxes() {
+        let doc = html::parse_html(r#"<body style="margin:0;"><div id="host">Body</div></body>"#);
+        let sheet = css::parse_css(
+            r#"#host::before { content: "[PRE]"; } #host::after { content: "[POST]"; display: block; }"#,
+        );
+        let styles = css::compute_styles(&doc, &[sheet.clone()], false, 1000.0, 600.0, None, None);
+        let pseudos = css::compute_pseudo_styles(&doc, &[sheet], false, 1000.0, 600.0, None, None, &styles);
+        let (root, _) = build_layout_ext(
+            &doc,
+            &styles,
+            1000.0,
+            600.0,
+            1.0,
+            None,
+            &FixedMetrics,
+            &HashMap::new(),
+            &HashMap::new(),
+            Some(&pseudos),
+        );
+        let host = &root.children[0];
+        let mut texts = Vec::new();
+        fn gather(b: &LayoutBox, out: &mut Vec<String>) {
+            if let BoxKind::TextRun { text, .. } = &b.kind {
+                out.push(text.clone());
+            }
+            for c in &b.children {
+                gather(c, out);
+            }
+        }
+        gather(host, &mut texts);
+        assert_eq!(texts.first().map(String::as_str), Some("[PRE]"));
+        assert_eq!(texts.last().map(String::as_str), Some("[POST]"));
+    }
+
+    #[test]
+    fn inner_overflow_scroll_and_hit_test() {
+        let doc = html::parse_html(
+            r#"<body style="margin:0;">
+            <div id="sc" style="width:200px; height:100px; overflow-y:auto;">
+              <div id="top" style="width:200px; height:120px;"></div>
+              <div id="bot" style="width:200px; height:120px;"></div>
+            </div>
+            </body>"#,
+        );
+        let styles = css::compute_styles(&doc, &[], false, 1000.0, 600.0, None, None);
+        let sc_id = doc.get_element_by_id("sc").unwrap();
+        let bot_id = doc.get_element_by_id("bot").unwrap();
+        let mut scrolls = HashMap::new();
+        scrolls.insert(sc_id, (0.0, 100.0));
+        let (root, _) = build_layout_ext(
+            &doc,
+            &styles,
+            1000.0,
+            600.0,
+            1.0,
+            None,
+            &FixedMetrics,
+            &HashMap::new(),
+            &scrolls,
+            None,
+        );
+        let found = find_scrollable_at(&root, 50.0, 50.0, 0.0, 0.0, 600.0).unwrap();
+        assert_eq!(found.0, sc_id);
+        assert!((found.2 - 140.0).abs() < 1.0);
+        assert!((found.4 - 100.0).abs() < 1.0);
+        let hit = hit_test(&root, 50.0, 50.0, 0.0, 0.0, 600.0).unwrap();
+        assert_eq!(hit.node, bot_id);
+    }
+
+    #[test]
+    fn zindex_stacking_across_non_stacking_wrappers() {
+        let doc = html::parse_html(
+            r#"<body style="margin:0;">
+            <div id="wrap1">
+              <div id="high" style="position:absolute; left:0px; top:0px; width:100px; height:100px; z-index:10;"></div>
+            </div>
+            <div id="wrap2">
+              <div id="low" style="position:absolute; left:0px; top:0px; width:100px; height:100px; z-index:1;"></div>
+            </div>
+            </body>"#,
+        );
+        let styles = css::compute_styles(&doc, &[], false, 1000.0, 600.0, None, None);
+        let (root, _) = build_layout(&doc, &styles, 1000.0, 600.0, 1.0, None, &FixedMetrics, &HashMap::new());
+        let high_id = doc.get_element_by_id("high").unwrap();
+        assert_eq!(hit_test(&root, 20.0, 20.0, 0.0, 0.0, 600.0).unwrap().node, high_id);
+        let layers = collect_stacking_layers(&root);
+        assert_eq!(layers.pos.len(), 2);
+        assert_eq!(layers.pos[0], vec![1, 0]);
+        assert_eq!(layers.pos[1], vec![0, 0]);
+    }
+
+    #[test]
+    fn svg_video_audio_canvas_and_calc_layout() {
+        let mut doc = html::parse_html(
+            r#"<body style="margin:0;">
+            <svg id="ic" viewBox="0 0 32 16" style="display:block; width:64px;"><rect width="32" height="16"/></svg>
+            <video id="vid" poster="p.jpg" style="display:block;"><source src="movie.mp4"></video>
+            <audio id="aud" src="song.mp3" style="display:block;"></audio>
+            <canvas id="cv" style="display:block;"></canvas>
+            <div id="cx" style="width:calc(100% - 40px); height:20px;"></div>
+            </body>"#,
+        );
+        let cv_id = doc.get_element_by_id("cv").unwrap();
+        doc.canvases.insert(cv_id, crate::web::dom::CanvasBuffer::new(240, 120));
+        let styles = css::compute_styles(&doc, &[], false, 1000.0, 600.0, None, None);
+        let (root, _) = build_layout(&doc, &styles, 1000.0, 600.0, 1.0, None, &FixedMetrics, &HashMap::new());
+        let find = |id: &str| root.children.iter().find(|b| b.node == doc.get_element_by_id(id).unwrap()).unwrap();
+
+        let ic = find("ic");
+        assert!(matches!(&ic.kind, BoxKind::Svg { xml } if xml.contains("<svg")));
+        assert!((ic.rect.w - 64.0).abs() < 0.5);
+        assert!((ic.rect.h - 32.0).abs() < 0.5);
+
+        let vid = find("vid");
+        assert!(matches!(&vid.kind, BoxKind::Video { src, poster, .. } if src == "movie.mp4" && poster.as_deref() == Some("p.jpg")));
+        assert!((vid.rect.w - 320.0).abs() < 0.5);
+        assert!((vid.rect.h - 180.0).abs() < 0.5);
+
+        let aud = find("aud");
+        assert!(matches!(&aud.kind, BoxKind::Audio { src, .. } if src == "song.mp3"));
+        assert!((aud.rect.w - 300.0).abs() < 0.5);
+        assert!((aud.rect.h - 40.0).abs() < 0.5);
+
+        let cv = find("cv");
+        assert!(matches!(&cv.kind, BoxKind::Canvas { node } if *node == cv_id));
+        assert!((cv.rect.w - 240.0).abs() < 0.5);
+        assert!((cv.rect.h - 120.0).abs() < 0.5);
+
+        let cx = find("cx");
+        assert!((cx.rect.w - 960.0).abs() < 1.0);
+
+        let mut media = Vec::new();
+        collect_media_boxes(&root, &mut media);
+        assert_eq!(media.len(), 2);
+        assert!(media[0].2);
+        assert_eq!(media[0].1, "movie.mp4");
+        assert!(!media[1].2);
+        assert_eq!(media[1].1, "song.mp3");
     }
 }

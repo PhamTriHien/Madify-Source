@@ -376,6 +376,15 @@ fn validate_sfnt(sfnt: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn decode_woff_via_dwrite(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let sfnt = crate::web::os_d2d::unpack_woff_to_sfnt(raw)?;
+    if sfnt.len() < 4 || !matches!(&sfnt[..4], [0, 1, 0, 0] | b"OTTO" | b"true" | b"typ1") {
+        return Err("unpacked SFNT has invalid signature".into());
+    }
+    validate_sfnt(&sfnt)?;
+    Ok(sfnt)
+}
+
 pub fn decode_to_sfnt(raw: &[u8]) -> Result<Vec<u8>, String> {
     if raw.len() < 4 {
         return Err("font data too short".into());
@@ -386,7 +395,7 @@ pub fn decode_to_sfnt(raw: &[u8]) -> Result<Vec<u8>, String> {
         return Ok(raw.to_vec());
     }
     if sig == b"wOF2" {
-        return Err("WOFF2 not supported yet".into());
+        return decode_woff_via_dwrite(raw);
     }
     if sig != b"wOFF" {
         return Err("unrecognized font format".into());
@@ -419,7 +428,10 @@ pub fn decode_to_sfnt(raw: &[u8]) -> Result<Vec<u8>, String> {
         }
         let slice = &raw[off..comp_end];
         let payload = if comp_len < orig_len {
-            let dec = inflate_zlib(slice)?;
+            let dec = match inflate_zlib(slice) {
+                Ok(dec) => dec,
+                Err(_) => return decode_woff_via_dwrite(raw),
+            };
             if dec.len() != orig_len {
                 return Err("WOFF table length mismatch".into());
             }

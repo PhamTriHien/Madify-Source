@@ -8,20 +8,30 @@ use std::io::{Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{s, w, HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_DECOMPRESSION_FLAG_DEFLATE,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WinHttpWebSocketCompleteUpgrade,
+    WinHttpWebSocketQueryCloseStatus, WinHttpWebSocketReceive, WinHttpWebSocketSend,
+    WinHttpWebSocketShutdown, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
+    WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_DECOMPRESSION_FLAG_DEFLATE,
     WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
-    WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_CONTENT_DISPOSITION,
+    WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+    WINHTTP_OPTION_MAX_CONNS_PER_SERVER, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,
+    WINHTTP_PROTOCOL_FLAG_HTTP2, WINHTTP_PROTOCOL_FLAG_HTTP3, WINHTTP_QUERY_CONTENT_DISPOSITION,
     WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_QUERY_CONTENT_TYPE,
-    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_QUERY_SET_COOKIE,
-    WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_QUERY_CUSTOM, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_RAW_HEADERS_CRLF,
+    WINHTTP_QUERY_SET_COOKIE, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE,
+    WINHTTP_WEB_SOCKET_BUFFER_TYPE, WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE,
+    WINHTTP_WEB_SOCKET_INVALID_PAYLOAD_CLOSE_STATUS, WINHTTP_WEB_SOCKET_MAX_CLOSE_REASON_LENGTH,
+    WINHTTP_WEB_SOCKET_MESSAGE_TOO_BIG_CLOSE_STATUS,
+    WINHTTP_WEB_SOCKET_PROTOCOL_ERROR_CLOSE_STATUS, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS,
+    WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -29,6 +39,90 @@ use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLA
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 10;
+const WS_BUF_BYTES: usize = 16 * 1024;
+const WS_MAX_MSG_BYTES: usize = 16 * 1024 * 1024;
+
+pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Madify/1.2.0";
+
+struct SessionHandle(*mut core::ffi::c_void);
+unsafe impl Send for SessionHandle {}
+unsafe impl Sync for SessionHandle {}
+
+struct HttpHandle(*mut core::ffi::c_void);
+impl Drop for HttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct WsHandle {
+    ws: *mut core::ffi::c_void,
+    conn: *mut core::ffi::c_void,
+}
+unsafe impl Send for WsHandle {}
+unsafe impl Sync for WsHandle {}
+impl Drop for WsHandle {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.ws.is_null() {
+                let _ = WinHttpCloseHandle(self.ws);
+            }
+            if !self.conn.is_null() {
+                let _ = WinHttpCloseHandle(self.conn);
+            }
+        }
+    }
+}
+
+fn shared_session() -> Result<*mut core::ffi::c_void, NetErr> {
+    static SESSION: OnceLock<Result<SessionHandle, String>> = OnceLock::new();
+    match SESSION.get_or_init(|| unsafe {
+        let session = WinHttpOpen(
+            &HSTRING::from(DEFAULT_UA),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if session.is_null() {
+            let code = windows::Win32::Foundation::GetLastError().0;
+            return Err(format!("WinHttpOpen failed: {code}"));
+        }
+        let h2_h3 = (WINHTTP_PROTOCOL_FLAG_HTTP2 | WINHTTP_PROTOCOL_FLAG_HTTP3).to_le_bytes();
+        if WinHttpSetOption(Some(session as _), WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, Some(&h2_h3)).is_err() {
+            let h2 = WINHTTP_PROTOCOL_FLAG_HTTP2.to_le_bytes();
+            let _ = WinHttpSetOption(Some(session as _), WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, Some(&h2));
+        }
+        let max_conns = 12u32.to_le_bytes();
+        let _ = WinHttpSetOption(Some(session as _), WINHTTP_OPTION_MAX_CONNS_PER_SERVER, Some(&max_conns));
+        let decomp = (WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE).to_le_bytes();
+        let _ = WinHttpSetOption(Some(session as _), WINHTTP_OPTION_DECOMPRESSION, Some(&decomp));
+        Ok(SessionHandle(session))
+    }) {
+        Ok(h) => Ok(h.0),
+        Err(_) => Err(NetErr { code: ERR_CONNECT }),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum WsOut {
+    Text(String),
+    Binary(Vec<u8>),
+    Close(u16, String),
+}
+
+#[derive(Debug, Clone)]
+pub enum WsEvent {
+    Open(String),
+    Text(String),
+    Binary(Vec<u8>),
+    Close(u16, String, bool),
+    Error(String),
+}
 
 pub const ERR_DNS: i32 = 1;
 pub const ERR_TIMEOUT: i32 = 2;
@@ -870,7 +964,7 @@ fn resolve_doh_cached(doh_url: &str, host: &str, jar: &CookieJar) -> Result<DohA
 pub fn fetch(
     req: &HttpRequest,
     jar: &CookieJar,
-    ext: &ExtRuntime,
+    ext: Option<&ExtRuntime>,
     adblock: bool,
     initiator: Option<&str>,
     resource_type: &str,
@@ -919,9 +1013,10 @@ pub fn fetch(
                 });
             }
             "chrome-extension" => {
+                let ext_rt = ext.ok_or(NetErr { code: 404 })?;
                 let ext_id = &parsed.host;
                 let rel = percent_decode(parsed.path.trim_start_matches('/'));
-                let (bytes, mime) = ext.read_file(ext_id, &rel).ok_or(NetErr { code: 404 })?;
+                let (bytes, mime) = ext_rt.read_file(ext_id, &rel).ok_or(NetErr { code: 404 })?;
                 return Ok(HttpResponse {
                     final_url: cur_url,
                     status: 200,
@@ -939,29 +1034,35 @@ pub fn fetch(
             _ => return Err(NetErr { code: ERR_CONNECT }),
         }
 
-        let decision = ext.evaluate_dnr(&cur_url, initiator, resource_type);
-        match decision.verdict {
-            DnrVerdict::Block => {
-                on_blocked();
-                return Err(NetErr { code: ERR_BLOCKED });
-            }
-            DnrVerdict::Redirect(next) => {
-                cur_url = next;
-                redirected = true;
-                continue;
-            }
-            DnrVerdict::Allow => {}
-            DnrVerdict::None => {
-                if adblock && resource_type != "main_frame" && is_blocked(&cur_url) {
+        let mut req_headers = req.headers.clone();
+        let mut resp_header_ops: Vec<DnrHeaderOp> = Vec::new();
+        if let Some(ext_rt) = ext {
+            let decision = ext_rt.evaluate_dnr(&cur_url, initiator, resource_type);
+            match decision.verdict {
+                DnrVerdict::Block => {
                     on_blocked();
                     return Err(NetErr { code: ERR_BLOCKED });
                 }
+                DnrVerdict::Redirect(next) => {
+                    cur_url = next;
+                    redirected = true;
+                    continue;
+                }
+                DnrVerdict::Allow => {}
+                DnrVerdict::None => {
+                    if adblock && resource_type != "main_frame" && is_blocked(&cur_url) {
+                        on_blocked();
+                        return Err(NetErr { code: ERR_BLOCKED });
+                    }
+                }
             }
-        }
-
-        let mut req_headers = req.headers.clone();
-        if !decision.req_headers.is_empty() {
-            apply_header_ops(&mut req_headers, &decision.req_headers);
+            if !decision.req_headers.is_empty() {
+                apply_header_ops(&mut req_headers, &decision.req_headers);
+            }
+            resp_header_ops = decision.resp_headers;
+        } else if adblock && resource_type != "main_frame" && is_blocked(&cur_url) {
+            on_blocked();
+            return Err(NetErr { code: ERR_BLOCKED });
         }
         let send_creds = match req.credentials {
             CredentialsMode::Include => true,
@@ -994,7 +1095,7 @@ pub fn fetch(
             &method,
             body.as_deref(),
             &req_headers,
-            &decision.resp_headers,
+            &resp_header_ops,
             jar,
             send_creds,
             redirected,
@@ -1035,24 +1136,13 @@ fn winhttp_once(
     timeout_ms: Option<i32>,
 ) -> Result<(HttpResponse, Option<String>), NetErr> {
     unsafe {
-        let ua = format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Madify/{}", env!("CARGO_PKG_VERSION"));
-        let session = WinHttpOpen(
-            &HSTRING::from(ua),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        );
-        if session.is_null() {
-            return Err(map_winhttp_err());
-        }
+        let session = shared_session()?;
         let target_host = connect_host_override.unwrap_or(url.host.as_str());
         let conn = WinHttpConnect(session, &HSTRING::from(target_host), url.effective_port(), 0);
         if conn.is_null() {
-            let err = map_winhttp_err();
-            let _ = WinHttpCloseHandle(session);
-            return Err(err);
+            return Err(map_winhttp_err());
         }
+        let _conn = HttpHandle(conn);
         let flags = if url.scheme == "https" { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
         let req = WinHttpOpenRequest(
             conn,
@@ -1064,11 +1154,9 @@ fn winhttp_once(
             flags,
         );
         if req.is_null() {
-            let err = map_winhttp_err();
-            let _ = WinHttpCloseHandle(conn);
-            let _ = WinHttpCloseHandle(session);
-            return Err(err);
+            return Err(map_winhttp_err());
         }
+        let _req = HttpHandle(req);
 
         let t_ms = timeout_ms.unwrap_or(15_000);
         let recv_ms = timeout_ms.unwrap_or(30_000);
@@ -1078,8 +1166,9 @@ fn winhttp_once(
         let decomp = (WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE).to_le_bytes();
         let _ = WinHttpSetOption(Some(req as _), WINHTTP_OPTION_DECOMPRESSION, Some(&decomp));
 
+        let has_header = |name: &str| extra_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
         let mut hdr_block = String::new();
-        if connect_host_override.is_some() && !extra_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+        if connect_host_override.is_some() && !has_header("host") {
             let port = url.effective_port();
             let default_port = if url.scheme == "https" { 443 } else { 80 };
             if port == default_port {
@@ -1090,12 +1179,29 @@ fn winhttp_once(
         }
         if send_creds {
             let cookie_hdr = jar.header_for(url);
-            if !cookie_hdr.is_empty() && !extra_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
+            if !cookie_hdr.is_empty() && !has_header("cookie") {
                 hdr_block.push_str(&format!("Cookie: {cookie_hdr}\r\n"));
             }
         }
-        if !extra_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
+        if !has_header("accept") {
             hdr_block.push_str("Accept: text/html,application/xhtml+xml,*/*;q=0.8\r\n");
+        }
+        if !has_header("accept-language") {
+            let code = crate::lang::code();
+            if code.is_empty() {
+                hdr_block.push_str("Accept-Language: en-US,en;q=0.9\r\n");
+            } else {
+                hdr_block.push_str(&format!("Accept-Language: {code},en;q=0.9\r\n"));
+            }
+        }
+        if !has_header("sec-ch-ua") {
+            hdr_block.push_str("Sec-CH-UA: \"Chromium\";v=\"134\", \"Not:A-Brand\";v=\"24\", \"Madify\";v=\"1\"\r\n");
+        }
+        if !has_header("sec-ch-ua-mobile") {
+            hdr_block.push_str("Sec-CH-UA-Mobile: ?0\r\n");
+        }
+        if !has_header("sec-ch-ua-platform") {
+            hdr_block.push_str("Sec-CH-UA-Platform: \"Windows\"\r\n");
         }
         for (k, v) in extra_headers {
             hdr_block.push_str(&format!("{k}: {v}\r\n"));
@@ -1112,11 +1218,7 @@ fn winhttp_once(
         let sent = WinHttpSendRequest(req, None, ptr, len, len, 0)
             .and_then(|_| WinHttpReceiveResponse(req, std::ptr::null_mut()));
         if sent.is_err() {
-            let err = map_winhttp_err();
-            let _ = WinHttpCloseHandle(req);
-            let _ = WinHttpCloseHandle(conn);
-            let _ = WinHttpCloseHandle(session);
-            return Err(err);
+            return Err(map_winhttp_err());
         }
 
         let status = query_header(req, WINHTTP_QUERY_STATUS_CODE)
@@ -1174,9 +1276,6 @@ fn winhttp_once(
                 .find(|(k, _)| k.eq_ignore_ascii_case("location"))
                 .map(|(_, v)| v.clone())
                 .or_else(|| query_header(req, WINHTTP_QUERY_LOCATION));
-            let _ = WinHttpCloseHandle(req);
-            let _ = WinHttpCloseHandle(conn);
-            let _ = WinHttpCloseHandle(session);
             return Ok((
                 HttpResponse {
                     final_url: url.raw.clone(),
@@ -1199,11 +1298,7 @@ fn winhttp_once(
         loop {
             let mut avail = 0u32;
             if WinHttpQueryDataAvailable(req, &mut avail).is_err() {
-                let err = map_winhttp_err();
-                let _ = WinHttpCloseHandle(req);
-                let _ = WinHttpCloseHandle(conn);
-                let _ = WinHttpCloseHandle(session);
-                return Err(err);
+                return Err(map_winhttp_err());
             }
             if avail == 0 {
                 break;
@@ -1211,11 +1306,7 @@ fn winhttp_once(
             let want = (avail as usize).min(buf.len()) as u32;
             let mut read_n = 0u32;
             if WinHttpReadData(req, buf.as_mut_ptr() as *mut _, want, &mut read_n).is_err() {
-                let err = map_winhttp_err();
-                let _ = WinHttpCloseHandle(req);
-                let _ = WinHttpCloseHandle(conn);
-                let _ = WinHttpCloseHandle(session);
-                return Err(err);
+                return Err(map_winhttp_err());
             }
             if read_n == 0 {
                 break;
@@ -1227,9 +1318,6 @@ fn winhttp_once(
             out.extend_from_slice(&buf[..(read_n as usize).min(space)]);
         }
 
-        let _ = WinHttpCloseHandle(req);
-        let _ = WinHttpCloseHandle(conn);
-        let _ = WinHttpCloseHandle(session);
         Ok((
             HttpResponse {
                 final_url: url.raw.clone(),
@@ -1283,6 +1371,387 @@ unsafe fn query_header(req: *mut core::ffi::c_void, id: u32) -> Option<String> {
     WinHttpQueryHeaders(req, id, PCWSTR::null(), Some(buf.as_mut_ptr() as *mut _), &mut len, &mut idx).ok()?;
     let n = (len as usize / 2).min(buf.len());
     Some(String::from_utf16_lossy(&buf[..n]).trim_matches('\0').to_string())
+}
+
+unsafe fn query_custom_header(req: *mut core::ffi::c_void, name: &str) -> Option<String> {
+    let w_name = HSTRING::from(name);
+    let mut len = 0u32;
+    let mut idx = 0u32;
+    let _ = WinHttpQueryHeaders(req, WINHTTP_QUERY_CUSTOM, PCWSTR(w_name.as_ptr()), None, &mut len, &mut idx);
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (len as usize / 2) + 1];
+    WinHttpQueryHeaders(
+        req,
+        WINHTTP_QUERY_CUSTOM,
+        PCWSTR(w_name.as_ptr()),
+        Some(buf.as_mut_ptr() as *mut _),
+        &mut len,
+        &mut idx,
+    )
+    .ok()?;
+    let n = (len as usize / 2).min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]).trim_matches('\0').to_string())
+}
+
+fn sanitize_hdr_val(s: &str) -> String {
+    s.chars().filter(|c| !matches!(c, '\r' | '\n')).collect()
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn emit_ws(cb: &Arc<Mutex<Box<dyn Fn(WsEvent) + Send>>>, evt: WsEvent) {
+    if let Ok(f) = cb.lock() {
+        f(evt);
+    }
+}
+
+pub fn spawn_websocket(
+    url: &str,
+    protocols: &[String],
+    origin: Option<&str>,
+    cookie: Option<&str>,
+    on_event: Box<dyn Fn(WsEvent) + Send>,
+) -> mpsc::Sender<WsOut> {
+    let parsed = match ParsedUrl::parse(url) {
+        Some(p) if !p.host.is_empty() && matches!(p.scheme.as_str(), "ws" | "wss") => p,
+        _ => {
+            on_event(WsEvent::Error("Invalid WebSocket URL".into()));
+            let (tx, _rx) = mpsc::channel();
+            return tx;
+        }
+    };
+    let is_secure = parsed.scheme == "wss";
+    let port = parsed.port.unwrap_or(if is_secure { 443 } else { 80 });
+    let proto_hdr: String = protocols
+        .iter()
+        .map(|p| sanitize_hdr_val(p.trim()))
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let origin_hdr = origin.map(sanitize_hdr_val).filter(|s| !s.is_empty());
+    let cookie_hdr = cookie.map(sanitize_hdr_val).filter(|s| !s.is_empty());
+    let (tx, rx) = mpsc::channel::<WsOut>();
+    let cb: Arc<Mutex<Box<dyn Fn(WsEvent) + Send>>> = Arc::new(Mutex::new(on_event));
+
+    std::thread::spawn(move || {
+        let session = match shared_session() {
+            Ok(s) => s,
+            Err(e) => {
+                emit_ws(&cb, WsEvent::Error(format!("WebSocket session failed: {}", e.code)));
+                return;
+            }
+        };
+        let (ws_handle, selected_proto) = unsafe {
+            let conn = WinHttpConnect(session, &HSTRING::from(parsed.host.as_str()), port, 0);
+            if conn.is_null() {
+                let code = windows::Win32::Foundation::GetLastError().0;
+                emit_ws(&cb, WsEvent::Error(format!("WebSocket connect failed: {code}")));
+                return;
+            }
+            let conn_guard = HttpHandle(conn);
+            let flags = if is_secure {
+                WINHTTP_FLAG_SECURE
+            } else {
+                WINHTTP_OPEN_REQUEST_FLAGS(0)
+            };
+            let req = WinHttpOpenRequest(
+                conn_guard.0,
+                &HSTRING::from("GET"),
+                &HSTRING::from(parsed.path_and_query()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                flags,
+            );
+            if req.is_null() {
+                let code = windows::Win32::Foundation::GetLastError().0;
+                emit_ws(&cb, WsEvent::Error(format!("WebSocket open request failed: {code}")));
+                return;
+            }
+            let req_guard = HttpHandle(req);
+            let _ = WinHttpSetTimeouts(req_guard.0, 15_000, 15_000, 15_000, 30_000);
+            if WinHttpSetOption(Some(req_guard.0 as _), WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, None).is_err() {
+                let code = windows::Win32::Foundation::GetLastError().0;
+                emit_ws(&cb, WsEvent::Error(format!("WebSocket upgrade option failed: {code}")));
+                return;
+            }
+            let mut hdrs = String::new();
+            if let Some(o) = &origin_hdr {
+                hdrs.push_str(&format!("Origin: {o}\r\n"));
+            }
+            if let Some(c) = &cookie_hdr {
+                hdrs.push_str(&format!("Cookie: {c}\r\n"));
+            }
+            if !proto_hdr.is_empty() {
+                hdrs.push_str(&format!("Sec-WebSocket-Protocol: {proto_hdr}\r\n"));
+            }
+            if !hdrs.is_empty() {
+                let _ = WinHttpAddRequestHeaders(
+                    req_guard.0,
+                    &HSTRING::from(hdrs),
+                    WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+                );
+            }
+            if WinHttpSendRequest(req_guard.0, None, None, 0, 0, 0)
+                .and_then(|_| WinHttpReceiveResponse(req_guard.0, std::ptr::null_mut()))
+                .is_err()
+            {
+                let code = windows::Win32::Foundation::GetLastError().0;
+                emit_ws(&cb, WsEvent::Error(format!("WebSocket handshake failed: {code}")));
+                return;
+            }
+            let status = query_header(req_guard.0, WINHTTP_QUERY_STATUS_CODE)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            if status != 101 {
+                emit_ws(&cb, WsEvent::Error(format!("WebSocket upgrade rejected: HTTP {status}")));
+                return;
+            }
+            let negotiated = query_custom_header(req_guard.0, "Sec-WebSocket-Protocol").unwrap_or_default();
+            let ws = WinHttpWebSocketCompleteUpgrade(req_guard.0, None);
+            drop(req_guard);
+            if ws.is_null() {
+                let code = windows::Win32::Foundation::GetLastError().0;
+                emit_ws(&cb, WsEvent::Error(format!("WebSocket complete upgrade failed: {code}")));
+                return;
+            }
+            let raw_conn = conn_guard.0;
+            std::mem::forget(conn_guard);
+            (Arc::new(WsHandle { ws, conn: raw_conn }), negotiated)
+        };
+
+        let closed_by_us = Arc::new(AtomicBool::new(false));
+        let close_emitted = Arc::new(AtomicBool::new(false));
+        emit_ws(&cb, WsEvent::Open(selected_proto));
+
+        let writer_handle = Arc::clone(&ws_handle);
+        let writer_closed = Arc::clone(&closed_by_us);
+        let writer_emitted = Arc::clone(&close_emitted);
+        let writer_cb = Arc::clone(&cb);
+        std::thread::spawn(move || {
+            let mut sent_close = false;
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    WsOut::Text(s) => {
+                        let rc = unsafe {
+                            WinHttpWebSocketSend(
+                                writer_handle.ws,
+                                WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+                                Some(s.as_bytes()),
+                            )
+                        };
+                        if rc != 0 {
+                            if !writer_closed.load(Ordering::Acquire) && !writer_emitted.load(Ordering::Acquire) {
+                                emit_ws(&writer_cb, WsEvent::Error(format!("WebSocket send failed: {rc}")));
+                            }
+                            break;
+                        }
+                    }
+                    WsOut::Binary(b) => {
+                        let rc = unsafe {
+                            WinHttpWebSocketSend(
+                                writer_handle.ws,
+                                WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE,
+                                Some(&b),
+                            )
+                        };
+                        if rc != 0 {
+                            if !writer_closed.load(Ordering::Acquire) && !writer_emitted.load(Ordering::Acquire) {
+                                emit_ws(&writer_cb, WsEvent::Error(format!("WebSocket send failed: {rc}")));
+                            }
+                            break;
+                        }
+                    }
+                    WsOut::Close(code, reason) => {
+                        let safe_code = if code == 1000 || (3000..=4999).contains(&code) {
+                            code
+                        } else {
+                            WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS.0 as u16
+                        };
+                        let r = truncate_utf8(&reason, WINHTTP_WEB_SOCKET_MAX_CLOSE_REASON_LENGTH as usize);
+                        let (r_ptr, r_len) = if r.is_empty() {
+                            (None, 0u32)
+                        } else {
+                            (Some(r.as_ptr() as *const _), r.len() as u32)
+                        };
+                        writer_closed.store(true, Ordering::Release);
+                        sent_close = true;
+                        unsafe {
+                            let _ = WinHttpWebSocketShutdown(writer_handle.ws, safe_code, r_ptr, r_len);
+                        }
+                        break;
+                    }
+                }
+            }
+            if !sent_close && !writer_emitted.load(Ordering::Acquire) {
+                writer_closed.store(true, Ordering::Release);
+                unsafe {
+                    let _ = WinHttpWebSocketShutdown(
+                        writer_handle.ws,
+                        WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS.0 as u16,
+                        None,
+                        0,
+                    );
+                }
+            }
+        });
+
+        let mut buf = vec![0u8; WS_BUF_BYTES];
+        let mut accum: Vec<u8> = Vec::new();
+        let mut accum_is_text: Option<bool> = None;
+
+        let fail_close = |code: u16, msg: &str| {
+            if !close_emitted.swap(true, Ordering::AcqRel) {
+                emit_ws(&cb, WsEvent::Error(msg.to_string()));
+                emit_ws(&cb, WsEvent::Close(code, msg.to_string(), false));
+            }
+            unsafe {
+                let _ = WinHttpWebSocketShutdown(ws_handle.ws, code, None, 0);
+            }
+        };
+
+        loop {
+            let mut read_n = 0u32;
+            let mut btype = WINHTTP_WEB_SOCKET_BUFFER_TYPE(0);
+            let rc = unsafe {
+                WinHttpWebSocketReceive(
+                    ws_handle.ws,
+                    buf.as_mut_ptr() as *mut _,
+                    buf.len() as u32,
+                    &mut read_n,
+                    &mut btype,
+                )
+            };
+            if rc != 0 {
+                if !close_emitted.swap(true, Ordering::AcqRel) {
+                    if !closed_by_us.load(Ordering::Acquire) {
+                        emit_ws(&cb, WsEvent::Error(format!("WebSocket receive failed: {rc}")));
+                    }
+                    emit_ws(&cb, WsEvent::Close(1006, String::new(), false));
+                }
+                break;
+            }
+            let chunk = &buf[..read_n as usize];
+            match btype {
+                WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE => {
+                    if accum_is_text == Some(false) {
+                        fail_close(WINHTTP_WEB_SOCKET_PROTOCOL_ERROR_CLOSE_STATUS.0 as u16, "Mixed WebSocket frame type");
+                        break;
+                    }
+                    if accum.len().saturating_add(chunk.len()) > WS_MAX_MSG_BYTES {
+                        fail_close(WINHTTP_WEB_SOCKET_MESSAGE_TOO_BIG_CLOSE_STATUS.0 as u16, "WebSocket message too large");
+                        break;
+                    }
+                    accum_is_text = Some(true);
+                    accum.extend_from_slice(chunk);
+                }
+                WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE => {
+                    if accum_is_text == Some(false) {
+                        fail_close(WINHTTP_WEB_SOCKET_PROTOCOL_ERROR_CLOSE_STATUS.0 as u16, "Mixed WebSocket frame type");
+                        break;
+                    }
+                    let text_res = if accum_is_text == Some(true) || !accum.is_empty() {
+                        if accum.len().saturating_add(chunk.len()) > WS_MAX_MSG_BYTES {
+                            fail_close(WINHTTP_WEB_SOCKET_MESSAGE_TOO_BIG_CLOSE_STATUS.0 as u16, "WebSocket message too large");
+                            break;
+                        }
+                        accum.extend_from_slice(chunk);
+                        accum_is_text = None;
+                        String::from_utf8(std::mem::take(&mut accum))
+                    } else {
+                        std::str::from_utf8(chunk).map(str::to_string).map_err(|_| {
+                            String::from_utf8(vec![0xff]).unwrap_err()
+                        })
+                    };
+                    match text_res {
+                        Ok(text) => emit_ws(&cb, WsEvent::Text(text)),
+                        Err(_) => {
+                            fail_close(WINHTTP_WEB_SOCKET_INVALID_PAYLOAD_CLOSE_STATUS.0 as u16, "Invalid UTF-8 payload");
+                            break;
+                        }
+                    }
+                }
+                WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE => {
+                    if accum_is_text == Some(true) {
+                        fail_close(WINHTTP_WEB_SOCKET_PROTOCOL_ERROR_CLOSE_STATUS.0 as u16, "Mixed WebSocket frame type");
+                        break;
+                    }
+                    if accum.len().saturating_add(chunk.len()) > WS_MAX_MSG_BYTES {
+                        fail_close(WINHTTP_WEB_SOCKET_MESSAGE_TOO_BIG_CLOSE_STATUS.0 as u16, "WebSocket message too large");
+                        break;
+                    }
+                    accum_is_text = Some(false);
+                    accum.extend_from_slice(chunk);
+                }
+                WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE => {
+                    if accum_is_text == Some(true) {
+                        fail_close(WINHTTP_WEB_SOCKET_PROTOCOL_ERROR_CLOSE_STATUS.0 as u16, "Mixed WebSocket frame type");
+                        break;
+                    }
+                    let payload = if accum_is_text == Some(false) || !accum.is_empty() {
+                        if accum.len().saturating_add(chunk.len()) > WS_MAX_MSG_BYTES {
+                            fail_close(WINHTTP_WEB_SOCKET_MESSAGE_TOO_BIG_CLOSE_STATUS.0 as u16, "WebSocket message too large");
+                            break;
+                        }
+                        accum.extend_from_slice(chunk);
+                        accum_is_text = None;
+                        std::mem::take(&mut accum)
+                    } else {
+                        chunk.to_vec()
+                    };
+                    emit_ws(&cb, WsEvent::Binary(payload));
+                }
+                WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE => {
+                    let mut status = 1005u16;
+                    let mut reason_buf = [0u8; WINHTTP_WEB_SOCKET_MAX_CLOSE_REASON_LENGTH as usize];
+                    let mut reason_len = 0u32;
+                    let qrc = unsafe {
+                        WinHttpWebSocketQueryCloseStatus(
+                            ws_handle.ws,
+                            &mut status,
+                            Some(reason_buf.as_mut_ptr() as *mut _),
+                            reason_buf.len() as u32,
+                            &mut reason_len,
+                        )
+                    };
+                    let (code, reason, clean) = if qrc == 0 {
+                        let r = String::from_utf8_lossy(&reason_buf[..reason_len as usize]).into_owned();
+                        (status, r, true)
+                    } else {
+                        (1005, String::new(), false)
+                    };
+                    if !closed_by_us.load(Ordering::Acquire) {
+                        let reply_code = if matches!(code, 1005 | 1006) {
+                            WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS.0 as u16
+                        } else {
+                            code
+                        };
+                        unsafe {
+                            let _ = WinHttpWebSocketShutdown(ws_handle.ws, reply_code, None, 0);
+                        }
+                    }
+                    if !close_emitted.swap(true, Ordering::AcqRel) {
+                        emit_ws(&cb, WsEvent::Close(code, reason, clean));
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    tx
 }
 
 unsafe fn query_all_set_cookies(req: *mut core::ffi::c_void) -> Vec<String> {
@@ -1417,6 +1886,11 @@ impl DlOp {
     pub fn cancel(&self) -> Result<(), ()> {
         self.0.canceled.store(true, Ordering::Relaxed);
         self.0.paused.store(false, Ordering::Relaxed);
+        if !self.0.active.load(Ordering::Acquire) {
+            if let Ok(dst) = self.0.path.lock() {
+                let _ = std::fs::remove_file(crdownload_path(&dst));
+            }
+        }
         Ok(())
     }
 
@@ -1458,35 +1932,43 @@ fn spawn_dl(dl: Arc<NativeDl>, resume: bool) {
     });
 }
 
+fn crdownload_path(dst: &Path) -> PathBuf {
+    let mut os = dst.as_os_str().to_os_string();
+    os.push(".crdownload");
+    PathBuf::from(os)
+}
+
 fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
     let parsed = ParsedUrl::parse(&dl.url).ok_or("Alamat tidak valid")?;
     unsafe {
-        let ua = format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Madify/{}", env!("CARGO_PKG_VERSION"));
-        let session = WinHttpOpen(
-            &HSTRING::from(ua),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        );
-        if session.is_null() {
-            return Err("Koneksi terputus");
-        }
+        let session = shared_session().map_err(|_| "Koneksi terputus")?;
         let conn = WinHttpConnect(session, &HSTRING::from(parsed.host.as_str()), parsed.effective_port(), 0);
         if conn.is_null() {
-            let _ = WinHttpCloseHandle(session);
             return Err("Koneksi terputus");
         }
+        let _conn = HttpHandle(conn);
         let flags = if parsed.scheme == "https" { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
         let req = WinHttpOpenRequest(conn, &HSTRING::from("GET"), &HSTRING::from(parsed.path_and_query()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags);
         if req.is_null() {
-            let _ = WinHttpCloseHandle(conn);
-            let _ = WinHttpCloseHandle(session);
             return Err("Koneksi terputus");
         }
+        let _req = HttpHandle(req);
         let _ = WinHttpSetTimeouts(req, 15_000, 15_000, 15_000, 30_000);
         let mut hdrs = String::new();
-        let offset = if resume { dl.got.load(Ordering::Relaxed) } else { 0 };
+        let initial_dst = dl.path.lock().map_err(|_| "Berkas gagal ditulis")?.clone();
+        let initial_part = crdownload_path(&initial_dst);
+        let offset = if resume {
+            let on_disk = std::fs::metadata(&initial_part)
+                .ok()
+                .map(|m| m.len() as i64)
+                .or_else(|| std::fs::metadata(&initial_dst).ok().map(|m| m.len() as i64));
+            match on_disk {
+                Some(sz) if sz > 0 => sz,
+                _ => dl.got.load(Ordering::Relaxed).max(0),
+            }
+        } else {
+            0
+        };
         if offset > 0 {
             hdrs.push_str(&format!("Range: bytes={offset}-\r\n"));
         }
@@ -1505,16 +1987,10 @@ fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
             let _ = WinHttpAddRequestHeaders(req, &HSTRING::from(hdrs), WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
         }
         if WinHttpSendRequest(req, None, None, 0, 0, 0).and_then(|_| WinHttpReceiveResponse(req, std::ptr::null_mut())).is_err() {
-            let _ = WinHttpCloseHandle(req);
-            let _ = WinHttpCloseHandle(conn);
-            let _ = WinHttpCloseHandle(session);
             return Err("Koneksi terputus");
         }
         let status = query_header(req, WINHTTP_QUERY_STATUS_CODE).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
         if status >= 400 {
-            let _ = WinHttpCloseHandle(req);
-            let _ = WinHttpCloseHandle(conn);
-            let _ = WinHttpCloseHandle(session);
             return Err("Server menolak unduhan ini");
         }
         let cl = query_header(req, WINHTTP_QUERY_CONTENT_LENGTH).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
@@ -1533,36 +2009,36 @@ fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
             }
         }
         let dst = dl.path.lock().map_err(|_| "Berkas gagal ditulis")?.clone();
+        let part_path = crdownload_path(&dst);
         let mut file = if offset > 0 && status == 206 {
-            let mut f = std::fs::OpenOptions::new().create(true).write(true).open(&dst).map_err(|_| "Berkas gagal ditulis")?;
+            if !part_path.exists() && dst.exists() {
+                let _ = std::fs::rename(&dst, &part_path);
+            }
+            let mut f = std::fs::OpenOptions::new().create(true).write(true).open(&part_path).map_err(|_| "Berkas gagal ditulis")?;
             f.seek(SeekFrom::Start(offset as u64)).map_err(|_| "Berkas gagal ditulis")?;
+            dl.got.store(offset, Ordering::Relaxed);
             f
         } else {
             dl.got.store(0, Ordering::Relaxed);
-            std::fs::File::create(&dst).map_err(|_| "Berkas gagal ditulis")?
+            std::fs::File::create(&part_path).map_err(|_| "Berkas gagal ditulis")?
         };
         let mut buf = [0u8; 32 * 1024];
         loop {
             if dl.canceled.load(Ordering::Relaxed) {
-                let _ = WinHttpCloseHandle(req);
-                let _ = WinHttpCloseHandle(conn);
-                let _ = WinHttpCloseHandle(session);
+                drop(file);
+                let _ = std::fs::remove_file(&part_path);
                 return Err("Dibatalkan");
             }
             while dl.paused.load(Ordering::Relaxed) {
                 if dl.canceled.load(Ordering::Relaxed) {
-                    let _ = WinHttpCloseHandle(req);
-                    let _ = WinHttpCloseHandle(conn);
-                    let _ = WinHttpCloseHandle(session);
+                    drop(file);
+                    let _ = std::fs::remove_file(&part_path);
                     return Err("Dibatalkan");
                 }
                 std::thread::sleep(std::time::Duration::from_millis(80));
             }
             let mut avail = 0u32;
             if WinHttpQueryDataAvailable(req, &mut avail).is_err() {
-                let _ = WinHttpCloseHandle(req);
-                let _ = WinHttpCloseHandle(conn);
-                let _ = WinHttpCloseHandle(session);
                 return Err("Koneksi terputus");
             }
             if avail == 0 {
@@ -1571,9 +2047,6 @@ fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
             let want = (avail as usize).min(buf.len()) as u32;
             let mut got = 0u32;
             if WinHttpReadData(req, buf.as_mut_ptr() as *mut _, want, &mut got).is_err() {
-                let _ = WinHttpCloseHandle(req);
-                let _ = WinHttpCloseHandle(conn);
-                let _ = WinHttpCloseHandle(session);
                 return Err("Koneksi terputus");
             }
             if got == 0 {
@@ -1582,11 +2055,10 @@ fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
             file.write_all(&buf[..got as usize]).map_err(|_| "Berkas gagal ditulis")?;
             dl.got.fetch_add(got as i64, Ordering::Relaxed);
         }
+        file.flush().map_err(|_| "Berkas gagal ditulis")?;
         drop(file);
-        write_zone_identifier(&dst, &parsed.host);
-        let _ = WinHttpCloseHandle(req);
-        let _ = WinHttpCloseHandle(conn);
-        let _ = WinHttpCloseHandle(session);
+        write_zone_identifier(&part_path, &parsed.host);
+        std::fs::rename(&part_path, &dst).map_err(|_| "Berkas gagal ditulis")?;
         Ok(())
     }
 }
@@ -1878,5 +2350,45 @@ mod tests {
         assert_eq!(sanitize_name(".."), "download.bin");
         assert_eq!(sanitize_name("."), "download.bin");
         assert_eq!(sanitize_name("report.pdf. ."), "report.pdf");
+    }
+
+    #[test]
+    fn shared_session_reuses_handle() {
+        let a = shared_session().expect("shared_session first call");
+        let b = shared_session().expect("shared_session second call");
+        assert!(!a.is_null());
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn crdownload_path_appends_suffix() {
+        assert_eq!(
+            crdownload_path(Path::new("foo.zip")),
+            PathBuf::from("foo.zip.crdownload")
+        );
+        assert_eq!(
+            crdownload_path(Path::new("file")),
+            PathBuf::from("file.crdownload")
+        );
+    }
+
+    #[test]
+    fn spawn_websocket_rejects_invalid_scheme() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_c = Arc::clone(&seen);
+        let tx = spawn_websocket(
+            "http://example.com",
+            &[],
+            None,
+            None,
+            Box::new(move |ev| {
+                if let WsEvent::Error(msg) = ev {
+                    seen_c.lock().unwrap().push(msg);
+                }
+            }),
+        );
+        assert!(tx.send(WsOut::Text("ping".into())).is_err());
+        let errs = seen.lock().unwrap();
+        assert_eq!(errs.len(), 1);
     }
 }

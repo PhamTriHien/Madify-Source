@@ -419,8 +419,8 @@ impl App {
         self.live_exts().filter(|(_, e)| e.on && e.info.captures()).last().map(|(_, e)| e.id.clone()).unwrap_or_default()
     }
 
-    fn needs_restart(&self, id: &str) -> bool {
-        self.grab != id && self.want_grab() == id
+    fn needs_restart(&self, _id: &str) -> bool {
+        false
     }
 
     fn open_ext(&mut self, id: &str) {

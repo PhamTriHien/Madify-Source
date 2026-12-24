@@ -5,9 +5,10 @@ use crate::google::http_max;
 use crate::store::{host_of, icon_file};
 use std::path::Path;
 use std::time::Duration;
+use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IStream, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, STREAM_SEEK_SET};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, IStream, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, STREAM_SEEK_SET};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
 const SIDE: u32 = 64;
@@ -114,6 +115,28 @@ fn stream_bytes(s: &IStream) -> Vec<u8> {
         }
     }
     out
+}
+
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+pub fn to_png(raw: &[u8]) -> Option<Vec<u8>> {
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _com = if hr == S_OK || hr == S_FALSE {
+        ComGuard(true)
+    } else if hr == RPC_E_CHANGED_MODE {
+        ComGuard(false)
+    } else {
+        return None;
+    };
+    png(raw).map(|(_, bytes)| bytes)
 }
 
 /// Baca gambar format apa pun yang dikenal Windows, pilih ukuran terbaik, lalu jadikan PNG kecil.

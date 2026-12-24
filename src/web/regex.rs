@@ -93,6 +93,141 @@ pub struct RegexMatch {
     pub named: HashMap<String, Option<String>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnicodeProp {
+    Letter,
+    UppercaseLetter,
+    LowercaseLetter,
+    TitlecaseLetter,
+    ModifierLetter,
+    OtherLetter,
+    Number,
+    DecimalNumber,
+    Punctuation,
+    Symbol,
+    Separator,
+    Other,
+    Mark,
+    Ascii,
+    AsciiHexDigit,
+    Alphabetic,
+    Emoji,
+    ScriptLatin,
+    ScriptHan,
+    ScriptHiragana,
+    ScriptKatakana,
+    ScriptCyrillic,
+    ScriptGreek,
+    ScriptArabic,
+    ScriptHebrew,
+    ScriptHangul,
+    ScriptDevanagari,
+    ScriptThai,
+    ScriptCommon,
+}
+
+impl UnicodeProp {
+    fn parse(raw: &str) -> Result<Self, String> {
+        let lower = raw.to_ascii_lowercase();
+        if let Some((key, val)) = lower.split_once('=') {
+            return match key {
+                "script" | "sc" | "script_extensions" | "scx" => match val {
+                    "latin" => Ok(Self::ScriptLatin),
+                    "han" => Ok(Self::ScriptHan),
+                    "hiragana" => Ok(Self::ScriptHiragana),
+                    "katakana" => Ok(Self::ScriptKatakana),
+                    "cyrillic" => Ok(Self::ScriptCyrillic),
+                    "greek" => Ok(Self::ScriptGreek),
+                    "arabic" => Ok(Self::ScriptArabic),
+                    "hebrew" => Ok(Self::ScriptHebrew),
+                    "hangul" => Ok(Self::ScriptHangul),
+                    "devanagari" => Ok(Self::ScriptDevanagari),
+                    "thai" => Ok(Self::ScriptThai),
+                    "common" => Ok(Self::ScriptCommon),
+                    _ => Err(format!("unknown unicode script '{raw}'")),
+                },
+                "general_category" | "gc" => Self::parse_category(val, raw),
+                _ => Err(format!("unknown unicode property '{raw}'")),
+            };
+        }
+        match lower.as_str() {
+            "ascii" => Ok(Self::Ascii),
+            "ascii_hex_digit" | "ahex" => Ok(Self::AsciiHexDigit),
+            "alpha" | "alphabetic" => Ok(Self::Alphabetic),
+            "emoji" => Ok(Self::Emoji),
+            _ => Self::parse_category(&lower, raw),
+        }
+    }
+
+    fn parse_category(name: &str, raw: &str) -> Result<Self, String> {
+        match name {
+            "l" | "letter" => Ok(Self::Letter),
+            "lu" | "uppercase_letter" => Ok(Self::UppercaseLetter),
+            "ll" | "lowercase_letter" => Ok(Self::LowercaseLetter),
+            "lt" | "titlecase_letter" => Ok(Self::TitlecaseLetter),
+            "lm" | "modifier_letter" => Ok(Self::ModifierLetter),
+            "lo" | "other_letter" => Ok(Self::OtherLetter),
+            "n" | "number" => Ok(Self::Number),
+            "nd" | "decimal_number" | "digit" => Ok(Self::DecimalNumber),
+            "p" | "punctuation" | "punct" => Ok(Self::Punctuation),
+            "s" | "symbol" => Ok(Self::Symbol),
+            "z" | "separator" => Ok(Self::Separator),
+            "c" | "other" => Ok(Self::Other),
+            "m" | "mark" | "combining_mark" => Ok(Self::Mark),
+            _ => Err(format!("unknown unicode property '{raw}'")),
+        }
+    }
+
+    fn matches(self, ch: char) -> bool {
+        match self {
+            Self::Letter | Self::Alphabetic => ch.is_alphabetic(),
+            Self::UppercaseLetter => ch.is_uppercase(),
+            Self::LowercaseLetter => ch.is_lowercase(),
+            Self::TitlecaseLetter => in_ranges(ch, CAT_LT),
+            Self::ModifierLetter => in_ranges(ch, CAT_LM),
+            Self::OtherLetter => {
+                ch.is_alphabetic()
+                    && !ch.is_uppercase()
+                    && !ch.is_lowercase()
+                    && !in_ranges(ch, CAT_LT)
+                    && !in_ranges(ch, CAT_LM)
+            }
+            Self::Number => ch.is_numeric(),
+            Self::DecimalNumber => in_ranges(ch, CAT_ND),
+            Self::Punctuation => in_ranges(ch, CAT_P),
+            Self::Symbol => in_ranges(ch, CAT_S),
+            Self::Separator => in_ranges(ch, CAT_Z),
+            Self::Mark => in_ranges(ch, CAT_M),
+            Self::Other => {
+                ch.is_control()
+                    || in_ranges(ch, CAT_CF)
+                    || is_private_use(ch)
+                    || !(ch.is_alphabetic()
+                        || ch.is_numeric()
+                        || in_ranges(ch, CAT_P)
+                        || in_ranges(ch, CAT_S)
+                        || in_ranges(ch, CAT_Z)
+                        || in_ranges(ch, CAT_M))
+            }
+            Self::Ascii => ch.is_ascii(),
+            Self::AsciiHexDigit => ch.is_ascii_hexdigit(),
+            Self::Emoji => in_ranges(ch, EMOJI_RANGES),
+            Self::ScriptLatin => in_ranges(ch, SCRIPT_LATIN),
+            Self::ScriptHan => in_ranges(ch, SCRIPT_HAN),
+            Self::ScriptHiragana => in_ranges(ch, SCRIPT_HIRAGANA),
+            Self::ScriptKatakana => in_ranges(ch, SCRIPT_KATAKANA),
+            Self::ScriptCyrillic => in_ranges(ch, SCRIPT_CYRILLIC),
+            Self::ScriptGreek => in_ranges(ch, SCRIPT_GREEK),
+            Self::ScriptArabic => in_ranges(ch, SCRIPT_ARABIC),
+            Self::ScriptHebrew => in_ranges(ch, SCRIPT_HEBREW),
+            Self::ScriptHangul => in_ranges(ch, SCRIPT_HANGUL),
+            Self::ScriptDevanagari => in_ranges(ch, SCRIPT_DEVANAGARI),
+            Self::ScriptThai => in_ranges(ch, SCRIPT_THAI),
+            Self::ScriptCommon => in_ranges(ch, SCRIPT_COMMON),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum ClassItem {
     Single(char),
@@ -103,6 +238,7 @@ enum ClassItem {
     NonWord,
     Space,
     NonSpace,
+    UnicodeProp { prop: UnicodeProp, negated: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +255,7 @@ enum Node {
     Group { index: usize, inner: Box<Node> },
     NonCap(Box<Node>),
     Lookahead { positive: bool, inner: Box<Node> },
+    Lookbehind { positive: bool, inner: Box<Node> },
     BackRef(usize),
     Repeat {
         inner: Box<Node>,
@@ -161,6 +298,10 @@ impl JsRegex {
 
     pub fn is_match(&self, input: &str) -> bool {
         self.exec_at(input, 0).ok().flatten().is_some()
+    }
+
+    pub fn has_named_groups(&self) -> bool {
+        !self.named_groups.is_empty()
     }
 
     pub fn exec_at(&self, input: &str, start_char: usize) -> Result<Option<RegexMatch>, String> {
@@ -340,6 +481,13 @@ impl JsRegex {
                 }
                 Ok(ok)
             }
+            Cont::AssertEnd(target) => {
+                if pos == *target {
+                    self.run_cont(chars, pos, caps, tail, steps, matched_end)
+                } else {
+                    Ok(false)
+                }
+            }
             Cont::Repeat {
                 inner,
                 min,
@@ -484,6 +632,32 @@ impl JsRegex {
                     Ok(false)
                 }
             }
+            Node::Lookbehind { positive, inner } => {
+                let saved = caps.clone();
+                let (min_len, max_len) = node_len_bounds(inner);
+                let mut hit = false;
+                if min_len <= pos {
+                    let max_s = pos - min_len;
+                    let min_s = max_len.map_or(0, |m| pos.saturating_sub(m));
+                    let assert_cont = [Cont::AssertEnd(pos)];
+                    for s in min_s..=max_s {
+                        let mut dummy_end = None;
+                        if self.run_node(inner, chars, s, caps, &assert_cont, steps, &mut dummy_end)? {
+                            hit = true;
+                            break;
+                        }
+                        *caps = saved.clone();
+                    }
+                }
+                if !*positive || !hit {
+                    *caps = saved;
+                }
+                if hit == *positive {
+                    self.run_cont(chars, pos, caps, cont, steps, matched_end)
+                } else {
+                    Ok(false)
+                }
+            }
             Node::BackRef(idx) => {
                 let Some(Some((s, e))) = caps.get(*idx).copied() else {
                     return self.run_cont(chars, pos, caps, cont, steps, matched_end);
@@ -602,6 +776,7 @@ impl JsRegex {
 enum Cont<'a> {
     Seq(&'a [Node], usize),
     EndGroup(usize),
+    AssertEnd(usize),
     Repeat {
         inner: &'a Node,
         min: usize,
@@ -704,28 +879,50 @@ impl<'a> Parser<'a> {
                 }
                 Some('<') => {
                     self.pos += 1;
-                    let mut name = String::new();
-                    while let Some(c) = self.next() {
-                        if c == '>' {
-                            break;
+                    match self.peek() {
+                        Some('=') => {
+                            self.pos += 1;
+                            let inner = self.parse_alt()?;
+                            self.expect(')')?;
+                            Ok(Node::Lookbehind {
+                                positive: true,
+                                inner: Box::new(inner),
+                            })
                         }
-                        name.push(c);
+                        Some('!') => {
+                            self.pos += 1;
+                            let inner = self.parse_alt()?;
+                            self.expect(')')?;
+                            Ok(Node::Lookbehind {
+                                positive: false,
+                                inner: Box::new(inner),
+                            })
+                        }
+                        _ => {
+                            let mut name = String::new();
+                            while let Some(c) = self.next() {
+                                if c == '>' {
+                                    break;
+                                }
+                                name.push(c);
+                            }
+                            if name.is_empty() {
+                                return Err("empty named capture group".into());
+                            }
+                            if self.group_count >= MAX_GROUPS {
+                                return Err("too many capture groups".into());
+                            }
+                            self.group_count += 1;
+                            let idx = self.group_count;
+                            self.named_groups.push((name, idx));
+                            let inner = self.parse_alt()?;
+                            self.expect(')')?;
+                            Ok(Node::Group {
+                                index: idx,
+                                inner: Box::new(inner),
+                            })
+                        }
                     }
-                    if name.is_empty() {
-                        return Err("empty named capture group".into());
-                    }
-                    if self.group_count >= MAX_GROUPS {
-                        return Err("too many capture groups".into());
-                    }
-                    self.group_count += 1;
-                    let idx = self.group_count;
-                    self.named_groups.push((name, idx));
-                    let inner = self.parse_alt()?;
-                    self.expect(')')?;
-                    Ok(Node::Group {
-                        index: idx,
-                        inner: Box::new(inner),
-                    })
                 }
                 _ => Err("unsupported regex group syntax".into()),
             }
@@ -755,6 +952,13 @@ impl<'a> Parser<'a> {
             'W' => Ok(Node::Class { negated: false, items: vec![ClassItem::NonWord] }),
             's' => Ok(Node::Class { negated: false, items: vec![ClassItem::Space] }),
             'S' => Ok(Node::Class { negated: false, items: vec![ClassItem::NonSpace] }),
+            'p' | 'P' => {
+                let item = self.parse_unicode_prop(ch == 'P')?;
+                Ok(Node::Class {
+                    negated: false,
+                    items: vec![item],
+                })
+            }
             '1'..='9' => {
                 let mut num = (ch as u8 - b'0') as usize;
                 if let Some(d @ '0'..='9') = self.peek() {
@@ -833,6 +1037,7 @@ impl<'a> Parser<'a> {
                     'W' => items.push(ClassItem::NonWord),
                     's' => items.push(ClassItem::Space),
                     'S' => items.push(ClassItem::NonSpace),
+                    'p' | 'P' => items.push(self.parse_unicode_prop(esc == 'P')?),
                     other => {
                         let c = self.decode_char_escape(other)?;
                         self.push_class_char_or_range(c, &mut items)?;
@@ -843,6 +1048,26 @@ impl<'a> Parser<'a> {
             }
         }
         Err("unterminated character class".into())
+    }
+
+    fn parse_unicode_prop(&mut self, negated: bool) -> Result<ClassItem, String> {
+        if self.next() != Some('{') {
+            return Err("expected '{' after \\p or \\P".into());
+        }
+        let mut raw = String::new();
+        let mut closed = false;
+        while let Some(c) = self.next() {
+            if c == '}' {
+                closed = true;
+                break;
+            }
+            raw.push(c);
+        }
+        if !closed {
+            return Err("unterminated \\p{...} escape".into());
+        }
+        let prop = UnicodeProp::parse(&raw)?;
+        Ok(ClassItem::UnicodeProp { prop, negated })
     }
 
     fn push_class_char_or_range(&mut self, start: char, items: &mut Vec<ClassItem>) -> Result<(), String> {
@@ -988,6 +1213,309 @@ fn char_eq(a: char, b: char, icase: bool) -> bool {
         || a.to_lowercase().eq(b.to_lowercase())
 }
 
+fn node_len_bounds(node: &Node) -> (usize, Option<usize>) {
+    match node {
+        Node::Lit(_) | Node::Any | Node::Class { .. } => (1, Some(1)),
+        Node::AnchorStart
+        | Node::AnchorEnd
+        | Node::WordBound
+        | Node::NonWordBound
+        | Node::Lookahead { .. }
+        | Node::Lookbehind { .. } => (0, Some(0)),
+        Node::Seq(nodes) => nodes.iter().fold((0, Some(0)), |(lo, hi), n| {
+            let (nlo, nhi) = node_len_bounds(n);
+            (
+                lo.saturating_add(nlo),
+                hi.zip(nhi).and_then(|(a, b)| a.checked_add(b)),
+            )
+        }),
+        Node::Alt(branches) => {
+            if branches.is_empty() {
+                return (0, Some(0));
+            }
+            let mut min_lo = usize::MAX;
+            let mut max_hi = Some(0usize);
+            for b in branches {
+                let (blo, bhi) = node_len_bounds(b);
+                min_lo = min_lo.min(blo);
+                max_hi = max_hi.zip(bhi).map(|(a, c)| a.max(c));
+            }
+            (min_lo, max_hi)
+        }
+        Node::Group { inner, .. } | Node::NonCap(inner) => node_len_bounds(inner),
+        Node::BackRef(_) => (0, None),
+        Node::Repeat { inner, min, max, .. } => {
+            let (ilo, ihi) = node_len_bounds(inner);
+            let lo = ilo.saturating_mul(*min);
+            let hi = match (ihi, max) {
+                (Some(h), Some(m)) => h.checked_mul(*m),
+                _ => None,
+            };
+            (lo, hi)
+        }
+    }
+}
+
+fn in_ranges(ch: char, ranges: &[(u32, u32)]) -> bool {
+    let cp = ch as u32;
+    ranges
+        .binary_search_by(|&(lo, hi)| {
+            if cp < lo {
+                std::cmp::Ordering::Greater
+            } else if cp > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+fn is_private_use(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
+    )
+}
+
+const CAT_LT: &[(u32, u32)] = &[
+    (0x01C5, 0x01C5), (0x01C8, 0x01C8), (0x01CB, 0x01CB), (0x01F2, 0x01F2), (0x1F88, 0x1F8F), (0x1F98, 0x1F9F),
+    (0x1FA8, 0x1FAF), (0x1FBC, 0x1FBC), (0x1FCC, 0x1FCC), (0x1FFC, 0x1FFC),
+];
+const CAT_LM: &[(u32, u32)] = &[
+    (0x02B0, 0x02C1), (0x02C6, 0x02D1), (0x02E0, 0x02E4), (0x02EC, 0x02EC), (0x02EE, 0x02EE), (0x0374, 0x0374),
+    (0x037A, 0x037A), (0x0559, 0x0559), (0x0640, 0x0640), (0x06E5, 0x06E6), (0x07F4, 0x07F5), (0x07FA, 0x07FA),
+    (0x081A, 0x081A), (0x0824, 0x0824), (0x0828, 0x0828), (0x08C9, 0x08C9), (0x0971, 0x0971), (0x0E46, 0x0E46),
+    (0x0EC6, 0x0EC6), (0x10FC, 0x10FC), (0x17D7, 0x17D7), (0x1843, 0x1843), (0x1AA7, 0x1AA7), (0x1C78, 0x1C7D),
+    (0x1D2C, 0x1D6A), (0x1D78, 0x1D78), (0x1D9B, 0x1DBF), (0x2071, 0x2071), (0x207F, 0x207F), (0x2090, 0x209C),
+    (0x2C7C, 0x2C7D), (0x2D6F, 0x2D6F), (0x2E2F, 0x2E2F), (0x3005, 0x3005), (0x3031, 0x3035), (0x303B, 0x303B),
+    (0x309D, 0x309E), (0x30FC, 0x30FE), (0xA015, 0xA015), (0xA4F8, 0xA4FD), (0xA60C, 0xA60C), (0xA67F, 0xA67F),
+    (0xA69C, 0xA69D), (0xA717, 0xA71F), (0xA770, 0xA770), (0xA788, 0xA788), (0xA7F2, 0xA7F4), (0xA7F8, 0xA7F9),
+    (0xA9CF, 0xA9CF), (0xA9E6, 0xA9E6), (0xAA70, 0xAA70), (0xAADD, 0xAADD), (0xAAF3, 0xAAF4), (0xAB5C, 0xAB5F),
+    (0xAB69, 0xAB69), (0xFF70, 0xFF70), (0xFF9E, 0xFF9F), (0x10780, 0x10785), (0x10787, 0x107B0), (0x107B2, 0x107BA),
+    (0x16B40, 0x16B43), (0x16F93, 0x16F9F), (0x16FE0, 0x16FE1), (0x16FE3, 0x16FE3), (0x1AFF0, 0x1AFF3), (0x1AFF5, 0x1AFFB),
+    (0x1AFFD, 0x1AFFE), (0x1E030, 0x1E06D), (0x1E137, 0x1E13D), (0x1E4EB, 0x1E4EB), (0x1E94B, 0x1E94B),
+];
+const CAT_ND: &[(u32, u32)] = &[
+    (0x0030, 0x0039), (0x0660, 0x0669), (0x06F0, 0x06F9), (0x07C0, 0x07C9), (0x0966, 0x096F), (0x09E6, 0x09EF),
+    (0x0A66, 0x0A6F), (0x0AE6, 0x0AEF), (0x0B66, 0x0B6F), (0x0BE6, 0x0BEF), (0x0C66, 0x0C6F), (0x0CE6, 0x0CEF),
+    (0x0D66, 0x0D6F), (0x0DE6, 0x0DEF), (0x0E50, 0x0E59), (0x0ED0, 0x0ED9), (0x0F20, 0x0F29), (0x1040, 0x1049),
+    (0x1090, 0x1099), (0x17E0, 0x17E9), (0x1810, 0x1819), (0x1946, 0x194F), (0x19D0, 0x19D9), (0x1A80, 0x1A89),
+    (0x1A90, 0x1A99), (0x1B50, 0x1B59), (0x1BB0, 0x1BB9), (0x1C40, 0x1C49), (0x1C50, 0x1C59), (0xA620, 0xA629),
+    (0xA8D0, 0xA8D9), (0xA900, 0xA909), (0xA9D0, 0xA9D9), (0xA9F0, 0xA9F9), (0xAA50, 0xAA59), (0xABF0, 0xABF9),
+    (0xFF10, 0xFF19), (0x104A0, 0x104A9), (0x10D30, 0x10D39), (0x11066, 0x1106F), (0x110F0, 0x110F9), (0x11136, 0x1113F),
+    (0x111D0, 0x111D9), (0x112F0, 0x112F9), (0x11450, 0x11459), (0x114D0, 0x114D9), (0x11650, 0x11659), (0x116C0, 0x116C9),
+    (0x11730, 0x11739), (0x118E0, 0x118E9), (0x11950, 0x11959), (0x11C50, 0x11C59), (0x11D50, 0x11D59), (0x11DA0, 0x11DA9),
+    (0x11F50, 0x11F59), (0x16A60, 0x16A69), (0x16AC0, 0x16AC9), (0x16B50, 0x16B59), (0x1D7CE, 0x1D7FF), (0x1E140, 0x1E149),
+    (0x1E2F0, 0x1E2F9), (0x1E4F0, 0x1E4F9), (0x1E950, 0x1E959), (0x1FBF0, 0x1FBF9),
+];
+const CAT_Z: &[(u32, u32)] = &[
+    (0x0020, 0x0020), (0x00A0, 0x00A0), (0x1680, 0x1680), (0x2000, 0x200A), (0x2028, 0x2029), (0x202F, 0x202F),
+    (0x205F, 0x205F), (0x3000, 0x3000),
+];
+const CAT_CF: &[(u32, u32)] = &[
+    (0x00AD, 0x00AD), (0x0600, 0x0605), (0x061C, 0x061C), (0x06DD, 0x06DD), (0x070F, 0x070F), (0x0890, 0x0891),
+    (0x08E2, 0x08E2), (0x180E, 0x180E), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x2064), (0x2066, 0x206F),
+    (0xFEFF, 0xFEFF), (0xFFF9, 0xFFFB), (0x110BD, 0x110BD), (0x110CD, 0x110CD), (0x13430, 0x1343F), (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A), (0xE0001, 0xE0001), (0xE0020, 0xE007F),
+];
+const CAT_P: &[(u32, u32)] = &[
+    (0x0021, 0x0023), (0x0025, 0x002A), (0x002C, 0x002F), (0x003A, 0x003B), (0x003F, 0x0040), (0x005B, 0x005D),
+    (0x005F, 0x005F), (0x007B, 0x007B), (0x007D, 0x007D), (0x00A1, 0x00A1), (0x00A7, 0x00A7), (0x00AB, 0x00AB),
+    (0x00B6, 0x00B7), (0x00BB, 0x00BB), (0x00BF, 0x00BF), (0x037E, 0x037E), (0x0387, 0x0387), (0x055A, 0x055F),
+    (0x0589, 0x058A), (0x05BE, 0x05BE), (0x05C0, 0x05C0), (0x05C3, 0x05C3), (0x05C6, 0x05C6), (0x05F3, 0x05F4),
+    (0x0609, 0x060A), (0x060C, 0x060D), (0x061B, 0x061B), (0x061D, 0x061F), (0x066A, 0x066D), (0x06D4, 0x06D4),
+    (0x0700, 0x070D), (0x07F7, 0x07F9), (0x0830, 0x083E), (0x085E, 0x085E), (0x0964, 0x0965), (0x0970, 0x0970),
+    (0x09FD, 0x09FD), (0x0A76, 0x0A76), (0x0AF0, 0x0AF0), (0x0C77, 0x0C77), (0x0C84, 0x0C84), (0x0DF4, 0x0DF4),
+    (0x0E4F, 0x0E4F), (0x0E5A, 0x0E5B), (0x0F04, 0x0F12), (0x0F14, 0x0F14), (0x0F3A, 0x0F3D), (0x0F85, 0x0F85),
+    (0x0FD0, 0x0FD4), (0x0FD9, 0x0FDA), (0x104A, 0x104F), (0x10FB, 0x10FB), (0x1360, 0x1368), (0x1400, 0x1400),
+    (0x166E, 0x166E), (0x169B, 0x169C), (0x16EB, 0x16ED), (0x1735, 0x1736), (0x17D4, 0x17D6), (0x17D8, 0x17DA),
+    (0x1800, 0x180A), (0x1944, 0x1945), (0x1A1E, 0x1A1F), (0x1AA0, 0x1AA6), (0x1AA8, 0x1AAD), (0x1B5A, 0x1B60),
+    (0x1B7D, 0x1B7E), (0x1BFC, 0x1BFF), (0x1C3B, 0x1C3F), (0x1C7E, 0x1C7F), (0x1CC0, 0x1CC7), (0x1CD3, 0x1CD3),
+    (0x2010, 0x2027), (0x2030, 0x2043), (0x2045, 0x2051), (0x2053, 0x205E), (0x207D, 0x207E), (0x208D, 0x208E),
+    (0x2308, 0x230B), (0x2329, 0x232A), (0x2768, 0x2775), (0x27C5, 0x27C6), (0x27E6, 0x27EF), (0x2983, 0x2998),
+    (0x29D8, 0x29DB), (0x29FC, 0x29FD), (0x2CF9, 0x2CFC), (0x2CFE, 0x2CFF), (0x2D70, 0x2D70), (0x2E00, 0x2E2E),
+    (0x2E30, 0x2E4F), (0x2E52, 0x2E5D), (0x3001, 0x3003), (0x3008, 0x3011), (0x3014, 0x301F), (0x3030, 0x3030),
+    (0x303D, 0x303D), (0x30A0, 0x30A0), (0x30FB, 0x30FB), (0xA4FE, 0xA4FF), (0xA60D, 0xA60F), (0xA673, 0xA673),
+    (0xA67E, 0xA67E), (0xA6F2, 0xA6F7), (0xA874, 0xA877), (0xA8CE, 0xA8CF), (0xA8F8, 0xA8FA), (0xA8FC, 0xA8FC),
+    (0xA92E, 0xA92F), (0xA95F, 0xA95F), (0xA9C1, 0xA9CD), (0xA9DE, 0xA9DF), (0xAA5C, 0xAA5F), (0xAADE, 0xAADF),
+    (0xAAF0, 0xAAF1), (0xABEB, 0xABEB), (0xFD3E, 0xFD3F), (0xFE10, 0xFE19), (0xFE30, 0xFE52), (0xFE54, 0xFE61),
+    (0xFE63, 0xFE63), (0xFE68, 0xFE68), (0xFE6A, 0xFE6B), (0xFF01, 0xFF03), (0xFF05, 0xFF0A), (0xFF0C, 0xFF0F),
+    (0xFF1A, 0xFF1B), (0xFF1F, 0xFF20), (0xFF3B, 0xFF3D), (0xFF3F, 0xFF3F), (0xFF5B, 0xFF5B), (0xFF5D, 0xFF5D),
+    (0xFF5F, 0xFF65), (0x10100, 0x10102), (0x1039F, 0x1039F), (0x103D0, 0x103D0), (0x1056F, 0x1056F), (0x10857, 0x10857),
+    (0x1091F, 0x1091F), (0x1093F, 0x1093F), (0x10A50, 0x10A58), (0x10A7F, 0x10A7F), (0x10AF0, 0x10AF6), (0x10B39, 0x10B3F),
+    (0x10B99, 0x10B9C), (0x10EAD, 0x10EAD), (0x10F55, 0x10F59), (0x10F86, 0x10F89), (0x11047, 0x1104D), (0x110BB, 0x110BC),
+    (0x110BE, 0x110C1), (0x11140, 0x11143), (0x11174, 0x11175), (0x111C5, 0x111C8), (0x111CD, 0x111CD), (0x111DB, 0x111DB),
+    (0x111DD, 0x111DF), (0x11238, 0x1123D), (0x112A9, 0x112A9), (0x1144B, 0x1144F), (0x1145A, 0x1145B), (0x1145D, 0x1145D),
+    (0x114C6, 0x114C6), (0x115C1, 0x115D7), (0x11641, 0x11643), (0x11660, 0x1166C), (0x116B9, 0x116B9), (0x1173C, 0x1173E),
+    (0x1183B, 0x1183B), (0x11944, 0x11946), (0x119E2, 0x119E2), (0x11A3F, 0x11A46), (0x11A9A, 0x11A9C), (0x11A9E, 0x11AA2),
+    (0x11B00, 0x11B09), (0x11C41, 0x11C45), (0x11C70, 0x11C71), (0x11EF7, 0x11EF8), (0x11F43, 0x11F4F), (0x11FFF, 0x11FFF),
+    (0x12470, 0x12474), (0x12FF1, 0x12FF2), (0x16A6E, 0x16A6F), (0x16AF5, 0x16AF5), (0x16B37, 0x16B3B), (0x16B44, 0x16B44),
+    (0x16E97, 0x16E9A), (0x16FE2, 0x16FE2), (0x1BC9F, 0x1BC9F), (0x1DA87, 0x1DA8B), (0x1E95E, 0x1E95F),
+];
+const CAT_S: &[(u32, u32)] = &[
+    (0x0024, 0x0024), (0x002B, 0x002B), (0x003C, 0x003E), (0x005E, 0x005E), (0x0060, 0x0060), (0x007C, 0x007C),
+    (0x007E, 0x007E), (0x00A2, 0x00A6), (0x00A8, 0x00A9), (0x00AC, 0x00AC), (0x00AE, 0x00B1), (0x00B4, 0x00B4),
+    (0x00B8, 0x00B8), (0x00D7, 0x00D7), (0x00F7, 0x00F7), (0x02C2, 0x02C5), (0x02D2, 0x02DF), (0x02E5, 0x02EB),
+    (0x02ED, 0x02ED), (0x02EF, 0x02FF), (0x0375, 0x0375), (0x0384, 0x0385), (0x03F6, 0x03F6), (0x0482, 0x0482),
+    (0x058D, 0x058F), (0x0606, 0x0608), (0x060B, 0x060B), (0x060E, 0x060F), (0x06DE, 0x06DE), (0x06E9, 0x06E9),
+    (0x06FD, 0x06FE), (0x07F6, 0x07F6), (0x07FE, 0x07FF), (0x0888, 0x0888), (0x09F2, 0x09F3), (0x09FA, 0x09FB),
+    (0x0AF1, 0x0AF1), (0x0B70, 0x0B70), (0x0BF3, 0x0BFA), (0x0C7F, 0x0C7F), (0x0D4F, 0x0D4F), (0x0D79, 0x0D79),
+    (0x0E3F, 0x0E3F), (0x0F01, 0x0F03), (0x0F13, 0x0F13), (0x0F15, 0x0F17), (0x0F1A, 0x0F1F), (0x0F34, 0x0F34),
+    (0x0F36, 0x0F36), (0x0F38, 0x0F38), (0x0FBE, 0x0FC5), (0x0FC7, 0x0FCC), (0x0FCE, 0x0FCF), (0x0FD5, 0x0FD8),
+    (0x109E, 0x109F), (0x1390, 0x1399), (0x166D, 0x166D), (0x17DB, 0x17DB), (0x1940, 0x1940), (0x19DE, 0x19FF),
+    (0x1B61, 0x1B6A), (0x1B74, 0x1B7C), (0x1FBD, 0x1FBD), (0x1FBF, 0x1FC1), (0x1FCD, 0x1FCF), (0x1FDD, 0x1FDF),
+    (0x1FED, 0x1FEF), (0x1FFD, 0x1FFE), (0x2044, 0x2044), (0x2052, 0x2052), (0x207A, 0x207C), (0x208A, 0x208C),
+    (0x20A0, 0x20C0), (0x2100, 0x2101), (0x2103, 0x2106), (0x2108, 0x2109), (0x2114, 0x2114), (0x2116, 0x2118),
+    (0x211E, 0x2123), (0x2125, 0x2125), (0x2127, 0x2127), (0x2129, 0x2129), (0x212E, 0x212E), (0x213A, 0x213B),
+    (0x2140, 0x2144), (0x214A, 0x214D), (0x214F, 0x214F), (0x218A, 0x218B), (0x2190, 0x2307), (0x230C, 0x2328),
+    (0x232B, 0x2426), (0x2440, 0x244A), (0x249C, 0x24E9), (0x2500, 0x2767), (0x2794, 0x27C4), (0x27C7, 0x27E5),
+    (0x27F0, 0x2982), (0x2999, 0x29D7), (0x29DC, 0x29FB), (0x29FE, 0x2B73), (0x2B76, 0x2B95), (0x2B97, 0x2BFF),
+    (0x2CE5, 0x2CEA), (0x2E50, 0x2E51), (0x2E80, 0x2E99), (0x2E9B, 0x2EF3), (0x2F00, 0x2FD5), (0x2FF0, 0x2FFB),
+    (0x3004, 0x3004), (0x3012, 0x3013), (0x3020, 0x3020), (0x3036, 0x3037), (0x303E, 0x303F), (0x309B, 0x309C),
+    (0x3190, 0x3191), (0x3196, 0x319F), (0x31C0, 0x31E3), (0x3200, 0x321E), (0x322A, 0x3247), (0x3250, 0x3250),
+    (0x3260, 0x327F), (0x328A, 0x32B0), (0x32C0, 0x33FF), (0x4DC0, 0x4DFF), (0xA490, 0xA4C6), (0xA700, 0xA716),
+    (0xA720, 0xA721), (0xA789, 0xA78A), (0xA828, 0xA82B), (0xA836, 0xA839), (0xAA77, 0xAA79), (0xAB5B, 0xAB5B),
+    (0xAB6A, 0xAB6B), (0xFB29, 0xFB29), (0xFBB2, 0xFBC2), (0xFD40, 0xFD4F), (0xFDCF, 0xFDCF), (0xFDFC, 0xFDFF),
+    (0xFE62, 0xFE62), (0xFE64, 0xFE66), (0xFE69, 0xFE69), (0xFF04, 0xFF04), (0xFF0B, 0xFF0B), (0xFF1C, 0xFF1E),
+    (0xFF3E, 0xFF3E), (0xFF40, 0xFF40), (0xFF5C, 0xFF5C), (0xFF5E, 0xFF5E), (0xFFE0, 0xFFE6), (0xFFE8, 0xFFEE),
+    (0xFFFC, 0xFFFD), (0x10137, 0x1013F), (0x10179, 0x10189), (0x1018C, 0x1018E), (0x10190, 0x1019C), (0x101A0, 0x101A0),
+    (0x101D0, 0x101FC), (0x10877, 0x10878), (0x10AC8, 0x10AC8), (0x1173F, 0x1173F), (0x11FD5, 0x11FF1), (0x16B3C, 0x16B3F),
+    (0x16B45, 0x16B45), (0x1BC9C, 0x1BC9C), (0x1CF50, 0x1CFC3), (0x1D000, 0x1D0F5), (0x1D100, 0x1D126), (0x1D129, 0x1D164),
+    (0x1D16A, 0x1D16C), (0x1D183, 0x1D184), (0x1D18C, 0x1D1A9), (0x1D1AE, 0x1D1EA), (0x1D200, 0x1D241), (0x1D245, 0x1D245),
+    (0x1D300, 0x1D356), (0x1D6C1, 0x1D6C1), (0x1D6DB, 0x1D6DB), (0x1D6FB, 0x1D6FB), (0x1D715, 0x1D715), (0x1D735, 0x1D735),
+    (0x1D74F, 0x1D74F), (0x1D76F, 0x1D76F), (0x1D789, 0x1D789), (0x1D7A9, 0x1D7A9), (0x1D7C3, 0x1D7C3), (0x1D800, 0x1D9FF),
+    (0x1DA37, 0x1DA3A), (0x1DA6D, 0x1DA74), (0x1DA76, 0x1DA83), (0x1DA85, 0x1DA86), (0x1E14F, 0x1E14F), (0x1E2FF, 0x1E2FF),
+    (0x1ECAC, 0x1ECAC), (0x1ECB0, 0x1ECB0), (0x1ED2E, 0x1ED2E), (0x1EEF0, 0x1EEF1), (0x1F000, 0x1F02B), (0x1F030, 0x1F093),
+    (0x1F0A0, 0x1F0AE), (0x1F0B1, 0x1F0BF), (0x1F0C1, 0x1F0CF), (0x1F0D1, 0x1F0F5), (0x1F10D, 0x1F1AD), (0x1F1E6, 0x1F202),
+    (0x1F210, 0x1F23B), (0x1F240, 0x1F248), (0x1F250, 0x1F251), (0x1F260, 0x1F265), (0x1F300, 0x1F6D7), (0x1F6DC, 0x1F6EC),
+    (0x1F6F0, 0x1F6FC), (0x1F700, 0x1F776), (0x1F77B, 0x1F7D9), (0x1F7E0, 0x1F7EB), (0x1F7F0, 0x1F7F0), (0x1F800, 0x1F80B),
+    (0x1F810, 0x1F847), (0x1F850, 0x1F859), (0x1F860, 0x1F887), (0x1F890, 0x1F8AD), (0x1F8B0, 0x1F8B1), (0x1F900, 0x1FA53),
+    (0x1FA60, 0x1FA6D), (0x1FA70, 0x1FA7C), (0x1FA80, 0x1FA88), (0x1FA90, 0x1FABD), (0x1FABF, 0x1FAC5), (0x1FACE, 0x1FADB),
+    (0x1FAE0, 0x1FAE8), (0x1FAF0, 0x1FAF8), (0x1FB00, 0x1FB92), (0x1FB94, 0x1FBCA),
+];
+const CAT_M: &[(u32, u32)] = &[
+    (0x0300, 0x036F), (0x0483, 0x0489), (0x0591, 0x05BD), (0x05BF, 0x05BF), (0x05C1, 0x05C2), (0x05C4, 0x05C5),
+    (0x05C7, 0x05C7), (0x0610, 0x061A), (0x064B, 0x065F), (0x0670, 0x0670), (0x06D6, 0x06DC), (0x06DF, 0x06E4),
+    (0x06E7, 0x06E8), (0x06EA, 0x06ED), (0x0711, 0x0711), (0x0730, 0x074A), (0x07A6, 0x07B0), (0x07EB, 0x07F3),
+    (0x07FD, 0x07FD), (0x0816, 0x0819), (0x081B, 0x0823), (0x0825, 0x0827), (0x0829, 0x082D), (0x0859, 0x085B),
+    (0x0898, 0x089F), (0x08CA, 0x08E1), (0x08E3, 0x0903), (0x093A, 0x093C), (0x093E, 0x094F), (0x0951, 0x0957),
+    (0x0962, 0x0963), (0x0981, 0x0983), (0x09BC, 0x09BC), (0x09BE, 0x09C4), (0x09C7, 0x09C8), (0x09CB, 0x09CD),
+    (0x09D7, 0x09D7), (0x09E2, 0x09E3), (0x09FE, 0x09FE), (0x0A01, 0x0A03), (0x0A3C, 0x0A3C), (0x0A3E, 0x0A42),
+    (0x0A47, 0x0A48), (0x0A4B, 0x0A4D), (0x0A51, 0x0A51), (0x0A70, 0x0A71), (0x0A75, 0x0A75), (0x0A81, 0x0A83),
+    (0x0ABC, 0x0ABC), (0x0ABE, 0x0AC5), (0x0AC7, 0x0AC9), (0x0ACB, 0x0ACD), (0x0AE2, 0x0AE3), (0x0AFA, 0x0AFF),
+    (0x0B01, 0x0B03), (0x0B3C, 0x0B3C), (0x0B3E, 0x0B44), (0x0B47, 0x0B48), (0x0B4B, 0x0B4D), (0x0B55, 0x0B57),
+    (0x0B62, 0x0B63), (0x0B82, 0x0B82), (0x0BBE, 0x0BC2), (0x0BC6, 0x0BC8), (0x0BCA, 0x0BCD), (0x0BD7, 0x0BD7),
+    (0x0C00, 0x0C04), (0x0C3C, 0x0C3C), (0x0C3E, 0x0C44), (0x0C46, 0x0C48), (0x0C4A, 0x0C4D), (0x0C55, 0x0C56),
+    (0x0C62, 0x0C63), (0x0C81, 0x0C83), (0x0CBC, 0x0CBC), (0x0CBE, 0x0CC4), (0x0CC6, 0x0CC8), (0x0CCA, 0x0CCD),
+    (0x0CD5, 0x0CD6), (0x0CE2, 0x0CE3), (0x0CF3, 0x0CF3), (0x0D00, 0x0D03), (0x0D3B, 0x0D3C), (0x0D3E, 0x0D44),
+    (0x0D46, 0x0D48), (0x0D4A, 0x0D4D), (0x0D57, 0x0D57), (0x0D62, 0x0D63), (0x0D81, 0x0D83), (0x0DCA, 0x0DCA),
+    (0x0DCF, 0x0DD4), (0x0DD6, 0x0DD6), (0x0DD8, 0x0DDF), (0x0DF2, 0x0DF3), (0x0E31, 0x0E31), (0x0E34, 0x0E3A),
+    (0x0E47, 0x0E4E), (0x0EB1, 0x0EB1), (0x0EB4, 0x0EBC), (0x0EC8, 0x0ECE), (0x0F18, 0x0F19), (0x0F35, 0x0F35),
+    (0x0F37, 0x0F37), (0x0F39, 0x0F39), (0x0F3E, 0x0F3F), (0x0F71, 0x0F84), (0x0F86, 0x0F87), (0x0F8D, 0x0F97),
+    (0x0F99, 0x0FBC), (0x0FC6, 0x0FC6), (0x102B, 0x103E), (0x1056, 0x1059), (0x105E, 0x1060), (0x1062, 0x1064),
+    (0x1067, 0x106D), (0x1071, 0x1074), (0x1082, 0x108D), (0x108F, 0x108F), (0x109A, 0x109D), (0x135D, 0x135F),
+    (0x1712, 0x1715), (0x1732, 0x1734), (0x1752, 0x1753), (0x1772, 0x1773), (0x17B4, 0x17D3), (0x17DD, 0x17DD),
+    (0x180B, 0x180D), (0x180F, 0x180F), (0x1885, 0x1886), (0x18A9, 0x18A9), (0x1920, 0x192B), (0x1930, 0x193B),
+    (0x1A17, 0x1A1B), (0x1A55, 0x1A5E), (0x1A60, 0x1A7C), (0x1A7F, 0x1A7F), (0x1AB0, 0x1ACE), (0x1B00, 0x1B04),
+    (0x1B34, 0x1B44), (0x1B6B, 0x1B73), (0x1B80, 0x1B82), (0x1BA1, 0x1BAD), (0x1BE6, 0x1BF3), (0x1C24, 0x1C37),
+    (0x1CD0, 0x1CD2), (0x1CD4, 0x1CE8), (0x1CED, 0x1CED), (0x1CF4, 0x1CF4), (0x1CF7, 0x1CF9), (0x1DC0, 0x1DFF),
+    (0x20D0, 0x20F0), (0x2CEF, 0x2CF1), (0x2D7F, 0x2D7F), (0x2DE0, 0x2DFF), (0x302A, 0x302F), (0x3099, 0x309A),
+    (0xA66F, 0xA672), (0xA674, 0xA67D), (0xA69E, 0xA69F), (0xA6F0, 0xA6F1), (0xA802, 0xA802), (0xA806, 0xA806),
+    (0xA80B, 0xA80B), (0xA823, 0xA827), (0xA82C, 0xA82C), (0xA880, 0xA881), (0xA8B4, 0xA8C5), (0xA8E0, 0xA8F1),
+    (0xA8FF, 0xA8FF), (0xA926, 0xA92D), (0xA947, 0xA953), (0xA980, 0xA983), (0xA9B3, 0xA9C0), (0xA9E5, 0xA9E5),
+    (0xAA29, 0xAA36), (0xAA43, 0xAA43), (0xAA4C, 0xAA4D), (0xAA7B, 0xAA7D), (0xAAB0, 0xAAB0), (0xAAB2, 0xAAB4),
+    (0xAAB7, 0xAAB8), (0xAABE, 0xAABF), (0xAAC1, 0xAAC1), (0xAAEB, 0xAAEF), (0xAAF5, 0xAAF6), (0xABE3, 0xABEA),
+    (0xABEC, 0xABED), (0xFB1E, 0xFB1E), (0xFE00, 0xFE0F), (0xFE20, 0xFE2F), (0x101FD, 0x101FD), (0x102E0, 0x102E0),
+    (0x10376, 0x1037A), (0x10A01, 0x10A03), (0x10A05, 0x10A06), (0x10A0C, 0x10A0F), (0x10A38, 0x10A3A), (0x10A3F, 0x10A3F),
+    (0x10AE5, 0x10AE6), (0x10D24, 0x10D27), (0x10EAB, 0x10EAC), (0x10EFD, 0x10EFF), (0x10F46, 0x10F50), (0x10F82, 0x10F85),
+    (0x11000, 0x11002), (0x11038, 0x11046), (0x11070, 0x11070), (0x11073, 0x11074), (0x1107F, 0x11082), (0x110B0, 0x110BA),
+    (0x110C2, 0x110C2), (0x11100, 0x11102), (0x11127, 0x11134), (0x11145, 0x11146), (0x11173, 0x11173), (0x11180, 0x11182),
+    (0x111B3, 0x111C0), (0x111C9, 0x111CC), (0x111CE, 0x111CF), (0x1122C, 0x11237), (0x1123E, 0x1123E), (0x11241, 0x11241),
+    (0x112DF, 0x112EA), (0x11300, 0x11303), (0x1133B, 0x1133C), (0x1133E, 0x11344), (0x11347, 0x11348), (0x1134B, 0x1134D),
+    (0x11357, 0x11357), (0x11362, 0x11363), (0x11366, 0x1136C), (0x11370, 0x11374), (0x11435, 0x11446), (0x1145E, 0x1145E),
+    (0x114B0, 0x114C3), (0x115AF, 0x115B5), (0x115B8, 0x115C0), (0x115DC, 0x115DD), (0x11630, 0x11640), (0x116AB, 0x116B7),
+    (0x1171D, 0x1172B), (0x1182C, 0x1183A), (0x11930, 0x11935), (0x11937, 0x11938), (0x1193B, 0x1193E), (0x11940, 0x11940),
+    (0x11942, 0x11943), (0x119D1, 0x119D7), (0x119DA, 0x119E0), (0x119E4, 0x119E4), (0x11A01, 0x11A0A), (0x11A33, 0x11A39),
+    (0x11A3B, 0x11A3E), (0x11A47, 0x11A47), (0x11A51, 0x11A5B), (0x11A8A, 0x11A99), (0x11C2F, 0x11C36), (0x11C38, 0x11C3F),
+    (0x11C92, 0x11CA7), (0x11CA9, 0x11CB6), (0x11D31, 0x11D36), (0x11D3A, 0x11D3A), (0x11D3C, 0x11D3D), (0x11D3F, 0x11D45),
+    (0x11D47, 0x11D47), (0x11D8A, 0x11D8E), (0x11D90, 0x11D91), (0x11D93, 0x11D97), (0x11EF3, 0x11EF6), (0x11F00, 0x11F01),
+    (0x11F03, 0x11F03), (0x11F34, 0x11F3A), (0x11F3E, 0x11F42), (0x13440, 0x13440), (0x13447, 0x13455), (0x16AF0, 0x16AF4),
+    (0x16B30, 0x16B36), (0x16F4F, 0x16F4F), (0x16F51, 0x16F87), (0x16F8F, 0x16F92), (0x16FE4, 0x16FE4), (0x16FF0, 0x16FF1),
+    (0x1BC9D, 0x1BC9E), (0x1CF00, 0x1CF2D), (0x1CF30, 0x1CF46), (0x1D165, 0x1D169), (0x1D16D, 0x1D172), (0x1D17B, 0x1D182),
+    (0x1D185, 0x1D18B), (0x1D1AA, 0x1D1AD), (0x1D242, 0x1D244), (0x1DA00, 0x1DA36), (0x1DA3B, 0x1DA6C), (0x1DA75, 0x1DA75),
+    (0x1DA84, 0x1DA84), (0x1DA9B, 0x1DA9F), (0x1DAA1, 0x1DAAF), (0x1E000, 0x1E006), (0x1E008, 0x1E018), (0x1E01B, 0x1E021),
+    (0x1E023, 0x1E024), (0x1E026, 0x1E02A), (0x1E08F, 0x1E08F), (0x1E130, 0x1E136), (0x1E2AE, 0x1E2AE), (0x1E2EC, 0x1E2EF),
+    (0x1E4EC, 0x1E4EF), (0x1E8D0, 0x1E8D6), (0x1E944, 0x1E94A), (0xE0100, 0xE01EF),
+];
+const EMOJI_RANGES: &[(u32, u32)] = &[
+    (0x203C, 0x203C), (0x2049, 0x2049), (0x2122, 0x2122), (0x2139, 0x2139), (0x2194, 0x2199), (0x21A9, 0x21AA),
+    (0x231A, 0x231B), (0x2328, 0x2328), (0x23CF, 0x23CF), (0x23E9, 0x23F3), (0x23F8, 0x23FA), (0x24C2, 0x24C2),
+    (0x25AA, 0x25AB), (0x25B6, 0x25B6), (0x25C0, 0x25C0), (0x25FB, 0x25FE), (0x2600, 0x27BF), (0x2934, 0x2935),
+    (0x2B05, 0x2B07), (0x2B1B, 0x2B1C), (0x2B50, 0x2B50), (0x2B55, 0x2B55), (0x3030, 0x3030), (0x303D, 0x303D),
+    (0x3297, 0x3297), (0x3299, 0x3299), (0x1F000, 0x1FAFF),
+];
+const SCRIPT_LATIN: &[(u32, u32)] = &[
+    (0x0041, 0x005A), (0x0061, 0x007A), (0x00AA, 0x00AA), (0x00BA, 0x00BA), (0x00C0, 0x00D6), (0x00D8, 0x00F6),
+    (0x00F8, 0x02B8), (0x02E0, 0x02E4), (0x1D00, 0x1D25), (0x1D2C, 0x1D5C), (0x1D62, 0x1D65), (0x1D6B, 0x1D77),
+    (0x1D79, 0x1DBE), (0x1E00, 0x1EFF), (0x2071, 0x2071), (0x207F, 0x207F), (0x2090, 0x209C), (0x212A, 0x212B),
+    (0x2132, 0x2132), (0x214E, 0x214E), (0x2160, 0x2188), (0x2C60, 0x2C7F), (0xA722, 0xA7FF), (0xAB30, 0xAB6B),
+    (0xFB00, 0xFB06), (0xFF21, 0xFF3A), (0xFF41, 0xFF5A),
+];
+const SCRIPT_HAN: &[(u32, u32)] = &[
+    (0x2E80, 0x2E99), (0x2E9B, 0x2EF3), (0x2F00, 0x2FD5), (0x3005, 0x3005), (0x3007, 0x3007), (0x3021, 0x3029),
+    (0x3038, 0x303B), (0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xF900, 0xFA6D), (0xFA70, 0xFAD9), (0x20000, 0x2A6DF),
+    (0x2A700, 0x2B739), (0x2B740, 0x2B81D), (0x2B820, 0x2CEA1), (0x2CEB0, 0x2EBE0), (0x2F800, 0x2FA1D), (0x30000, 0x3134A),
+    (0x31350, 0x323AF),
+];
+const SCRIPT_HIRAGANA: &[(u32, u32)] = &[
+    (0x3041, 0x3096), (0x309D, 0x309F), (0x1B001, 0x1B11F), (0x1B132, 0x1B132), (0x1B150, 0x1B152),
+];
+const SCRIPT_KATAKANA: &[(u32, u32)] = &[
+    (0x30A1, 0x30FA), (0x30FD, 0x30FF), (0x31F0, 0x31FF), (0x32D0, 0x32FE), (0x3300, 0x3357), (0xFF66, 0xFF6F),
+    (0xFF71, 0xFF9D), (0x1B000, 0x1B000), (0x1B120, 0x1B122), (0x1B155, 0x1B155), (0x1B164, 0x1B167),
+];
+const SCRIPT_CYRILLIC: &[(u32, u32)] = &[
+    (0x0400, 0x0484), (0x0487, 0x052F), (0x1C80, 0x1C88), (0x1D2B, 0x1D2B), (0x1D78, 0x1D78), (0x2DE0, 0x2DFF),
+    (0xA640, 0xA69F), (0xFE2E, 0xFE2F),
+];
+const SCRIPT_GREEK: &[(u32, u32)] = &[
+    (0x0370, 0x0373), (0x0375, 0x0377), (0x037A, 0x037D), (0x037F, 0x037F), (0x0384, 0x0384), (0x0386, 0x0386),
+    (0x0388, 0x038A), (0x038C, 0x038C), (0x038E, 0x03A1), (0x03A3, 0x03E1), (0x03F0, 0x03FF), (0x1D26, 0x1D2A),
+    (0x1D5D, 0x1D61), (0x1D66, 0x1D6A), (0x1DBF, 0x1DBF), (0x1F00, 0x1F15), (0x1F18, 0x1F1D), (0x1F20, 0x1F45),
+    (0x1F48, 0x1F4D), (0x1F50, 0x1F57), (0x1F59, 0x1F59), (0x1F5B, 0x1F5B), (0x1F5D, 0x1F5D), (0x1F5F, 0x1F7D),
+    (0x1F80, 0x1FB4), (0x1FB6, 0x1FC4), (0x1FC6, 0x1FD3), (0x1FD6, 0x1FDB), (0x1FDD, 0x1FEF), (0x1FF2, 0x1FF4),
+    (0x1FF6, 0x1FFE), (0x2126, 0x2126), (0xAB65, 0xAB65),
+];
+const SCRIPT_ARABIC: &[(u32, u32)] = &[
+    (0x0600, 0x0604), (0x0606, 0x060B), (0x060D, 0x061A), (0x061C, 0x061E), (0x0620, 0x063F), (0x0641, 0x064A),
+    (0x0656, 0x066F), (0x0671, 0x06DC), (0x06DE, 0x06FF), (0x0750, 0x077F), (0x0870, 0x088E), (0x0890, 0x0891),
+    (0x0898, 0x08E1), (0x08E3, 0x08FF), (0xFB50, 0xFBC2), (0xFBD3, 0xFD3D), (0xFD40, 0xFD8F), (0xFD92, 0xFDC7),
+    (0xFDF0, 0xFDFF), (0xFE70, 0xFE74), (0xFE76, 0xFEFC),
+];
+const SCRIPT_HEBREW: &[(u32, u32)] = &[
+    (0x0591, 0x05C7), (0x05D0, 0x05EA), (0x05EF, 0x05F4), (0xFB1D, 0xFB36), (0xFB38, 0xFB3C), (0xFB3E, 0xFB3E),
+    (0xFB40, 0xFB41), (0xFB43, 0xFB44), (0xFB46, 0xFB4F),
+];
+const SCRIPT_HANGUL: &[(u32, u32)] = &[
+    (0x1100, 0x11FF), (0x302E, 0x302F), (0x3131, 0x318E), (0x3200, 0x321E), (0x3260, 0x327E), (0xA960, 0xA97C),
+    (0xAC00, 0xD7A3), (0xD7B0, 0xD7C6), (0xD7CB, 0xD7FB), (0xFFA0, 0xFFDC),
+];
+const SCRIPT_DEVANAGARI: &[(u32, u32)] = &[
+    (0x0900, 0x0950), (0x0955, 0x0963), (0x0966, 0x097F), (0xA8E0, 0xA8FF),
+];
+const SCRIPT_THAI: &[(u32, u32)] = &[
+    (0x0E01, 0x0E3A), (0x0E40, 0x0E5B),
+];
+const SCRIPT_COMMON: &[(u32, u32)] = &[
+    (0x0000, 0x0040), (0x005B, 0x0060), (0x007B, 0x00A9), (0x00AB, 0x00B9), (0x00BB, 0x00BF), (0x00D7, 0x00D7),
+    (0x00F7, 0x00F7), (0x02B9, 0x02DF), (0x02E5, 0x02FF), (0x2000, 0x200B), (0x200E, 0x206F), (0x20A0, 0x20CF),
+    (0x2100, 0x2125), (0x2127, 0x2129), (0x212C, 0x2131), (0x2133, 0x214D), (0x214F, 0x215F), (0x2189, 0x27FF),
+    (0x2900, 0x2BFF), (0x3000, 0x3004), (0x3006, 0x3006), (0x3008, 0x3020), (0x3030, 0x3037), (0x303C, 0x303F),
+    (0x309B, 0x309C), (0x30A0, 0x30A0), (0x30FB, 0x30FC), (0xFF00, 0xFF20), (0xFF3B, 0xFF40), (0xFF5B, 0xFF65),
+    (0xFF70, 0xFF70), (0xFFE0, 0xFFEE), (0x1F000, 0x1FAFF),
+];
+
 fn match_class(ch: char, items: &[ClassItem], negated: bool, icase: bool) -> bool {
     let mut hit = false;
     for item in items {
@@ -1009,6 +1537,10 @@ fn match_class(ch: char, items: &[ClassItem], negated: bool, icase: bool) -> boo
             ClassItem::NonWord => !is_word_char(ch),
             ClassItem::Space => ch.is_whitespace(),
             ClassItem::NonSpace => !ch.is_whitespace(),
+            ClassItem::UnicodeProp { prop, negated: pneg } => {
+                let matched = prop.matches(ch);
+                if pneg { !matched } else { matched }
+            }
         };
         if ok {
             hit = true;
@@ -1087,5 +1619,116 @@ mod tests {
         let re = JsRegex::compile(r"(a+)+b", RegexFlags::default()).unwrap();
         let err = re.exec_at("aaaaaaaaaaaaaaaaaaaaaaaaaac", 0);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn lookbehind_and_named_group_detection() {
+        let pos = JsRegex::compile(r"(?<=\$)\d+", RegexFlags::default()).unwrap();
+        assert!(!pos.has_named_groups());
+        let m = pos.exec_at("price $42 end", 0).unwrap().unwrap();
+        assert_eq!(m.groups[0].as_deref(), Some("42"));
+        assert_eq!(m.start, 7);
+        assert!(!pos.is_match("42"));
+
+        let neg = JsRegex::compile(r"(?<!foo)bar", RegexFlags::default()).unwrap();
+        assert!(!neg.has_named_groups());
+        assert_eq!(neg.exec_at("foobar bazbar", 0).unwrap().unwrap().start, 10);
+        assert_eq!(neg.exec_at("bar", 0).unwrap().unwrap().start, 0);
+
+        let var = JsRegex::compile(r"(?<=\d+)a", RegexFlags::default()).unwrap();
+        assert!(!var.has_named_groups());
+        assert_eq!(var.exec_at("xx123a", 0).unwrap().unwrap().start, 5);
+        assert!(!var.is_match("xxa"));
+
+        let alt = JsRegex::compile(r"(?<=a|ab)c", RegexFlags::default()).unwrap();
+        assert_eq!(alt.exec_at("abc", 0).unwrap().unwrap().start, 2);
+
+        let cap = JsRegex::compile(r"(?<=(\d+))x", RegexFlags::default()).unwrap();
+        let cm = cap.exec_at("123x", 0).unwrap().unwrap();
+        assert_eq!(cm.groups[0].as_deref(), Some("x"));
+        assert_eq!(cm.groups[1].as_deref(), Some("123"));
+
+        let named = JsRegex::compile(r"(?<x>\d+)", RegexFlags::default()).unwrap();
+        assert!(named.has_named_groups());
+        let nm = named.exec_at("ab99", 0).unwrap().unwrap();
+        assert_eq!(nm.named.get("x").and_then(|v| v.as_deref()), Some("99"));
+
+        let long_input = format!("{}$77", "a".repeat(1200));
+        let lm = pos.exec_at(&long_input, 0).unwrap().unwrap();
+        assert_eq!(lm.groups[0].as_deref(), Some("77"));
+    }
+
+    #[test]
+    fn unicode_property_escapes() {
+        for table in [
+            CAT_LT, CAT_LM, CAT_ND, CAT_Z, CAT_CF, CAT_P, CAT_S, CAT_M,
+            EMOJI_RANGES, SCRIPT_LATIN, SCRIPT_HAN, SCRIPT_HIRAGANA,
+            SCRIPT_KATAKANA, SCRIPT_CYRILLIC, SCRIPT_GREEK, SCRIPT_ARABIC,
+            SCRIPT_HEBREW, SCRIPT_HANGUL, SCRIPT_DEVANAGARI, SCRIPT_THAI,
+            SCRIPT_COMMON,
+        ] {
+            for w in table.windows(2) {
+                assert!(w[0].0 <= w[0].1 && w[0].1 < w[1].0, "unsorted range: {:?}", w);
+            }
+            if let Some(last) = table.last() {
+                assert!(last.0 <= last.1);
+            }
+        }
+
+        let letters = JsRegex::compile(r"\p{L}+", RegexFlags::default()).unwrap();
+        assert_eq!(letters.exec_at("123héllo!", 0).unwrap().unwrap().groups[0].as_deref(), Some("héllo"));
+        assert_eq!(letters.exec_at("  日本語!", 0).unwrap().unwrap().groups[0].as_deref(), Some("日本語"));
+
+        let digits = JsRegex::compile(r"\p{Nd}+", RegexFlags::default()).unwrap();
+        assert_eq!(digits.exec_at("a42b", 0).unwrap().unwrap().groups[0].as_deref(), Some("42"));
+        assert_eq!(digits.exec_at("x٠١٢y", 0).unwrap().unwrap().groups[0].as_deref(), Some("٠١٢"));
+
+        let non_ascii = JsRegex::compile(r"\P{ASCII}+", RegexFlags::default()).unwrap();
+        assert_eq!(non_ascii.exec_at("hi café!", 0).unwrap().unwrap().groups[0].as_deref(), Some("é"));
+
+        let han = JsRegex::compile(r"\p{Script=Han}+", RegexFlags::default()).unwrap();
+        assert_eq!(han.exec_at("abc漢字def", 0).unwrap().unwrap().groups[0].as_deref(), Some("漢字"));
+
+        let sc_latin = JsRegex::compile(r"\p{sc=latin}+", RegexFlags::default()).unwrap();
+        assert_eq!(sc_latin.exec_at("123écl", 0).unwrap().unwrap().groups[0].as_deref(), Some("écl"));
+
+        let alnum = JsRegex::compile(r"[\p{L}\p{N}]+", RegexFlags::default()).unwrap();
+        assert_eq!(alnum.exec_at("--ab12é--", 0).unwrap().unwrap().groups[0].as_deref(), Some("ab12é"));
+
+        let emoji = JsRegex::compile(r"\p{Emoji}+", RegexFlags::default()).unwrap();
+        assert_eq!(emoji.exec_at("hi 😀☀!", 0).unwrap().unwrap().groups[0].as_deref(), Some("😀☀"));
+        assert!(!emoji.is_match("abc123"));
+
+        let neg_cls = JsRegex::compile(r"[^\p{ASCII}]+", RegexFlags::default()).unwrap();
+        assert_eq!(neg_cls.exec_at("aβγb", 0).unwrap().unwrap().groups[0].as_deref(), Some("βγ"));
+
+        assert!(JsRegex::compile(r"\p{Lu}", RegexFlags::default()).unwrap().is_match("Ä"));
+        assert!(JsRegex::compile(r"\p{Ll}", RegexFlags::default()).unwrap().is_match("ä"));
+        assert!(JsRegex::compile(r"\p{Lt}", RegexFlags::default()).unwrap().is_match("ǅ"));
+        assert!(JsRegex::compile(r"\p{Lm}", RegexFlags::default()).unwrap().is_match("ʰ"));
+        assert!(JsRegex::compile(r"\p{Lo}", RegexFlags::default()).unwrap().is_match("漢"));
+        assert!(JsRegex::compile(r"\p{P}", RegexFlags::default()).unwrap().is_match("—"));
+        assert!(JsRegex::compile(r"\p{S}", RegexFlags::default()).unwrap().is_match("€"));
+        assert!(JsRegex::compile(r"\p{Z}", RegexFlags::default()).unwrap().is_match("\u{00A0}"));
+        assert!(JsRegex::compile(r"\p{C}", RegexFlags::default()).unwrap().is_match("\u{200D}"));
+        assert!(JsRegex::compile(r"\p{M}", RegexFlags::default()).unwrap().is_match("\u{0301}"));
+        assert!(JsRegex::compile(r"\p{ASCII_Hex_Digit}", RegexFlags::default()).unwrap().is_match("f"));
+        assert!(JsRegex::compile(r"\p{Alpha}", RegexFlags::default()).unwrap().is_match("Ж"));
+        assert!(JsRegex::compile(r"\p{Script=Hiragana}", RegexFlags::default()).unwrap().is_match("あ"));
+        assert!(JsRegex::compile(r"\p{Script=Katakana}", RegexFlags::default()).unwrap().is_match("ア"));
+        assert!(JsRegex::compile(r"\p{Script=Cyrillic}", RegexFlags::default()).unwrap().is_match("Д"));
+        assert!(JsRegex::compile(r"\p{Script=Greek}", RegexFlags::default()).unwrap().is_match("Ω"));
+        assert!(JsRegex::compile(r"\p{Script=Arabic}", RegexFlags::default()).unwrap().is_match("ع"));
+        assert!(JsRegex::compile(r"\p{Script=Hebrew}", RegexFlags::default()).unwrap().is_match("א"));
+        assert!(JsRegex::compile(r"\p{Script=Hangul}", RegexFlags::default()).unwrap().is_match("한"));
+        assert!(JsRegex::compile(r"\p{Script=Devanagari}", RegexFlags::default()).unwrap().is_match("ह"));
+        assert!(JsRegex::compile(r"\p{Script=Thai}", RegexFlags::default()).unwrap().is_match("ก"));
+        assert!(JsRegex::compile(r"\p{Script=Common}", RegexFlags::default()).unwrap().is_match("5"));
+        assert!(!JsRegex::compile(r"\p{Script=Common}", RegexFlags::default()).unwrap().is_match("a"));
+
+        assert!(JsRegex::compile(r"\p{L", RegexFlags::default()).is_err());
+        assert!(JsRegex::compile(r"\pL", RegexFlags::default()).is_err());
+        assert!(JsRegex::compile(r"\p{Unknown_Prop}", RegexFlags::default()).is_err());
+        assert!(JsRegex::compile(r"\p{Script=Martian}", RegexFlags::default()).is_err());
     }
 }
