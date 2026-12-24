@@ -1323,7 +1323,7 @@ impl App {
                 c.logo(cx - s(46), y + s(24), s(92));
                 c.text("Madify", &rect(x, y + s(126), w, s(40)), &self.fonts.head, k.text, CENTER);
                 c.text(&trf("Versi {}", &[&env!("CARGO_PKG_VERSION")]), &rect(x, y + s(166), w, s(24)), &self.fonts.bold, ac, CENTER);
-                let e = trf("Aplikasi ditulis dengan Rust  ·  Mesin web: WebView2 {}", &[&engine::version()]);
+                let e = trf("Aplikasi ditulis dengan Rust  ·  Mesin web: {}", &[&engine::version()]);
                 c.text(&e, &rect(x + s(16), y + s(196), w - s(32), s(24)), &self.fonts.ui, k.dim, CENTER);
                 y = card.bottom + gap;
                 if crate::store::package().is_none() {

@@ -16,7 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use crate::wv2::{ICoreWebView2Controller, ICoreWebView2DownloadOperation};
+use crate::engine::{DlOp, ViewHandle};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -65,6 +65,34 @@ pub const WM_SYNC: u32 = WM_APP + 6;
 /// Dikirim thread penerjemah saat jawabannya siap.
 pub const WM_TRANSLATE: u32 = WM_APP + 7;
 pub const WM_MEDIA: u32 = WM_APP + 8;
+pub const WM_ENGINE: u32 = WM_APP + 9;
+
+static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static CROSS_QUEUE: std::sync::OnceLock<std::sync::Mutex<VecDeque<CrossEv>>> = std::sync::OnceLock::new();
+
+pub enum CrossEv {
+    ExtRpc(crate::web::ext_runtime::HostCmd),
+    TrReq(u64, String),
+}
+
+pub fn set_main_hwnd(hwnd: HWND) {
+    MAIN_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
+}
+
+pub fn main_hwnd_raw() -> isize {
+    MAIN_HWND.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn post_cross(ev: CrossEv) {
+    let q = CROSS_QUEUE.get_or_init(|| std::sync::Mutex::new(VecDeque::new()));
+    if let Ok(mut g) = q.lock() {
+        g.push_back(ev);
+    }
+    let raw = main_hwnd_raw();
+    if raw != 0 {
+        let _ = unsafe { PostMessageW(Some(HWND(raw as _)), WM_DRAIN, WPARAM(0), LPARAM(0)) };
+    }
+}
 type Painted = (String, i32, i32, Vec<u32>);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -100,7 +128,7 @@ pub enum ExtEv {
 
 pub enum Ev {
     EnvReady(windows::core::Result<Env>),
-    ViewReady(u64, windows::core::Result<ICoreWebView2Controller>),
+    ViewReady(u64, windows::core::Result<ViewHandle>),
     EngineDied,
     Title(u64, String),
     Source(u64, String, bool),
@@ -183,7 +211,7 @@ pub enum Ev {
     PopClick(i32, i32),
     PopKey(u16),
     PopBlur,
-    DlNew(u64, ICoreWebView2DownloadOperation),
+    DlNew(u64, DlOp),
     DlTick,
     /// Bar tab samping perlu dilebarkan atau diciutkan.
     SideTick,
@@ -238,6 +266,7 @@ pub enum Ev {
     MediaDl(crate::media::MediaItem),
     MediaDlReady(crate::media::MediaItem),
     MediaProbeReady(u64, crate::media::MediaItem),
+    ExtRpc(crate::web::ext_runtime::HostCmd),
 }
 
 pub enum Modal {
@@ -556,6 +585,17 @@ pub fn dispatch(ev: Ev) {
 }
 
 pub fn drain() {
+    if let Some(q) = CROSS_QUEUE.get() {
+        if let Ok(mut g) = q.lock() {
+            while let Some(cev) = g.pop_front() {
+                let ev = match cev {
+                    CrossEv::ExtRpc(cmd) => Ev::ExtRpc(cmd),
+                    CrossEv::TrReq(id, raw) => Ev::TrReq(id, raw),
+                };
+                QUEUE.with_borrow_mut(|local| local.push_back(ev));
+            }
+        }
+    }
     loop {
         let modals = APP.with(|a| {
             let Ok(mut a) = a.try_borrow_mut() else { return None };
@@ -977,6 +1017,7 @@ impl App {
         self.cur().seen = Instant::now();
         self.entered_page();
         self.focus_content();
+        self.sync_ext_tabs();
     }
 
     fn entered_page(&mut self) {
@@ -1152,7 +1193,7 @@ impl App {
         }
         self.modals.push(Modal::Msg(format!(
             "{}\n\n{e}",
-            tr("Mesin web (WebView2 Runtime) tidak bisa dijalankan. Pastikan sudah terpasang dan disk tidak penuh.")
+            tr("Mesin web (Madify Engine) tidak bisa dijalankan. Pastikan memori cukup dan disk tidak penuh.")
         )));
     }
 
@@ -1234,6 +1275,7 @@ impl App {
         } else if i < self.active {
             self.active -= 1;
         }
+        self.sync_ext_tabs();
     }
 
     fn quit(&mut self) {
@@ -1469,6 +1511,7 @@ impl App {
                         self.history_dirty = true;
                     }
                     self.tabs[i].title = t;
+                    self.sync_ext_tabs();
                 }
             }
             Ev::Source(id, url, new_doc) => {
@@ -1493,6 +1536,7 @@ impl App {
                         self.visit(i);
                     }
                     self.probe_youtube_tab(i, &url);
+                    self.sync_ext_tabs();
                 }
             }
             Ev::Loading(id) => {
@@ -1506,6 +1550,7 @@ impl App {
                     if had && i == self.active {
                         self.sync();
                     }
+                    self.sync_ext_tabs();
                 }
             }
             Ev::Loaded(engine::POP_ID, ..) => self.ext_loaded(),
@@ -1517,6 +1562,7 @@ impl App {
                         self.tabs[i].tidy = 2;
                         self.visit(i);
                     }
+                    self.sync_ext_tabs();
                 }
             }
             Ev::Nav(id, b, f) => {
@@ -1558,6 +1604,7 @@ impl App {
                 if let Some(i) = self.index(id) {
                     self.tabs[i].audio = on;
                     self.tabs[i].seen = Instant::now();
+                    self.sync_ext_tabs();
                 }
             }
             Ev::Download(id, d) => {
@@ -1610,6 +1657,7 @@ impl App {
                     if let Some(v) = &t.view {
                         v.mute(t.muted);
                     }
+                    self.sync_ext_tabs();
                 }
             }
             Ev::GroupMenu(id) => {
@@ -1625,6 +1673,7 @@ impl App {
                     }
                     self.reorder();
                     self.save_all();
+                    self.sync_ext_tabs();
                 }
             }
             Ev::Group(id, g) => {
@@ -1823,6 +1872,7 @@ impl App {
             }
             Ev::Ext(e) => self.ext_event(e),
             Ev::ExtMsg => self.ext_msg(),
+            Ev::ExtRpc(cmd) => self.handle_ext_rpc(cmd),
             Ev::InstallCrx(id) => self.fetch_ext(id),
             Ev::TrReq(id, raw) => {
                 let v = serde_json::from_str::<serde_json::Value>(&raw).unwrap_or_default();
@@ -2221,7 +2271,7 @@ impl App {
         Instant::now() + Duration::from_secs(self.set.burn_min * 60)
     }
 
-    fn view_ready(&mut self, id: u64, r: windows::core::Result<ICoreWebView2Controller>) {
+    fn view_ready(&mut self, id: u64, r: windows::core::Result<ViewHandle>) {
         let i = self.index(id);
         let ctl = match r {
             Ok(c) if id == engine::POP_ID => return self.ext_view(c),
@@ -2234,7 +2284,7 @@ impl App {
             }
         };
         let (Some(i), Some(env)) = (i, &self.env) else {
-            let _ = unsafe { ctl.Close() }; // tab sudah ditutup saat mesin masih disiapkan
+            ctl.close();
             return;
         };
         match View::new(ctl, env, id) {
@@ -2261,8 +2311,114 @@ impl App {
                 if i == self.active && t.page == Page::Web && unsafe { GetFocus() } != self.edit {
                     self.focus_content();
                 }
+                self.sync_ext_tabs();
             }
             Err(e) => self.view_failed(i, &e),
+        }
+    }
+
+    fn sync_ext_tabs(&self) {
+        let Some(env) = &self.env else { return };
+        let snaps: Vec<crate::web::ext_runtime::TabSnap> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, t)| crate::web::ext_runtime::TabSnap {
+                id: t.id,
+                index,
+                window_id: 1,
+                active: index == self.active,
+                pinned: t.pinned,
+                url: t.address().to_string(),
+                title: t.title.clone(),
+                loading: t.loading,
+                audible: t.audio,
+                muted: t.muted,
+            })
+            .collect();
+        env.ext.update_tabs(snaps);
+    }
+
+    fn handle_ext_rpc(&mut self, cmd: crate::web::ext_runtime::HostCmd) {
+        use crate::web::ext_runtime::HostCmd;
+        match cmd {
+            HostCmd::TabCreate { url, active } => {
+                let prev = self.active;
+                self.open_new(&url);
+                if !active && prev < self.tabs.len() {
+                    self.activate(prev);
+                }
+            }
+            HostCmd::TabUpdate { tab_id, url, active, pinned, muted } => {
+                let idx = tab_id.and_then(|id| self.index(id)).unwrap_or(self.active);
+                if idx >= self.tabs.len() { return; }
+                if let Some(p) = pinned { self.tabs[idx].pinned = p; }
+                if let Some(m) = muted {
+                    self.tabs[idx].muted = m;
+                    if let Some(v) = &self.tabs[idx].view { v.mute(m); }
+                }
+                if active == Some(true) { self.activate(idx); }
+                if let Some(u) = url {
+                    let prev = self.active;
+                    self.active = idx;
+                    self.navigate(&u);
+                    if active != Some(true) && prev < self.tabs.len() { self.active = prev; }
+                }
+                self.sync_ext_tabs();
+            }
+            HostCmd::TabRemove { tab_ids } => {
+                for id in tab_ids {
+                    if let Some(i) = self.index(id) { self.close(i, false); }
+                }
+            }
+            HostCmd::TabReload { tab_id } => {
+                let idx = tab_id.and_then(|id| self.index(id)).unwrap_or(self.active);
+                if let Some(v) = self.tabs.get(idx).and_then(|t| t.view.as_ref()) { v.reload(); }
+            }
+            HostCmd::TabBack { tab_id } => {
+                let idx = tab_id.and_then(|id| self.index(id)).unwrap_or(self.active);
+                if let Some(v) = self.tabs.get(idx).and_then(|t| t.view.as_ref()) { v.back(); }
+            }
+            HostCmd::TabForward { tab_id } => {
+                let idx = tab_id.and_then(|id| self.index(id)).unwrap_or(self.active);
+                if let Some(v) = self.tabs.get(idx).and_then(|t| t.view.as_ref()) { v.forward(); }
+            }
+            HostCmd::WindowCreate { url, incognito } => {
+                if incognito { self.modals.push(Modal::Private); }
+                else { self.open_new(url.as_deref().unwrap_or("madify://home")); }
+            }
+            HostCmd::OpenOptions { ext_id } => {
+                if let Some(env) = &self.env {
+                    let (_, opts) = env.ext.popup_or_options(&ext_id);
+                    if !opts.is_empty() { self.open_new(&format!("chrome-extension://{ext_id}/{opts}")); }
+                }
+            }
+            HostCmd::ActionClicked => {}
+            HostCmd::Download { url, filename } => {
+                let id = self.tabs.get(self.active).map_or(0, |t| t.id);
+                engine::start_download(id, &url, filename.as_deref());
+            }
+            HostCmd::InjectScript { tab_id, js } => {
+                let idx = self.index(tab_id).unwrap_or(self.active);
+                if let Some(v) = self.tabs.get(idx).and_then(|t| t.view.as_ref()) { v.eval_js(&js); }
+            }
+            HostCmd::InjectCss { tab_id, css } => {
+                let idx = self.index(tab_id).unwrap_or(self.active);
+                if let Some(v) = self.tabs.get(idx).and_then(|t| t.view.as_ref()) { v.inject_css(&css); }
+            }
+            HostCmd::Notify { title, message } => {
+                self.modals.push(Modal::Msg(format!("{title}\n\n{message}")));
+            }
+            HostCmd::CookiesGet { url, name, reply } => {
+                if let Some(env) = &self.env { engine::get_cookies_json(env, &url, name, reply); }
+                else { let _ = reply.send(serde_json::Value::Null); }
+            }
+            HostCmd::CookiesSet { url, name, value, domain, path } => {
+                if let Some(env) = &self.env { engine::set_cookie(env, &url, &name, &value, domain.as_deref(), path.as_deref()); }
+            }
+            HostCmd::CookiesRemove { url, name } => {
+                if let Some(env) = &self.env { engine::remove_cookie(env, &url, &name); }
+            }
         }
     }
 

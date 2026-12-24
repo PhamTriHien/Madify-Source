@@ -278,7 +278,8 @@ pub fn read(dir: &Path) -> Result<Info, String> {
 }
 
 fn address(id: &str, version: &str, response: &str) -> String {
-    let engine = crate::engine::version().split(' ').next().unwrap_or("120.0.0.0");
+    let raw = crate::engine::version().split(' ').next().unwrap_or("");
+    let engine = if raw.bytes().next().is_some_and(|b| b.is_ascii_digit()) { raw } else { "120.0.0.0" };
     format!(
         "https://clients2.google.com/service/update2/crx?response={response}&os=win&arch=x64&os_arch=x86_64&prod=chromiumcrx\
          &prodchannel=&prodversion={engine}&lang={}&acceptformat=crx3&x=id%3D{id}{version}%26uc",

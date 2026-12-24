@@ -4,7 +4,6 @@
 
 use crate::gfx::cr;
 use std::cell::Cell;
-use std::path::Path;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -60,67 +59,5 @@ unsafe extern "system" fn event(_: HWINEVENTHOOK, _: u32, hwnd: HWND, object: i3
         for size in [ICON_SMALL, ICON_BIG] {
             let _ = PostMessageW(Some(hwnd), WM_SETICON, WPARAM(size as usize), LPARAM(icon.0 as isize));
         }
-    }
-}
-
-/// Setelan awal DevTools. Tema panelnya hanya ditulis saat tema Madify berganti, jadi pilihan pengguna
-/// di dalam DevTools tidak ditimpa. Dipanggil sebelum mesin web menyala.
-pub fn prepare(root: &Path) {
-    let file = root.join("Default").join("Preferences");
-    if root.join("lockfile").exists() {
-        return; // mesinnya masih menyala dan akan menulis berkas yang sama
-    }
-    let (dark, bar, _) = COLORS.get();
-    let theme = if dark { "dark" } else { "default" };
-    let mut v = match std::fs::read(&file) {
-        Ok(b) => match serde_json::from_slice::<serde_json::Value>(&b) {
-            Ok(v) if v.is_object() => v,
-            _ => return, // jangan sentuh berkas yang tidak dikenali
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(_) => return,
-    };
-    let mark = format!("{theme} {bar:06x}");
-    let old = v["devtools"]["preferences"]["madify"].as_str().map(String::from);
-    if old.as_deref() == Some(&mark) {
-        return;
-    }
-    // Bilah judulnya digambar mesin web dengan warna tema profilnya, yang bawaannya biru aksen Windows.
-    if !v["browser"].is_object() {
-        v["browser"] = serde_json::json!({});
-    }
-    if !v["browser"]["theme"].is_object() {
-        v["browser"]["theme"] = serde_json::json!({});
-    }
-    let (seed, scheme) = ((0xff00_0000 | bar) as i32, if dark { 2 } else { 1 });
-    let t = &mut v["browser"]["theme"];
-    for k in ["user_color", "user_color2"] {
-        t[k] = seed.into();
-    }
-    for k in ["color_scheme", "color_scheme2"] {
-        t[k] = scheme.into();
-    }
-    t["color_variant2"] = 1.into();
-    t["follows_system_colors"] = false.into();
-    if !v["devtools"].is_object() {
-        v["devtools"] = serde_json::json!({});
-    }
-    if !v["devtools"]["preferences"].is_object() {
-        v["devtools"]["preferences"] = serde_json::json!({});
-    }
-    let p = &mut v["devtools"]["preferences"];
-    p["madify"] = mark.into();
-    // Nilainya sendiri berupa teks JSON.
-    if old.as_deref().and_then(|o| o.split(' ').next()) != Some(theme) {
-        p["uiTheme"] = format!("\"{theme}\"").into();
-    }
-    if old.is_none() {
-        p["closeable-tabs"] = r#"{"welcome":false,"security":true,"heap-profiler":true,"resources":true,"lighthouse":true,"timeline":true,"network":true}"#.into();
-        p["panel-selectedTab"] = "\"elements\"".into();
-    }
-    let tmp = file.with_extension("madify");
-    let _ = std::fs::create_dir_all(root.join("Default"));
-    if std::fs::write(&tmp, v.to_string()).is_ok() {
-        let _ = std::fs::rename(&tmp, &file);
     }
 }

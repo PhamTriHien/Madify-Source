@@ -4,7 +4,7 @@ use super::ui::*;
 use super::*;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use crate::wv2::ICoreWebView2DownloadOperation;
+use crate::engine::DlOp;
 use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -12,7 +12,7 @@ enum State { Run, Paused, Done, Stopped }
 
 pub struct Dl {
     tab: u64,
-    op: Option<ICoreWebView2DownloadOperation>,
+    op: Option<DlOp>,
     job: Option<Arc<crate::media::Job>>,
     /// Ditulis ke daftar unduhan di disk (tidak untuk jendela privat dan Tab Bara).
     keep: bool,
@@ -235,7 +235,7 @@ impl App {
         }
     }
 
-    pub(super) fn dl_new(&mut self, tab: u64, op: ICoreWebView2DownloadOperation) {
+    pub(super) fn dl_new(&mut self, tab: u64, op: DlOp) {
         let i = self.index(tab);
         let keep = !self.private && i.is_none_or(|i| self.tabs[i].burn.is_none());
         let mut d = Dl {
@@ -322,7 +322,7 @@ impl App {
                 windows::Win32::UI::Shell::ShellExecuteW(Some(self.hwnd), w!("open"), &HSTRING::from(d.path.as_path()), None, None, SW_SHOWNORMAL);
             },
             (1, Some(op), _) => {
-                let _ = unsafe { if d.state == State::Run { op.Pause() } else { op.Resume() } };
+                let _ = if d.state == State::Run { op.pause() } else { op.resume() };
                 d.marks.clear();
             }
             (1, None, Some(job)) => {
@@ -332,7 +332,7 @@ impl App {
                 d.marks.clear();
             }
             (2, Some(op), _) => {
-                let _ = unsafe { op.Cancel() };
+                let _ = op.cancel();
             }
             (2, None, Some(job)) => {
                 job.canceled.store(true, Ordering::Relaxed);

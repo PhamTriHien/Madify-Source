@@ -1,14 +1,13 @@
 //! Logo situs untuk bookmark yang belum pernah dibuka di Madify.
 //! Diambil langsung dari situsnya sendiri, tanpa layanan perantara yang bisa melihat isi bookmark.
 
-use crate::engine::stream_bytes;
 use crate::google::http_max;
 use crate::store::{host_of, icon_file};
 use std::path::Path;
 use std::time::Duration;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IStream, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, STREAM_SEEK_SET};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
 const SIDE: u32 = 64;
@@ -98,6 +97,23 @@ fn attr(tag: &str, name: &str) -> String {
         };
     }
     String::new()
+}
+
+fn stream_bytes(s: &IStream) -> Vec<u8> {
+    let mut out = Vec::new();
+    unsafe {
+        let _ = s.Seek(0, STREAM_SEEK_SET, None);
+        let mut buf = [0u8; 8192];
+        loop {
+            let mut got = 0u32;
+            let _ = s.Read(buf.as_mut_ptr() as *mut _, buf.len() as u32, Some(&mut got));
+            if got == 0 || out.len() > 2_000_000 {
+                break;
+            }
+            out.extend_from_slice(&buf[..got as usize]);
+        }
+    }
+    out
 }
 
 /// Baca gambar format apa pun yang dikenal Windows, pilih ukuran terbaik, lalu jadikan PNG kecil.

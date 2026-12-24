@@ -15,7 +15,7 @@ mod shell;
 mod store;
 mod translate;
 mod update;
-mod wv2;
+mod web;
 
 use app::{dispatch, drain, key_to_cmd, App, Ev, APP, MAIN, SETTING_TEXT, WM_DRAIN};
 use std::collections::hash_map::DefaultHasher;
@@ -41,6 +41,7 @@ const CLASS: PCWSTR = w!("MadifyJendela");
 const POPUP: PCWSTR = w!("MadifySaran");
 const MENU: PCWSTR = w!("MadifyMenu");
 pub const EXTWIN: PCWSTR = w!("MadifyEkstensi");
+pub const ENGINEWIN: PCWSTR = w!("MadifyEngine");
 const COPY_ID: usize = 0x4d414459;
 
 fn main() {
@@ -166,6 +167,7 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
     RegisterClassW(&WNDCLASSW { lpszClassName: POPUP, lpfnWndProc: Some(popup_proc), style: CS_DROPSHADOW, ..base });
     RegisterClassW(&WNDCLASSW { lpszClassName: MENU, lpfnWndProc: Some(menu_proc), style: CS_DROPSHADOW, ..base });
     RegisterClassW(&WNDCLASSW { lpszClassName: EXTWIN, lpfnWndProc: Some(ext_proc), style: CS_DROPSHADOW, ..base });
+    RegisterClassW(&WNDCLASSW { lpszClassName: ENGINEWIN, lpfnWndProc: Some(engine::engine_wnd_proc), style: CS_DBLCLKS, ..base });
 
     let dpi = GetDpiForSystem() as i32;
     let hwnd = CreateWindowExW(
@@ -173,6 +175,7 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
         CW_USEDEFAULT, CW_USEDEFAULT, 1200 * dpi / 96, 780 * dpi / 96, None, None, Some(inst), None,
     )?;
     MAIN.set(hwnd);
+    app::set_main_hwnd(hwnd);
     if !private {
         let _ = SetPropW(hwnd, tag, Some(HANDLE(1 as _)));
     }
@@ -307,6 +310,7 @@ unsafe fn hit_test(hwnd: HWND, lp: LPARAM) -> u32 {
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_DRAIN => drain(),
+        app::WM_ENGINE => engine::tick_engine(),
         app::WM_SCENE => dispatch(Ev::SceneReady),
         app::WM_LOGIN => dispatch(Ev::LoginDone),
         app::WM_EXT => dispatch(Ev::ExtMsg),
@@ -337,13 +341,16 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_SIZE => dispatch(Ev::Size(wp.0 as u32 == SIZE_MINIMIZED)),
         WM_MOVE => dispatch(Ev::Moved),
         WM_SETFOCUS => dispatch(Ev::Focus),
-        WM_TIMER => dispatch(match wp.0 {
-            2 => Ev::Anim,
-            3 => Ev::DlTick,
-            4 => Ev::Peek,
-            5 => Ev::SideTick,
-            _ => Ev::Tick,
-        }),
+        WM_TIMER => {
+            engine::tick_engine();
+            dispatch(match wp.0 {
+                2 => Ev::Anim,
+                3 => Ev::DlTick,
+                4 => Ev::Peek,
+                5 => Ev::SideTick,
+                _ => Ev::Tick,
+            });
+        }
         WM_SETTINGCHANGE => dispatch(Ev::Theme),
         WM_NCCALCSIZE if wp.0 != 0 => {
             // Bingkai kiri, kanan, dan bawah tetap milik Windows; bagian atas dipakai bar tab.
@@ -597,7 +604,8 @@ pub fn save_marks_as(owner: HWND) -> Option<PathBuf> {
 // Ditulis langsung supaya satu fitur pustaka lagi tidak perlu ikut dibangun.
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GlobalLock(h: *mut std::ffi::c_void) -> *const u16;
+    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut std::ffi::c_void;
+    fn GlobalLock(h: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
     fn GlobalUnlock(h: *mut std::ffi::c_void) -> i32;
     fn GlobalSize(h: *mut std::ffi::c_void) -> usize;
 }
@@ -617,7 +625,7 @@ pub fn clip_text(owner: HWND) -> String {
         let mut out = String::new();
         if let Ok(h) = GetClipboardData(CF_TEXT16) {
             let g = h.0;
-            let p = GlobalLock(g);
+            let p = GlobalLock(g) as *const u16;
             if !p.is_null() {
                 // Panjangnya dari ukuran memorinya: teks buatan aplikasi lain belum tentu berakhir nol.
                 let all = std::slice::from_raw_parts(p, GlobalSize(g) / 2);
@@ -628,6 +636,27 @@ pub fn clip_text(owner: HWND) -> String {
         }
         let _ = CloseClipboard();
         out
+    }
+}
+
+pub fn clip_set_text(owner: HWND, text: &str) {
+    use windows::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
+    unsafe {
+        if text.is_empty() || OpenClipboard(Some(owner)).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let mem = GlobalAlloc(0x0042, wide.len() * 2);
+        if !mem.is_null() {
+            let ptr = GlobalLock(mem) as *mut u16;
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                let _ = GlobalUnlock(mem);
+                let _ = SetClipboardData(CF_TEXT16, Some(HANDLE(mem)));
+            }
+        }
+        let _ = CloseClipboard();
     }
 }
 

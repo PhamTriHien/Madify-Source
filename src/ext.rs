@@ -453,9 +453,9 @@ impl App {
         }
     }
 
-    pub(super) fn ext_view(&mut self, ctl: ICoreWebView2Controller) {
+    pub(super) fn ext_view(&mut self, ctl: crate::engine::ViewHandle) {
         let (Some(p), Some(env)) = (&mut self.ext_pop, &self.env) else {
-            let _ = unsafe { ctl.Close() };
+            ctl.close();
             return;
         };
         if let Ok(mut v) = View::new(ctl, env, POP_ID) {
