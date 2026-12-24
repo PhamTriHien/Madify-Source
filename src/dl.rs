@@ -4,7 +4,7 @@ use super::ui::*;
 use super::*;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation;
+use crate::wv2::ICoreWebView2DownloadOperation;
 use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
 #[derive(Clone, Copy, PartialEq)]
