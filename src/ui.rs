@@ -1702,6 +1702,7 @@ impl App {
                 0 => {
                     self.set.adblock = !self.set.adblock;
                     engine::ADBLOCK.set(self.set.adblock);
+                    engine::sync_adblock();
                 }
                 1 => self.set.bookmark_bar = !self.set.bookmark_bar,
                 2 => self.set.restore = !self.set.restore,

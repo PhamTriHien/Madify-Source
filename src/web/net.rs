@@ -3,11 +3,14 @@ use crate::web::ext_runtime::{DnrHeaderOp, DnrVerdict, ExtRuntime};
 use crate::web::url::{percent_decode, ParsedUrl};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{Seek, SeekFrom, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
-use windows::core::{HSTRING, PCWSTR};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use windows::core::{s, w, HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
@@ -21,6 +24,7 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -359,6 +363,294 @@ fn apply_header_ops(headers: &mut Vec<(String, String)>, ops: &[DnrHeaderOp]) {
     }
 }
 
+const DNS_APP_SETTINGS_VERSION1: u32 = 1;
+const DNS_APP_SETTINGS_EXCLUSIVE_SERVERS: u64 = 1;
+const DNS_CUSTOM_SERVER_TYPE_DOH: u32 = 2;
+const DOH_CACHE_MAX: usize = 512;
+
+#[repr(C)]
+struct DnsApplicationSettings {
+    version: u32,
+    flags: u64,
+}
+
+#[repr(C)]
+struct DnsCustomServer {
+    server_type: u32,
+    flags: u64,
+    template: *mut u16,
+    max_sa: [u8; 32],
+}
+
+type DnsSetAppSettingsFn =
+    unsafe extern "system" fn(u32, *const DnsCustomServer, *const DnsApplicationSettings) -> u32;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DohAnswer {
+    pub ips: Vec<IpAddr>,
+    pub ttl_secs: u32,
+    pub blocked: bool,
+}
+
+struct DohState {
+    template: String,
+    os_doh_active: bool,
+    cache: HashMap<String, (Instant, DohAnswer)>,
+}
+
+fn doh_state() -> &'static Mutex<DohState> {
+    static STATE: OnceLock<Mutex<DohState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(DohState {
+            template: String::new(),
+            os_doh_active: false,
+            cache: HashMap::new(),
+        })
+    })
+}
+
+fn dns_set_app_settings_fn() -> Option<DnsSetAppSettingsFn> {
+    static FN: OnceLock<Option<DnsSetAppSettingsFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let h = LoadLibraryW(w!("dnsapi.dll")).ok()?;
+        let proc = GetProcAddress(h, s!("DnsSetApplicationSettings"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, DnsSetAppSettingsFn>(proc))
+    })
+}
+
+fn encode_sockaddr_inet(ip: IpAddr) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    match ip {
+        IpAddr::V4(v4) => {
+            out[0..2].copy_from_slice(&2u16.to_le_bytes());
+            out[4..8].copy_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            out[0..2].copy_from_slice(&23u16.to_le_bytes());
+            out[8..24].copy_from_slice(&v6.octets());
+        }
+    }
+    out
+}
+
+fn bootstrap_ips(host: &str) -> Vec<IpAddr> {
+    let low = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    match low.as_str() {
+        "dns.google" => vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4))],
+        "cloudflare-dns.com" | "1.1.1.1" => vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1))],
+        "dns.quad9.net" => vec![IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), IpAddr::V4(Ipv4Addr::new(149, 112, 112, 112))],
+        "dns.adguard-dns.com" => vec![IpAddr::V4(Ipv4Addr::new(94, 140, 14, 14)), IpAddr::V4(Ipv4Addr::new(94, 140, 15, 15))],
+        "doh.opendns.com" => vec![IpAddr::V4(Ipv4Addr::new(208, 67, 222, 222)), IpAddr::V4(Ipv4Addr::new(208, 67, 220, 220))],
+        "doh.cleanbrowsing.org" => vec![IpAddr::V4(Ipv4Addr::new(185, 228, 168, 168)), IpAddr::V4(Ipv4Addr::new(185, 228, 169, 168))],
+        _ => {
+            if let Ok(ip) = low.parse::<IpAddr>() {
+                return vec![ip];
+            }
+            (low.as_str(), 443u16)
+                .to_socket_addrs()
+                .map(|it| it.map(|sa| sa.ip()).take(4).collect())
+                .unwrap_or_default()
+        }
+    }
+}
+
+fn apply_os_doh(template: &str) -> bool {
+    let Some(func) = dns_set_app_settings_fn() else { return false };
+    unsafe {
+        if template.is_empty() {
+            let settings = DnsApplicationSettings {
+                version: DNS_APP_SETTINGS_VERSION1,
+                flags: 0,
+            };
+            let _ = func(0, std::ptr::null(), &settings);
+            return false;
+        }
+        let Some(parsed) = ParsedUrl::parse(template) else { return false };
+        let ips = bootstrap_ips(&parsed.host);
+        if ips.is_empty() {
+            return false;
+        }
+        let mut wide: Vec<u16> = template.encode_utf16().chain(std::iter::once(0)).collect();
+        let servers: Vec<DnsCustomServer> = ips
+            .into_iter()
+            .map(|ip| DnsCustomServer {
+                server_type: DNS_CUSTOM_SERVER_TYPE_DOH,
+                flags: 0,
+                template: wide.as_mut_ptr(),
+                max_sa: encode_sockaddr_inet(ip),
+            })
+            .collect();
+        let settings = DnsApplicationSettings {
+            version: DNS_APP_SETTINGS_VERSION1,
+            flags: DNS_APP_SETTINGS_EXCLUSIVE_SERVERS,
+        };
+        let rc = func(servers.len() as u32, servers.as_ptr(), &settings);
+        rc == 0
+    }
+}
+
+pub fn configure_doh(template: &str) -> bool {
+    let t = template.trim();
+    let active = apply_os_doh(t);
+    if let Ok(mut st) = doh_state().lock() {
+        st.template = t.to_string();
+        st.os_doh_active = active;
+        st.cache.clear();
+    }
+    active
+}
+
+pub fn build_dns_query(host: &str, qtype: u16) -> Option<Vec<u8>> {
+    let clean = host.trim().trim_end_matches('.');
+    if clean.is_empty() || clean.len() > 253 {
+        return None;
+    }
+    let mut pkt = Vec::with_capacity(clean.len() + 18);
+    pkt.extend_from_slice(&0x1234u16.to_be_bytes());
+    pkt.extend_from_slice(&0x0100u16.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    for label in clean.split('.') {
+        let len = label.len();
+        if len == 0 || len > 63 || !label.is_ascii() {
+            return None;
+        }
+        pkt.push(len as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    pkt.extend_from_slice(&qtype.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes());
+    Some(pkt)
+}
+
+fn skip_dns_name(pkt: &[u8], mut off: usize) -> Option<usize> {
+    let mut jumps = 0u8;
+    loop {
+        let len = *pkt.get(off)?;
+        if len == 0 {
+            return Some(off + 1);
+        }
+        if len & 0xC0 == 0xC0 {
+            jumps += 1;
+            if jumps > 16 || off + 1 >= pkt.len() {
+                return None;
+            }
+            return Some(off + 2);
+        }
+        if len & 0xC0 != 0 {
+            return None;
+        }
+        off = off.checked_add(1 + len as usize)?;
+        if off > pkt.len() {
+            return None;
+        }
+    }
+}
+
+pub fn parse_dns_response(pkt: &[u8]) -> Result<DohAnswer, i32> {
+    if pkt.len() < 12 {
+        return Err(ERR_DNS);
+    }
+    let rcode = pkt[3] & 0x0F;
+    if rcode == 3 || rcode == 5 {
+        return Ok(DohAnswer { ips: Vec::new(), ttl_secs: 60, blocked: true });
+    }
+    if rcode != 0 {
+        return Err(ERR_DNS);
+    }
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
+    let mut off = 12usize;
+    for _ in 0..qdcount {
+        off = skip_dns_name(pkt, off).ok_or(ERR_DNS)?;
+        off = off.checked_add(4).ok_or(ERR_DNS)?;
+        if off > pkt.len() {
+            return Err(ERR_DNS);
+        }
+    }
+    let mut ips = Vec::new();
+    let mut min_ttl: Option<u32> = None;
+    let mut blocked = false;
+    for _ in 0..ancount {
+        off = skip_dns_name(pkt, off).ok_or(ERR_DNS)?;
+        if off + 10 > pkt.len() {
+            return Err(ERR_DNS);
+        }
+        let rtype = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
+        let _rclass = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
+        let ttl = u32::from_be_bytes([pkt[off + 4], pkt[off + 5], pkt[off + 6], pkt[off + 7]]);
+        let rdlen = u16::from_be_bytes([pkt[off + 8], pkt[off + 9]]) as usize;
+        off += 10;
+        let rdata = pkt.get(off..off.checked_add(rdlen).ok_or(ERR_DNS)?).ok_or(ERR_DNS)?;
+        off += rdlen;
+        match (rtype, rdlen) {
+            (1, 4) => {
+                let ip = Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]);
+                if ip.is_unspecified() {
+                    blocked = true;
+                } else {
+                    ips.push(IpAddr::V4(ip));
+                }
+                min_ttl = Some(min_ttl.map_or(ttl, |m| m.min(ttl)));
+            }
+            (28, 16) => {
+                let oct: [u8; 16] = rdata.try_into().map_err(|_| ERR_DNS)?;
+                let ip = Ipv6Addr::from(oct);
+                if ip.is_unspecified() {
+                    blocked = true;
+                } else {
+                    ips.push(IpAddr::V6(ip));
+                }
+                min_ttl = Some(min_ttl.map_or(ttl, |m| m.min(ttl)));
+            }
+            _ => {}
+        }
+    }
+    let ttl_secs = min_ttl.unwrap_or(60).clamp(30, 3600);
+    Ok(DohAnswer { ips, ttl_secs, blocked })
+}
+
+fn resolve_doh_wire(doh_url: &str, host: &str, jar: &CookieJar) -> Result<DohAnswer, NetErr> {
+    let parsed = ParsedUrl::parse(doh_url).ok_or(NetErr { code: ERR_DNS })?;
+    let wire = build_dns_query(host, 1).ok_or(NetErr { code: ERR_DNS })?;
+    let hdrs = [
+        ("Content-Type".to_string(), "application/dns-message".to_string()),
+        ("Accept".to_string(), "application/dns-message".to_string()),
+    ];
+    let (resp, _) = winhttp_once(&parsed, "POST", Some(&wire), &hdrs, &[], jar, false, false, None, Some(6_000))?;
+    if resp.status != 200 {
+        return Err(NetErr { code: ERR_DNS });
+    }
+    parse_dns_response(&resp.body).map_err(|code| NetErr { code })
+}
+
+fn resolve_doh_cached(doh_url: &str, host: &str, jar: &CookieJar) -> Result<DohAnswer, NetErr> {
+    let key = host.to_ascii_lowercase();
+    let now = Instant::now();
+    if let Ok(mut st) = doh_state().lock() {
+        if let Some((exp, ans)) = st.cache.get(&key) {
+            if *exp > now {
+                return Ok(ans.clone());
+            }
+            st.cache.remove(&key);
+        }
+    }
+    let ans = resolve_doh_wire(doh_url, &key, jar)?;
+    if let Ok(mut st) = doh_state().lock() {
+        if st.cache.len() >= DOH_CACHE_MAX {
+            st.cache.retain(|_, (exp, _)| *exp > now);
+            if st.cache.len() >= DOH_CACHE_MAX {
+                st.cache.clear();
+            }
+        }
+        st.cache.insert(key, (now + Duration::from_secs(ans.ttl_secs as u64), ans.clone()));
+    }
+    Ok(ans)
+}
+
 pub fn fetch(
     req: &HttpRequest,
     jar: &CookieJar,
@@ -461,6 +753,26 @@ pub fn fetch(
             CredentialsMode::SameOrigin => init_parsed.as_ref().is_none_or(|ip| is_same_origin(ip, &parsed)),
         };
 
+        let doh_fallback = doh_state().lock().ok().and_then(|st| {
+            (!st.template.is_empty() && !st.os_doh_active).then(|| st.template.clone())
+        });
+        let mut connect_ip: Option<String> = None;
+        if let Some(doh_url) = doh_fallback {
+            let bare_host = parsed.host.trim_matches(|c| c == '[' || c == ']');
+            let is_local = bare_host.eq_ignore_ascii_case("localhost") || bare_host.parse::<IpAddr>().is_ok();
+            let same_doh_host = ParsedUrl::parse(&doh_url)
+                .is_some_and(|du| du.host.eq_ignore_ascii_case(&parsed.host));
+            if !is_local && !same_doh_host {
+                let ans = resolve_doh_cached(&doh_url, &parsed.host, jar)?;
+                if ans.blocked || ans.ips.is_empty() {
+                    return Err(NetErr { code: ERR_DNS });
+                }
+                if parsed.scheme == "http" {
+                    connect_ip = Some(ans.ips[0].to_string());
+                }
+            }
+        }
+
         match winhttp_once(
             &parsed,
             &method,
@@ -470,6 +782,8 @@ pub fn fetch(
             jar,
             send_creds,
             redirected,
+            connect_ip.as_deref(),
+            None,
         ) {
             Ok((resp, Some(loc))) => match req.redirect {
                 RedirectMode::Manual => return Ok(resp),
@@ -501,6 +815,8 @@ fn winhttp_once(
     jar: &CookieJar,
     send_creds: bool,
     redirected: bool,
+    connect_host_override: Option<&str>,
+    timeout_ms: Option<i32>,
 ) -> Result<(HttpResponse, Option<String>), NetErr> {
     unsafe {
         let ua = format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Madify/{}", env!("CARGO_PKG_VERSION"));
@@ -514,7 +830,8 @@ fn winhttp_once(
         if session.is_null() {
             return Err(map_winhttp_err());
         }
-        let conn = WinHttpConnect(session, &HSTRING::from(url.host.as_str()), url.effective_port(), 0);
+        let target_host = connect_host_override.unwrap_or(url.host.as_str());
+        let conn = WinHttpConnect(session, &HSTRING::from(target_host), url.effective_port(), 0);
         if conn.is_null() {
             let err = map_winhttp_err();
             let _ = WinHttpCloseHandle(session);
@@ -537,13 +854,24 @@ fn winhttp_once(
             return Err(err);
         }
 
-        let _ = WinHttpSetTimeouts(req, 15_000, 15_000, 15_000, 30_000);
+        let t_ms = timeout_ms.unwrap_or(15_000);
+        let recv_ms = timeout_ms.unwrap_or(30_000);
+        let _ = WinHttpSetTimeouts(req, t_ms, t_ms, t_ms, recv_ms);
         let redir_never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_le_bytes();
         let _ = WinHttpSetOption(Some(req as _), WINHTTP_OPTION_REDIRECT_POLICY, Some(&redir_never));
         let decomp = (WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE).to_le_bytes();
         let _ = WinHttpSetOption(Some(req as _), WINHTTP_OPTION_DECOMPRESSION, Some(&decomp));
 
         let mut hdr_block = String::new();
+        if connect_host_override.is_some() && !extra_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+            let port = url.effective_port();
+            let default_port = if url.scheme == "https" { 443 } else { 80 };
+            if port == default_port {
+                hdr_block.push_str(&format!("Host: {}\r\n", url.host));
+            } else {
+                hdr_block.push_str(&format!("Host: {}:{port}\r\n", url.host));
+            }
+        }
         if send_creds {
             let cookie_hdr = jar.header_for(url);
             if !cookie_hdr.is_empty() && !extra_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
@@ -1033,4 +1361,77 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
         }
     }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doh_abi_and_wire_codec() {
+        assert_eq!(std::mem::size_of::<DnsApplicationSettings>(), 16);
+        assert_eq!(std::mem::size_of::<DnsCustomServer>(), 56);
+
+        let sa4 = encode_sockaddr_inet(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
+        assert_eq!(&sa4[0..2], &2u16.to_le_bytes());
+        assert_eq!(&sa4[4..8], &[1, 1, 1, 1]);
+
+        let sa6 = encode_sockaddr_inet(IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)));
+        assert_eq!(&sa6[0..2], &23u16.to_le_bytes());
+        assert_eq!(&sa6[8..12], &[0x26, 0x06, 0x47, 0x00]);
+        assert_eq!(&sa6[22..24], &[0x11, 0x11]);
+
+        let q = build_dns_query("example.com", 1).unwrap();
+        assert_eq!(&q[0..4], &[0x12, 0x34, 0x01, 0x00]);
+        assert_eq!(&q[12..25], b"\x07example\x03com\x00");
+        assert_eq!(&q[25..29], &[0, 1, 0, 1]);
+
+        // Compressed A record: 93.184.216.34, TTL 300
+        let mut resp_a = q.clone();
+        resp_a[2] = 0x81;
+        resp_a[3] = 0x80;
+        resp_a[7] = 1;
+        resp_a.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1]);
+        resp_a.extend_from_slice(&300u32.to_be_bytes());
+        resp_a.extend_from_slice(&[0, 4, 93, 184, 216, 34]);
+        let ans_a = parse_dns_response(&resp_a).unwrap();
+        assert!(!ans_a.blocked);
+        assert_eq!(ans_a.ttl_secs, 300);
+        assert_eq!(ans_a.ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+
+        // Compressed AAAA record: 2606:2800:220:1:248:1893:25c8:1946
+        let mut resp_aaaa = q.clone();
+        resp_aaaa[2] = 0x81;
+        resp_aaaa[3] = 0x80;
+        resp_aaaa[7] = 1;
+        resp_aaaa.extend_from_slice(&[0xC0, 0x0C, 0, 28, 0, 1]);
+        resp_aaaa.extend_from_slice(&120u32.to_be_bytes());
+        resp_aaaa.extend_from_slice(&[0, 16]);
+        let v6 = Ipv6Addr::new(0x2606, 0x2800, 0x220, 0x1, 0x248, 0x1893, 0x25c8, 0x1946);
+        resp_aaaa.extend_from_slice(&v6.octets());
+        let ans_aaaa = parse_dns_response(&resp_aaaa).unwrap();
+        assert!(!ans_aaaa.blocked);
+        assert_eq!(ans_aaaa.ttl_secs, 120);
+        assert_eq!(ans_aaaa.ips, vec![IpAddr::V6(v6)]);
+
+        // NXDOMAIN
+        let mut resp_nx = q.clone();
+        resp_nx[2] = 0x81;
+        resp_nx[3] = 0x83;
+        let ans_nx = parse_dns_response(&resp_nx).unwrap();
+        assert!(ans_nx.blocked);
+        assert!(ans_nx.ips.is_empty());
+
+        // Sinkhole 0.0.0.0
+        let mut resp_sink = q;
+        resp_sink[2] = 0x81;
+        resp_sink[3] = 0x80;
+        resp_sink[7] = 1;
+        resp_sink.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1]);
+        resp_sink.extend_from_slice(&60u32.to_be_bytes());
+        resp_sink.extend_from_slice(&[0, 4, 0, 0, 0, 0]);
+        let ans_sink = parse_dns_response(&resp_sink).unwrap();
+        assert!(ans_sink.blocked);
+        assert!(ans_sink.ips.is_empty());
+    }
 }

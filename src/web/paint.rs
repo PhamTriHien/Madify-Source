@@ -148,6 +148,10 @@ impl FontCache {
         })
     }
 
+    pub fn hfont_count(&self) -> usize {
+        self.fonts.len()
+    }
+
     pub fn clear_hfonts(&mut self) {
         unsafe {
             for (_, f) in self.fonts.drain() {

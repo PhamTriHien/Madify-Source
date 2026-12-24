@@ -6,7 +6,7 @@ use crate::web::ext_runtime::{ExtRuntime, HostCmd};
 use crate::web::html;
 use crate::web::js::{extract_module_imports, JsEngine, JsVal, OutExtMsg};
 use crate::web::layout::{self, extract_selected_text, hit_test, LayoutBox};
-use crate::web::net::{self, CookieJar, HttpRequest, HttpResponse, ERR_DNS, ERR_TIMEOUT, ERR_TLS};
+use crate::web::net::{self, CookieJar, HttpRequest, HttpResponse, ERR_BLOCKED, ERR_DNS, ERR_TIMEOUT, ERR_TLS};
 use crate::web::paint::{render_page, FontCache, GdiMetrics};
 use crate::web::url::{encode_form_component, ParsedUrl};
 use serde_json::{json, Value};
@@ -108,6 +108,7 @@ enum NetEvent {
     ScriptLoaded { tab_id: u64, seq: u64, url: String, code: String, is_module: bool },
     ModuleDepLoaded { tab_id: u64, seq: u64, url: String, code: Result<String, String> },
     JsFetchDone { target: JsTarget, seq: u64, fetch_id: u64, result: Result<HttpResponse, net::NetErr> },
+    SubresourceMedia { tab_id: u64, seq: u64, resp: HttpResponse },
     FaviconLoaded { tab_id: u64, bytes: Vec<u8> },
 }
 
@@ -195,8 +196,221 @@ fn sync_adblock_flag() {
     BLOCK_COUNT.set(GLOBAL_BLOCK_COUNT.load(Ordering::Relaxed));
 }
 
+pub fn sync_adblock() {
+    sync_adblock_flag();
+    PAGES.with(|map| {
+        let pages: Vec<Rc<RefCell<PageState>>> = map.borrow().values().cloned().collect();
+        for p in pages {
+            if let Ok(mut st) = p.try_borrow_mut() {
+                if !st.url.is_empty() && !st.suspended {
+                    st.apply_adclean_sheet();
+                    st.relayout();
+                }
+            }
+        }
+    });
+}
+
+fn is_domain_match(host: &str, domain: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == domain || h.ends_with(&format!(".{domain}"))
+}
+
+fn is_youtube_host(host: &str) -> bool {
+    is_domain_match(host, "youtube.com") || is_domain_match(host, "youtube-nocookie.com")
+}
+
+fn is_spotify_host(host: &str) -> bool {
+    is_domain_match(host, "spotify.com")
+}
+
+fn is_spotify_ad_url(url: &str) -> bool {
+    let path = url
+        .split_once("://")
+        .map_or(url, |(_, rest)| rest.split_once('/').map_or("", |(_, p)| p));
+    let low = path.to_ascii_lowercase();
+    let trimmed = low.split(['?', '#']).next().unwrap_or(&low);
+    for seg in ["ads", "ad-logic", "gabo-receiver-service", "slots"] {
+        if let Some(idx) = trimmed.find(seg) {
+            let before_ok = idx == 0 || trimmed.as_bytes()[idx - 1] == b'/';
+            let after_idx = idx + seg.len();
+            let after_ok = after_idx == trimmed.len()
+                || !trimmed.as_bytes()[after_idx].is_ascii_alphanumeric()
+                    && trimmed.as_bytes()[after_idx] != b'_';
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn adclean_css(host: &str) -> String {
+    let mut css = String::from(
+        "ins.adsbygoogle,.adsbygoogle,[data-ad-client],[data-ad-slot],[id^=\"google_ads_\"],[id^=\"div-gpt-ad\"],[id^=\"gpt-\"],iframe[src*=\"googlesyndication\"],iframe[src*=\"doubleclick\"],iframe[src*=\"adservice\"],iframe[src*=\"/ads/\"],.ad-banner,.ad-container,.ad-wrapper,.ad-slot,.adslot,.advertisement,[class*=\"sponsored-\"]{display:none!important}",
+    );
+    if is_youtube_host(host) {
+        css.push_str(
+            " .video-ads,.ytp-ad-module,.ytp-ad-overlay-container,.ytp-ad-image-overlay,.ytp-ad-player-overlay,.ytp-ad-player-overlay-layout,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-banner-promo-renderer,ytd-promoted-sparkles-web-renderer,ytd-display-ad-renderer,ytd-companion-slot-renderer,#masthead-ad,#player-ads,ytmusic-mealbar-promo-renderer,ytd-ad-inline-playback-meta-block{display:none!important}",
+        );
+    }
+    if is_spotify_host(host) {
+        css.push_str(
+            " [data-testid=\"ad-slot-container\"],[data-testid=\"hpto-container\"],.ad-container,[aria-label=\"Advertisement\"]{display:none!important}",
+        );
+    }
+    css
+}
+
+fn adclean_js(host: &str) -> Option<&'static str> {
+    if is_youtube_host(host) {
+        Some(
+            r#"(()=>{
+const scrub=o=>{if(!o||typeof o!=="object")return o;delete o.adPlacements;delete o.adSlots;delete o.playerAds;delete o.adBreakHeartbeatParams;if(o.playerResponse)scrub(o.playerResponse);return o;};
+const jp=JSON.parse;
+JSON.parse=(t,r)=>{const v=jp(t,r);if(v&&typeof v==="object"&&(v.adPlacements||v.adSlots||v.playerAds||v.playerResponse))scrub(v);return v;};
+})();"#,
+        )
+    } else if is_spotify_host(host) {
+        Some(
+            r#"(()=>{
+const AD=/\/(ads|ad-logic|gabo-receiver-service|slots)\b/i;
+const origFetch=fetch;
+fetch=(u,opts)=>{const s=typeof u==="string"?u:(u&&u.url)||"";if(AD.test(s))return Promise.resolve({ok:true,status:200,statusText:"OK",text:()=>Promise.resolve("{}"),json:()=>Promise.resolve({})});return origFetch(u,opts);};
+})();"#,
+        )
+    } else {
+        None
+    }
+}
+
+const STORE_BAD_PHRASES: &[&str] = &[
+    "switch to chrome",
+    "get chrome",
+    "choose chrome",
+    "download chrome",
+    "install chrome",
+    "available on chrome",
+    "to add this extension",
+    "chuyển sang chrome",
+    "tải chrome",
+    "cài đặt chrome",
+    "beralih ke chrome",
+    "unduh chrome",
+    "cambiar a chrome",
+    "descargar chrome",
+    "切换到 chrome",
+    "下载 chrome",
+];
+
+const STORE_BANNER_PREFIXES: &[&str] = &[
+    "switch to chrome",
+    "chuyển sang chrome",
+    "beralih ke chrome",
+    "cambiar a chrome",
+    "切换到 chrome",
+    "切换到chrome",
+];
+
+fn is_chrome_web_store(url: &str) -> bool {
+    url.starts_with("https://chromewebstore.google.com/")
+        || url.starts_with("https://chrome.google.com/webstore/")
+}
+
+fn is_store_bad(text: &str) -> bool {
+    let low = text.to_lowercase();
+    STORE_BAD_PHRASES.iter().any(|p| low.contains(p))
+}
+
+fn hide_elem(doc: &mut Document, id: NodeId) -> bool {
+    let cur = doc.get_attr(id, "style").unwrap_or("").to_string();
+    if cur.to_ascii_lowercase().contains("display:none!important") {
+        return false;
+    }
+    let next = if cur.trim().is_empty() {
+        "display:none!important".to_string()
+    } else {
+        format!("{};display:none!important", cur.trim_end_matches(';'))
+    };
+    doc.set_attr(id, "style", &next);
+    true
+}
+
+fn scrub_chrome_web_store(doc: &mut Document) -> bool {
+    let mut changed = false;
+    let dialogs = doc.query_selector_all(doc.root, "[role=\"dialog\"],[role=\"alertdialog\"]");
+    for id in dialogs {
+        if is_store_bad(&doc.text_content(id)) {
+            doc.remove_node(id);
+            changed = true;
+        }
+    }
+    let controls = doc.query_selector_all(doc.root, "a,button,[role=\"button\"]");
+    for id in controls {
+        let txt = doc.text_content(id);
+        let t = txt.trim();
+        let aria = doc.get_attr(id, "aria-label").unwrap_or("").trim();
+        let label = if !t.is_empty() { t } else { aria };
+        if !label.is_empty() && label.chars().count() < 40 && is_store_bad(label) {
+            changed |= hide_elem(doc, id);
+        }
+    }
+    let alerts = doc.query_selector_all(doc.root, "div[role=\"alert\"],section,div");
+    for id in alerts {
+        let txt = doc.text_content(id);
+        let t = txt.trim();
+        if !t.is_empty() && t.chars().count() < 90 {
+            let low = t.to_lowercase();
+            if STORE_BANNER_PREFIXES.iter().any(|p| low.starts_with(p)) {
+                changed |= hide_elem(doc, id);
+            }
+        }
+    }
+    changed
+}
+
+fn closest_store_install_button(doc: &Document, mut id: NodeId) -> bool {
+    loop {
+        if let Some(e) = doc.elem(id) {
+            let is_btn = e.tag == "button"
+                || e.get_attr("role").is_some_and(|r| r.eq_ignore_ascii_case("button"));
+            if is_btn {
+                let txt = doc.text_content(id).to_lowercase();
+                let aria = e.get_attr("aria-label").unwrap_or("").to_lowercase();
+                return txt.contains("chrome") || aria.contains("chrome");
+            }
+        }
+        let Some(p) = doc.parent_of(id) else { return false };
+        id = p;
+    }
+}
+
+fn classify_and_post_media(tab_id: u64, resp: &HttpResponse, referer: &str, jar: &CookieJar) {
+    let ct = resp.content_type.to_ascii_lowercase();
+    let cd = resp.content_disposition.to_ascii_lowercase();
+    let cl_s = resp.content_length.map(|n| n.to_string()).unwrap_or_default();
+    let base_for_media = ParsedUrl::parse(&resp.final_url);
+    let origin_s = base_for_media.as_ref().map(ParsedUrl::origin).unwrap_or_default();
+    let cookie_s = base_for_media.as_ref().map(|u| jar.header_for(u)).unwrap_or_default();
+    if let Some(item) = crate::media::classify_response(
+        &resp.final_url,
+        resp.status as i32,
+        &ct,
+        &cl_s,
+        &resp.content_range,
+        &cd,
+        referer,
+        &origin_s,
+        &cookie_s,
+        DEFAULT_UA,
+    ) {
+        post(Ev::MediaFound(tab_id, item));
+    }
+}
+
 pub fn create_env(dir: &Path, dns: &str, _grab: &str, _lean: bool) -> windows::core::Result<()> {
     DNS_ON.with(|d| *d.borrow_mut() = dns.into());
+    let _ = net::configure_doh(dns);
     sync_adblock_flag();
     let cookie_file = dir.join("cookies.json");
     let jar = CookieJar::new(Some(cookie_file));
@@ -259,6 +473,7 @@ struct PageState {
     tr_orig: HashMap<NodeId, String>,
     tr_active: bool,
     reader_orig_html: Option<String>,
+    suspended: bool,
 }
 
 impl PageState {
@@ -376,7 +591,38 @@ impl PageState {
         }
     }
 
+    fn apply_adclean_sheet(&mut self) {
+        self.sheets.retain(|(owner, _)| owner.as_deref() != Some("__madify_adclean"));
+        if ADBLOCK.get() {
+            let host = ParsedUrl::parse(&self.url).map(|u| u.host).unwrap_or_default();
+            let sheet = css::parse_css(&adclean_css(&host));
+            self.sheets.push((Some("__madify_adclean".into()), sheet));
+        }
+    }
+
+    fn queue_doc_images(&self, seq: u64) {
+        let Some(base) = ParsedUrl::parse(&self.url) else { return };
+        let img_srcs: Vec<(String, String)> = {
+            let doc = self.doc.borrow();
+            let mut list = Vec::new();
+            for id in doc.iter_elements(doc.root) {
+                if doc.elem(id).is_some_and(|e| e.tag == "img") {
+                    if let Some(src) = doc.get_attr(id, "src").filter(|s| !s.is_empty()) {
+                        if let Some(resolved) = base.resolve(src) {
+                            list.push((src.to_string(), resolved.raw));
+                        }
+                    }
+                }
+            }
+            list
+        };
+        for (raw_src, full_url) in img_srcs.into_iter().take(24) {
+            self.spawn_subresource(seq, full_url, "image", raw_src);
+        }
+    }
+
     fn navigate(&mut self, raw_url: &str, push_hist: bool) {
+        sync_adblock_flag();
         self.nav_seq += 1;
         let seq = self.nav_seq;
         self.url = raw_url.to_string();
@@ -476,6 +722,7 @@ impl PageState {
     }
 
     fn on_page_loaded(&mut self, seq: u64, _req_url: String, result: Result<HttpResponse, net::NetErr>) {
+        sync_adblock_flag();
         if seq != self.nav_seq { return; }
         let resp = match result {
             Ok(r) => r,
@@ -484,24 +731,7 @@ impl PageState {
 
         let ct = resp.content_type.to_ascii_lowercase();
         let cd = resp.content_disposition.to_ascii_lowercase();
-        let cl_s = resp.content_length.map(|n| n.to_string()).unwrap_or_default();
-        let base_for_media = ParsedUrl::parse(&resp.final_url);
-        let origin_s = base_for_media.as_ref().map(ParsedUrl::origin).unwrap_or_default();
-        let cookie_s = base_for_media.as_ref().map(|u| self.jar.header_for(u)).unwrap_or_default();
-        if let Some(item) = crate::media::classify_response(
-            &resp.final_url,
-            resp.status as i32,
-            &ct,
-            &cl_s,
-            &resp.content_range,
-            &cd,
-            &self.url,
-            &origin_s,
-            &cookie_s,
-            DEFAULT_UA,
-        ) {
-            post(Ev::MediaFound(self.tab_id, item));
-        }
+        classify_and_post_media(self.tab_id, &resp, &self.url, &self.jar);
         if cd.contains("attachment")
             || (!ct.is_empty()
                 && !ct.contains("html")
@@ -536,16 +766,6 @@ impl PageState {
         let ext_css = base.as_ref().map(|b| doc.stylesheet_urls(b)).unwrap_or_default();
         let favs = base.as_ref().map(|b| doc.favicon_urls(b)).unwrap_or_default();
         let scripts = base.as_ref().map(|b| doc.scripts(b)).unwrap_or_default();
-        let mut img_srcs = Vec::new();
-        if let Some(b) = &base {
-            for id in doc.iter_elements(doc.root) {
-                if doc.elem(id).is_some_and(|e| e.tag == "img") {
-                    if let Some(src) = doc.get_attr(id, "src").filter(|s| !s.is_empty()) {
-                        if let Some(resolved) = b.resolve(src) { img_srcs.push((src.to_string(), resolved.raw)); }
-                    }
-                }
-            }
-        }
 
         let doc_rc = Rc::new(RefCell::new(doc));
         self.doc = doc_rc.clone();
@@ -555,10 +775,16 @@ impl PageState {
         self.ext_worlds.clear();
         self.modules = ModuleGraph::default();
         self.sheets = inline_sheets.into_iter().map(|s| (None, s)).collect();
+        self.apply_adclean_sheet();
 
         let ext_id_opt = base.as_ref().filter(|b| b.scheme == "chrome-extension").map(|b| b.host.clone());
         let mut js = JsEngine::new(Some(doc_rc), &self.url, Some(self.env.ext.clone()), ext_id_opt.as_deref());
         js.set_cookie_jar(self.jar.clone());
+        if ADBLOCK.get() {
+            if let Some(code) = base.as_ref().and_then(|b| adclean_js(&b.host)) {
+                let _ = js.eval(code);
+            }
+        }
         self.js = js;
 
         for (_, sh) in self.sheets.clone() {
@@ -606,6 +832,9 @@ impl PageState {
         self.modules.eval_ready(&mut self.js);
         self.run_content_phase("document_idle");
         self.flush_js_all();
+        if is_chrome_web_store(&self.url) {
+            scrub_chrome_web_store(&mut self.doc.borrow_mut());
+        }
         self.emit_media_dom();
 
         let new_title = self.doc.borrow().title();
@@ -622,15 +851,14 @@ impl PageState {
         for css_url in ext_css.into_iter().take(12) {
             self.spawn_subresource(seq, css_url, "stylesheet", String::new());
         }
-        for (raw_src, full_url) in img_srcs.into_iter().take(24) {
-            self.spawn_subresource(seq, full_url, "image", raw_src);
-        }
+        self.queue_doc_images(seq);
         if let Some(fav_url) = favs.into_iter().next().or_else(|| base.map(|b| format!("{}/favicon.ico", b.origin()))) {
             self.spawn_subresource(seq, fav_url, "favicon", String::new());
         }
     }
 
     fn spawn_subresource(&self, seq: u64, url: String, kind: &'static str, orig_key: String) {
+        sync_adblock_flag();
         let tx = self.env.net_tx.clone();
         let jar = self.jar.clone();
         let ext = self.env.ext.clone();
@@ -648,6 +876,12 @@ impl PageState {
                 &|| { GLOBAL_BLOCK_COUNT.fetch_add(1, Ordering::Relaxed); },
             ) else { return };
             if resp.status >= 400 { return; }
+            let ct = resp.content_type.to_ascii_lowercase();
+            if ct.starts_with("video/") || ct.starts_with("audio/") || ct.contains("mpegurl") {
+                let _ = tx.send(NetEvent::SubresourceMedia { tab_id, seq, resp });
+                wake_engine();
+                return;
+            }
             let ev = match kind {
                 "stylesheet" => { let u = resp.final_url.clone(); NetEvent::CssLoaded { tab_id, seq, base_url: u, css: resp.text() } }
                 "image" => NetEvent::ImgLoaded { tab_id, seq, src: orig_key, bytes: resp.body },
@@ -661,6 +895,7 @@ impl PageState {
     }
 
     fn submit_form(&mut self, form: NodeId, btn: Option<NodeId>) {
+        sync_adblock_flag();
         let (method, action) = {
             let d = self.doc.borrow();
             let m = d.get_attr(form, "method").unwrap_or("get").to_ascii_uppercase();
@@ -759,12 +994,27 @@ fn spawn_js_fetch(
     initiator: &str,
     req: crate::web::js::PendingFetch,
 ) {
+    sync_adblock_flag();
     let tx = env.net_tx.clone();
     let jar_c = jar.clone();
     let ext = env.ext.clone();
     let init = initiator.to_string();
     let adblock = GLOBAL_ADBLOCK.load(Ordering::Relaxed);
     std::thread::spawn(move || {
+        if adblock
+            && ParsedUrl::parse(&init).is_some_and(|u| is_spotify_host(&u.host))
+            && is_spotify_ad_url(&req.url)
+        {
+            GLOBAL_BLOCK_COUNT.fetch_add(1, Ordering::Relaxed);
+            let _ = tx.send(NetEvent::JsFetchDone {
+                target,
+                seq,
+                fetch_id: req.fetch_id,
+                result: Err(net::NetErr { code: ERR_BLOCKED }),
+            });
+            wake_engine();
+            return;
+        }
         let hreq = HttpRequest {
             method: req.method,
             url: req.url,
@@ -952,6 +1202,7 @@ fn rearm_loop_timer(env: &Env) {
     PAGES.with(|map| {
         for p in map.borrow().values() {
             if let Ok(st) = p.try_borrow() {
+                if st.suspended { continue; }
                 if let Some(d) = st.js.next_timer_deadline() {
                     earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
                 }
@@ -974,7 +1225,7 @@ fn rearm_loop_timer(env: &Env) {
 }
 
 pub fn tick_engine() {
-    BLOCK_COUNT.set(GLOBAL_BLOCK_COUNT.load(Ordering::Relaxed));
+    sync_adblock_flag();
     let Some(env) = ACTIVE_ENV.with(|e| e.borrow().clone()) else { return };
     let events: Vec<NetEvent> = {
         let rx = env.net_rx.borrow();
@@ -1063,9 +1314,18 @@ pub fn tick_engine() {
                         if let Some(p) = pages.iter().find(|p| p.borrow().tab_id == tab_id) {
                             let mut st = p.borrow_mut();
                             if st.nav_seq == seq {
+                                if let Ok(ref resp) = result {
+                                    classify_and_post_media(tab_id, resp, &st.url, &st.jar);
+                                }
                                 st.js.resolve_fetch(fetch_id, result);
                                 st.flush_js_all();
-                                if st.doc.borrow().mutation_ver != st.last_dom_ver { st.relayout(); }
+                                if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                                    if is_chrome_web_store(&st.url) {
+                                        scrub_chrome_web_store(&mut st.doc.borrow_mut());
+                                    }
+                                    st.emit_media_dom();
+                                    st.relayout();
+                                }
                             }
                         }
                     }
@@ -1073,9 +1333,18 @@ pub fn tick_engine() {
                         if let Some(p) = pages.iter().find(|p| p.borrow().tab_id == tab_id) {
                             let mut st = p.borrow_mut();
                             if st.nav_seq == seq {
+                                if let Ok(ref resp) = result {
+                                    classify_and_post_media(tab_id, resp, &st.url, &st.jar);
+                                }
                                 if let Some(w) = st.ext_worlds.get_mut(&eid) { w.resolve_fetch(fetch_id, result); }
                                 st.flush_js_all();
-                                if st.doc.borrow().mutation_ver != st.last_dom_ver { st.relayout(); }
+                                if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                                    if is_chrome_web_store(&st.url) {
+                                        scrub_chrome_web_store(&mut st.doc.borrow_mut());
+                                    }
+                                    st.emit_media_dom();
+                                    st.relayout();
+                                }
                             }
                         }
                     }
@@ -1093,6 +1362,14 @@ pub fn tick_engine() {
                         route_ext_messages(&env, msgs, None, None);
                     }
                 },
+                NetEvent::SubresourceMedia { tab_id, seq, resp } => {
+                    if let Some(p) = pages.iter().find(|p| p.borrow().tab_id == tab_id) {
+                        let st = p.borrow();
+                        if st.nav_seq == seq {
+                            classify_and_post_media(tab_id, &resp, &st.url, &st.jar);
+                        }
+                    }
+                }
                 NetEvent::FaviconLoaded { tab_id, bytes } => {
                     let img = Image::from_bytes(&bytes);
                     post(Ev::Favicon(tab_id, img, bytes));
@@ -1105,6 +1382,7 @@ pub fn tick_engine() {
     let pages: Vec<Rc<RefCell<PageState>>> = PAGES.with(|map| map.borrow().values().cloned().collect());
     for p in pages {
         let mut st = p.borrow_mut();
+        if st.suspended { continue; }
         let mut ticked = st.js.tick_timers(now);
         for w in st.ext_worlds.values_mut() {
             if w.tick_timers(now) { ticked = true; }
@@ -1200,6 +1478,7 @@ pub fn create_view(env: &Env, parent: HWND, id: u64, private: bool) -> windows::
         tr_orig: HashMap::new(),
         tr_active: false,
         reader_orig_html: None,
+        suspended: false,
     }));
     PAGES.with(|m| { m.borrow_mut().insert(child.0 as isize, state); });
     post(Ev::ViewReady(id, Ok(ViewHandle { hwnd: child, state: PAGES.with(|m| m.borrow()[&(child.0 as isize)].clone()) })));
@@ -1362,15 +1641,64 @@ impl View {
     pub fn focus(&self) { unsafe { let _ = SetFocus(Some(self.handle.hwnd)); } }
 
     pub fn show(&mut self, on: bool) {
-        if on && self.suspended { self.suspended = false; }
+        if on && self.suspended {
+            self.suspended = false;
+            {
+                let mut st = self.handle.state.borrow_mut();
+                st.suspended = false;
+                if st.images.is_empty() && !st.url.is_empty() {
+                    let seq = st.nav_seq;
+                    st.queue_doc_images(seq);
+                }
+                if !st.url.is_empty() {
+                    st.relayout();
+                }
+            }
+            rearm_loop_timer(&self.env);
+        }
         unsafe {
             let _ = ShowWindow(self.handle.hwnd, if on { SW_SHOW } else { SW_HIDE });
             if on { let _ = InvalidateRect(Some(self.handle.hwnd), None, false); }
         }
     }
 
-    pub fn suspend(&mut self) { self.suspended = true; }
-    pub fn tidy(&self) {}
+    pub fn suspend(&mut self) {
+        self.suspended = true;
+        {
+            let mut st = self.handle.state.borrow_mut();
+            st.suspended = true;
+            st.layout = None;
+            st.images.clear();
+            st.images.shrink_to_fit();
+            st.fonts.clear_hfonts();
+            st.js.ctx.logs.clear();
+            for w in st.ext_worlds.values_mut() {
+                w.ctx.logs.clear();
+            }
+        }
+        rearm_loop_timer(&self.env);
+    }
+
+    pub fn tidy(&self) {
+        let mut st = self.handle.state.borrow_mut();
+        st.js.ctx.logs.clear();
+        for w in st.ext_worlds.values_mut() {
+            w.ctx.logs.clear();
+        }
+        let active_srcs: HashSet<String> = {
+            let doc = st.doc.borrow();
+            doc.iter_elements(doc.root)
+                .into_iter()
+                .filter(|&id| doc.elem(id).is_some_and(|e| e.tag == "img"))
+                .filter_map(|id| doc.get_attr(id, "src").map(String::from))
+                .collect()
+        };
+        st.images.retain(|k, _| active_srcs.contains(k));
+        st.images.shrink_to_fit();
+        if st.fonts.hfont_count() > 32 {
+            st.fonts.clear_hfonts();
+        }
+    }
     pub fn mute(&self, _on: bool) {}
     pub fn downloads(&self) {}
     pub fn clear_data(&self) { self.env.jar.clear(); }
@@ -1586,6 +1914,12 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 st.selection = None;
                 let hit = st.layout.as_ref().and_then(|r| hit_test(r, x, y, st.scroll_y, st.vh.max(1) as f32));
                 if let Some(h) = hit {
+                    if let Some(ext_id) = crate::crx::store_id(&st.url) {
+                        if closest_store_install_button(&st.doc.borrow(), h.node) {
+                            post(Ev::InstallCrx(ext_id.to_string()));
+                            return LRESULT(0);
+                        }
+                    }
                     if h.is_input {
                         st.focused = Some(h.node);
                         st.relayout();
@@ -1769,4 +2103,75 @@ fn private_bytes(pid: u32) -> Option<u64> {
 
 pub fn memory_report(_env: Option<&Env>) -> Vec<(String, u64)> {
     vec![("Madify Engine (Rust)".to_string(), private_bytes(std::process::id()).unwrap_or(0))]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adclean_hides_ad_elements_and_scrubs_youtube_spotify_js() {
+        let doc = html::parse_html(
+            r#"<html><body><ins class="adsbygoogle">ad</ins><div id="masthead-ad">yt</div><div data-testid="ad-slot-container">sp</div><main>ok</main></body></html>"#,
+        );
+        let yt_sheet = css::parse_css(&adclean_css("www.youtube.com"));
+        let styles = css::compute_styles(&doc, &[yt_sheet], false, 800.0, 600.0, None, None);
+        let mast = doc.get_element_by_id("masthead-ad").unwrap();
+        assert_eq!(styles[mast.0].display, css::Display::None);
+        let ins = doc.query_selector(doc.root, "ins.adsbygoogle").unwrap();
+        assert_eq!(styles[ins.0].display, css::Display::None);
+
+        let sp_sheet = css::parse_css(&adclean_css("open.spotify.com"));
+        let sp_styles = css::compute_styles(&doc, &[sp_sheet], false, 800.0, 600.0, None, None);
+        let sp_ad = doc.query_selector(doc.root, "[data-testid=\"ad-slot-container\"]").unwrap();
+        assert_eq!(sp_styles[sp_ad.0].display, css::Display::None);
+
+        let mut yt_js = JsEngine::new(None, "https://www.youtube.com/watch?v=1", None, None);
+        yt_js.eval(adclean_js("www.youtube.com").unwrap()).unwrap();
+        let clean = yt_js
+            .eval(r#"const p = JSON.parse('{"adPlacements":[1],"adSlots":[2],"playerAds":[3],"playerResponse":{"adPlacements":[4],"ok":1}}'); p.adPlacements || p.playerResponse.adPlacements ? "bad" : ("" + p.playerResponse.ok);"#)
+            .unwrap();
+        assert_eq!(clean.to_str_val(), "1");
+
+        assert!(is_spotify_ad_url("https://spclient.wg.spotify.com/ad-logic/v1/x"));
+        assert!(is_spotify_ad_url("https://open.spotify.com/ads?foo=1"));
+        assert!(!is_spotify_ad_url("https://open.spotify.com/track/123"));
+        assert!(!is_spotify_ad_url("https://open.spotify.com/addons/info"));
+        let mut sp_js = JsEngine::new(None, "https://open.spotify.com/", None, None);
+        sp_js.eval(adclean_js("open.spotify.com").unwrap()).unwrap();
+        sp_js
+            .eval(
+                r#"
+                let spOut = "";
+                fetch("https://spclient.wg.spotify.com/ad-logic/v1/test").then(r => r.text()).then(t => { spOut = t; });
+                "#,
+            )
+            .unwrap();
+        assert_eq!(sp_js.eval("spOut").unwrap().to_str_val(), "{}");
+    }
+
+    #[test]
+    fn storefix_scrubs_promo_and_detects_install_button() {
+        let mut doc = html::parse_html(
+            r#"<html><body>
+            <div role="dialog">Switch to Chrome to continue</div>
+            <div role="alert">Chuyển sang Chrome ngay</div>
+            <a id="promo" href="/get">Download Chrome</a>
+            <button id="add"><span>Add to Chrome</span></button>
+            <button id="other">Share</button>
+            </body></html>"#,
+        );
+        assert!(is_chrome_web_store("https://chromewebstore.google.com/detail/demo/abcdefghijklmnopabcdefghijklmnop"));
+        assert!(scrub_chrome_web_store(&mut doc));
+        assert!(doc.query_selector(doc.root, "[role=\"dialog\"]").is_none());
+        let alert = doc.query_selector(doc.root, "[role=\"alert\"]").unwrap();
+        assert!(doc.get_attr(alert, "style").unwrap_or("").contains("display:none!important"));
+        let promo = doc.get_element_by_id("promo").unwrap();
+        assert!(doc.get_attr(promo, "style").unwrap_or("").contains("display:none!important"));
+
+        let add_span = doc.query_selector(doc.root, "#add > span").unwrap();
+        let other = doc.get_element_by_id("other").unwrap();
+        assert!(closest_store_install_button(&doc, add_span));
+        assert!(!closest_store_install_button(&doc, other));
+    }
 }
