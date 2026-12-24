@@ -9,9 +9,10 @@ use windows::core::HSTRING;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, DrawTextW, SelectObject, SetBkMode,
-    SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CALCRECT, DT_CENTER,
-    DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_BOLD, FW_NORMAL, HDC, HFONT,
-    OUT_DEFAULT_PRECIS, TRANSPARENT,
+    SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DRAW_TEXT_FORMAT,
+    DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_TOP, DT_VCENTER, DT_WORDBREAK, FW_BOLD, FW_NORMAL, HDC, HFONT, OUT_DEFAULT_PRECIS,
+    TRANSPARENT,
 };
 
 pub struct GdiMetrics<'a> {
@@ -196,16 +197,33 @@ impl Drop for FontCache {
     }
 }
 
+pub struct FindOverlay<'a> {
+    pub query: &'a str,
+    pub active_idx: usize,
+    pub total: usize,
+}
+
+pub struct QuickTip<'a> {
+    pub x: i32,
+    pub y: i32,
+    pub text: &'a str,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_page(
     c: &Canvas,
     root: &LayoutBox,
     images: &HashMap<String, Rc<Image>>,
-    viewport_w: i32,
-    viewport_h: i32,
+    vw: i32,
+    vh: i32,
+    scroll_x: f32,
     scroll_y: f32,
+    total_w: f32,
     total_h: f32,
     selection: Option<(f32, f32)>,
+    find_matches: &[(RectF, bool)],
+    find_bar: Option<&FindOverlay<'_>>,
+    quick_tip: Option<&QuickTip<'_>>,
     fonts: &mut FontCache,
 ) {
     let bg = if root.style.background.is_visible() {
@@ -213,7 +231,7 @@ pub fn render_page(
     } else {
         0xffffff
     };
-    let full = RECT { left: 0, top: 0, right: viewport_w, bottom: viewport_h };
+    let full = RECT { left: 0, top: 0, right: vw, bottom: vh };
     c.fill(&full, bg);
 
     if let Some((y1, y2)) = selection {
@@ -221,28 +239,64 @@ pub fn render_page(
         let sr = RECT {
             left: 0,
             top: lo.max(0),
-            right: viewport_w,
-            bottom: hi.min(viewport_h),
+            right: vw,
+            bottom: hi.min(vh),
         };
         if sr.bottom > sr.top {
             c.shade(&sr, 0x3333_99ff);
         }
     }
 
-    paint_box(c, root, images, viewport_w as f32, viewport_h as f32, scroll_y, false, 0.0, fonts);
+    paint_box(c, root, images, vw as f32, vh as f32, scroll_x, scroll_y, false, 0.0, fonts);
 
-    if total_h > viewport_h as f32 {
-        let ratio = (viewport_h as f32 / total_h).clamp(0.06, 1.0);
-        let thumb_h = (viewport_h as f32 * ratio) as i32;
-        let max_scroll = (total_h - viewport_h as f32).max(1.0);
-        let thumb_y = ((scroll_y / max_scroll) * (viewport_h - thumb_h) as f32) as i32;
+    for &(m, active) in find_matches {
+        let mr = RECT {
+            left: (m.x - scroll_x).round() as i32,
+            top: (m.y - scroll_y).round() as i32,
+            right: (m.x + m.w - scroll_x).round() as i32,
+            bottom: (m.y + m.h - scroll_y).round() as i32,
+        };
+        if mr.right > 0 && mr.left < vw && mr.bottom > 0 && mr.top < vh && mr.right > mr.left && mr.bottom > mr.top {
+            c.round(&mr, 2, if active { 0xccff_9800 } else { 0x88ff_e066 });
+        }
+    }
+
+    let has_v = total_h > vh as f32;
+    let has_h = total_w > vw as f32 + 1.0;
+    if has_v {
+        let track_h = if has_h { (vh - 8).max(16) } else { vh };
+        let ratio = (vh as f32 / total_h).clamp(0.06, 1.0);
+        let thumb_h = (track_h as f32 * ratio) as i32;
+        let max_scroll = (total_h - vh as f32).max(1.0);
+        let thumb_y = ((scroll_y / max_scroll) * (track_h - thumb_h) as f32) as i32;
         let sb = RECT {
-            left: viewport_w - 8,
+            left: vw - 8,
             top: thumb_y + 2,
-            right: viewport_w - 2,
-            bottom: (thumb_y + thumb_h - 2).min(viewport_h),
+            right: vw - 2,
+            bottom: (thumb_y + thumb_h - 2).min(track_h),
         };
         c.round(&sb, 3, 0x5588_8888);
+    }
+    if has_h {
+        let track_w = if has_v { (vw - 8).max(16) } else { vw };
+        let ratio = (vw as f32 / total_w).clamp(0.06, 1.0);
+        let thumb_w = (track_w as f32 * ratio) as i32;
+        let max_scroll = (total_w - vw as f32).max(1.0);
+        let thumb_x = ((scroll_x / max_scroll) * (track_w - thumb_w) as f32) as i32;
+        let sb = RECT {
+            left: thumb_x + 2,
+            top: vh - 8,
+            right: (thumb_x + thumb_w - 2).min(track_w),
+            bottom: vh - 2,
+        };
+        c.round(&sb, 3, 0x5588_8888);
+    }
+
+    if let Some(fb) = find_bar {
+        draw_find_bar(c, fb, vw, vh, has_v, fonts);
+    }
+    if let Some(tip) = quick_tip {
+        draw_quick_tip(c, tip, vw, vh, fonts);
     }
 }
 
@@ -253,6 +307,7 @@ fn paint_box(
     images: &HashMap<String, Rc<Image>>,
     vw: f32,
     vh: f32,
+    scroll_x: f32,
     scroll_y: f32,
     in_fixed: bool,
     sticky_off: f32,
@@ -262,11 +317,12 @@ fn paint_box(
         return;
     }
     let now_fixed = in_fixed || b.style.position == Position::Fixed;
-    let eff_scroll = if now_fixed { 0.0 } else { scroll_y };
-    let next_sticky = sticky_off + sticky_delta(b, eff_scroll);
+    let eff_scroll_x = if now_fixed { 0.0 } else { scroll_x };
+    let eff_scroll_y = if now_fixed { 0.0 } else { scroll_y };
+    let next_sticky = sticky_off + sticky_delta(b, eff_scroll_y);
     let screen_rect = RectF {
-        x: b.rect.x,
-        y: b.rect.y - eff_scroll + next_sticky,
+        x: b.rect.x - eff_scroll_x,
+        y: b.rect.y - eff_scroll_y + next_sticky,
         w: b.rect.w,
         h: b.rect.h,
     };
@@ -275,7 +331,11 @@ fn paint_box(
         && b.style.transform.is_empty()
         && !now_fixed
         && b.style.position == Position::Static;
+    let can_cull_x = can_cull && (b.children.is_empty() || b.style.clips_overflow());
     if can_cull && (screen_rect.y + screen_rect.h < -40.0 || screen_rect.y > vh + 40.0) {
+        return;
+    }
+    if can_cull_x && (screen_rect.x + screen_rect.w < -40.0 || screen_rect.x > vw + 40.0) {
         return;
     }
 
@@ -320,7 +380,7 @@ fn paint_box(
                 if let Some(m) = mat {
                     tc.concat_transform(&m.0);
                 }
-                paint_box_contents(&tc, b, screen_rect, images, vw, vh, scroll_y, now_fixed, next_sticky, fonts);
+                paint_box_contents(&tc, b, screen_rect, images, vw, vh, scroll_x, scroll_y, now_fixed, next_sticky, fonts);
             }
             let alpha = (b.style.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
             c.alpha_blend_surface(&tmp, bx, by, tw, th, alpha);
@@ -334,7 +394,7 @@ fn paint_box(
         st
     });
 
-    paint_box_contents(c, b, screen_rect, images, vw, vh, scroll_y, now_fixed, next_sticky, fonts);
+    paint_box_contents(c, b, screen_rect, images, vw, vh, scroll_x, scroll_y, now_fixed, next_sticky, fonts);
 
     if let Some(st) = tf_state {
         c.restore_state(st);
@@ -349,6 +409,7 @@ fn paint_box_contents(
     images: &HashMap<String, Rc<Image>>,
     vw: f32,
     vh: f32,
+    scroll_x: f32,
     scroll_y: f32,
     now_fixed: bool,
     next_sticky: f32,
@@ -429,7 +490,7 @@ fn paint_box_contents(
                 }
             }
         }
-        BoxKind::Input { value, placeholder, password, focused } => {
+        BoxKind::Input { value, placeholder, password, focused, multiline } => {
             let border = if *focused { 0xff0b_57d0 } else { 0xff88_8892 };
             c.round(&r, 4, 0xffff_ffff);
             c.ring(&r, 4, if *focused { 2 } else { 1 }, border, border);
@@ -446,8 +507,13 @@ fn paint_box_contents(
                 Color::BLACK
             };
             let font = fonts.get(&b.style.font_family, b.style.font_size, false, false, false, false, false);
-            let inner = RECT { left: r.left + 8, top: r.top + 2, right: r.right - 8, bottom: r.bottom - 2 };
-            draw_text_raw(c, shown, &inner, font, fg);
+            if *multiline {
+                let inner = RECT { left: r.left + 8, top: r.top + 6, right: r.right - 8, bottom: r.bottom - 6 };
+                draw_text_flags(c, shown, &inner, font, fg, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+            } else {
+                let inner = RECT { left: r.left + 8, top: r.top + 2, right: r.right - 8, bottom: r.bottom - 2 };
+                draw_text_raw(c, shown, &inner, font, fg);
+            }
         }
         BoxKind::Button { label } => {
             let bg = if b.style.background.is_visible() { b.style.background.argb() } else { 0xffef_eff2 };
@@ -465,11 +531,48 @@ fn paint_box_contents(
                 draw_text_raw_center(c, "✓", &sq, font, Color::WHITE);
             }
         }
+        BoxKind::Select { selected_label } => {
+            c.round(&r, 4, 0xffff_ffff);
+            c.ring(&r, 4, 1, 0xff88_8892, 0xff88_8892);
+            let font = fonts.get(&b.style.font_family, b.style.font_size, false, false, false, false, false);
+            let label_rc = RECT {
+                left: r.left + 8,
+                top: r.top + 2,
+                right: (r.right - 22).max(r.left + 8),
+                bottom: r.bottom - 2,
+            };
+            draw_text_flags(
+                c,
+                selected_label,
+                &label_rc,
+                font,
+                Color::BLACK,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+            let arrow_rc = RECT {
+                left: (r.right - 22).max(r.left),
+                top: r.top + 2,
+                right: r.right - 6,
+                bottom: r.bottom - 2,
+            };
+            draw_text_flags(
+                c,
+                "▾",
+                &arrow_rc,
+                font,
+                Color { r: 70, g: 70, b: 80, a: 255 },
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
     }
 
     let clip_state = if b.style.clips_overflow() && !b.children.is_empty() {
         let st = c.save_state();
-        c.clip_rect(r.left, r.top, r.right - r.left, r.bottom - r.top);
+        if rad > 0 {
+            c.clip_round(&r, rad);
+        } else {
+            c.clip_rect(r.left, r.top, r.right - r.left, r.bottom - r.top);
+        }
         Some(st)
     } else {
         None
@@ -477,7 +580,7 @@ fn paint_box_contents(
 
     let order = paint_child_order(&b.children);
     for idx in order {
-        paint_box(c, &b.children[idx], images, vw, vh, scroll_y, now_fixed, next_sticky, fonts);
+        paint_box(c, &b.children[idx], images, vw, vh, scroll_x, scroll_y, now_fixed, next_sticky, fonts);
     }
 
     if let Some(st) = clip_state {
@@ -485,7 +588,87 @@ fn paint_box_contents(
     }
 }
 
-fn draw_text_raw(c: &Canvas, s: &str, r: &RECT, font: HFONT, col: Color) {
+fn draw_find_bar(c: &Canvas, fb: &FindOverlay<'_>, vw: i32, vh: i32, has_v: bool, fonts: &mut FontCache) {
+    if vw < 120 || vh < 48 {
+        return;
+    }
+    let bar_w = 280.min((vw - 24).max(120));
+    let bar_h = 32;
+    let right_pad = if has_v { 16 } else { 10 };
+    let bar = RECT {
+        left: vw - right_pad - bar_w,
+        top: 10,
+        right: vw - right_pad,
+        bottom: 10 + bar_h,
+    };
+    c.round(&bar, 6, 0xf5ff_ffff);
+    c.ring(&bar, 6, 1, 0xffd0_d7de, 0xffd0_d7de);
+    let font = fonts.get(&[], 13.0, false, false, false, false, false);
+    let query_rc = RECT {
+        left: bar.left + 10,
+        top: bar.top,
+        right: (bar.right - 64).max(bar.left + 10),
+        bottom: bar.bottom,
+    };
+    draw_text_flags(
+        c,
+        fb.query,
+        &query_rc,
+        font,
+        Color { r: 32, g: 33, b: 36, a: 255 },
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+    let count = if fb.total == 0 {
+        "0/0".to_string()
+    } else {
+        format!("{}/{}", fb.active_idx.saturating_add(1).min(fb.total), fb.total)
+    };
+    let count_rc = RECT {
+        left: (bar.right - 62).max(bar.left),
+        top: bar.top,
+        right: bar.right - 10,
+        bottom: bar.bottom,
+    };
+    draw_text_flags(
+        c,
+        &count,
+        &count_rc,
+        font,
+        Color { r: 95, g: 99, b: 104, a: 255 },
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+}
+
+fn draw_quick_tip(c: &Canvas, tip: &QuickTip<'_>, vw: i32, vh: i32, fonts: &mut FontCache) {
+    if tip.text.trim().is_empty() || vw < 60 || vh < 36 {
+        return;
+    }
+    let font = fonts.get(&[], 12.5, false, false, false, false, false);
+    let max_tw = 280.min((vw - 32).max(40));
+    let mut buf: Vec<u16> = tip.text.encode_utf16().collect();
+    let mut mrc = RECT { left: 0, top: 0, right: max_tw, bottom: 0 };
+    unsafe {
+        let old = SelectObject(c.dc, font.into());
+        DrawTextW(c.dc, &mut buf, &mut mrc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(c.dc, old);
+    }
+    let bw = (mrc.right.max(24) + 20).min((vw - 12).max(44));
+    let bh = (mrc.bottom.max(14) + 12).min((vh - 12).max(26));
+    let x = tip.x.clamp(6, (vw - bw - 6).max(6));
+    let y = tip.y.clamp(6, (vh - bh - 6).max(6));
+    let box_rc = RECT { left: x, top: y, right: x + bw, bottom: y + bh };
+    c.round(&box_rc, 6, 0xf020_2124);
+    c.ring(&box_rc, 6, 1, 0xff44_474e, 0xff44_474e);
+    let text_rc = RECT {
+        left: box_rc.left + 10,
+        top: box_rc.top + 6,
+        right: box_rc.right - 10,
+        bottom: box_rc.bottom - 6,
+    };
+    draw_text_flags(c, tip.text, &text_rc, font, Color::WHITE, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+}
+
+fn draw_text_flags(c: &Canvas, s: &str, r: &RECT, font: HFONT, col: Color, flags: DRAW_TEXT_FORMAT) {
     if col.a == 0 {
         return;
     }
@@ -498,25 +681,15 @@ fn draw_text_raw(c: &Canvas, s: &str, r: &RECT, font: HFONT, col: Color) {
         let old = SelectObject(c.dc, font.into());
         SetBkMode(c.dc, TRANSPARENT);
         SetTextColor(c.dc, crate::gfx::cr(col.rgb()));
-        DrawTextW(c.dc, &mut buf, &mut rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        DrawTextW(c.dc, &mut buf, &mut rc, flags);
         SelectObject(c.dc, old);
     }
 }
 
+fn draw_text_raw(c: &Canvas, s: &str, r: &RECT, font: HFONT, col: Color) {
+    draw_text_flags(c, s, r, font, col, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
+
 fn draw_text_raw_center(c: &Canvas, s: &str, r: &RECT, font: HFONT, col: Color) {
-    if col.a == 0 {
-        return;
-    }
-    let mut buf: Vec<u16> = s.encode_utf16().collect();
-    if buf.is_empty() {
-        return;
-    }
-    let mut rc = *r;
-    unsafe {
-        let old = SelectObject(c.dc, font.into());
-        SetBkMode(c.dc, TRANSPARENT);
-        SetTextColor(c.dc, crate::gfx::cr(col.rgb()));
-        DrawTextW(c.dc, &mut buf, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        SelectObject(c.dc, old);
-    }
+    draw_text_flags(c, s, r, font, col, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }

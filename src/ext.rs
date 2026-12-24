@@ -425,21 +425,23 @@ impl App {
 
     fn open_ext(&mut self, id: &str) {
         let Some(e) = self.exts.iter().find(|e| e.id == id && !e.gone) else { return };
-        let click = e.info.click;
+        let tid = self.tabs.get(self.active).map_or(0, |t| t.id);
+        let rt_popup = engine::ext_popup(id, Some(tid));
+        let click = rt_popup.is_none() && e.info.click;
         if click {
             if !e.on {
                 return self.open_page(Page::Extensions);
             }
-            let tid = self.tabs.get(self.active).map_or(0, |t| t.id);
             engine::dispatch_action_click(id, tid);
             return;
         }
-        let page = if e.info.popup.is_empty() { &e.info.options } else { &e.info.popup };
+        let popup_path = rt_popup.unwrap_or_else(|| e.info.popup.clone());
+        let page = if popup_path.is_empty() { e.info.options.clone() } else { popup_path.clone() };
         if page.is_empty() || !e.on {
             return self.open_page(Page::Extensions);
         }
         let url = format!("chrome-extension://{id}/{page}");
-        let env = self.env.clone().filter(|_| !e.info.popup.is_empty());
+        let env = self.env.clone().filter(|_| !popup_path.is_empty());
         let Some(env) = env else { return self.open_new(&url) };
         let at = self.hits.iter().rev().find(|h| h.1 == Hit::Ext(0, PUZZLE)).or_else(|| self.hits.iter().rev().find(|h| h.1 == Hit::Menu)).map_or(RECT::default(), |h| h.0);
         let mut p = POINT { x: at.right, y: at.bottom + self.s(6) };

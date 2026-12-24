@@ -186,10 +186,12 @@ struct AlarmInfo {
 struct ActionState {
     badge_text: String,
     badge_color: u32,
+    badge_text_color: String,
     title: String,
     popup: String,
     tab_badge_text: HashMap<u64, String>,
     tab_badge_color: HashMap<u64, u32>,
+    tab_badge_text_color: HashMap<u64, String>,
     tab_title: HashMap<u64, String>,
     tab_popup: HashMap<u64, String>,
 }
@@ -372,6 +374,28 @@ impl ExtRuntime {
             .and_then(|id| e.action.tab_badge_color.get(&id).copied())
             .unwrap_or(if e.action.badge_color != 0 { e.action.badge_color } else { 0xffe0_3e3e });
         Some((txt.clone(), col))
+    }
+
+    pub fn popup_for(&self, ext_id: &str, tab_id: Option<u64>) -> Option<String> {
+        let g = self.inner.lock().ok()?;
+        let e = g.exts.get(ext_id)?;
+        let p = tab_id
+            .and_then(|id| e.action.tab_popup.get(&id))
+            .map(String::as_str)
+            .unwrap_or(e.popup_page.as_str());
+        (!p.is_empty()).then(|| p.to_string())
+    }
+
+    pub fn clear_tab_action_state(&self, tab_id: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            for ext in g.exts.values_mut() {
+                ext.action.tab_badge_text.remove(&tab_id);
+                ext.action.tab_badge_color.remove(&tab_id);
+                ext.action.tab_badge_text_color.remove(&tab_id);
+                ext.action.tab_title.remove(&tab_id);
+                ext.action.tab_popup.remove(&tab_id);
+            }
+        }
     }
 
     pub fn read_file(&self, ext_id: &str, rel_path: &str) -> Option<(Vec<u8>, &'static str)> {
@@ -584,6 +608,16 @@ impl ExtRuntime {
                 };
                 Ok(storage_get(map, args.get("keys")))
             }
+            "storage.getBytesInUse" => {
+                let area = args["area"].as_str().unwrap_or("local");
+                let ext = g.exts.get(ext_id).unwrap();
+                let map = match area {
+                    "sync" => &ext.storage.sync,
+                    "session" => &ext.storage.session,
+                    _ => &ext.storage.local,
+                };
+                Ok(json!(storage_bytes_in_use(map, args.get("keys"))))
+            }
             "storage.set" => {
                 let area = args["area"].as_str().unwrap_or("local").to_string();
                 let Some(items) = args.get("items").and_then(Value::as_object) else {
@@ -749,13 +783,13 @@ impl ExtRuntime {
                         }
                     }
                 }
-                if let Some(code) = args["func"].as_str() {
-                    if !call_args.is_empty() {
-                        let ajson = serde_json::to_string(&call_args).unwrap_or_else(|_| "[]".into());
-                        js.push_str(&format!("({code}).apply(null, {ajson});"));
-                    } else {
-                        js.push_str(code);
-                    }
+                if let Some(func) = args["func"].as_str() {
+                    let args_csv = call_args
+                        .iter()
+                        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "null".into()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    js.push_str(&format!("({func})({args_csv});"));
                 }
                 emit_host(HostCmd::InjectScript {
                     ext_id: ext_id.into(),
@@ -909,6 +943,39 @@ impl ExtRuntime {
                     .and_then(|id| ext.action.tab_badge_color.get(&id).copied())
                     .unwrap_or(if ext.action.badge_color != 0 { ext.action.badge_color } else { 0xffe0_3e3e });
                 Ok(json!([((c >> 16) & 255), ((c >> 8) & 255), (c & 255), ((c >> 24) & 255)]))
+            }
+            "action.setBadgeTextColor" => {
+                let ext = g.exts.get_mut(ext_id).unwrap();
+                let color = match &args["color"] {
+                    Value::String(s) => s.clone(),
+                    Value::Array(arr) => {
+                        let r = arr.first().and_then(Value::as_u64).unwrap_or(255) as u32;
+                        let g_c = arr.get(1).and_then(Value::as_u64).unwrap_or(255) as u32;
+                        let b = arr.get(2).and_then(Value::as_u64).unwrap_or(255) as u32;
+                        let a = arr.get(3).and_then(Value::as_u64).unwrap_or(255) as u32;
+                        if a < 255 {
+                            format!("rgba({r},{g_c},{b},{})", a as f64 / 255.0)
+                        } else {
+                            format!("#{r:02x}{g_c:02x}{b:02x}")
+                        }
+                    }
+                    _ => String::new(),
+                };
+                if let Some(tid) = args["tabId"].as_u64() {
+                    ext.action.tab_badge_text_color.insert(tid, color);
+                } else {
+                    ext.action.badge_text_color = color;
+                }
+                emit_host(HostCmd::ActionUpdated);
+                Ok(Value::Null)
+            }
+            "action.getBadgeTextColor" => {
+                let ext = g.exts.get(ext_id).unwrap();
+                let c = args["tabId"]
+                    .as_u64()
+                    .and_then(|id| ext.action.tab_badge_text_color.get(&id))
+                    .unwrap_or(&ext.action.badge_text_color);
+                Ok(Value::String(c.clone()))
             }
             "action.setTitle" => {
                 let ext = g.exts.get_mut(ext_id).unwrap();
@@ -1409,6 +1476,23 @@ fn storage_get(map: &BTreeMap<String, Value>, keys: Option<&Value>) -> Value {
     Value::Object(out)
 }
 
+fn storage_bytes_in_use(map: &BTreeMap<String, Value>, keys: Option<&Value>) -> usize {
+    let entry_bytes = |k: &str, v: &Value| k.len() + serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0);
+    match keys {
+        None | Some(Value::Null) => map.iter().map(|(k, v)| entry_bytes(k, v)).sum(),
+        Some(Value::String(k)) => map.get(k).map_or(0, |v| entry_bytes(k, v)),
+        Some(Value::Array(arr)) => {
+            let mut seen = HashSet::new();
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|k| seen.insert(*k))
+                .filter_map(|k| map.get(k).map(|v| entry_bytes(k, v)))
+                .sum()
+        }
+        _ => 0,
+    }
+}
+
 fn parse_dynamic_script(item: &Value) -> ContentScriptRule {
     let list = |v: &Value| -> Vec<String> {
         v.as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect()
@@ -1443,12 +1527,47 @@ fn parse_dynamic_script(item: &Value) -> ContentScriptRule {
 }
 
 fn query_tabs(tabs: &[TabSnap], info: &Value) -> Vec<Value> {
+    let current_window_id = tabs.iter().find(|t| t.active).map(|t| t.window_id).unwrap_or(1);
     tabs.iter()
         .filter(|t| {
-            info["active"].as_bool().is_none_or(|a| t.active == a)
+            let win_ok = match info.get("windowId").and_then(Value::as_i64) {
+                None => true,
+                Some(-2) => t.window_id == current_window_id,
+                Some(wid) if wid >= 0 => t.window_id == wid as u64,
+                Some(_) => false,
+            };
+            let cur_win_ok = info["currentWindow"]
+                .as_bool()
+                .is_none_or(|cw| (t.window_id == current_window_id) == cw);
+            let last_win_ok = info["lastFocusedWindow"]
+                .as_bool()
+                .is_none_or(|lw| (t.window_id == current_window_id) == lw);
+            let status_ok = info["status"]
+                .as_str()
+                .is_none_or(|s| (if t.loading { "loading" } else { "complete" }) == s);
+            let muted_ok = info["muted"]
+                .as_bool()
+                .or_else(|| info["mutedInfo"]["muted"].as_bool())
+                .is_none_or(|m| t.muted == m);
+            let title_ok = info["title"].as_str().is_none_or(|pat| glob_match(pat, &t.title));
+            let index_ok = info["index"].as_u64().is_none_or(|idx| t.index as u64 == idx);
+            let url_ok = match info.get("url") {
+                None | Some(Value::Null) => true,
+                Some(Value::String(pat)) => match_pattern(pat, &t.url),
+                Some(Value::Array(pats)) => pats.iter().filter_map(Value::as_str).any(|pat| match_pattern(pat, &t.url)),
+                _ => false,
+            };
+            win_ok
+                && cur_win_ok
+                && last_win_ok
+                && info["active"].as_bool().is_none_or(|a| t.active == a)
                 && info["pinned"].as_bool().is_none_or(|p| t.pinned == p)
                 && info["audible"].as_bool().is_none_or(|a| t.audible == a)
-                && info["url"].as_str().is_none_or(|pat| match_pattern(pat, &t.url))
+                && status_ok
+                && muted_ok
+                && title_ok
+                && index_ok
+                && url_ok
         })
         .map(tab_to_json)
         .collect()
@@ -1844,6 +1963,73 @@ mod tests {
             rt.evaluate_dnr("https://tracker.example/x.js", None, "script").verdict,
             DnrVerdict::None
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p2_tabs_query_action_cleanup_storage_bytes_and_exec_func() {
+        let tmp = std::env::temp_dir().join(format!("madify-p2-ext-{}", std::process::id()));
+        let ext_dir = tmp.join("ext_p2");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"P2","version":"1.0","permissions":["storage","tabs","scripting"],"action":{"default_popup":"default.html"}}"#,
+        ).unwrap();
+
+        let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        rt.sync(&[("ext_p2".into(), ext_dir, true, false)]);
+        rt.update_tabs(vec![
+            TabSnap { id: 1, index: 0, window_id: 1, active: true, pinned: false, url: "https://a.example/x".into(), title: "Alpha Docs".into(), loading: false, audible: false, muted: true },
+            TabSnap { id: 2, index: 1, window_id: 2, active: false, pinned: true, url: "https://b.example/y".into(), title: "Beta Home".into(), loading: true, audible: true, muted: false },
+        ]);
+
+        let q1 = rt.handle_rpc("ext_p2", "tabs.query", json!({ "currentWindow": true, "status": "complete", "mutedInfo": { "muted": true }, "title": "*Docs", "index": 0 }), &mut |_| {}).unwrap();
+        assert_eq!(q1.as_array().unwrap().len(), 1);
+        assert_eq!(q1[0]["id"], 1);
+
+        let q2 = rt.handle_rpc("ext_p2", "tabs.query", json!({ "windowId": 2, "lastFocusedWindow": false, "status": "loading", "url": ["https://c.example/*", "https://b.example/*"] }), &mut |_| {}).unwrap();
+        assert_eq!(q2.as_array().unwrap().len(), 1);
+        assert_eq!(q2[0]["id"], 2);
+
+        let q3 = rt.handle_rpc("ext_p2", "tabs.query", json!({ "windowId": -2, "url": "https://a.example/*" }), &mut |_| {}).unwrap();
+        assert_eq!(q3.as_array().unwrap().len(), 1);
+        assert_eq!(q3[0]["id"], 1);
+
+        rt.handle_rpc("ext_p2", "storage.set", json!({ "area": "local", "items": { "k1": "hi", "k2": 123 } }), &mut |_| {}).unwrap();
+        let all_bytes = rt.handle_rpc("ext_p2", "storage.getBytesInUse", json!({ "area": "local", "keys": null }), &mut |_| {}).unwrap().as_u64().unwrap();
+        let k1_bytes = rt.handle_rpc("ext_p2", "storage.getBytesInUse", json!({ "area": "local", "keys": "k1" }), &mut |_| {}).unwrap().as_u64().unwrap();
+        let dup_bytes = rt.handle_rpc("ext_p2", "storage.getBytesInUse", json!({ "area": "local", "keys": ["k1", "k1"] }), &mut |_| {}).unwrap().as_u64().unwrap();
+        assert_eq!(k1_bytes, (2 + 4) as u64);
+        assert_eq!(dup_bytes, k1_bytes);
+        assert_eq!(all_bytes, (2 + 4 + 2 + 3) as u64);
+
+        assert_eq!(rt.popup_for("ext_p2", None).as_deref(), Some("default.html"));
+        assert_eq!(rt.popup_for("ext_p2", Some(1)).as_deref(), Some("default.html"));
+        rt.handle_rpc("ext_p2", "action.setPopup", json!({ "tabId": 1, "popup": "tab1.html" }), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_p2", "action.setBadgeText", json!({ "tabId": 1, "text": "9" }), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_p2", "action.setBadgeTextColor", json!({ "tabId": 1, "color": [255, 255, 255, 255] }), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_p2", "action.setBadgeTextColor", json!({ "color": "#00ff00" }), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_p2", "action.setTitle", json!({ "tabId": 1, "title": "Tab1" }), &mut |_| {}).unwrap();
+        assert_eq!(rt.popup_for("ext_p2", Some(1)).as_deref(), Some("tab1.html"));
+        assert_eq!(rt.handle_rpc("ext_p2", "action.getBadgeTextColor", json!({ "tabId": 1 }), &mut |_| {}).unwrap(), "#ffffff");
+        assert_eq!(rt.handle_rpc("ext_p2", "action.getBadgeTextColor", json!({}), &mut |_| {}).unwrap(), "#00ff00");
+
+        rt.clear_tab_action_state(1);
+        assert_eq!(rt.popup_for("ext_p2", Some(1)).as_deref(), Some("default.html"));
+        assert_eq!(rt.badge_for("ext_p2", Some(1)), None);
+        assert_eq!(rt.handle_rpc("ext_p2", "action.getBadgeTextColor", json!({ "tabId": 1 }), &mut |_| {}).unwrap(), "#00ff00");
+        assert_eq!(rt.handle_rpc("ext_p2", "action.getTitle", json!({ "tabId": 1 }), &mut |_| {}).unwrap(), "");
+
+        rt.handle_rpc("ext_p2", "action.setPopup", json!({ "tabId": 2, "popup": "" }), &mut |_| {}).unwrap();
+        assert_eq!(rt.popup_for("ext_p2", Some(2)), None);
+
+        let mut cmds = Vec::new();
+        rt.handle_rpc("ext_p2", "scripting.executeScript", json!({ "target": { "tabId": 1 }, "func": "() => 1" }), &mut |c| cmds.push(c)).unwrap();
+        rt.handle_rpc("ext_p2", "scripting.executeScript", json!({ "target": { "tabId": 1 }, "func": "(a, b) => a + b", "args": [2, "x"] }), &mut |c| cmds.push(c)).unwrap();
+        let injected: Vec<&str> = cmds.iter().filter_map(|c| match c { HostCmd::InjectScript { js, .. } => Some(js.as_str()), _ => None }).collect();
+        assert_eq!(injected, vec!["(() => 1)();", "((a, b) => a + b)(2, \"x\");"]);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

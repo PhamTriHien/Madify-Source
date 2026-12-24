@@ -100,7 +100,7 @@ pub enum Cmd {
     NewTab, CloseTab, Reopen, NextTab, PrevTab, TabN(usize), FocusUrl, Reload, Back, Forward, Home,
     Star, History, Bookmarks, Downloads, Settings, Memory, Private, ToggleBar, Fullscreen, Print,
     ZoomIn, ZoomOut, ZoomReset, Quit, Burn, Unfull,
-    Pip, SideTabs, Extensions, Reader, Translate, Media,
+    Pip, SideTabs, Extensions, Reader, Translate, Media, Find,
 }
 
 pub enum ExtEv {
@@ -631,6 +631,11 @@ fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
             VK_D => Star,
             VK_H => History,
             VK_J => Downloads,
+            VK_F => Find,
+            VK_P => Print,
+            VK_OEM_PLUS => ZoomIn,
+            VK_OEM_MINUS => ZoomOut,
+            VK_0 => ZoomReset,
             VK_TAB | VK_NEXT => NextTab,
             VK_PRIOR => PrevTab,
             _ if (0x31..=0x39).contains(&vk) => TabN((vk - 0x31) as usize),
@@ -1745,13 +1750,16 @@ impl App {
                 self.scroll = 0;
                 self.save_all();
             }
-            Ev::ClearData => match self.tabs.iter().filter(|t| t.burn.is_none()).find_map(|t| t.view.as_ref()) {
-                Some(v) => {
+            Ev::ClearData => {
+                if let Some(v) = self.tabs.iter().filter(|t| t.burn.is_none()).find_map(|t| t.view.as_ref()) {
                     v.clear_data();
-                    self.modals.push(Modal::Msg(tr("Cookie, cache, dan data situs dihapus.").into()));
+                } else if let Some(env) = &self.env {
+                    env.jar.clear();
+                } else {
+                    let _ = std::fs::remove_file(self.dir.join("cookies.json"));
                 }
-                None => self.modals.push(Modal::Msg(tr("Buka satu situs dulu, lalu coba lagi. Mesin web sedang tidak menyala.").into())),
-            },
+                self.modals.push(Modal::Msg(tr("Cookie, cache, dan data situs dihapus.").into()));
+            }
             Ev::Cmd(c) => self.command(c),
             Ev::Go(t) => {
                 let u = store::resolve(&t, self.set.engine);
@@ -2230,7 +2238,7 @@ impl App {
 
     /// Timer yang hidup hanya bila perlu: unduhan (3) dan intipan layar penuh (4).
     fn side_timers(&mut self) {
-        let want = (self.dl_running(), self.user_full);
+        let want = (self.dl_active(), self.user_full);
         for (id, ms, on, was) in [(3, 250, want.0, self.timers.0), (4, 120, want.1, self.timers.1)] {
             unsafe {
                 if on && !was {
@@ -2537,7 +2545,7 @@ impl App {
                 self.set.side_tabs = !self.set.side_tabs;
                 self.save_settings();
             }
-            Cmd::Pip | Cmd::Reader | Cmd::Print | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset => {
+            Cmd::Pip | Cmd::Reader | Cmd::Print | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset | Cmd::Find => {
                 let dark = self.dark;
                 let t = self.cur();
                 match (t.page, &t.view) {
@@ -2545,6 +2553,7 @@ impl App {
                         Cmd::Pip => v.pip(t.id),
                         Cmd::Reader => v.reader(dark),
                         Cmd::Print => v.print(),
+                        Cmd::Find => v.find_toggle(),
                         Cmd::ZoomIn => v.zoom(0.1),
                         Cmd::ZoomOut => v.zoom(-0.1),
                         _ => v.zoom(0.0),
@@ -3185,6 +3194,11 @@ mod tests {
         assert_eq!(map_key(VK_E.0, true, true, false), Some(Cmd::Burn));
         assert_eq!(map_key(VK_P.0, false, false, true), Some(Cmd::Pip));
         assert_eq!(map_key(VK_T.0, false, false, true), Some(Cmd::Translate));
+        assert_eq!(map_key(VK_F.0, true, false, false), Some(Cmd::Find));
+        assert_eq!(map_key(VK_P.0, true, false, false), Some(Cmd::Print));
+        assert_eq!(map_key(VK_OEM_PLUS.0, true, false, false), Some(Cmd::ZoomIn));
+        assert_eq!(map_key(VK_OEM_MINUS.0, true, false, false), Some(Cmd::ZoomOut));
+        assert_eq!(map_key(VK_0.0, true, false, false), Some(Cmd::ZoomReset));
         assert_eq!(map_key(0x39, true, false, false), Some(Cmd::TabN(8)));
         assert_eq!(map_key(VK_T.0, false, false, false), None);
         // AltGr (Ctrl+Alt) dipakai untuk mengetik, bukan pintasan.

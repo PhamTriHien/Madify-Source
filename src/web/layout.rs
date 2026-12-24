@@ -118,9 +118,10 @@ pub enum BoxKind {
     Container,
     TextRun { text: String, link_href: Option<String>, link_node: Option<NodeId> },
     Image { src: String, alt: String, link_href: Option<String>, link_node: Option<NodeId> },
-    Input { value: String, placeholder: String, password: bool, focused: bool },
+    Input { value: String, placeholder: String, password: bool, focused: bool, multiline: bool },
     Button { label: String },
     Checkbox { checked: bool },
+    Select { selected_label: String },
     Hr,
 }
 
@@ -144,6 +145,7 @@ pub struct HitInfo {
     pub is_input: bool,
     pub is_button: bool,
     pub is_checkbox: bool,
+    pub is_select: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1625,7 +1627,7 @@ fn collect_inline_elem(
     let href = if e.tag == "a" { e.get_attr("href").or(parent_href) } else { parent_href };
     let lnode = if e.tag == "a" && e.get_attr("href").is_some() { Some(id) } else { parent_link };
 
-    if st.display == Display::InlineBlock && !matches!(e.tag.as_str(), "img" | "input" | "button" | "textarea") {
+    if st.display == Display::InlineBlock && !matches!(e.tag.as_str(), "img" | "input" | "button" | "textarea" | "select") {
         let est_w = match st.width {
             SizeVal::Px(v) => v + st.padding.left + st.padding.right + st.border_width.left + st.border_width.right,
             SizeVal::Pct(p) => (cb.w * p / 100.0).max(20.0),
@@ -1697,6 +1699,7 @@ fn collect_inline_elem(
                     placeholder: e.get_attr("placeholder").unwrap_or("").to_string(),
                     password: kind == "password",
                     focused: focused == Some(id),
+                    multiline: false,
                 },
                 sticky_bounds: None,
                 has_special_desc: false,
@@ -1716,7 +1719,51 @@ fn collect_inline_elem(
                     placeholder: e.get_attr("placeholder").unwrap_or("").to_string(),
                     password: false,
                     focused: focused == Some(id),
+                    multiline: true,
                 },
+                sticky_bounds: None,
+                has_special_desc: false,
+                children: Vec::new(),
+            }));
+            return;
+        }
+        "select" => {
+            let mut options = Vec::new();
+            collect_select_options(doc, id, &mut options);
+            let selected_label = if !e.value.is_empty() {
+                options
+                    .iter()
+                    .find(|(val, text, _)| val.as_deref() == Some(e.value.as_str()) || text == &e.value)
+                    .map(|(_, text, _)| text.clone())
+            } else {
+                None
+            }
+            .or_else(|| options.iter().find(|(_, _, sel)| *sel).map(|(_, text, _)| text.clone()))
+            .or_else(|| options.first().map(|(_, text, _)| text.clone()))
+            .unwrap_or_default();
+            let w = match st.width {
+                SizeVal::Px(v) => v,
+                _ => {
+                    let max_w = options
+                        .iter()
+                        .map(|(_, text, _)| {
+                            metrics
+                                .measure(text, st.font_size, false, false, false, &st.font_family)
+                                .0
+                        })
+                        .fold(0.0_f32, f32::max);
+                    (max_w + 36.0).clamp(90.0, 280.0)
+                }
+            };
+            let h = match st.height {
+                SizeVal::Px(v) => v,
+                _ => st.font_size * 1.4 + 10.0,
+            };
+            out.push(InlineItem::Leaf(LayoutBox {
+                node: id,
+                rect: RectF { x: 0.0, y: 0.0, w, h },
+                style: st.clone(),
+                kind: BoxKind::Select { selected_label },
                 sticky_bounds: None,
                 has_special_desc: false,
                 children: Vec::new(),
@@ -1936,25 +1983,111 @@ fn collapse_ws(s: &str) -> String {
     out
 }
 
-pub fn hit_test(root: &LayoutBox, vx: f32, vy: f32, scroll_y: f32, vh: f32) -> Option<HitInfo> {
-    hit_test_inner(root, vx, vy, scroll_y, false, 0.0, vh)
+fn collect_select_options(doc: &Document, id: NodeId, out: &mut Vec<(Option<String>, String, bool)>) {
+    for &cid in &doc.nodes[id.0].children {
+        if let Some(ce) = doc.elem(cid) {
+            if ce.tag == "option" {
+                let val = ce.get_attr("value").map(String::from);
+                let text = doc.text_content(cid).trim().to_string();
+                let selected = ce.get_attr("selected").is_some();
+                out.push((val, text, selected));
+            } else {
+                collect_select_options(doc, cid, out);
+            }
+        }
+    }
 }
 
+pub fn max_content_width(root: &LayoutBox) -> f32 {
+    fn walk(b: &LayoutBox, clip_right: Option<f32>, max_r: &mut f32) {
+        if b.style.position == Position::Fixed {
+            return;
+        }
+        let raw_r = b.rect.x + b.rect.w;
+        let eff_r = match clip_right {
+            Some(cr) => raw_r.min(cr),
+            None => raw_r,
+        };
+        if eff_r > *max_r {
+            *max_r = eff_r;
+        }
+        let next_clip = if b.style.clips_overflow() {
+            Some(match clip_right {
+                Some(cr) => cr.min(raw_r),
+                None => raw_r,
+            })
+        } else {
+            clip_right
+        };
+        for c in &b.children {
+            walk(c, next_clip, max_r);
+        }
+    }
+    let mut max_r = root.rect.x + root.rect.w;
+    walk(root, None, &mut max_r);
+    max_r
+}
+
+pub fn find_text_matches(root: &LayoutBox, query: &str) -> Vec<RectF> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let q_chars = q.chars().count();
+    let mut out = Vec::new();
+    collect_find_matches(root, &q, q_chars, &mut out);
+    out
+}
+
+fn collect_find_matches(b: &LayoutBox, q: &str, q_chars: usize, out: &mut Vec<RectF>) {
+    if let BoxKind::TextRun { text, .. } = &b.kind {
+        let hay = text.to_lowercase();
+        let total_chars = hay.chars().count();
+        if total_chars > 0 {
+            let mut offset = 0;
+            while let Some(rel) = hay[offset..].find(q) {
+                let start = offset + rel;
+                let end = start + q.len();
+                let start_chars = hay[..start].chars().count();
+                let x0 = b.rect.x + b.rect.w * (start_chars as f32 / total_chars as f32);
+                let x1 = b.rect.x + b.rect.w * ((start_chars + q_chars) as f32 / total_chars as f32);
+                out.push(RectF {
+                    x: x0,
+                    y: b.rect.y,
+                    w: (x1 - x0).max(2.0),
+                    h: b.rect.h,
+                });
+                offset = end;
+            }
+        }
+    }
+    for c in &b.children {
+        collect_find_matches(c, q, q_chars, out);
+    }
+}
+
+pub fn hit_test(root: &LayoutBox, vx: f32, vy: f32, scroll_x: f32, scroll_y: f32, vh: f32) -> Option<HitInfo> {
+    hit_test_inner(root, vx, vy, scroll_x, scroll_y, false, 0.0, vh)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn hit_test_inner(
     root: &LayoutBox,
     vx: f32,
     vy: f32,
+    scroll_x: f32,
     scroll_y: f32,
     in_fixed: bool,
     sticky_off: f32,
     vh: f32,
 ) -> Option<HitInfo> {
     let now_fixed = in_fixed || root.style.position == Position::Fixed;
-    let eff_scroll = if now_fixed { 0.0 } else { scroll_y };
-    let next_sticky = sticky_off + sticky_delta(root, eff_scroll);
+    let eff_scroll_x = if now_fixed { 0.0 } else { scroll_x };
+    let eff_scroll_y = if now_fixed { 0.0 } else { scroll_y };
+    let next_sticky = sticky_off + sticky_delta(root, eff_scroll_y);
     let screen_rect = RectF {
-        x: root.rect.x,
-        y: root.rect.y - eff_scroll + next_sticky,
+        x: root.rect.x - eff_scroll_x,
+        y: root.rect.y - eff_scroll_y + next_sticky,
         w: root.rect.w,
         h: root.rect.h,
     };
@@ -1972,7 +2105,7 @@ fn hit_test_inner(
 
     let order = paint_child_order(&root.children);
     for idx in order.into_iter().rev() {
-        if let Some(h) = hit_test_inner(&root.children[idx], lx, ly, scroll_y, now_fixed, next_sticky, vh) {
+        if let Some(h) = hit_test_inner(&root.children[idx], lx, ly, scroll_x, scroll_y, now_fixed, next_sticky, vh) {
             return Some(h);
         }
     }
@@ -1989,6 +2122,7 @@ fn hit_test_inner(
             is_input: false,
             is_button: false,
             is_checkbox: false,
+            is_select: false,
         }),
         BoxKind::Image { link_href, link_node, .. } => Some(HitInfo {
             node: root.node,
@@ -1998,6 +2132,7 @@ fn hit_test_inner(
             is_input: false,
             is_button: false,
             is_checkbox: false,
+            is_select: false,
         }),
         BoxKind::Input { .. } => Some(HitInfo {
             node: root.node,
@@ -2007,6 +2142,7 @@ fn hit_test_inner(
             is_input: true,
             is_button: false,
             is_checkbox: false,
+            is_select: false,
         }),
         BoxKind::Button { .. } => Some(HitInfo {
             node: root.node,
@@ -2016,6 +2152,7 @@ fn hit_test_inner(
             is_input: false,
             is_button: true,
             is_checkbox: false,
+            is_select: false,
         }),
         BoxKind::Checkbox { .. } => Some(HitInfo {
             node: root.node,
@@ -2025,6 +2162,17 @@ fn hit_test_inner(
             is_input: false,
             is_button: false,
             is_checkbox: true,
+            is_select: false,
+        }),
+        BoxKind::Select { .. } => Some(HitInfo {
+            node: root.node,
+            link_href: None,
+            link_node: None,
+            cursor: CursorKind::Pointer,
+            is_input: false,
+            is_button: false,
+            is_checkbox: false,
+            is_select: true,
         }),
         _ => Some(HitInfo {
             node: root.node,
@@ -2034,6 +2182,7 @@ fn hit_test_inner(
             is_input: false,
             is_button: false,
             is_checkbox: false,
+            is_select: false,
         }),
     }
 }
@@ -2086,7 +2235,7 @@ mod tests {
         let card_id = doc.get_element_by_id("card").unwrap();
         let card = root.children.iter().find(|b| b.node == card_id).unwrap();
         assert!((card.rect.x - 284.0).abs() < 2.0);
-        let hit = hit_test(&root, card.rect.x + 120.0, card.rect.y + 30.0, 0.0, 800.0);
+        let hit = hit_test(&root, card.rect.x + 120.0, card.rect.y + 30.0, 0.0, 0.0, 800.0);
         assert!(hit.is_some());
     }
 
@@ -2116,19 +2265,19 @@ mod tests {
         assert!((g.children[1].rect.w - 210.0).abs() < 1.0);
 
         let front_id = doc.get_element_by_id("front").unwrap();
-        assert_eq!(hit_test(&root, 10.0, 110.0, 0.0, 600.0).unwrap().node, front_id);
+        assert_eq!(hit_test(&root, 10.0, 110.0, 0.0, 0.0, 600.0).unwrap().node, front_id);
 
         let fx_id = doc.get_element_by_id("fx").unwrap();
-        assert_eq!(hit_test(&root, 10.0, 10.0, 500.0, 600.0).unwrap().node, fx_id);
+        assert_eq!(hit_test(&root, 10.0, 10.0, 0.0, 500.0, 600.0).unwrap().node, fx_id);
 
         let clip = root.children.iter().find(|b| b.node == doc.get_element_by_id("clip").unwrap()).unwrap();
         assert_ne!(
-            hit_test(&root, clip.rect.x + 120.0, clip.rect.y + 5.0, 0.0, 600.0).map(|h| h.node),
+            hit_test(&root, clip.rect.x + 120.0, clip.rect.y + 5.0, 0.0, 0.0, 600.0).map(|h| h.node),
             doc.get_element_by_id("out")
         );
 
         let mv_id = doc.get_element_by_id("mv").unwrap();
-        assert_eq!(hit_test(&root, 160.0, 310.0, 0.0, 600.0).unwrap().node, mv_id);
+        assert_eq!(hit_test(&root, 160.0, 310.0, 0.0, 0.0, 600.0).unwrap().node, mv_id);
     }
 
     #[test]
@@ -2228,5 +2377,81 @@ mod tests {
 
         let tbl = find("tbl");
         assert_eq!(tbl.children.len(), 1);
+    }
+
+    #[test]
+    fn p2_textarea_select_find_and_horizontal_extent() {
+        let mut doc = html::parse_html(
+            r#"<body style="margin:0;">
+            <div>
+              <input id="inp" type="text">
+              <textarea id="ta"></textarea>
+              <select id="sel1"><option value="a">Alpha</option><option value="b" selected>Beta</option></select>
+              <select id="sel2"><option value="x">Xray</option><option value="y">Yankee</option></select>
+              <select id="sel3"><option value="m">Mike</option><option value="n" selected>November</option></select>
+            </div>
+            <p id="para">Hello Rust hello</p>
+            <div id="wide" style="width:1400px; height:20px;"></div>
+            <div id="fxw" style="position:fixed; left:1800px; top:0px; width:200px; height:20px;"></div>
+            <div id="clipw" style="width:100px; height:20px; overflow:hidden;">
+              <div style="width:1600px; height:10px;"></div>
+            </div>
+            </body>"#,
+        );
+        let sel3_id = doc.get_element_by_id("sel3").unwrap();
+        doc.elem_mut(sel3_id).unwrap().value = "m".into();
+
+        let styles = css::compute_styles(&doc, &[], false, 1000.0, 600.0, None, None);
+        let (root, _) = build_layout(&doc, &styles, 1000.0, 600.0, 1.0, None, &FixedMetrics, &HashMap::new());
+
+        fn find_node<'a>(b: &'a LayoutBox, id: NodeId) -> Option<&'a LayoutBox> {
+            if b.node == id {
+                return Some(b);
+            }
+            for c in &b.children {
+                if let Some(found) = find_node(c, id) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+
+        let inp = find_node(&root, doc.get_element_by_id("inp").unwrap()).unwrap();
+        assert!(matches!(inp.kind, BoxKind::Input { multiline: false, .. }));
+
+        let ta = find_node(&root, doc.get_element_by_id("ta").unwrap()).unwrap();
+        assert!(matches!(ta.kind, BoxKind::Input { multiline: true, .. }));
+
+        let sel1 = find_node(&root, doc.get_element_by_id("sel1").unwrap()).unwrap();
+        assert!(matches!(&sel1.kind, BoxKind::Select { selected_label } if selected_label == "Beta"));
+        let sel1_hit = hit_test(&root, sel1.rect.x + 8.0, sel1.rect.y + 8.0, 0.0, 0.0, 600.0).unwrap();
+        assert!(sel1_hit.is_select);
+        assert_eq!(sel1_hit.node, sel1.node);
+
+        let sel2 = find_node(&root, doc.get_element_by_id("sel2").unwrap()).unwrap();
+        assert!(matches!(&sel2.kind, BoxKind::Select { selected_label } if selected_label == "Xray"));
+
+        let sel3 = find_node(&root, sel3_id).unwrap();
+        assert!(matches!(&sel3.kind, BoxKind::Select { selected_label } if selected_label == "Mike"));
+
+        assert!(find_text_matches(&root, "   ").is_empty());
+        let matches = find_text_matches(&root, "HELLO");
+        assert_eq!(matches.len(), 2);
+        assert!(matches[1].x > matches[0].x);
+        assert!(matches[0].w > 0.0 && matches[0].h > 0.0);
+
+        let full_run = find_text_matches(&root, "Rust");
+        assert_eq!(full_run.len(), 1);
+        assert!(full_run[0].w > 0.0);
+
+        let max_w = max_content_width(&root);
+        assert!((max_w - 1400.0).abs() < 1.0);
+
+        let wide_id = doc.get_element_by_id("wide").unwrap();
+        let wide = find_node(&root, wide_id).unwrap();
+        assert_eq!(
+            hit_test(&root, 950.0, wide.rect.y + 5.0, 400.0, 0.0, 600.0).unwrap().node,
+            wide_id
+        );
     }
 }

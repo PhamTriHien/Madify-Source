@@ -2,7 +2,7 @@
 use crate::lang::rtl;
 use std::ptr::null_mut;
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{COLORREF, RECT};
+use windows::Win32::Foundation::{COLORREF, POINT, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus::*;
 use windows::Win32::System::Com::IStream;
@@ -392,6 +392,38 @@ impl Canvas {
         unsafe {
             let _ = IntersectClipRect(self.dc, x, y, x + cw, y + ch);
             GdipSetClipRectI(self.g, x, y, cw, ch, CombineModeIntersect);
+        }
+    }
+
+    pub fn clip_round(&self, r: &RECT, radius: i32) {
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w <= 0 || h <= 0 {
+            self.clip_rect(r.left, r.top, 0, 0);
+            return;
+        }
+        if radius <= 0 {
+            self.clip_rect(r.left, r.top, w, h);
+            return;
+        }
+        unsafe {
+            let mut path = null_mut();
+            GdipCreatePath(FillModeAlternate, &mut path);
+            if !path.is_null() {
+                add_round(path, r, radius);
+                GdipSetClipPath(self.g, path, CombineModeIntersect);
+                GdipDeletePath(path);
+            }
+            let mut pts = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
+            let _ = LPtoDP(self.dc, &mut pts);
+            let (x1, x2) = (pts[0].x.min(pts[1].x), pts[0].x.max(pts[1].x));
+            let (y1, y2) = (pts[0].y.min(pts[1].y), pts[0].y.max(pts[1].y));
+            let d = (radius * 2).min(x2 - x1).min(y2 - y1).max(0);
+            let rgn = CreateRoundRectRgn(x1, y1, x2, y2, d, d);
+            if !rgn.is_invalid() {
+                ExtSelectClipRgn(self.dc, Some(rgn), RGN_AND);
+                let _ = DeleteObject(rgn.into());
+            }
         }
     }
 

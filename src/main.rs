@@ -448,8 +448,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_ENDSESSION => dispatch(Ev::Save),
         WM_CLOSE => dispatch(Ev::Cmd(app::Cmd::Quit)),
         WM_DESTROY => {
-            let app = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
+            let mut app = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
+            if let Some(a) = app.as_mut() {
+                a.dl_cancel_all();
+            }
             drop(app);
+            engine::shutdown();
             PostQuitMessage(0);
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),

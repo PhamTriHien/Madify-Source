@@ -4,7 +4,7 @@ use crate::web::net::{CookieJar, CredentialsMode, HttpResponse, NetErr, Redirect
 use crate::web::regex::{JsRegex, RegexFlags};
 use crate::web::url::{b64_decode, b64_encode, encode_uri_component, parse_query, percent_decode, ParsedUrl};
 use serde_json::{json, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +18,7 @@ const MAX_JSON_DEPTH: usize = 64;
 const WINDOW_NODE_ID: NodeId = NodeId(usize::MAX);
 
 static PRNG_SEQ: AtomicU64 = AtomicU64::new(1);
+static PORT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn seed_prng() -> u64 {
     let ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
@@ -67,6 +68,8 @@ pub struct JsObject {
     pub getters: HashMap<String, Rc<JsFunc>>,
     pub setters: HashMap<String, Rc<JsFunc>>,
     pub headers_store: Option<Rc<RefCell<Vec<(String, String)>>>>,
+    pub buffer: Option<Rc<RefCell<Vec<u8>>>>,
+    pub byte_view: Option<(usize, usize)>,
 }
 
 impl JsObject {
@@ -154,6 +157,7 @@ pub enum JsFunc {
         is_async: bool,
         is_arrow: bool,
         bound_super: Option<Rc<JsClass>>,
+        source: String,
     },
     Native(Rc<dyn Fn(&mut JsCtx, JsVal, Vec<JsVal>) -> Result<JsVal, JsErr>>),
 }
@@ -380,9 +384,37 @@ pub struct PendingFetch {
     pub credentials: CredentialsMode,
 }
 
+#[derive(Clone, Debug)]
+pub enum RuntimeMsgResult {
+    Immediate(Value),
+    Deferred,
+    NoReply,
+}
+
 pub enum OutExtMsg {
     RuntimeSend { ext_id: String, message: Value, reply: PromiseHandle },
     TabSend { ext_id: String, tab_id: u64, message: Value, reply: PromiseHandle },
+    PortConnect { ext_id: String, port_id: u64, name: String },
+    PortMessage { ext_id: String, port_id: u64, message: Value, from_bg: bool },
+    PortDisconnect { ext_id: String, port_id: u64, from_bg: bool },
+    AsyncReply { reply_id: u64, value: Value },
+}
+
+struct MutationObserverEntry {
+    cb: JsVal,
+    observer: JsVal,
+    target: Option<JsVal>,
+    last_ver: u64,
+    active: bool,
+    pending: Vec<JsVal>,
+}
+
+struct AbortState {
+    aborted: bool,
+    reason: JsVal,
+    listeners: Vec<JsVal>,
+    fetch_ids: Vec<u64>,
+    signal: JsVal,
 }
 
 pub struct JsTimer {
@@ -410,6 +442,11 @@ pub struct JsCtx {
     pub listeners: HashMap<(NodeId, String), Vec<JsVal>>,
     pub node_expandos: HashMap<NodeId, HashMap<String, JsVal>>,
     pub ext_listeners: HashMap<String, Vec<JsVal>>,
+    pub ext_ports: HashMap<u64, JsVal>,
+    mutation_observers: HashMap<u64, MutationObserverEntry>,
+    next_observer_id: u64,
+    abort_states: HashMap<u64, AbortState>,
+    next_abort_id: u64,
     pub pending_fetches: Vec<PendingFetch>,
     pending_fetch_promises: HashMap<u64, PromiseHandle>,
     next_fetch_id: u64,
@@ -534,6 +571,11 @@ impl JsEngine {
             listeners: HashMap::new(),
             node_expandos: HashMap::new(),
             ext_listeners: HashMap::new(),
+            ext_ports: HashMap::new(),
+            mutation_observers: HashMap::new(),
+            next_observer_id: 1,
+            abort_states: HashMap::new(),
+            next_abort_id: 1,
             pending_fetches: Vec::new(),
             pending_fetch_promises: HashMap::new(),
             next_fetch_id: 1,
@@ -562,22 +604,23 @@ impl JsEngine {
     pub fn eval(&mut self, source: &str) -> Result<JsVal, String> {
         self.ctx.steps = 0;
         self.ctx.depth = 0;
-        let tokens = lex(source)?;
-        let stmts = Parser::new(tokens).parse_program()?;
+        let tokens = lex_spanned_at(source, 0)?;
+        let stmts = Parser::with_source(tokens, source).parse_program()?;
         hoist_decls(&self.global, &stmts, None);
         let res = exec_block(&mut self.ctx, &self.global, &stmts, None).map(|f| match f {
             Flow::Return(v) | Flow::None(v) => v,
             _ => JsVal::Undef,
         });
         self.drain_microtasks();
+        self.flush_mutations();
         res.map_err(|e| e.message())
     }
 
     pub fn eval_module(&mut self, url: &str, source: &str, deps: &HashMap<String, JsVal>) -> Result<JsVal, String> {
         self.ctx.steps = 0;
         self.ctx.depth = 0;
-        let tokens = lex(source)?;
-        let stmts = Parser::new(tokens).parse_program()?;
+        let tokens = lex_spanned_at(source, 0)?;
+        let stmts = Parser::with_source(tokens, source).parse_program()?;
         let mod_env = Scope::new_fn(self.global.clone());
         hoist_decls(&mod_env, &stmts, None);
         let base = ParsedUrl::parse(url);
@@ -711,6 +754,7 @@ impl JsEngine {
             }
         }
         self.drain_microtasks();
+        self.flush_mutations();
     }
 
     pub fn resolve_module_import(&mut self, p: PromiseHandle, res: Result<JsVal, String>) {
@@ -745,26 +789,120 @@ impl JsEngine {
         }
     }
 
-    pub fn dispatch_runtime_message(&mut self, message: &Value, sender: &Value) -> Option<Value> {
+    pub fn flush_mutations(&mut self) {
+        let cur_ver = match &self.ctx.doc {
+            Some(d) => d.borrow().mutation_ver,
+            None => return,
+        };
+        let ids: Vec<u64> = self.ctx.mutation_observers.keys().copied().collect();
+        for id in ids {
+            let delivery = {
+                let Some(entry) = self.ctx.mutation_observers.get_mut(&id) else { continue };
+                if !entry.active {
+                    continue;
+                }
+                if cur_ver != entry.last_ver {
+                    entry.last_ver = cur_ver;
+                    let rec = make_obj();
+                    {
+                        let mut rp = rec.borrow_mut();
+                        rp.props.insert("type".into(), JsVal::Str("childList".into()));
+                        rp.props.insert("target".into(), entry.target.clone().unwrap_or(JsVal::Null));
+                    }
+                    entry.pending.push(JsVal::Obj(rec));
+                }
+                if entry.pending.is_empty() {
+                    None
+                } else {
+                    Some((entry.cb.clone(), entry.observer.clone(), std::mem::take(&mut entry.pending)))
+                }
+            };
+            if let Some((cb, obs, recs)) = delivery {
+                self.ctx.steps = 0;
+                self.ctx.depth = 0;
+                let _ = call_val(&mut self.ctx, &cb, obs.clone(), vec![JsVal::Arr(Rc::new(RefCell::new(recs))), obs]);
+                self.drain_microtasks();
+            }
+        }
+    }
+
+    pub fn dispatch_runtime_message(&mut self, message: &Value, sender: &Value, reply_id: u64) -> RuntimeMsgResult {
         let list = self.ctx.ext_listeners.get("runtime.onMessage").cloned().unwrap_or_default();
-        if list.is_empty() { return None; }
+        if list.is_empty() { return RuntimeMsgResult::NoReply; }
         let msg_v = JsVal::from_json(message);
         let snd_v = JsVal::from_json(sender);
         let reply_slot: Rc<RefCell<Option<Value>>> = Rc::new(RefCell::new(None));
+        let sent = Rc::new(Cell::new(false));
+        let mut deferred = false;
         for cb in list {
             let slot = reply_slot.clone();
-            let send_resp = nf(move |_, _, args| {
-                let first = args.first().cloned().unwrap_or(JsVal::Undef);
-                *slot.borrow_mut() = Some(first.to_json());
+            let sent_flag = sent.clone();
+            let in_dispatch = Rc::new(Cell::new(true));
+            let in_disp_cb = in_dispatch.clone();
+            let allow_async = Rc::new(Cell::new(true));
+            let allow_async_cb = allow_async.clone();
+            let send_resp = nf(move |c, _, args| {
+                if sent_flag.get() { return Ok(JsVal::Undef); }
+                if !in_disp_cb.get() && !allow_async_cb.get() { return Ok(JsVal::Undef); }
+                sent_flag.set(true);
+                let first = args.first().cloned().unwrap_or(JsVal::Undef).to_json();
+                if in_disp_cb.get() {
+                    *slot.borrow_mut() = Some(first);
+                } else {
+                    c.out_ext_msgs.push(OutExtMsg::AsyncReply { reply_id, value: first });
+                }
                 Ok(JsVal::Undef)
             });
             self.ctx.steps = 0;
-            let _ = call_val(&mut self.ctx, &cb, JsVal::Undef, vec![msg_v.clone(), snd_v.clone(), send_resp]);
+            let ret = call_val(&mut self.ctx, &cb, JsVal::Undef, vec![msg_v.clone(), snd_v.clone(), send_resp]);
             self.drain_microtasks();
-            if reply_slot.borrow().is_some() { break; }
+            in_dispatch.set(false);
+            if sent.get() {
+                if let Some(val) = reply_slot.borrow_mut().take() {
+                    return RuntimeMsgResult::Immediate(val);
+                }
+            }
+            if matches!(ret, Ok(JsVal::Bool(true))) {
+                deferred = true;
+            } else {
+                allow_async.set(false);
+            }
         }
-        let out = reply_slot.borrow().clone();
-        out
+        if deferred { RuntimeMsgResult::Deferred } else { RuntimeMsgResult::NoReply }
+    }
+
+    pub fn dispatch_port_connect(&mut self, ext_id: &str, port_id: u64, name: &str, sender: &Value) {
+        let port = make_port_obj(&mut self.ctx, ext_id.to_string(), port_id, name.to_string(), Some(sender.clone()));
+        let list = self.ctx.ext_listeners.get("runtime.onConnect").cloned().unwrap_or_default();
+        for cb in list {
+            self.ctx.steps = 0;
+            let _ = call_val(&mut self.ctx, &cb, JsVal::Undef, vec![port.clone()]);
+            self.drain_microtasks();
+        }
+    }
+
+    pub fn dispatch_port_message(&mut self, port_id: u64, message: &Value) {
+        let Some(port) = self.ctx.ext_ports.get(&port_id).cloned() else { return };
+        let key = format!("port.{port_id}.onMessage");
+        let list = self.ctx.ext_listeners.get(&key).cloned().unwrap_or_default();
+        if list.is_empty() { return; }
+        let msg_v = JsVal::from_json(message);
+        for cb in list {
+            self.ctx.steps = 0;
+            let _ = call_val(&mut self.ctx, &cb, JsVal::Undef, vec![msg_v.clone(), port.clone()]);
+            self.drain_microtasks();
+        }
+    }
+
+    pub fn dispatch_port_disconnect(&mut self, port_id: u64) {
+        let Some(port) = self.ctx.ext_ports.remove(&port_id) else { return };
+        self.ctx.ext_listeners.remove(&format!("port.{port_id}.onMessage"));
+        let list = self.ctx.ext_listeners.remove(&format!("port.{port_id}.onDisconnect")).unwrap_or_default();
+        for cb in list {
+            self.ctx.steps = 0;
+            let _ = call_val(&mut self.ctx, &cb, JsVal::Undef, vec![port.clone()]);
+            self.drain_microtasks();
+        }
     }
 
     pub fn dispatch_event(&mut self, node: NodeId, event: &str) {
@@ -795,6 +933,7 @@ impl JsEngine {
             }
             if self.ctx.ev_stop { break; }
         }
+        self.flush_mutations();
     }
 
     pub fn was_prevented(&self) -> bool { self.ctx.ev_prevent }
@@ -1048,6 +1187,229 @@ fn make_date_obj(ms: f64, proto: Rc<RefCell<JsObject>>) -> JsVal {
     g.props.insert("getSeconds".into(), nf(move |_, this, _| Ok(JsVal::Num(parts(this).map_or(f64::NAN, |p| p.5 as f64)))));
     drop(g);
     JsVal::Obj(o)
+}
+
+fn to_u8_wrap(v: &JsVal) -> u8 {
+    let n = v.to_num();
+    if !n.is_finite() || n == 0.0 { 0 } else { (n.trunc() as i64).rem_euclid(256) as u8 }
+}
+
+fn extract_bytes(v: &JsVal) -> Option<Vec<u8>> {
+    match v {
+        JsVal::Obj(o) => {
+            let g = o.borrow();
+            let buf = g.buffer.as_ref()?;
+            let b = buf.borrow();
+            match g.byte_view {
+                Some((off, len)) => {
+                    let s = off.min(b.len());
+                    let e = off.saturating_add(len).min(b.len());
+                    Some(b[s..e].to_vec())
+                }
+                None => Some(b.clone()),
+            }
+        }
+        JsVal::Arr(a) => Some(a.borrow().iter().map(to_u8_wrap).collect()),
+        _ => None,
+    }
+}
+
+fn make_array_buffer_obj(buf: Rc<RefCell<Vec<u8>>>, proto: Rc<RefCell<JsObject>>) -> JsVal {
+    let o = JsObject::with_proto(proto);
+    let mut g = o.borrow_mut();
+    g.buffer = Some(buf.clone());
+    g.getters.insert("byteLength".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        Ok(JsVal::Num(buf.borrow().len() as f64))
+    }))));
+    drop(g);
+    JsVal::Obj(o)
+}
+
+fn make_uint8_array_obj(
+    buf: Rc<RefCell<Vec<u8>>>,
+    offset: usize,
+    len: usize,
+    ab_obj: JsVal,
+    u8_proto: Rc<RefCell<JsObject>>,
+) -> JsVal {
+    let o = JsObject::with_proto(u8_proto);
+    let mut g = o.borrow_mut();
+    g.buffer = Some(buf);
+    g.byte_view = Some((offset, len));
+    g.props.insert("buffer".into(), ab_obj);
+    g.getters.insert("length".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| Ok(JsVal::Num(len as f64))))));
+    g.getters.insert("byteLength".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| Ok(JsVal::Num(len as f64))))));
+    g.getters.insert("byteOffset".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| Ok(JsVal::Num(offset as f64))))));
+    drop(g);
+    JsVal::Obj(o)
+}
+
+fn make_blob_obj(bytes: Vec<u8>, mime: String, blob_proto: Rc<RefCell<JsObject>>) -> JsVal {
+    let size = bytes.len();
+    let o = JsObject::with_proto(blob_proto);
+    let mut g = o.borrow_mut();
+    g.buffer = Some(Rc::new(RefCell::new(bytes)));
+    g.props.insert("size".into(), JsVal::Num(size as f64));
+    g.props.insert("type".into(), JsVal::Str(mime));
+    drop(g);
+    JsVal::Obj(o)
+}
+
+fn abort_err_for(reason: &JsVal) -> JsVal {
+    if let JsVal::Obj(o) = reason {
+        if o.borrow().props.get("name").is_some_and(|n| n.to_str_val() == "AbortError") {
+            return reason.clone();
+        }
+    }
+    let msg = if matches!(reason, JsVal::Undef) {
+        "The operation was aborted.".to_string()
+    } else {
+        reason.to_str_val()
+    };
+    make_error_obj("AbortError", &msg)
+}
+
+fn make_abort_signal(c: &mut JsCtx, proto: Rc<RefCell<JsObject>>, aborted: bool, reason: JsVal) -> (u64, JsVal) {
+    let aid = c.next_abort_id;
+    c.next_abort_id += 1;
+    let sig = JsObject::with_proto(proto);
+    let sig_val = JsVal::Obj(sig.clone());
+    c.abort_states.insert(aid, AbortState {
+        aborted,
+        reason,
+        listeners: Vec::new(),
+        fetch_ids: Vec::new(),
+        signal: sig_val.clone(),
+    });
+    let mut sp = sig.borrow_mut();
+    sp.props.insert("__madify_abort_id".into(), JsVal::Num(aid as f64));
+    sp.getters.insert("aborted".into(), Rc::new(JsFunc::Native(Rc::new(move |ctx, _, _| {
+        Ok(JsVal::Bool(ctx.abort_states.get(&aid).is_some_and(|s| s.aborted)))
+    }))));
+    sp.getters.insert("reason".into(), Rc::new(JsFunc::Native(Rc::new(move |ctx, _, _| {
+        Ok(ctx.abort_states.get(&aid).map(|s| s.reason.clone()).unwrap_or(JsVal::Undef))
+    }))));
+    sp.props.insert("addEventListener".into(), nf(move |ctx, _, a| {
+        if a.first().map(JsVal::to_str_val).as_deref() == Some("abort") {
+            if let Some(cb) = a.get(1).filter(|v| matches!(v, JsVal::Func(_) | JsVal::Class(_))) {
+                if let Some(st) = ctx.abort_states.get_mut(&aid) {
+                    if !st.listeners.iter().any(|x| strict_eq(x, cb)) {
+                        st.listeners.push(cb.clone());
+                    }
+                }
+            }
+        }
+        Ok(JsVal::Undef)
+    }));
+    sp.props.insert("removeEventListener".into(), nf(move |ctx, _, a| {
+        if a.first().map(JsVal::to_str_val).as_deref() == Some("abort") {
+            if let Some(cb) = a.get(1) {
+                if let Some(st) = ctx.abort_states.get_mut(&aid) {
+                    st.listeners.retain(|x| !strict_eq(x, cb));
+                }
+            }
+        }
+        Ok(JsVal::Undef)
+    }));
+    sp.props.insert("throwIfAborted".into(), nf(move |ctx, _, _| {
+        if let Some(st) = ctx.abort_states.get(&aid) {
+            if st.aborted {
+                return Err(JsErr::Throw(st.reason.clone()));
+            }
+        }
+        Ok(JsVal::Undef)
+    }));
+    drop(sp);
+    (aid, sig_val)
+}
+
+fn trigger_abort(c: &mut JsCtx, aid: u64, reason_arg: Option<JsVal>) {
+    let (reason, listeners, fetch_ids, sig_val) = {
+        let Some(st) = c.abort_states.get_mut(&aid) else { return };
+        if st.aborted { return; }
+        let reason = reason_arg
+            .filter(|v| !matches!(v, JsVal::Undef))
+            .unwrap_or_else(|| make_error_obj("AbortError", "The operation was aborted."));
+        st.aborted = true;
+        st.reason = reason.clone();
+        (
+            reason,
+            std::mem::take(&mut st.listeners),
+            std::mem::take(&mut st.fetch_ids),
+            st.signal.clone(),
+        )
+    };
+    let abort_err = abort_err_for(&reason);
+    if !fetch_ids.is_empty() {
+        c.pending_fetches.retain(|f| !fetch_ids.contains(&f.fetch_id));
+        for fid in fetch_ids {
+            if let Some(p) = c.pending_fetch_promises.remove(&fid) {
+                c.reject_promise(&p, abort_err.clone());
+            }
+        }
+    }
+    if !listeners.is_empty() {
+        let ev = make_obj();
+        {
+            let mut ep = ev.borrow_mut();
+            ep.props.insert("type".into(), JsVal::Str("abort".into()));
+            ep.props.insert("target".into(), sig_val.clone());
+            ep.props.insert("currentTarget".into(), sig_val.clone());
+        }
+        let ev_val = JsVal::Obj(ev);
+        for cb in listeners {
+            let _ = call_val(c, &cb, sig_val.clone(), vec![ev_val.clone()]);
+        }
+    }
+}
+
+fn observer_id_of(this: &JsVal) -> Option<u64> {
+    match this {
+        JsVal::Obj(o) => o.borrow().props.get("__madify_observer_id").map(|v| v.to_num() as u64),
+        _ => None,
+    }
+}
+
+fn make_port_obj(c: &mut JsCtx, ext_id: String, port_id: u64, name: String, sender: Option<Value>) -> JsVal {
+    let port = make_obj();
+    {
+        let mut p = port.borrow_mut();
+        p.props.insert("name".into(), JsVal::Str(name));
+        if let Some(s) = sender {
+            p.props.insert("sender".into(), JsVal::from_json(&s));
+        }
+        let ep = ext_id.clone();
+        p.props.insert("postMessage".into(), nf(move |ctx, _, ma| {
+            if !ctx.ext_ports.contains_key(&port_id) {
+                return Ok(JsVal::Undef);
+            }
+            ctx.out_ext_msgs.push(OutExtMsg::PortMessage {
+                ext_id: ep.clone(),
+                port_id,
+                message: ma.first().map(JsVal::to_json).unwrap_or(Value::Null),
+                from_bg: ctx.doc.is_none(),
+            });
+            Ok(JsVal::Undef)
+        }));
+        let ed = ext_id;
+        p.props.insert("disconnect".into(), nf(move |ctx, _, _| {
+            if ctx.ext_ports.remove(&port_id).is_some() {
+                ctx.ext_listeners.remove(&format!("port.{port_id}.onMessage"));
+                ctx.ext_listeners.remove(&format!("port.{port_id}.onDisconnect"));
+                ctx.out_ext_msgs.push(OutExtMsg::PortDisconnect {
+                    ext_id: ed.clone(),
+                    port_id,
+                    from_bg: ctx.doc.is_none(),
+                });
+            }
+            Ok(JsVal::Undef)
+        }));
+        p.props.insert("onMessage".into(), make_event_obj(&format!("port.{port_id}.onMessage")));
+        p.props.insert("onDisconnect".into(), make_event_obj(&format!("port.{port_id}.onDisconnect")));
+    }
+    let val = JsVal::Obj(port);
+    c.ext_ports.insert(port_id, val.clone());
+    val
 }
 
 fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
@@ -1729,6 +2091,375 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         Ok(JsVal::Obj(o))
     }), false);
 
+    // MutationObserver
+    let mo_proto = make_obj();
+    {
+        let mut mp = mo_proto.borrow_mut();
+        mp.props.insert("observe".into(), nf(|c, this, a| {
+            let Some(id) = observer_id_of(&this) else { return Ok(JsVal::Undef) };
+            let cur_ver = c.doc.as_ref().map(|d| d.borrow().mutation_ver).unwrap_or(0);
+            if let Some(entry) = c.mutation_observers.get_mut(&id) {
+                entry.target = a.first().cloned();
+                entry.active = true;
+                entry.last_ver = cur_ver;
+            }
+            Ok(JsVal::Undef)
+        }));
+        mp.props.insert("disconnect".into(), nf(|c, this, _| {
+            if let Some(id) = observer_id_of(&this) {
+                if let Some(entry) = c.mutation_observers.get_mut(&id) {
+                    entry.active = false;
+                    entry.pending.clear();
+                }
+            }
+            Ok(JsVal::Undef)
+        }));
+        mp.props.insert("takeRecords".into(), nf(|c, this, _| {
+            let Some(id) = observer_id_of(&this) else { return Ok(JsVal::Arr(Rc::new(RefCell::new(Vec::new())))) };
+            let cur_ver = c.doc.as_ref().map(|d| d.borrow().mutation_ver).unwrap_or(0);
+            let recs = if let Some(entry) = c.mutation_observers.get_mut(&id) {
+                if entry.active && cur_ver != entry.last_ver {
+                    entry.last_ver = cur_ver;
+                    let rec = make_obj();
+                    {
+                        let mut rp = rec.borrow_mut();
+                        rp.props.insert("type".into(), JsVal::Str("childList".into()));
+                        rp.props.insert("target".into(), entry.target.clone().unwrap_or(JsVal::Null));
+                    }
+                    entry.pending.push(JsVal::Obj(rec));
+                }
+                std::mem::take(&mut entry.pending)
+            } else {
+                Vec::new()
+            };
+            Ok(JsVal::Arr(Rc::new(RefCell::new(recs))))
+        }));
+    }
+    let mo_proto_c = mo_proto.clone();
+    let mo_cls = make_native_class(Some("MutationObserver"), mo_proto, move |c, _, a| {
+        let Some(cb) = a.into_iter().next().filter(|v| matches!(v, JsVal::Func(_) | JsVal::Class(_))) else {
+            return Err(JsErr::Throw(make_error_obj("TypeError", "MutationObserver callback must be a function")));
+        };
+        let id = c.next_observer_id;
+        c.next_observer_id += 1;
+        let cur_ver = c.doc.as_ref().map(|d| d.borrow().mutation_ver).unwrap_or(0);
+        let o = JsObject::with_proto(mo_proto_c.clone());
+        o.borrow_mut().props.insert("__madify_observer_id".into(), JsVal::Num(id as f64));
+        let obs = JsVal::Obj(o);
+        c.mutation_observers.insert(id, MutationObserverEntry {
+            cb,
+            observer: obs.clone(),
+            target: None,
+            last_ver: cur_ver,
+            active: false,
+            pending: Vec::new(),
+        });
+        Ok(obs)
+    });
+    global.borrow_mut().define("MutationObserver".into(), JsVal::Class(mo_cls), false);
+
+    // AbortSignal & AbortController
+    let sig_proto = make_obj();
+    let sig_cls = make_native_class(Some("AbortSignal"), sig_proto.clone(), |_, _, _| {
+        Err(JsErr::Throw(make_error_obj("TypeError", "Illegal constructor")))
+    });
+    let sig_proto_s = sig_proto.clone();
+    sig_cls.statics.borrow_mut().props.insert("abort".into(), nf(move |c, _, a| {
+        let reason = a.into_iter().next()
+            .filter(|v| !matches!(v, JsVal::Undef))
+            .unwrap_or_else(|| make_error_obj("AbortError", "The operation was aborted."));
+        let (_, sig) = make_abort_signal(c, sig_proto_s.clone(), true, reason);
+        Ok(sig)
+    }));
+    global.borrow_mut().define("AbortSignal".into(), JsVal::Class(sig_cls), false);
+
+    let ctrl_proto = make_obj();
+    ctrl_proto.borrow_mut().props.insert("abort".into(), nf(|c, this, a| {
+        let aid = match this {
+            JsVal::Obj(o) => o.borrow().props.get("__madify_abort_id").map(|v| v.to_num() as u64),
+            _ => None,
+        };
+        if let Some(id) = aid {
+            trigger_abort(c, id, a.into_iter().next());
+        }
+        Ok(JsVal::Undef)
+    }));
+    let ctrl_proto_c = ctrl_proto.clone();
+    let sig_proto_c = sig_proto;
+    let ctrl_cls = make_native_class(Some("AbortController"), ctrl_proto, move |c, _, _| {
+        let (aid, sig) = make_abort_signal(c, sig_proto_c.clone(), false, JsVal::Undef);
+        let o = JsObject::with_proto(ctrl_proto_c.clone());
+        {
+            let mut op = o.borrow_mut();
+            op.props.insert("signal".into(), sig);
+            op.props.insert("__madify_abort_id".into(), JsVal::Num(aid as f64));
+        }
+        Ok(JsVal::Obj(o))
+    });
+    global.borrow_mut().define("AbortController".into(), JsVal::Class(ctrl_cls), false);
+
+    // ArrayBuffer, Uint8Array, TextEncoder, TextDecoder, Blob
+    let ab_proto = make_obj();
+    let ab_weak = Rc::downgrade(&ab_proto);
+    ab_proto.borrow_mut().props.insert("slice".into(), nf(move |_, this, a| {
+        let Some(abp) = ab_weak.upgrade() else { return Ok(JsVal::Undef) };
+        let Some(src_buf) = (match this { JsVal::Obj(o) => o.borrow().buffer.clone(), _ => None }) else {
+            return Err(JsErr::Throw(make_error_obj("TypeError", "Not an ArrayBuffer")));
+        };
+        let b = src_buf.borrow();
+        let len = b.len() as i64;
+        let s = norm_idx(a.first().filter(|v| !matches!(v, JsVal::Undef)).map_or(0, |v| v.to_num() as i64), len);
+        let e = norm_idx(a.get(1).filter(|v| !matches!(v, JsVal::Undef)).map_or(len, |v| v.to_num() as i64), len);
+        let sliced = if e > s { b[s..e].to_vec() } else { Vec::new() };
+        Ok(make_array_buffer_obj(Rc::new(RefCell::new(sliced)), abp))
+    }));
+    let ab_proto_c = ab_proto.clone();
+    let ab_cls = make_native_class(Some("ArrayBuffer"), ab_proto.clone(), move |_, _, a| {
+        let n = a.first().map_or(0.0, JsVal::to_num);
+        if !n.is_finite() || n < 0.0 || n > 67_108_864.0 {
+            return Err(JsErr::Throw(make_error_obj("RangeError", "Invalid array buffer length")));
+        }
+        Ok(make_array_buffer_obj(Rc::new(RefCell::new(vec![0u8; n as usize])), ab_proto_c.clone()))
+    });
+    global.borrow_mut().define("ArrayBuffer".into(), JsVal::Class(ab_cls), false);
+
+    let u8_proto = make_obj();
+    let u8_weak_sub = Rc::downgrade(&u8_proto);
+    let u8_weak_slc = Rc::downgrade(&u8_proto);
+    let ab_proto_slc = ab_proto.clone();
+    {
+        let mut up = u8_proto.borrow_mut();
+        up.props.insert("subarray".into(), nf(move |_, this, a| {
+            let Some(u8p) = u8_weak_sub.upgrade() else { return Ok(JsVal::Undef) };
+            let JsVal::Obj(o) = this else { return Err(JsErr::Throw(make_error_obj("TypeError", "Not a Uint8Array"))) };
+            let (buf, (off, len), ab_obj) = {
+                let g = o.borrow();
+                let (Some(b), Some(v)) = (g.buffer.clone(), g.byte_view) else {
+                    return Err(JsErr::Throw(make_error_obj("TypeError", "Not a Uint8Array")));
+                };
+                (b, v, g.props.get("buffer").cloned().unwrap_or(JsVal::Undef))
+            };
+            let s = norm_idx(a.first().filter(|v| !matches!(v, JsVal::Undef)).map_or(0, |v| v.to_num() as i64), len as i64);
+            let e = norm_idx(a.get(1).filter(|v| !matches!(v, JsVal::Undef)).map_or(len as i64, |v| v.to_num() as i64), len as i64);
+            Ok(make_uint8_array_obj(buf, off + s, e.saturating_sub(s), ab_obj, u8p))
+        }));
+        up.props.insert("slice".into(), nf(move |_, this, a| {
+            let Some(u8p) = u8_weak_slc.upgrade() else { return Ok(JsVal::Undef) };
+            let JsVal::Obj(o) = this else { return Err(JsErr::Throw(make_error_obj("TypeError", "Not a Uint8Array"))) };
+            let (buf, (off, len)) = {
+                let g = o.borrow();
+                let (Some(b), Some(v)) = (g.buffer.clone(), g.byte_view) else {
+                    return Err(JsErr::Throw(make_error_obj("TypeError", "Not a Uint8Array")));
+                };
+                (b, v)
+            };
+            let s = norm_idx(a.first().filter(|v| !matches!(v, JsVal::Undef)).map_or(0, |v| v.to_num() as i64), len as i64);
+            let e = norm_idx(a.get(1).filter(|v| !matches!(v, JsVal::Undef)).map_or(len as i64, |v| v.to_num() as i64), len as i64);
+            let copied = if e > s { buf.borrow()[off + s..off + e].to_vec() } else { Vec::new() };
+            let n = copied.len();
+            let new_buf = Rc::new(RefCell::new(copied));
+            let new_ab = make_array_buffer_obj(new_buf.clone(), ab_proto_slc.clone());
+            Ok(make_uint8_array_obj(new_buf, 0, n, new_ab, u8p))
+        }));
+        up.props.insert("set".into(), nf(|_, this, a| {
+            let JsVal::Obj(o) = this else { return Err(JsErr::Throw(make_error_obj("TypeError", "Not a Uint8Array"))) };
+            let (dst_buf, (dst_off, dst_len)) = {
+                let g = o.borrow();
+                let (Some(b), Some(v)) = (g.buffer.clone(), g.byte_view) else {
+                    return Err(JsErr::Throw(make_error_obj("TypeError", "Not a Uint8Array")));
+                };
+                (b, v)
+            };
+            let src_bytes = a.first().and_then(extract_bytes).unwrap_or_default();
+            let rel = a.get(1).filter(|v| !matches!(v, JsVal::Undef)).map_or(0.0, JsVal::to_num);
+            if !rel.is_finite() || rel < 0.0 {
+                return Err(JsErr::Throw(make_error_obj("RangeError", "offset is out of bounds")));
+            }
+            let rel_u = rel as usize;
+            if rel_u.checked_add(src_bytes.len()).is_none_or(|end| end > dst_len) {
+                return Err(JsErr::Throw(make_error_obj("RangeError", "Source is too large")));
+            }
+            dst_buf.borrow_mut()[dst_off + rel_u..dst_off + rel_u + src_bytes.len()].copy_from_slice(&src_bytes);
+            Ok(JsVal::Undef)
+        }));
+    }
+    let u8_proto_c = u8_proto.clone();
+    let ab_proto_u8 = ab_proto.clone();
+    let u8_cls = make_native_class(Some("Uint8Array"), u8_proto.clone(), move |_, _, a| {
+        match a.first() {
+            None | Some(JsVal::Undef) => {
+                let buf = Rc::new(RefCell::new(Vec::new()));
+                let ab = make_array_buffer_obj(buf.clone(), ab_proto_u8.clone());
+                Ok(make_uint8_array_obj(buf, 0, 0, ab, u8_proto_c.clone()))
+            }
+            Some(JsVal::Num(n)) => {
+                if !n.is_finite() || *n < 0.0 || *n > 67_108_864.0 {
+                    return Err(JsErr::Throw(make_error_obj("RangeError", "Invalid typed array length")));
+                }
+                let len = *n as usize;
+                let buf = Rc::new(RefCell::new(vec![0u8; len]));
+                let ab = make_array_buffer_obj(buf.clone(), ab_proto_u8.clone());
+                Ok(make_uint8_array_obj(buf, 0, len, ab, u8_proto_c.clone()))
+            }
+            Some(first) => {
+                if let JsVal::Obj(o) = first {
+                    let ab_buf = {
+                        let g = o.borrow();
+                        if g.byte_view.is_none() { g.buffer.clone() } else { None }
+                    };
+                    if let Some(buf) = ab_buf {
+                        let ab_len = buf.borrow().len();
+                        let off = a.get(1).filter(|v| !matches!(v, JsVal::Undef)).map_or(0.0, JsVal::to_num);
+                        if !off.is_finite() || off < 0.0 || (off as usize) > ab_len {
+                            return Err(JsErr::Throw(make_error_obj("RangeError", "Start offset is outside bounds")));
+                        }
+                        let off_u = off as usize;
+                        let len = match a.get(2).filter(|v| !matches!(v, JsVal::Undef)) {
+                            Some(v) => {
+                                let l = v.to_num();
+                                if !l.is_finite() || l < 0.0 || off_u.saturating_add(l as usize) > ab_len {
+                                    return Err(JsErr::Throw(make_error_obj("RangeError", "Invalid typed array length")));
+                                }
+                                l as usize
+                            }
+                            None => ab_len - off_u,
+                        };
+                        return Ok(make_uint8_array_obj(buf, off_u, len, first.clone(), u8_proto_c.clone()));
+                    }
+                }
+                let bytes = extract_bytes(first).unwrap_or_else(|| iter_to_vec(first).iter().map(to_u8_wrap).collect());
+                let len = bytes.len();
+                let buf = Rc::new(RefCell::new(bytes));
+                let ab = make_array_buffer_obj(buf.clone(), ab_proto_u8.clone());
+                Ok(make_uint8_array_obj(buf, 0, len, ab, u8_proto_c.clone()))
+            }
+        }
+    });
+    let u8_proto_from = u8_proto.clone();
+    let ab_proto_from = ab_proto.clone();
+    u8_cls.statics.borrow_mut().props.insert("from".into(), nf(move |c, _, a| {
+        let Some(src) = a.first() else {
+            let buf = Rc::new(RefCell::new(Vec::new()));
+            let ab = make_array_buffer_obj(buf.clone(), ab_proto_from.clone());
+            return Ok(make_uint8_array_obj(buf, 0, 0, ab, u8_proto_from.clone()));
+        };
+        let items: Vec<JsVal> = extract_bytes(src)
+            .map(|bs| bs.into_iter().map(|b| JsVal::Num(b as f64)).collect())
+            .unwrap_or_else(|| iter_to_vec(src));
+        let map_fn = a.get(1).filter(|v| matches!(v, JsVal::Func(_) | JsVal::Class(_)));
+        let mut bytes = Vec::with_capacity(items.len());
+        for (i, item) in items.into_iter().enumerate() {
+            let v = match map_fn {
+                Some(f) => call_val(c, f, JsVal::Undef, vec![item, JsVal::Num(i as f64)])?,
+                None => item,
+            };
+            bytes.push(to_u8_wrap(&v));
+        }
+        let len = bytes.len();
+        let buf = Rc::new(RefCell::new(bytes));
+        let ab = make_array_buffer_obj(buf.clone(), ab_proto_from.clone());
+        Ok(make_uint8_array_obj(buf, 0, len, ab, u8_proto_from.clone()))
+    }));
+    global.borrow_mut().define("Uint8Array".into(), JsVal::Class(u8_cls), false);
+
+    let te_proto = make_obj();
+    let u8_proto_te = u8_proto;
+    let ab_proto_te = ab_proto.clone();
+    te_proto.borrow_mut().props.insert("encode".into(), nf(move |_, _, a| {
+        let bytes = a.first().filter(|v| !matches!(v, JsVal::Undef)).map(JsVal::to_str_val).unwrap_or_default().into_bytes();
+        let len = bytes.len();
+        let buf = Rc::new(RefCell::new(bytes));
+        let ab = make_array_buffer_obj(buf.clone(), ab_proto_te.clone());
+        Ok(make_uint8_array_obj(buf, 0, len, ab, u8_proto_te.clone()))
+    }));
+    let te_proto_c = te_proto.clone();
+    let te_cls = make_native_class(Some("TextEncoder"), te_proto, move |_, _, _| {
+        let o = JsObject::with_proto(te_proto_c.clone());
+        o.borrow_mut().props.insert("encoding".into(), JsVal::Str("utf-8".into()));
+        Ok(JsVal::Obj(o))
+    });
+    global.borrow_mut().define("TextEncoder".into(), JsVal::Class(te_cls), false);
+
+    let td_proto = make_obj();
+    td_proto.borrow_mut().props.insert("decode".into(), nf(|_, this, a| {
+        let Some(input) = a.first().filter(|v| !matches!(v, JsVal::Undef)) else {
+            return Ok(JsVal::Str(String::new()));
+        };
+        let bytes = extract_bytes(input).ok_or_else(|| JsErr::Throw(make_error_obj("TypeError", "Invalid buffer")))?;
+        let enc = match this {
+            JsVal::Obj(o) => o.borrow().props.get("encoding").map(JsVal::to_str_val).unwrap_or_else(|| "utf-8".into()),
+            _ => "utf-8".into(),
+        };
+        let text = if enc == "iso-8859-1" || enc == "latin1" {
+            bytes.iter().map(|&b| b as char).collect()
+        } else {
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        Ok(JsVal::Str(text))
+    }));
+    let td_proto_c = td_proto.clone();
+    let td_cls = make_native_class(Some("TextDecoder"), td_proto, move |_, _, a| {
+        let raw = a.first().filter(|v| !matches!(v, JsVal::Undef)).map(JsVal::to_str_val).unwrap_or_else(|| "utf-8".into()).to_ascii_lowercase();
+        let encoding = match raw.as_str() {
+            "utf8" | "utf-8" | "" => "utf-8",
+            "latin1" | "iso-8859-1" | "windows-1252" => "iso-8859-1",
+            "ascii" | "us-ascii" => "utf-8",
+            other => return Err(JsErr::Throw(make_error_obj("RangeError", &format!("Unsupported encoding: {other}")))),
+        };
+        let o = JsObject::with_proto(td_proto_c.clone());
+        o.borrow_mut().props.insert("encoding".into(), JsVal::Str(encoding.into()));
+        Ok(JsVal::Obj(o))
+    });
+    global.borrow_mut().define("TextDecoder".into(), JsVal::Class(td_cls), false);
+
+    let blob_proto = make_obj();
+    let blob_weak = Rc::downgrade(&blob_proto);
+    let ab_proto_blob = ab_proto;
+    {
+        let mut bp = blob_proto.borrow_mut();
+        bp.props.insert("text".into(), nf(|c, this, _| {
+            let p = c.new_promise();
+            let bytes = match this { JsVal::Obj(o) => o.borrow().buffer.as_ref().map(|b| b.borrow().clone()).unwrap_or_default(), _ => Vec::new() };
+            c.resolve_promise(&p, JsVal::Str(String::from_utf8_lossy(&bytes).into_owned()));
+            Ok(JsVal::Promise(p))
+        }));
+        bp.props.insert("arrayBuffer".into(), nf(move |c, this, _| {
+            let p = c.new_promise();
+            let bytes = match this { JsVal::Obj(o) => o.borrow().buffer.as_ref().map(|b| b.borrow().clone()).unwrap_or_default(), _ => Vec::new() };
+            c.resolve_promise(&p, make_array_buffer_obj(Rc::new(RefCell::new(bytes)), ab_proto_blob.clone()));
+            Ok(JsVal::Promise(p))
+        }));
+        bp.props.insert("slice".into(), nf(move |_, this, a| {
+            let Some(bp_rc) = blob_weak.upgrade() else { return Ok(JsVal::Undef) };
+            let bytes = match this { JsVal::Obj(o) => o.borrow().buffer.as_ref().map(|b| b.borrow().clone()).unwrap_or_default(), _ => Vec::new() };
+            let len = bytes.len() as i64;
+            let s = norm_idx(a.first().filter(|v| !matches!(v, JsVal::Undef)).map_or(0, |v| v.to_num() as i64), len);
+            let e = norm_idx(a.get(1).filter(|v| !matches!(v, JsVal::Undef)).map_or(len, |v| v.to_num() as i64), len);
+            let mime = a.get(2).filter(|v| !matches!(v, JsVal::Undef)).map(JsVal::to_str_val).unwrap_or_default().to_ascii_lowercase();
+            let sliced = if e > s { bytes[s..e].to_vec() } else { Vec::new() };
+            Ok(make_blob_obj(sliced, mime, bp_rc))
+        }));
+    }
+    let blob_proto_c = blob_proto.clone();
+    let blob_cls = make_native_class(Some("Blob"), blob_proto, move |_, _, a| {
+        let mut bytes = Vec::new();
+        if let Some(parts) = a.first().filter(|v| !matches!(v, JsVal::Undef)) {
+            for part in iter_to_vec(parts) {
+                if let Some(b) = extract_bytes(&part) {
+                    bytes.extend(b);
+                } else {
+                    bytes.extend(part.to_str_val().into_bytes());
+                }
+            }
+        }
+        let mime = match a.get(1) {
+            Some(JsVal::Obj(o)) => o.borrow().props.get("type").map(JsVal::to_str_val).unwrap_or_default().to_ascii_lowercase(),
+            _ => String::new(),
+        };
+        Ok(make_blob_obj(bytes, mime, blob_proto_c.clone()))
+    });
+    global.borrow_mut().define("Blob".into(), JsVal::Class(blob_cls), false);
+
     // Real async fetch(url, init) -> Promise<Response>
     global.borrow_mut().define("fetch".into(), nf(|c, _, a| {
         let raw_url = a.first().map(JsVal::to_str_val).unwrap_or_default();
@@ -1738,8 +2469,12 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         let mut body = None;
         let mut redirect = RedirectMode::Follow;
         let mut credentials = CredentialsMode::SameOrigin;
+        let mut signal_id: Option<u64> = None;
         if let Some(JsVal::Obj(init)) = a.get(1) {
             let g = init.borrow();
+            if let Some(JsVal::Obj(sig)) = g.props.get("signal") {
+                signal_id = sig.borrow().props.get("__madify_abort_id").map(|v| v.to_num() as u64);
+            }
             if let Some(m) = g.props.get("method") { method = m.to_str_val().to_ascii_uppercase(); }
             if let Some(h) = g.props.get("headers") {
                 match h {
@@ -1774,10 +2509,23 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 credentials = match cr.to_str_val().as_str() { "omit" => CredentialsMode::Omit, "include" => CredentialsMode::Include, _ => CredentialsMode::SameOrigin };
             }
         }
+        if let Some(aid) = signal_id {
+            let aborted_reason = c.abort_states.get(&aid).filter(|s| s.aborted).map(|s| s.reason.clone());
+            if let Some(reason) = aborted_reason {
+                let p = c.new_promise();
+                c.reject_promise(&p, abort_err_for(&reason));
+                return Ok(JsVal::Promise(p));
+            }
+        }
         let id = c.next_fetch_id;
         c.next_fetch_id += 1;
         let p = c.new_promise();
         c.pending_fetch_promises.insert(id, p.clone());
+        if let Some(aid) = signal_id {
+            if let Some(st) = c.abort_states.get_mut(&aid) {
+                st.fetch_ids.push(id);
+            }
+        }
         c.pending_fetches.push(PendingFetch { fetch_id: id, url: resolved, method, headers, body, redirect, credentials });
         Ok(JsVal::Promise(p))
     }), false);
@@ -1796,8 +2544,8 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             let decoded = percent_decode(raw_path.trim_start_matches('/'));
             if let Some((bytes, _)) = rt.read_file(&eid, &decoded) {
                 if let Ok(code) = String::from_utf8(bytes) {
-                    if let Ok(toks) = lex(&code) {
-                        if let Ok(stmts) = Parser::new(toks).parse_program() {
+                    if let Ok(toks) = lex_spanned_at(&code, 0) {
+                        if let Ok(stmts) = Parser::with_source(toks, &code).parse_program() {
                             hoist_decls(&g_env, &stmts, None);
                             let _ = exec_block(c, &g_env, &stmts, None);
                         }
@@ -2002,20 +2750,12 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
             Ok(JsVal::Promise(p))
         }));
         let e4 = eid_s.clone();
-        r.props.insert("connect".into(), nf(move |_, _, a| {
+        r.props.insert("connect".into(), nf(move |c, _, a| {
             let name = a.first().and_then(|v| if let JsVal::Obj(o) = v { o.borrow().props.get("name").map(JsVal::to_str_val) } else { None }).unwrap_or_default();
-            let port = make_obj();
-            port.borrow_mut().props.insert("name".into(), JsVal::Str(name));
-            let ep = e4.clone();
-            port.borrow_mut().props.insert("postMessage".into(), nf(move |c, _, ma| {
-                let p = c.new_promise();
-                c.out_ext_msgs.push(OutExtMsg::RuntimeSend { ext_id: ep.clone(), message: ma.first().map(JsVal::to_json).unwrap_or(Value::Null), reply: p });
-                Ok(JsVal::Undef)
-            }));
-            port.borrow_mut().props.insert("disconnect".into(), nf(|_, _, _| Ok(JsVal::Undef)));
-            port.borrow_mut().props.insert("onMessage".into(), make_event_obj("runtime.port.onMessage"));
-            port.borrow_mut().props.insert("onDisconnect".into(), make_event_obj("runtime.port.onDisconnect"));
-            Ok(JsVal::Obj(port))
+            let port_id = PORT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let port = make_port_obj(c, e4.clone(), port_id, name.clone(), None);
+            c.out_ext_msgs.push(OutExtMsg::PortConnect { ext_id: e4.clone(), port_id, name });
+            Ok(port)
         }));
         for ev in ["onMessage", "onConnect", "onInstalled", "onStartup"] {
             r.props.insert(ev.into(), make_event_obj(&format!("runtime.{ev}")));
@@ -2030,12 +2770,18 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
     let storage = make_obj();
     for area in ["local", "sync", "session"] {
         let ao = make_obj();
-        for (js_name, rpc_name) in [("get", "storage.get"), ("set", "storage.set"), ("remove", "storage.remove"), ("clear", "storage.clear")] {
+        for (js_name, rpc_name) in [
+            ("get", "storage.get"),
+            ("set", "storage.set"),
+            ("remove", "storage.remove"),
+            ("clear", "storage.clear"),
+            ("getBytesInUse", "storage.getBytesInUse"),
+        ] {
             let rt_c = rt.clone(); let eid_c = eid_s.clone(); let area_s = area.to_string();
             ao.borrow_mut().props.insert(js_name.into(), nf(move |c, _, mut a| {
                 let cb = if a.last().is_some_and(|v| matches!(v, JsVal::Func(_))) { a.pop() } else { None };
                 let payload = match js_name {
-                    "get" => json!({ "area": area_s, "keys": a.first().map(JsVal::to_json).unwrap_or(Value::Null) }),
+                    "get" | "getBytesInUse" => json!({ "area": area_s, "keys": a.first().map(JsVal::to_json).unwrap_or(Value::Null) }),
                     "set" => json!({ "area": area_s, "items": a.first().map(JsVal::to_json).unwrap_or(json!({})) }),
                     "remove" => json!({ "area": area_s, "keys": a.first().map(JsVal::to_json).unwrap_or(json!([])) }),
                     _ => json!({ "area": area_s }),
@@ -2045,8 +2791,17 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
                 c.host_cmds.extend(emitted);
                 let p = c.new_promise();
                 match res {
-                    Ok(v) => { let jv = JsVal::from_json(&v); if let Some(f) = cb { let _ = call_val(c, &f, JsVal::Undef, vec![jv.clone()]); } c.resolve_promise(&p, jv); }
-                    Err(e) => { c.last_error = Some(e.clone()); c.reject_promise(&p, make_error_obj("Error", &e)); }
+                    Ok(v) => {
+                        c.last_error = None;
+                        let jv = JsVal::from_json(&v);
+                        if let Some(f) = cb { let _ = call_val(c, &f, JsVal::Undef, vec![jv.clone()]); }
+                        c.resolve_promise(&p, jv);
+                    }
+                    Err(e) => {
+                        c.last_error = Some(e.clone());
+                        if let Some(f) = cb { let _ = call_val(c, &f, JsVal::Undef, vec![JsVal::Undef]); }
+                        c.reject_promise(&p, make_error_obj("Error", &e));
+                    }
                 }
                 Ok(JsVal::Promise(p))
             }));
@@ -2101,8 +2856,21 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
 
     // scripting & userScripts
     let scr = make_obj();
+    scr.borrow_mut().props.insert("executeScript".into(), mk_rpc(rt.clone(), eid_s.clone(), "scripting.executeScript", |a| {
+        let Some(JsVal::Obj(o)) = a.first() else { return json!({}) };
+        let mut val = JsVal::Obj(o.clone()).to_json();
+        if let Some(JsVal::Func(f)) = o.borrow().props.get("func") {
+            if let JsFunc::User { source, .. } = f.as_ref() {
+                if !source.is_empty() {
+                    if let Some(m) = val.as_object_mut() {
+                        m.insert("func".into(), Value::String(source.clone()));
+                    }
+                }
+            }
+        }
+        val
+    }));
     for (m, rn) in [
-        ("executeScript", "scripting.executeScript"),
         ("insertCSS", "scripting.insertCSS"),
         ("removeCSS", "scripting.removeCSS"),
         ("registerContentScripts", "scripting.registerContentScripts"),
@@ -2139,6 +2907,7 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
     for (m, rn) in [
         ("setBadgeText", "action.setBadgeText"), ("getBadgeText", "action.getBadgeText"),
         ("setBadgeBackgroundColor", "action.setBadgeBackgroundColor"), ("getBadgeBackgroundColor", "action.getBadgeBackgroundColor"),
+        ("setBadgeTextColor", "action.setBadgeTextColor"),
         ("setTitle", "action.setTitle"), ("getTitle", "action.getTitle"),
         ("setPopup", "action.setPopup"), ("getPopup", "action.getPopup"),
     ] {
@@ -2434,6 +3203,18 @@ fn iter_to_vec(v: &JsVal) -> Vec<JsVal> {
         JsVal::Str(s) => s.chars().map(|c| JsVal::Str(c.to_string())).collect(),
         JsVal::Set(s) => s.borrow().clone(),
         JsVal::Map(m) => m.borrow().iter().map(|(k, val)| JsVal::Arr(Rc::new(RefCell::new(vec![k.clone(), val.clone()])))).collect(),
+        JsVal::Obj(o) => {
+            let g = o.borrow();
+            match (&g.buffer, g.byte_view) {
+                (Some(buf), Some((off, len))) => {
+                    let b = buf.borrow();
+                    let s = off.min(b.len());
+                    let e = off.saturating_add(len).min(b.len());
+                    b[s..e].iter().map(|&byte| JsVal::Num(byte as f64)).collect()
+                }
+                _ => Vec::new(),
+            }
+        }
         _ => Vec::new(),
     }
 }
@@ -2445,7 +3226,14 @@ fn now_ms() -> u64 {
 // ---------- LEXER ----------
 
 #[derive(Clone, Debug, PartialEq)]
-enum TmplPart { Lit(String), Expr(Vec<Tok>) }
+enum TmplPart { Lit(String), Expr(Vec<SpannedTok>) }
+
+#[derive(Clone, Debug, PartialEq)]
+struct SpannedTok {
+    tok: Tok,
+    start: usize,
+    end: usize,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum Tok {
@@ -2454,31 +3242,37 @@ enum Tok {
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
-    let chars: Vec<char> = src.chars().collect();
+    Ok(lex_spanned_at(src, 0)?.into_iter().map(|s| s.tok).collect())
+}
+
+fn lex_spanned_at(src: &str, base: usize) -> Result<Vec<SpannedTok>, String> {
+    let chars: Vec<(usize, char)> = src.char_indices().collect();
+    let byte_at = |idx: usize| -> usize { chars.get(idx).map_or(src.len(), |&(b, _)| b) };
     let mut i = 0usize;
     let mut out = Vec::new();
     let mut can_regex = true;
     while i < chars.len() {
-        let ch = chars[i];
+        let ch = chars[i].1;
         if ch.is_whitespace() { i += 1; continue; }
-        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
-            while i < chars.len() && chars[i] != '\n' { i += 1; }
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1].1 == '/' {
+            while i < chars.len() && chars[i].1 != '\n' { i += 1; }
             continue;
         }
-        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1].1 == '*' {
             i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') { i += 1; }
+            while i + 1 < chars.len() && !(chars[i].1 == '*' && chars[i + 1].1 == '/') { i += 1; }
             i = (i + 2).min(chars.len());
             continue;
         }
+        let tok_start = i;
         if ch == '/' && can_regex {
             i += 1;
             let mut pat = String::new();
             let mut in_cls = false;
             while i < chars.len() {
-                let c = chars[i];
+                let c = chars[i].1;
                 if c == '\\' && i + 1 < chars.len() {
-                    pat.push(c); pat.push(chars[i + 1]); i += 2; continue;
+                    pat.push(c); pat.push(chars[i + 1].1); i += 2; continue;
                 }
                 if c == '[' { in_cls = true; }
                 else if c == ']' { in_cls = false; }
@@ -2486,107 +3280,117 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                 pat.push(c); i += 1;
             }
             let mut flags = String::new();
-            while i < chars.len() && chars[i].is_ascii_alphabetic() { flags.push(chars[i]); i += 1; }
-            out.push(Tok::Regex(pat, flags));
+            while i < chars.len() && chars[i].1.is_ascii_alphabetic() { flags.push(chars[i].1); i += 1; }
+            out.push(SpannedTok { tok: Tok::Regex(pat, flags), start: base + byte_at(tok_start), end: base + byte_at(i) });
             can_regex = false;
             continue;
         }
         if ch == '`' {
-            let parts = lex_template(&chars, &mut i)?;
-            out.push(Tok::Template(parts));
+            let parts = lex_template(src, &chars, &mut i, base)?;
+            out.push(SpannedTok { tok: Tok::Template(parts), start: base + byte_at(tok_start), end: base + byte_at(i) });
             can_regex = false;
             continue;
         }
         if ch == '"' || ch == '\'' {
             let q = ch; i += 1;
             let mut s = String::new();
-            while i < chars.len() && chars[i] != q {
-                if chars[i] == '\\' && i + 1 < chars.len() { s.push(read_escape(&chars, &mut i)); }
-                else { s.push(chars[i]); i += 1; }
+            while i < chars.len() && chars[i].1 != q {
+                if chars[i].1 == '\\' && i + 1 < chars.len() { s.push(read_escape(&chars, &mut i)); }
+                else { s.push(chars[i].1); i += 1; }
             }
             if i < chars.len() { i += 1; }
-            out.push(Tok::Str(s));
+            out.push(SpannedTok { tok: Tok::Str(s), start: base + byte_at(tok_start), end: base + byte_at(i) });
             can_regex = false;
             continue;
         }
         if ch.is_ascii_digit() {
             let start = i;
-            if ch == '0' && i + 1 < chars.len() && matches!(chars[i + 1], 'x' | 'X' | 'b' | 'B' | 'o' | 'O') {
-                let base = match chars[i + 1] { 'x' | 'X' => 16, 'b' | 'B' => 2, _ => 8 };
+            if ch == '0' && i + 1 < chars.len() && matches!(chars[i + 1].1, 'x' | 'X' | 'b' | 'B' | 'o' | 'O') {
+                let base_num = match chars[i + 1].1 { 'x' | 'X' => 16, 'b' | 'B' => 2, _ => 8 };
                 i += 2;
                 let ds = i;
-                while i < chars.len() && (chars[i].is_digit(base) || chars[i] == '_') { i += 1; }
-                let digits: String = chars[ds..i].iter().filter(|&&c| c != '_').collect();
-                let n = u64::from_str_radix(&digits, base).unwrap_or(0) as f64;
-                out.push(Tok::Num(n));
+                while i < chars.len() && (chars[i].1.is_digit(base_num) || chars[i].1 == '_') { i += 1; }
+                let digits: String = chars[ds..i].iter().filter(|&&(_, c)| c != '_').map(|&(_, c)| c).collect();
+                let n = u64::from_str_radix(&digits, base_num).unwrap_or(0) as f64;
+                out.push(SpannedTok { tok: Tok::Num(n), start: base + byte_at(tok_start), end: base + byte_at(i) });
             } else {
-                while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.' || chars[i] == '_') { i += 1; }
-                if i < chars.len() && matches!(chars[i], 'e' | 'E') {
+                while i < chars.len() && (chars[i].1.is_ascii_digit() || chars[i].1 == '.' || chars[i].1 == '_') { i += 1; }
+                if i < chars.len() && matches!(chars[i].1, 'e' | 'E') {
                     i += 1;
-                    if i < chars.len() && matches!(chars[i], '+' | '-') { i += 1; }
-                    while i < chars.len() && chars[i].is_ascii_digit() { i += 1; }
+                    if i < chars.len() && matches!(chars[i].1, '+' | '-') { i += 1; }
+                    while i < chars.len() && chars[i].1.is_ascii_digit() { i += 1; }
                 }
-                let raw: String = chars[start..i].iter().filter(|&&c| c != '_').collect();
-                out.push(Tok::Num(raw.parse::<f64>().unwrap_or(0.0)));
+                let raw: String = chars[start..i].iter().filter(|&&(_, c)| c != '_').map(|&(_, c)| c).collect();
+                out.push(SpannedTok { tok: Tok::Num(raw.parse::<f64>().unwrap_or(0.0)), start: base + byte_at(tok_start), end: base + byte_at(i) });
             }
             can_regex = false;
             continue;
         }
         if ch.is_ascii_alphabetic() || ch == '_' || ch == '$' {
             let start = i;
-            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '$') { i += 1; }
-            let word: String = chars[start..i].iter().collect();
+            while i < chars.len() && (chars[i].1.is_ascii_alphanumeric() || chars[i].1 == '_' || chars[i].1 == '$') { i += 1; }
+            let word = src[byte_at(start)..byte_at(i)].to_string();
             can_regex = matches!(word.as_str(), "return" | "throw" | "case" | "in" | "of" | "new" | "typeof" | "void" | "delete" | "await" | "else" | "do" | "instanceof");
-            out.push(Tok::Ident(word));
+            out.push(SpannedTok { tok: Tok::Ident(word), start: base + byte_at(tok_start), end: base + byte_at(i) });
             continue;
         }
-        let s4: String = chars[i..(i + 4).min(chars.len())].iter().collect();
+        let s4 = &src[byte_at(i)..byte_at((i + 4).min(chars.len()))];
         if s4 == ">>>=" {
-            i += 4; out.push(Tok::Op(s4)); can_regex = true; continue;
+            i += 4;
+            out.push(SpannedTok { tok: Tok::Op(s4.to_string()), start: base + byte_at(tok_start), end: base + byte_at(i) });
+            can_regex = true;
+            continue;
         }
-        let s3: String = chars[i..(i + 3).min(chars.len())].iter().collect();
-        if matches!(s3.as_str(), "===" | "!==" | "..." | ">>>" | "**=" | "&&=" | "||=" | "??=" | "<<=" | ">>=") {
-            i += 3; out.push(Tok::Op(s3)); can_regex = true; continue;
+        let s3 = &src[byte_at(i)..byte_at((i + 3).min(chars.len()))];
+        if matches!(s3, "===" | "!==" | "..." | ">>>" | "**=" | "&&=" | "||=" | "??=" | "<<=" | ">>=") {
+            i += 3;
+            out.push(SpannedTok { tok: Tok::Op(s3.to_string()), start: base + byte_at(tok_start), end: base + byte_at(i) });
+            can_regex = true;
+            continue;
         }
-        let s2: String = chars[i..(i + 2).min(chars.len())].iter().collect();
-        if matches!(s2.as_str(), "==" | "!=" | "<=" | ">=" | "&&" | "||" | "??" | "=>" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "++" | "--" | "?." | "**" | "<<" | ">>") {
-            let cr = !matches!(s2.as_str(), "++" | "--");
-            i += 2; out.push(Tok::Op(s2)); can_regex = cr; continue;
+        let s2 = &src[byte_at(i)..byte_at((i + 2).min(chars.len()))];
+        if matches!(s2, "==" | "!=" | "<=" | ">=" | "&&" | "||" | "??" | "=>" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "++" | "--" | "?." | "**" | "<<" | ">>") {
+            let cr = !matches!(s2, "++" | "--");
+            i += 2;
+            out.push(SpannedTok { tok: Tok::Op(s2.to_string()), start: base + byte_at(tok_start), end: base + byte_at(i) });
+            can_regex = cr;
+            continue;
         }
         i += 1;
         if matches!(ch, '(' | ')' | '{' | '}' | '[' | ']' | ',' | ';' | ':' | '.') {
             can_regex = !matches!(ch, ')' | ']' | '}');
-            out.push(Tok::Punct(ch));
+            out.push(SpannedTok { tok: Tok::Punct(ch), start: base + byte_at(tok_start), end: base + byte_at(i) });
         } else {
             can_regex = true;
-            out.push(Tok::Op(ch.to_string()));
+            out.push(SpannedTok { tok: Tok::Op(ch.to_string()), start: base + byte_at(tok_start), end: base + byte_at(i) });
         }
     }
-    out.push(Tok::Eof);
+    let eof_b = base + src.len();
+    out.push(SpannedTok { tok: Tok::Eof, start: eof_b, end: eof_b });
     Ok(out)
 }
 
-fn read_escape(chars: &[char], i: &mut usize) -> char {
+fn read_escape(chars: &[(usize, char)], i: &mut usize) -> char {
     *i += 1;
-    let esc = chars[*i];
+    let esc = chars[*i].1;
     *i += 1;
     match esc {
         'n' => '\n', 'r' => '\r', 't' => '\t', '0' => '\0', '\\' => '\\', '\'' => '\'', '"' => '"', '`' => '`',
         'x' if *i + 2 <= chars.len() => {
-            let h: String = chars[*i..*i + 2].iter().collect();
+            let h: String = chars[*i..*i + 2].iter().map(|&(_, c)| c).collect();
             *i += 2;
             u32::from_str_radix(&h, 16).ok().and_then(char::from_u32).unwrap_or('?')
         }
         'u' => {
-            if chars.get(*i) == Some(&'{') {
+            if chars.get(*i).map(|&(_, c)| c) == Some('{') {
                 *i += 1;
                 let s = *i;
-                while *i < chars.len() && chars[*i] != '}' { *i += 1; }
-                let h: String = chars[s..*i].iter().collect();
+                while *i < chars.len() && chars[*i].1 != '}' { *i += 1; }
+                let h: String = chars[s..*i].iter().map(|&(_, c)| c).collect();
                 if *i < chars.len() { *i += 1; }
                 u32::from_str_radix(&h, 16).ok().and_then(char::from_u32).unwrap_or('?')
             } else if *i + 4 <= chars.len() {
-                let h: String = chars[*i..*i + 4].iter().collect();
+                let h: String = chars[*i..*i + 4].iter().map(|&(_, c)| c).collect();
                 *i += 4;
                 u32::from_str_radix(&h, 16).ok().and_then(char::from_u32).unwrap_or('?')
             } else { 'u' }
@@ -2595,38 +3399,38 @@ fn read_escape(chars: &[char], i: &mut usize) -> char {
     }
 }
 
-fn lex_template(chars: &[char], i: &mut usize) -> Result<Vec<TmplPart>, String> {
-    *i += 1; // skip `
+fn lex_template(src: &str, chars: &[(usize, char)], i: &mut usize, base: usize) -> Result<Vec<TmplPart>, String> {
+    *i += 1;
     let mut parts = Vec::new();
     let mut cur = String::new();
     while *i < chars.len() {
-        let ch = chars[*i];
+        let ch = chars[*i].1;
         if ch == '`' { *i += 1; break; }
         if ch == '\\' && *i + 1 < chars.len() { cur.push(read_escape(chars, i)); continue; }
-        if ch == '$' && chars.get(*i + 1) == Some(&'{') {
+        if ch == '$' && chars.get(*i + 1).map(|&(_, c)| c) == Some('{') {
             if !cur.is_empty() { parts.push(TmplPart::Lit(std::mem::take(&mut cur))); }
             *i += 2;
-            let start = *i;
+            let expr_start = chars.get(*i).map_or(src.len(), |&(b, _)| b);
             let mut depth = 1usize;
             while *i < chars.len() && depth > 0 {
-                match chars[*i] {
+                match chars[*i].1 {
                     '{' => depth += 1,
                     '}' => { depth -= 1; if depth == 0 { break; } }
                     '"' | '\'' => {
-                        let q = chars[*i]; *i += 1;
-                        while *i < chars.len() && chars[*i] != q {
-                            if chars[*i] == '\\' { *i += 1; }
+                        let q = chars[*i].1; *i += 1;
+                        while *i < chars.len() && chars[*i].1 != q {
+                            if chars[*i].1 == '\\' { *i += 1; }
                             *i += 1;
                         }
                     }
-                    '`' => { let _ = lex_template(chars, i)?; continue; }
+                    '`' => { let _ = lex_template(src, chars, i, base)?; continue; }
                     _ => {}
                 }
                 *i += 1;
             }
-            let expr_src: String = chars[start..*i].iter().collect();
+            let expr_end = chars.get(*i).map_or(src.len(), |&(b, _)| b);
             if *i < chars.len() { *i += 1; }
-            parts.push(TmplPart::Expr(lex(&expr_src)?));
+            parts.push(TmplPart::Expr(lex_spanned_at(&src[expr_start..expr_end], base + expr_start)?));
             continue;
         }
         cur.push(ch);
@@ -2662,6 +3466,7 @@ pub struct ClassMember {
     pub kind: MemberKind,
     pub func: (Vec<Param>, Vec<Stmt>, bool),
     pub init: Option<Expr>,
+    pub source: String,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemberKind { Method, Get, Set, Field }
@@ -2684,7 +3489,7 @@ pub enum Stmt {
     For { init: Option<Box<Stmt>>, cond: Option<Expr>, update: Option<Expr>, body: Box<Stmt> },
     ForOf { pat: Pattern, expr: Expr, body: Box<Stmt>, is_in: bool, is_var: bool },
     Switch(Expr, Vec<(Option<Expr>, Vec<Stmt>)>),
-    FnDecl { name: String, params: Vec<Param>, body: Vec<Stmt>, is_async: bool },
+    FnDecl { name: String, params: Vec<Param>, body: Vec<Stmt>, is_async: bool, source: String },
     ClassDecl { name: String, super_expr: Option<Expr>, members: Vec<ClassMember> },
     Try { body: Vec<Stmt>, catch_pat: Option<String>, catch_body: Option<Vec<Stmt>>, finally_body: Option<Vec<Stmt>> },
     Throw(Expr),
@@ -2708,7 +3513,7 @@ pub enum Expr {
     Super,
     Arr(Vec<ArrElem>),
     Obj(Vec<ObjProp>),
-    Fn { params: Vec<Param>, body: Vec<Stmt>, is_async: bool, is_arrow: bool },
+    Fn { params: Vec<Param>, body: Vec<Stmt>, is_async: bool, is_arrow: bool, source: String },
     Class { super_expr: Option<Box<Expr>>, members: Vec<ClassMember> },
     Member(Box<Expr>, String, bool),
     Index(Box<Expr>, Box<Expr>, bool),
@@ -2734,18 +3539,49 @@ pub enum ObjProp {
     Prop(String, Expr),
     Computed(Expr, Expr),
     Spread(Expr),
-    Getter(String, Vec<Param>, Vec<Stmt>),
-    Setter(String, Vec<Param>, Vec<Stmt>),
+    Getter(String, Vec<Param>, Vec<Stmt>, String),
+    Setter(String, Vec<Param>, Vec<Stmt>, String),
 }
 #[derive(Clone, Debug)]
 pub enum CallArg { Val(Expr), Spread(Expr) }
 
 // ---------- PARSER ----------
 
-struct Parser { tokens: Vec<Tok>, pos: usize }
+struct Parser<'a> {
+    tokens: Vec<Tok>,
+    spans: Vec<(usize, usize)>,
+    src: &'a str,
+    pos: usize,
+}
 
-impl Parser {
-    fn new(tokens: Vec<Tok>) -> Self { Self { tokens, pos: 0 } }
+impl Parser<'static> {
+    fn new(tokens: Vec<Tok>) -> Self {
+        Self { tokens, spans: Vec::new(), src: "", pos: 0 }
+    }
+}
+
+impl<'a> Parser<'a> {
+    fn with_source(spanned: Vec<SpannedTok>, src: &'a str) -> Self {
+        let mut tokens = Vec::with_capacity(spanned.len());
+        let mut spans = Vec::with_capacity(spanned.len());
+        for s in spanned {
+            tokens.push(s.tok);
+            spans.push((s.start, s.end));
+        }
+        Self { tokens, spans, src, pos: 0 }
+    }
+    fn slice_span(&self, start_idx: usize, end_idx: usize) -> String {
+        if self.src.is_empty() || start_idx >= end_idx || end_idx == 0 {
+            return String::new();
+        }
+        let Some(&(start, _)) = self.spans.get(start_idx) else { return String::new() };
+        let Some(&(_, end)) = self.spans.get(end_idx - 1) else { return String::new() };
+        if start <= end && end <= self.src.len() && self.src.is_char_boundary(start) && self.src.is_char_boundary(end) {
+            self.src[start..end].to_string()
+        } else {
+            String::new()
+        }
+    }
     fn peek(&self) -> &Tok { self.tokens.get(self.pos).unwrap_or(&Tok::Eof) }
     fn next(&mut self) -> Tok {
         let t = self.peek().clone();
@@ -2822,18 +3658,22 @@ impl Parser {
                 "for" => return self.parse_for(),
                 "switch" => return self.parse_switch(),
                 "async" if matches!(self.tokens.get(self.pos + 1), Some(Tok::Ident(w)) if w == "function") => {
+                    let fn_start = self.pos;
                     self.pos += 2;
                     let name = self.expect_ident()?;
                     let params = self.parse_params()?;
                     let body = self.parse_block_vec()?;
-                    return Ok(Stmt::FnDecl { name, params, body, is_async: true });
+                    let source = self.slice_span(fn_start, self.pos);
+                    return Ok(Stmt::FnDecl { name, params, body, is_async: true, source });
                 }
                 "function" => {
+                    let fn_start = self.pos;
                     self.pos += 1;
                     let name = self.expect_ident()?;
                     let params = self.parse_params()?;
                     let body = self.parse_block_vec()?;
-                    return Ok(Stmt::FnDecl { name, params, body, is_async: false });
+                    let source = self.slice_span(fn_start, self.pos);
+                    return Ok(Stmt::FnDecl { name, params, body, is_async: false, source });
                 }
                 "class" => {
                     self.pos += 1;
@@ -3062,13 +3902,16 @@ impl Parser {
                 o => return Err(format!("expected class member name, got {o:?}")),
             };
             if self.peek() == &Tok::Punct('(') {
+                let params_start = self.pos;
                 let params = self.parse_params()?;
                 let body = self.parse_block_vec()?;
-                members.push(ClassMember { name, is_static, kind, func: (params, body, is_async), init: None });
+                let sig_body = self.slice_span(params_start, self.pos);
+                let source = if sig_body.is_empty() { String::new() } else { format!("{}function{sig_body}", if is_async { "async " } else { "" }) };
+                members.push(ClassMember { name, is_static, kind, func: (params, body, is_async), init: None, source });
             } else {
                 let init = if self.eat_op("=") { Some(self.parse_assign()?) } else { None };
                 let _ = self.eat_punct(';');
-                members.push(ClassMember { name, is_static, kind: MemberKind::Field, func: (Vec::new(), Vec::new(), false), init });
+                members.push(ClassMember { name, is_static, kind: MemberKind::Field, func: (Vec::new(), Vec::new(), false), init, source: String::new() });
             }
         }
         Ok(members)
@@ -3206,33 +4049,42 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<Expr, String> {
         if let Tok::Ident(w) = self.peek().clone() {
             if w == "async" && self.is_arrow_ahead_at(self.pos + 1) {
+                let fn_start = self.pos;
                 self.pos += 1;
                 let params = self.parse_arrow_params()?;
                 self.eat_op("=>");
                 let body = if self.peek() == &Tok::Punct('{') { self.parse_block_vec()? } else { vec![Stmt::Return(Some(self.parse_assign()?))] };
-                return Ok(Expr::Fn { params, body, is_async: true, is_arrow: true });
+                let source = self.slice_span(fn_start, self.pos);
+                return Ok(Expr::Fn { params, body, is_async: true, is_arrow: true, source });
             }
             if w == "async" && matches!(self.tokens.get(self.pos + 1), Some(Tok::Ident(f)) if f == "function") {
+                let fn_start = self.pos;
                 self.pos += 2;
                 if matches!(self.peek(), Tok::Ident(_)) { self.pos += 1; }
                 let params = self.parse_params()?;
                 let body = self.parse_block_vec()?;
-                return Ok(Expr::Fn { params, body, is_async: true, is_arrow: false });
+                let source = self.slice_span(fn_start, self.pos);
+                return Ok(Expr::Fn { params, body, is_async: true, is_arrow: false, source });
             }
             if self.is_arrow_ahead_at(self.pos) {
+                let fn_start = self.pos;
                 let params = self.parse_arrow_params()?;
                 self.eat_op("=>");
                 let body = if self.peek() == &Tok::Punct('{') { self.parse_block_vec()? } else { vec![Stmt::Return(Some(self.parse_assign()?))] };
-                return Ok(Expr::Fn { params, body, is_async: false, is_arrow: true });
+                let source = self.slice_span(fn_start, self.pos);
+                return Ok(Expr::Fn { params, body, is_async: false, is_arrow: true, source });
             }
         }
         if self.peek() == &Tok::Punct('(') && self.is_arrow_ahead_at(self.pos) {
+            let fn_start = self.pos;
             let params = self.parse_params()?;
             self.eat_op("=>");
             let body = if self.peek() == &Tok::Punct('{') { self.parse_block_vec()? } else { vec![Stmt::Return(Some(self.parse_assign()?))] };
-            return Ok(Expr::Fn { params, body, is_async: false, is_arrow: true });
+            let source = self.slice_span(fn_start, self.pos);
+            return Ok(Expr::Fn { params, body, is_async: false, is_arrow: true, source });
         }
 
+        let tok_start = self.pos;
         match self.next() {
             Tok::Num(n) => Ok(Expr::Num(n)),
             Tok::Str(s) => Ok(Expr::Str(s)),
@@ -3242,7 +4094,7 @@ impl Parser {
                 for p in parts {
                     match p {
                         TmplPart::Lit(s) => out.push(TmplPartExpr::Lit(s)),
-                        TmplPart::Expr(toks) => out.push(TmplPartExpr::Expr(Parser::new(toks).parse_expr()?)),
+                        TmplPart::Expr(toks) => out.push(TmplPartExpr::Expr(Parser::with_source(toks, self.src).parse_expr()?)),
                     }
                 }
                 Ok(Expr::Template(out))
@@ -3266,7 +4118,8 @@ impl Parser {
                     if matches!(self.peek(), Tok::Ident(_)) { self.pos += 1; }
                     let params = self.parse_params()?;
                     let body = self.parse_block_vec()?;
-                    Ok(Expr::Fn { params, body, is_async: false, is_arrow: false })
+                    let source = self.slice_span(tok_start, self.pos);
+                    Ok(Expr::Fn { params, body, is_async: false, is_arrow: false, source })
                 }
                 "class" => {
                     if matches!(self.peek(), Tok::Ident(_)) { self.pos += 1; }
@@ -3298,12 +4151,23 @@ impl Parser {
                     if is_obj_mod && matches!(self.peek(), Tok::Ident(w) if matches!(w.as_str(), "get" | "set" | "async")) {
                         let modifier = match self.next() { Tok::Ident(s) => s, _ => unreachable!() };
                         let key = match self.next() { Tok::Ident(s) | Tok::Str(s) => s, Tok::Num(n) => n.to_string(), o => return Err(format!("invalid object key {o:?}")) };
+                        let params_start = self.pos;
                         let params = self.parse_params()?;
                         let body = self.parse_block_vec()?;
+                        let sig_body = self.slice_span(params_start, self.pos);
                         match modifier.as_str() {
-                            "get" => props.push(ObjProp::Getter(key, params, body)),
-                            "set" => props.push(ObjProp::Setter(key, params, body)),
-                            _ => props.push(ObjProp::Prop(key, Expr::Fn { params, body, is_async: true, is_arrow: false })),
+                            "get" => {
+                                let source = if sig_body.is_empty() { String::new() } else { format!("function{sig_body}") };
+                                props.push(ObjProp::Getter(key, params, body, source));
+                            }
+                            "set" => {
+                                let source = if sig_body.is_empty() { String::new() } else { format!("function{sig_body}") };
+                                props.push(ObjProp::Setter(key, params, body, source));
+                            }
+                            _ => {
+                                let source = if sig_body.is_empty() { String::new() } else { format!("async function{sig_body}") };
+                                props.push(ObjProp::Prop(key, Expr::Fn { params, body, is_async: true, is_arrow: false, source }));
+                            }
                         }
                         let _ = self.eat_punct(',');
                         continue;
@@ -3312,9 +4176,12 @@ impl Parser {
                     if self.eat_punct(':') {
                         props.push(ObjProp::Prop(key, self.parse_assign()?));
                     } else if self.peek() == &Tok::Punct('(') {
+                        let params_start = self.pos;
                         let params = self.parse_params()?;
                         let body = self.parse_block_vec()?;
-                        props.push(ObjProp::Prop(key, Expr::Fn { params, body, is_async: false, is_arrow: false }));
+                        let sig_body = self.slice_span(params_start, self.pos);
+                        let source = if sig_body.is_empty() { String::new() } else { format!("function{sig_body}") };
+                        props.push(ObjProp::Prop(key, Expr::Fn { params, body, is_async: false, is_arrow: false, source }));
                     } else {
                         props.push(ObjProp::Prop(key.clone(), Expr::Ident(key)));
                     }
@@ -3363,7 +4230,7 @@ fn expr_has_await(e: &Expr) -> bool {
         Expr::Obj(ps) => ps.iter().any(|p| match p {
             ObjProp::Prop(_, e) | ObjProp::Spread(e) => expr_has_await(e),
             ObjProp::Computed(k, v) => expr_has_await(k) || expr_has_await(v),
-            ObjProp::Getter(_, _, _) | ObjProp::Setter(_, _, _) => false,
+            ObjProp::Getter(_, _, _, _) | ObjProp::Setter(_, _, _, _) => false,
         }),
         Expr::Member(b, _, _) | Expr::Unary(_, b) | Expr::PostInc(b, _) | Expr::DynImport(b) => expr_has_await(b),
         Expr::Index(b, i, _) => expr_has_await(b) || expr_has_await(i),
@@ -3986,10 +4853,10 @@ fn exec_stmt(ctx: &mut JsCtx, env: &EnvRef, stmt: &Stmt, this_val: JsVal, bound_
             }
             Ok(Flow::None(JsVal::Undef))
         }
-        Stmt::FnDecl { name, params, body, is_async } => {
+        Stmt::FnDecl { name, params, body, is_async, source } => {
             let f = JsVal::Func(Rc::new(JsFunc::User {
                 name: name.clone(), params: params.clone(), body: body.clone(), env: env.clone(),
-                is_async: *is_async, is_arrow: false, bound_super,
+                is_async: *is_async, is_arrow: false, bound_super, source: source.clone(),
             }));
             env.borrow_mut().define(name.clone(), f, false);
             Ok(Flow::None(JsVal::Undef))
@@ -4096,10 +4963,10 @@ fn hoist_decls(env: &EnvRef, stmts: &[Stmt], bound_super: Option<Rc<JsClass>>) {
             Stmt::ExportDecl(inner) if matches!(inner.as_ref(), Stmt::FnDecl { .. }) => Some(inner.as_ref()),
             _ => None,
         };
-        if let Some(Stmt::FnDecl { name, params, body, is_async }) = fn_stmt {
+        if let Some(Stmt::FnDecl { name, params, body, is_async, source }) = fn_stmt {
             let f = JsVal::Func(Rc::new(JsFunc::User {
                 name: name.clone(), params: params.clone(), body: body.clone(), env: env.clone(),
-                is_async: *is_async, is_arrow: false, bound_super: bound_super.clone(),
+                is_async: *is_async, is_arrow: false, bound_super: bound_super.clone(), source: source.clone(),
             }));
             env.borrow_mut().define(name.clone(), f, false);
         }
@@ -4223,7 +5090,7 @@ fn build_class(ctx: &mut JsCtx, env: &EnvRef, _name: &str, super_expr: Option<&E
         }
         let f = Rc::new(JsFunc::User {
             name: m.name.clone(), params: m.func.0.clone(), body: m.func.1.clone(), env: env.clone(),
-            is_async: m.func.2, is_arrow: false, bound_super: super_cls.clone(),
+            is_async: m.func.2, is_arrow: false, bound_super: super_cls.clone(), source: m.source.clone(),
         });
         if m.name == "constructor" && !m.is_static {
             ctor = Some(f);
@@ -4388,25 +5255,25 @@ fn eval_expr(ctx: &mut JsCtx, env: &EnvRef, expr: &Expr, this_val: JsVal, bs: Op
                             for (k, v) in &src.borrow().props { o.borrow_mut().props.insert(k.clone(), v.clone()); }
                         }
                     }
-                    ObjProp::Getter(k, params, body) => {
+                    ObjProp::Getter(k, params, body, source) => {
                         o.borrow_mut().getters.insert(k.clone(), Rc::new(JsFunc::User {
                             name: format!("get {k}"), params: params.clone(), body: body.clone(),
-                            env: env.clone(), is_async: false, is_arrow: false, bound_super: bs.clone(),
+                            env: env.clone(), is_async: false, is_arrow: false, bound_super: bs.clone(), source: source.clone(),
                         }));
                     }
-                    ObjProp::Setter(k, params, body) => {
+                    ObjProp::Setter(k, params, body, source) => {
                         o.borrow_mut().setters.insert(k.clone(), Rc::new(JsFunc::User {
                             name: format!("set {k}"), params: params.clone(), body: body.clone(),
-                            env: env.clone(), is_async: false, is_arrow: false, bound_super: bs.clone(),
+                            env: env.clone(), is_async: false, is_arrow: false, bound_super: bs.clone(), source: source.clone(),
                         }));
                     }
                 }
             }
             Ok(JsVal::Obj(o))
         }
-        Expr::Fn { params, body, is_async, is_arrow } => Ok(JsVal::Func(Rc::new(JsFunc::User {
+        Expr::Fn { params, body, is_async, is_arrow, source } => Ok(JsVal::Func(Rc::new(JsFunc::User {
             name: String::new(), params: params.clone(), body: body.clone(), env: env.clone(),
-            is_async: *is_async, is_arrow: *is_arrow, bound_super: bs,
+            is_async: *is_async, is_arrow: *is_arrow, bound_super: bs, source: source.clone(),
         }))),
         Expr::Class { super_expr, members } => {
             Ok(JsVal::Class(build_class(ctx, env, "", super_expr.as_deref(), members)?))
@@ -4721,6 +5588,19 @@ fn get_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str) -> Result<JsVal, JsErr>
                     "body" => return Ok(ctx.doc.as_ref().and_then(|d| d.borrow().body()).map(JsVal::Node).unwrap_or(JsVal::Null)),
                     "cookie" => return Ok(JsVal::Str(ctx.jar.as_ref().map(|j| j.header_for_js(&ctx.page_url)).unwrap_or_default())),
                     _ => {}
+                }
+            }
+            let view = {
+                let g = o.borrow();
+                g.buffer.clone().zip(g.byte_view)
+            };
+            if let Some((buf, (off, len))) = view {
+                if let Ok(idx) = prop.parse::<usize>() {
+                    return Ok(if idx < len {
+                        buf.borrow().get(off + idx).map(|&b| JsVal::Num(b as f64)).unwrap_or(JsVal::Undef)
+                    } else {
+                        JsVal::Undef
+                    });
                 }
             }
             get_obj_prop(ctx, o, prop, target.clone())
@@ -5420,6 +6300,20 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                 }
                 return Ok(());
             }
+            let view = {
+                let g = o.borrow();
+                g.buffer.clone().zip(g.byte_view)
+            };
+            if let Some((buf, (off, len))) = view {
+                if let Ok(idx) = prop.parse::<usize>() {
+                    if idx < len {
+                        if let Some(slot) = buf.borrow_mut().get_mut(off + idx) {
+                            *slot = to_u8_wrap(&val);
+                        }
+                    }
+                    return Ok(());
+                }
+            }
             o.borrow_mut().props.insert(prop.to_string(), val);
             Ok(())
         }
@@ -5654,9 +6548,12 @@ mod tests {
             });
             "#,
         ).unwrap();
-        let reply = ext_js
-            .dispatch_runtime_message(&json!({ "ping": "hi" }), &json!({ "id": "ext_msg", "tab": { "id": 7 } }))
-            .expect("expected sendResponse reply");
+        let reply = match ext_js
+            .dispatch_runtime_message(&json!({ "ping": "hi" }), &json!({ "id": "ext_msg", "tab": { "id": 7 } }), 1)
+        {
+            RuntimeMsgResult::Immediate(v) => v,
+            other => panic!("expected immediate reply, got {other:?}"),
+        };
         assert_eq!(reply["echo"], "hi");
         assert_eq!(reply["from"].as_f64(), Some(7.0));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -5885,5 +6782,153 @@ mod tests {
             "#,
         ).unwrap();
         assert_eq!(js.eval("asyncRes").unwrap().to_str_val(), "108");
+    }
+
+    #[test]
+    fn p2_mutation_observer_abort_text_codec_blob_and_ports() {
+        let doc = Rc::new(RefCell::new(html::parse_html(r#"<html><body><div id="root"></div></body></html>"#)));
+        let mut js = JsEngine::new(Some(doc), "https://example.com/", None, None);
+        let mo_res = js.eval(
+            r#"
+            const root = document.getElementById("root");
+            let seen = 0;
+            let lastType = "";
+            let sameTarget = false;
+            const obs = new MutationObserver((records, o) => {
+                seen += records.length;
+                if (records.length > 0) {
+                    lastType = records[0].type;
+                    sameTarget = records[0].target === root && o === obs;
+                }
+            });
+            obs.observe(root, { childList: true });
+            const child = document.createElement("span");
+            root.appendChild(child);
+            const taken = obs.takeRecords();
+            const child2 = document.createElement("p");
+            root.appendChild(child2);
+            taken.length + ":" + taken[0].type;
+            "#,
+        ).unwrap();
+        assert_eq!(mo_res.to_str_val(), "1:childList");
+        assert_eq!(js.eval("seen + ':' + lastType + ':' + sameTarget").unwrap().to_str_val(), "1:childList:true");
+
+        let abort_codec = js.eval(
+            r#"
+            const pre = AbortSignal.abort("stopped");
+            let preErr = "";
+            fetch("/pre", { signal: pre }).catch(e => { preErr = e.name + ":" + e.message; });
+            let threw = false;
+            try { pre.throwIfAborted(); } catch (e) { threw = e === "stopped"; }
+
+            const ctrl = new AbortController();
+            let abortEv = 0;
+            const onAbort = () => { abortEv++; };
+            ctrl.signal.addEventListener("abort", onAbort);
+            let liveErr = "";
+            fetch("/live", { signal: ctrl.signal }).catch(e => { liveErr = e.name; });
+            ctrl.abort();
+            ctrl.signal.removeEventListener("abort", onAbort);
+
+            const enc = new TextEncoder();
+            const bytes = enc.encode("hi!");
+            const sub = bytes.subarray(0, 2);
+            sub[0] = 72;
+            const slc = bytes.slice(0, 2);
+            slc[0] = 65;
+            const copy = new Uint8Array(bytes.buffer, 0, bytes.byteLength);
+            const extra = Uint8Array.from([1, 2]);
+            const target = new Uint8Array(4);
+            target.set(extra, 2);
+            const dec = new TextDecoder();
+            const decoded = dec.decode(bytes);
+            const abSliced = new Uint8Array(bytes.buffer.slice(1, 3));
+
+            const blob = new Blob(["ab", new Uint8Array([99])], { type: "text/plain" });
+            let blobText = "";
+            let blobLen = 0;
+            blob.text().then(t => { blobText = t; });
+            blob.slice(1, 3).arrayBuffer().then(b => { blobLen = b.byteLength; });
+            [threw, ctrl.signal.aborted, abortEv, bytes[0], slc[0], copy[0], target[2], target[3], decoded, dec.decode(abSliced), blob.size, blob.type].join("|");
+            "#,
+        ).unwrap();
+        assert_eq!(abort_codec.to_str_val(), "true|true|1|72|65|72|1|2|Hi!|i!|3|text/plain");
+        assert_eq!(js.eval("preErr + '|' + liveErr + '|' + blobText + '|' + blobLen").unwrap().to_str_val(), "AbortError:stopped|AbortError|abc|2");
+        assert!(js.ctx.pending_fetches.is_empty());
+
+        let tmp = std::env::temp_dir().join(format!("madify-p2-js-{}", std::process::id()));
+        let ext_dir = tmp.join("ext_p2");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join("manifest.json"), r#"{"manifest_version":3,"name":"P2","version":"1.0","permissions":["storage","scripting"]}"#).unwrap();
+
+        let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        rt.sync(&[("ext_p2".into(), ext_dir, true, false)]);
+
+        let mut ext_js = JsEngine::new(None, "chrome-extension://ext_p2/", Some(rt.clone()), Some("ext_p2"));
+        ext_js.eval(
+            r##"
+            let errOnCb = "none";
+            chrome.storage.local.set("bad-items", () => {
+                errOnCb = chrome.runtime.lastError ? chrome.runtime.lastError.message : "cleared";
+            });
+            let okCleared = "";
+            chrome.storage.local.set({ ok: 1 }, () => {
+                okCleared = chrome.runtime.lastError === null ? "yes" : "no";
+            });
+            let bytesInUse = -1;
+            chrome.storage.local.getBytesInUse(["ok"], n => { bytesInUse = n; });
+            chrome.action.setBadgeTextColor({ color: "#112233" });
+
+            const fnExec = x => x + 10;
+            chrome.scripting.executeScript({ target: { tabId: 3 }, func: fnExec, args: [5] });
+
+            chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+                setTimeout(() => {
+                    sendResponse({ delayed: msg.v * 2 });
+                    sendResponse({ delayed: 999 });
+                }, 0);
+                return true;
+            });
+
+            const p = chrome.runtime.connect({ name: "chan" });
+            let portMsgs = [];
+            let portClosed = false;
+            p.onMessage.addListener(m => { portMsgs.push(m.k); });
+            p.onDisconnect.addListener(() => { portClosed = true; });
+            p.postMessage({ hello: 1 });
+            "##,
+        ).unwrap();
+        assert_eq!(ext_js.eval("errOnCb + '|' + okCleared + '|' + bytesInUse").unwrap().to_str_val(), "items must be object|yes|5");
+        let injected = ext_js.ctx.host_cmds.iter().find_map(|c| match c { HostCmd::InjectScript { js, .. } => Some(js.clone()), _ => None }).unwrap();
+        assert_eq!(injected, "(x => x + 10)(5.0);");
+
+        let d = ext_js.dispatch_runtime_message(&json!({ "v": 21 }), &json!({}), 77);
+        assert!(matches!(d, RuntimeMsgResult::Deferred));
+        ext_js.tick_timers(Instant::now() + Duration::from_millis(5));
+        let async_replies: Vec<(u64, Value)> = ext_js.ctx.out_ext_msgs.iter().filter_map(|m| match m {
+            OutExtMsg::AsyncReply { reply_id, value } => Some((*reply_id, value.clone())),
+            _ => None,
+        }).collect();
+        assert_eq!(async_replies.len(), 1);
+        assert_eq!(async_replies[0].0, 77);
+        assert_eq!(async_replies[0].1["delayed"].as_f64(), Some(42.0));
+
+        let port_id = ext_js.ctx.out_ext_msgs.iter().find_map(|m| match m {
+            OutExtMsg::PortConnect { port_id, name, .. } if name == "chan" => Some(*port_id),
+            _ => None,
+        }).expect("expected PortConnect");
+        assert!(ext_js.ctx.out_ext_msgs.iter().any(|m| matches!(m, OutExtMsg::PortMessage { port_id: pid, from_bg: true, .. } if *pid == port_id)));
+        ext_js.dispatch_port_message(port_id, &json!({ "k": "pong" }));
+        ext_js.dispatch_port_disconnect(port_id);
+        assert_eq!(ext_js.eval("portMsgs.join(',') + '|' + portClosed").unwrap().to_str_val(), "pong|true");
+
+        let mut bg2 = JsEngine::new(None, "chrome-extension://ext_p2/bg.js", Some(rt), Some("ext_p2"));
+        bg2.eval("let gotPort = ''; chrome.runtime.onConnect.addListener(p => { gotPort = p.name; p.onMessage.addListener(m => { gotPort += ':' + m.x; }); });").unwrap();
+        bg2.dispatch_port_connect("ext_p2", 9001, "from-tab", &json!({ "tab": { "id": 1 } }));
+        bg2.dispatch_port_message(9001, &json!({ "x": 7 }));
+        assert_eq!(bg2.eval("gotPort").unwrap().to_str_val(), "from-tab:7");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

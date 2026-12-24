@@ -298,6 +298,24 @@ impl App {
         self.dls.iter().any(|d| d.state == State::Run)
     }
 
+    pub(super) fn dl_active(&self) -> bool {
+        self.dls.iter().any(|d| matches!(d.state, State::Run | State::Paused))
+    }
+
+    pub fn dl_cancel_all(&mut self) {
+        for d in &mut self.dls {
+            if matches!(d.state, State::Run | State::Paused) {
+                if let Some(op) = &d.op {
+                    let _ = op.cancel();
+                }
+                if let Some(job) = &d.job {
+                    job.canceled.store(true, Ordering::Relaxed);
+                    job.paused.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     /// Perbarui semua unduhan yang belum selesai.
     pub(super) fn dl_poll(&mut self) {
         let mut changed = false;
