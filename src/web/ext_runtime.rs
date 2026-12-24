@@ -145,6 +145,8 @@ pub struct DnrCondition {
     pub resource_types: Vec<String>,
     #[serde(rename = "excludedResourceTypes", default)]
     pub excluded_resource_types: Vec<String>,
+    #[serde(default, rename = "domainType")]
+    pub domain_type: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -234,6 +236,7 @@ struct RuntimeInner {
     pending_alarms: VecDeque<(String, Value)>,
     last_alarm_check: Instant,
     locale: String,
+    initialized: bool,
 }
 
 pub struct ExtRuntime {
@@ -251,6 +254,7 @@ impl ExtRuntime {
                 pending_alarms: VecDeque::new(),
                 last_alarm_check: Instant::now(),
                 locale: locale.to_string(),
+                initialized: false,
             }),
             jar,
         })
@@ -276,11 +280,21 @@ impl ExtRuntime {
         self.inner.lock().map(|g| g.tabs.clone()).unwrap_or_default()
     }
 
+    pub fn tab_json_by_id(&self, tab_id: u64) -> Value {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.tabs.iter().find(|t| t.id == tab_id).map(tab_to_json))
+            .unwrap_or(Value::Null)
+    }
+
     pub fn sync(&self, want: &[(String, PathBuf, bool, bool)]) -> (Vec<(String, String)>, Vec<String>) {
         let mut g = match self.inner.lock() {
             Ok(g) => g,
             Err(_) => return (Vec::new(), Vec::new()),
         };
+        let first_sync = !g.initialized;
+        g.initialized = true;
         let data_dir = g.data_dir.clone();
         let locale = g.locale.clone();
         let mut added = Vec::new();
@@ -295,7 +309,9 @@ impl ExtRuntime {
             }
             if let Ok(ext) = load_ext_from_dir(id, dir, &data_dir, &locale, *on) {
                 g.exts.insert(id.clone(), ext);
-                added.push(id.clone());
+                if !first_sync {
+                    added.push(id.clone());
+                }
             }
         }
         let bg = g
@@ -1194,7 +1210,7 @@ fn load_ext_from_dir(id: &str, dir: &Path, data_dir: &Path, locale: &str, on: bo
         let enabled = res["enabled"].as_bool().unwrap_or(false);
         if let Some(p) = res["path"].as_str() {
             if let Some(bytes) = read_ext_file(dir, p) {
-                if let Ok(rules) = serde_json::from_slice::<Vec<DnrRule>>(&bytes) {
+                if let Some(rules) = parse_dnr_rules(&bytes) {
                     if enabled && !sid.is_empty() {
                         enabled_rulesets.insert(sid.clone());
                     }
@@ -1337,10 +1353,21 @@ fn save_dynamic_scripts(data_dir: &Path, id: &str, rules: &[ContentScriptRule]) 
     }
 }
 
+fn parse_dnr_rules(bytes: &[u8]) -> Option<Vec<DnrRule>> {
+    let clean = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let items: Vec<Value> = serde_json::from_slice(clean).ok()?;
+    Some(
+        items
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<DnrRule>(v).ok())
+            .collect(),
+    )
+}
+
 fn load_dnr_dynamic(data_dir: &Path, id: &str) -> Vec<DnrRule> {
     std::fs::read(ext_data_dir(data_dir).join(format!("{id}.dnr.json")))
         .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
+        .and_then(|b| parse_dnr_rules(&b))
         .unwrap_or_default()
 }
 
@@ -1433,7 +1460,8 @@ pub fn tab_to_json(t: &TabSnap) -> Value {
         "active": t.active, "highlighted": t.active, "selected": t.active,
         "pinned": t.pinned, "url": t.url, "title": t.title,
         "status": if t.loading { "loading" } else { "complete" },
-        "audible": t.audible, "mutedInfo": { "muted": t.muted }
+        "audible": t.audible, "mutedInfo": { "muted": t.muted },
+        "lastAccessed": now_ms()
     })
 }
 
@@ -1533,8 +1561,40 @@ pub fn match_pattern(pattern: &str, url: &str) -> bool {
 }
 
 pub fn matches_content_script(rule: &ContentScriptRule, url: &str) -> bool {
-    let inc = rule.matches.iter().any(|p| match_pattern(p, url)) || rule.include_globs.iter().any(|g| glob_match(g, url));
-    inc && !rule.exclude_matches.iter().any(|p| match_pattern(p, url)) && !rule.exclude_globs.iter().any(|g| glob_match(g, url))
+    let inc_match = rule.matches.iter().any(|p| match_pattern(p, url));
+    let inc_glob = rule.include_globs.is_empty() || rule.include_globs.iter().any(|g| glob_match(g, url));
+    inc_match
+        && inc_glob
+        && !rule.exclude_matches.iter().any(|p| match_pattern(p, url))
+        && !rule.exclude_globs.iter().any(|g| glob_match(g, url))
+}
+
+fn registrable_domain(host: &str) -> &str {
+    let h = host.trim_end_matches('.');
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.len() <= 2 {
+        return h;
+    }
+    let sld = parts[parts.len() - 2];
+    let tld = parts[parts.len() - 1];
+    let two_part = matches!(sld.to_ascii_lowercase().as_str(), "co" | "com" | "net" | "org" | "gov" | "edu" | "ac")
+        && tld.len() == 2;
+    let keep = if two_part && parts.len() >= 3 { 3 } else { 2 };
+    let skip = parts.len() - keep;
+    let start: usize = parts[..skip].iter().map(|p| p.len() + 1).sum();
+    &h[start..]
+}
+
+fn same_party_host(a: &str, b: &str) -> bool {
+    let ah = a.trim_end_matches('.').to_ascii_lowercase();
+    let bh = b.trim_end_matches('.').to_ascii_lowercase();
+    if ah == bh {
+        return true;
+    }
+    if ah.parse::<std::net::IpAddr>().is_ok() || bh.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    registrable_domain(&ah) == registrable_domain(&bh)
 }
 
 fn domain_matches(host: &str, domain: &str) -> bool {
@@ -1558,6 +1618,22 @@ fn dnr_matches(cond: &DnrCondition, url: &str, initiator: Option<&str>, resource
         return false;
     }
     let init_host = initiator.map(host_of).unwrap_or("");
+    if let Some(dt) = cond.domain_type.as_deref() {
+        let same_party = !init_host.is_empty() && same_party_host(req_host, init_host);
+        match dt {
+            "firstParty" => {
+                if !init_host.is_empty() && !same_party {
+                    return false;
+                }
+            }
+            "thirdParty" => {
+                if init_host.is_empty() || same_party {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
     let init_inc: Vec<&String> = cond.initiator_domains.iter().chain(cond.domains.iter()).collect();
     if !init_inc.is_empty() && !init_inc.iter().any(|d| domain_matches(init_host, d)) {
         return false;
@@ -1705,6 +1781,70 @@ mod tests {
         assert_eq!(rt2.handle_rpc("ext1", "storage.get", json!({"area":"local","keys":["k"]}), &mut |_| {}).unwrap()["k"], 7);
         assert!(rt2.handle_rpc("ext1", "tabCapture.capture", json!({}), &mut |_| {}).unwrap_err().contains("501"));
         assert!(!is_safe_rel_path("../secret"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn content_script_globs_dnr_domain_type_bom_and_first_sync() {
+        let cs = ContentScriptRule {
+            id: "c1".into(),
+            matches: vec!["https://example.com/*".into()],
+            exclude_matches: vec![],
+            include_globs: vec!["*special*".into()],
+            exclude_globs: vec![],
+            js: vec![],
+            css: vec![],
+            js_code: vec![],
+            run_at: "document_idle".into(),
+            all_frames: false,
+            world: "ISOLATED".into(),
+        };
+        assert!(!matches_content_script(&cs, "https://example.com/normal"));
+        assert!(!matches_content_script(&cs, "https://other.com/special"));
+        assert!(matches_content_script(&cs, "https://example.com/special"));
+
+        let tmp = std::env::temp_dir().join(format!("madify-p3-ext-{}", std::process::id()));
+        let ext1 = tmp.join("ext1");
+        let ext2 = tmp.join("ext2");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&ext1).unwrap();
+        std::fs::create_dir_all(&ext2).unwrap();
+        std::fs::write(
+            ext1.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"E1","version":"1.0",
+                "declarative_net_request":{"rule_resources":[{"id":"r1","enabled":true,"path":"rules.json"}]}}"#,
+        ).unwrap();
+        std::fs::write(
+            ext1.join("rules.json"),
+            "\u{feff}[{\"id\":1,\"action\":{\"type\":\"block\"},\"condition\":{\"urlFilter\":\"||tracker.example^\",\"domainType\":\"thirdParty\"}},{\"id\":\"bad\",\"action\":{}}]",
+        ).unwrap();
+        std::fs::write(
+            ext2.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"E2","version":"1.0"}"#,
+        ).unwrap();
+
+        let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        let (_, added1) = rt.sync(&[("ext1".into(), ext1.clone(), true, false)]);
+        assert!(added1.is_empty());
+        let (_, added2) = rt.sync(&[
+            ("ext1".into(), ext1, true, false),
+            ("ext2".into(), ext2, true, false),
+        ]);
+        assert_eq!(added2, vec!["ext2".to_string()]);
+
+        assert_eq!(
+            rt.evaluate_dnr("https://tracker.example/x.js", Some("https://site.example/"), "script").verdict,
+            DnrVerdict::Block
+        );
+        assert_eq!(
+            rt.evaluate_dnr("https://tracker.example/x.js", Some("https://sub.tracker.example/"), "script").verdict,
+            DnrVerdict::None
+        );
+        assert_eq!(
+            rt.evaluate_dnr("https://tracker.example/x.js", None, "script").verdict,
+            DnrVerdict::None
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

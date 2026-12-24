@@ -60,11 +60,19 @@ fn parse_into(src: &str, doc: &mut Document, open: &mut Vec<NodeId>) {
         flush_text(doc, open, text_start, i);
 
         if src[i..].starts_with("<!--") {
-            let end = src[i + 4..].find("-->").map(|p| i + 4 + p).unwrap_or(src.len());
+            let rest = &src[i + 4..];
+            let (body, next_i) = if rest.starts_with('>') {
+                ("", i + 5)
+            } else if rest.starts_with("->") {
+                ("", i + 6)
+            } else {
+                let end = rest.find("-->").map(|p| i + 4 + p).unwrap_or(src.len());
+                (&src[i + 4..end], (end + 3).min(src.len()))
+            };
             let parent = *open.last().unwrap_or(&doc.root);
-            let cid = doc.create_comment(&src[i + 4..end]);
+            let cid = doc.create_comment(body);
             doc.append_child(parent, cid);
-            i = (end + 3).min(src.len());
+            i = next_i;
             text_start = i;
             continue;
         }
@@ -166,7 +174,11 @@ fn parse_into(src: &str, doc: &mut Document, open: &mut Vec<NodeId>) {
                     }
                 } else {
                     let vstart = j;
-                    while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
+                    while j < bytes.len()
+                        && !bytes[j].is_ascii_whitespace()
+                        && bytes[j] != b'>'
+                        && !(bytes[j] == b'/' && j + 1 < bytes.len() && bytes[j + 1] == b'>')
+                    {
                         j += 1;
                     }
                     attr_val = decode_entities(&src[vstart..j]);
@@ -184,25 +196,7 @@ fn parse_into(src: &str, doc: &mut Document, open: &mut Vec<NodeId>) {
         i = j;
 
         if is_raw_text_tag(&tag) && !self_closing {
-            let close_pat = format!("</{tag}");
-            let mut search = i;
-            let end = loop {
-                match src[search..].to_ascii_lowercase().find(&close_pat) {
-                    Some(rel) => {
-                        let abs = search + rel;
-                        let after = abs + close_pat.len();
-                        let ok = src
-                            .as_bytes()
-                            .get(after)
-                            .is_none_or(|b| *b == b'>' || b.is_ascii_whitespace());
-                        if ok {
-                            break abs;
-                        }
-                        search = after;
-                    }
-                    None => break src.len(),
-                }
-            };
+            let end = find_raw_text_end(bytes, i, &tag);
             let raw_body = &src[i..end];
             let content = if tag == "title" || tag == "textarea" {
                 decode_entities(raw_body)
@@ -228,6 +222,25 @@ fn parse_into(src: &str, doc: &mut Document, open: &mut Vec<NodeId>) {
     flush_text(doc, open, text_start, src.len());
 }
 
+fn find_raw_text_end(bytes: &[u8], start: usize, tag: &str) -> usize {
+    let tb = tag.as_bytes();
+    let plen = 2 + tb.len();
+    let mut pos = start;
+    while pos + plen <= bytes.len() {
+        if bytes[pos] == b'<'
+            && bytes[pos + 1] == b'/'
+            && bytes[pos + 2..pos + plen].eq_ignore_ascii_case(tb)
+            && bytes
+                .get(pos + plen)
+                .is_none_or(|b| *b == b'>' || b.is_ascii_whitespace())
+        {
+            return pos;
+        }
+        pos += 1;
+    }
+    bytes.len()
+}
+
 fn close_tag(doc: &Document, open: &mut Vec<NodeId>, tag: &str) {
     if let Some(pos) = open
         .iter()
@@ -238,6 +251,52 @@ fn close_tag(doc: &Document, open: &mut Vec<NodeId>, tag: &str) {
 }
 
 fn auto_close_before(doc: &Document, open: &mut Vec<NodeId>, next_tag: &str) {
+    match next_tag {
+        "tr" => {
+            if let Some(pos) = open.iter().rposition(|&id| {
+                doc.elem(id)
+                    .is_some_and(|e| matches!(e.tag.as_str(), "table" | "thead" | "tbody" | "tfoot"))
+            }) {
+                if open[pos + 1..].iter().any(|&id| {
+                    doc.elem(id)
+                        .is_some_and(|e| matches!(e.tag.as_str(), "tr" | "td" | "th"))
+                }) {
+                    open.truncate(pos + 1);
+                }
+            }
+            return;
+        }
+        "td" | "th" => {
+            if let Some(pos) = open
+                .iter()
+                .rposition(|&id| doc.elem(id).is_some_and(|e| e.tag == "tr"))
+            {
+                if open[pos + 1..].iter().any(|&id| {
+                    doc.elem(id)
+                        .is_some_and(|e| matches!(e.tag.as_str(), "td" | "th"))
+                }) {
+                    open.truncate(pos + 1);
+                }
+            }
+            return;
+        }
+        "li" => {
+            if let Some(pos) = open.iter().rposition(|&id| {
+                doc.elem(id)
+                    .is_some_and(|e| matches!(e.tag.as_str(), "ul" | "ol"))
+            }) {
+                if open[pos + 1..]
+                    .iter()
+                    .any(|&id| doc.elem(id).is_some_and(|e| e.tag == "li"))
+                {
+                    open.truncate(pos + 1);
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+
     let top_tag = open
         .last()
         .and_then(|&id| doc.elem(id))
@@ -272,10 +331,7 @@ fn auto_close_before(doc: &Document, open: &mut Vec<NodeId>, next_tag: &str) {
         {
             true
         }
-        (Some("li"), "li") => true,
         (Some("dt" | "dd"), "dt" | "dd") => true,
-        (Some("td" | "th"), "td" | "th" | "tr") => true,
-        (Some("tr"), "tr") => true,
         (Some("option"), "option" | "optgroup") => true,
         (Some("head"), "body") => true,
         _ => false,
@@ -295,7 +351,7 @@ pub fn decode_entities(s: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'&' {
             if let Some(rel) = s[i + 1..].find(';') {
-                if rel > 0 && rel <= 12 {
+                if rel > 0 && rel <= 32 {
                     let ent = &s[i + 1..i + 1 + rel];
                     if let Some(decoded) = resolve_entity(ent) {
                         out.push_str(&decoded);
@@ -312,22 +368,62 @@ pub fn decode_entities(s: &str) -> String {
     out
 }
 
+fn numeric_entity_char(code: u32) -> Option<char> {
+    if code == 0 {
+        return Some('\u{FFFD}');
+    }
+    let mapped = match code {
+        128 => 0x20AC,
+        130 => 0x201A,
+        131 => 0x0192,
+        132 => 0x201E,
+        133 => 0x2026,
+        134 => 0x2020,
+        135 => 0x2021,
+        136 => 0x02C6,
+        137 => 0x2030,
+        138 => 0x0160,
+        139 => 0x2039,
+        140 => 0x0152,
+        142 => 0x017D,
+        145 => 0x2018,
+        146 => 0x2019,
+        147 => 0x201C,
+        148 => 0x201D,
+        149 => 0x2022,
+        150 => 0x2013,
+        151 => 0x2014,
+        152 => 0x02DC,
+        153 => 0x2122,
+        154 => 0x0161,
+        155 => 0x203A,
+        156 => 0x0153,
+        158 => 0x017E,
+        159 => 0x0178,
+        other => other,
+    };
+    char::from_u32(mapped)
+}
+
 fn resolve_entity(ent: &str) -> Option<String> {
     if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
         let code = u32::from_str_radix(hex, 16).ok()?;
-        return char::from_u32(code).map(|c| c.to_string());
+        return numeric_entity_char(code).map(|c| c.to_string());
     }
     if let Some(dec) = ent.strip_prefix('#') {
         let code = dec.parse::<u32>().ok()?;
-        return char::from_u32(code).map(|c| c.to_string());
+        return numeric_entity_char(code).map(|c| c.to_string());
     }
     let s = match ent {
         "amp" => "&",
         "lt" => "<",
         "gt" => ">",
         "quot" => "\"",
-        "apos" | "#39" => "'",
+        "apos" => "'",
         "nbsp" => "\u{00A0}",
+        "ensp" => "\u{2002}",
+        "emsp" => "\u{2003}",
+        "thinsp" => "\u{2009}",
         "copy" => "©",
         "reg" => "®",
         "trade" => "™",
@@ -336,11 +432,24 @@ fn resolve_entity(ent: &str) -> Option<String> {
         "hellip" => "…",
         "laquo" => "«",
         "raquo" => "»",
+        "lsaquo" => "‹",
+        "rsaquo" => "›",
         "bull" => "•",
         "middot" => "·",
+        "minus" => "−",
         "times" => "×",
         "divide" => "÷",
         "plusmn" => "±",
+        "le" => "≤",
+        "ge" => "≥",
+        "ne" => "≠",
+        "infin" => "∞",
+        "frac12" => "½",
+        "frac14" => "¼",
+        "frac34" => "¾",
+        "micro" => "µ",
+        "para" => "¶",
+        "sect" => "§",
         "euro" => "€",
         "pound" => "£",
         "yen" => "¥",
@@ -354,6 +463,17 @@ fn resolve_entity(ent: &str) -> Option<String> {
         "rarr" => "→",
         "uarr" => "↑",
         "darr" => "↓",
+        "harr" => "↔",
+        "eacute" => "é",
+        "egrave" => "è",
+        "aacute" => "á",
+        "oacute" => "ó",
+        "uacute" => "ú",
+        "uuml" => "ü",
+        "ouml" => "ö",
+        "auml" => "ä",
+        "ntilde" => "ñ",
+        "ccedil" => "ç",
         _ => return None,
     };
     Some(s.to_string())
@@ -387,5 +507,34 @@ mod tests {
         assert_eq!(doc.query_selector_all(doc.root, "tr").len(), 2);
         assert_eq!(doc.query_selector_all(doc.root, "td").len(), 3);
         assert_eq!(decode_entities("&#65;&#x42;&copy;"), "AB©");
+    }
+
+    #[test]
+    fn empty_comments_nested_tr_unquoted_self_close_and_entities() {
+        let doc = parse_html("<!--><!---><p>OK</p>");
+        assert_eq!(doc.query_selector_all(doc.root, "p").len(), 1);
+        assert_eq!(doc.text_content(doc.root), "OK");
+
+        let tbl = parse_html("<table><tr><td><b>A<tr><td><i>B</table><ul><li><span>1<li>2</ul>");
+        assert_eq!(tbl.query_selector_all(tbl.root, "tr").len(), 2);
+        assert_eq!(tbl.query_selector_all(tbl.root, "td").len(), 2);
+        assert_eq!(tbl.query_selector_all(tbl.root, "li").len(), 2);
+        let trs = tbl.query_selector_all(tbl.root, "tr");
+        assert_eq!(tbl.parent_of(trs[1]), tbl.parent_of(trs[0]));
+
+        let img = parse_html("<img src=foo/bar.png/>");
+        let el = img.query_selector(img.root, "img").unwrap();
+        assert_eq!(img.get_attr(el, "src"), Some("foo/bar.png"));
+
+        let raw = parse_html("<STYLE>a{color:red}</STYLE><p>Z</p>");
+        assert_eq!(raw.inline_styles(), vec!["a{color:red}"]);
+        assert_eq!(raw.query_selector_all(raw.root, "p").len(), 1);
+
+        assert_eq!(decode_entities("&#0;&#128;&#151;"), "\u{FFFD}€—");
+        assert_eq!(
+            decode_entities("&eacute;&egrave;&aacute;&oacute;&uacute;&uuml;&ouml;&auml;&ntilde;&ccedil;"),
+            "éèáóúüöäñç"
+        );
+        assert_eq!(decode_entities("&ensp;&emsp;&thinsp;&le;&ge;&ne;&infin;&frac12;&harr;&lsaquo;&rsaquo;&micro;&para;&sect;&minus;"), "\u{2002}\u{2003}\u{2009}≤≥≠∞½↔‹›µ¶§−");
     }
 }

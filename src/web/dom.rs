@@ -586,6 +586,19 @@ impl Document {
             .unwrap_or_default()
     }
 
+    pub fn base_href(&self) -> Option<String> {
+        for id in self.iter_elements(self.root) {
+            if let Some(e) = self.elem(id) {
+                if e.tag == "base" {
+                    if let Some(href) = e.get_attr("href").map(str::trim).filter(|s| !s.is_empty()) {
+                        return Some(href.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn set_title(&mut self, text: &str) {
         if let Some(id) = self.find_first_tag("title") {
             self.set_text_content(id, text);
@@ -767,7 +780,7 @@ impl Document {
                     "w": w,
                     "h": h,
                     "d": 0,
-                    "p": base.raw,
+                    "p": false,
                     "t": caption,
                 }));
             }
@@ -825,8 +838,8 @@ impl Document {
     }
 
     pub fn query_selector_all(&self, scope: NodeId, selector: &str) -> Vec<NodeId> {
-        let groups: Vec<Vec<(Option<char>, SimpleCompound)>> = selector
-            .split(',')
+        let groups: Vec<Vec<(Option<char>, SimpleCompound)>> = split_selector_list(selector)
+            .into_iter()
             .filter_map(|g| {
                 let chain = parse_selector_chain(g.trim());
                 (!chain.is_empty()).then_some(chain)
@@ -840,7 +853,7 @@ impl Document {
             if id == scope && matches!(self.nodes[scope.0].kind, NodeKind::Element(_)) {
                 continue;
             }
-            if groups.iter().any(|chain| self.matches_chain(id, chain)) {
+            if groups.iter().any(|chain| self.matches_chain(id, chain, None, None)) {
                 out.push(id);
             }
         }
@@ -848,47 +861,87 @@ impl Document {
     }
 
     pub fn matches_selector(&self, id: NodeId, selector: &str) -> bool {
-        selector.split(',').any(|g| {
+        self.matches_selector_with_state(id, selector, None, None)
+    }
+
+    pub fn matches_selector_with_state(
+        &self,
+        id: NodeId,
+        selector: &str,
+        hovered: Option<NodeId>,
+        focused: Option<NodeId>,
+    ) -> bool {
+        split_selector_list(selector).into_iter().any(|g| {
             let chain = parse_selector_chain(g.trim());
-            !chain.is_empty() && self.matches_chain(id, &chain)
+            !chain.is_empty() && self.matches_chain(id, &chain, hovered, focused)
         })
     }
 
-    fn matches_chain(&self, id: NodeId, chain: &[(Option<char>, SimpleCompound)]) -> bool {
-        let Some((_, last)) = chain.last() else { return false };
-        if !self.matches_compound(id, last) {
-            return false;
-        }
-        let mut cur = id;
-        for idx in (0..chain.len() - 1).rev() {
-            let comb = chain[idx + 1].0.unwrap_or(' ');
-            let target = &chain[idx].1;
-            if comb == '>' {
-                let Some(p) = self.nodes[cur.0].parent else { return false };
-                if !self.matches_compound(p, target) {
-                    return false;
-                }
-                cur = p;
-            } else {
-                let mut found = None;
-                let mut p = self.nodes[cur.0].parent;
-                while let Some(anc) = p {
-                    if self.matches_compound(anc, target) {
-                        found = Some(anc);
-                        break;
-                    }
-                    p = self.nodes[anc.0].parent;
-                }
-                match found {
-                    Some(anc) => cur = anc,
-                    None => return false,
-                }
-            }
-        }
-        true
+    fn matches_chain(
+        &self,
+        id: NodeId,
+        chain: &[(Option<char>, SimpleCompound)],
+        hovered: Option<NodeId>,
+        focused: Option<NodeId>,
+    ) -> bool {
+        self.matches_chain_at(id, chain, chain.len(), hovered, focused)
     }
 
-    fn matches_compound(&self, id: NodeId, comp: &SimpleCompound) -> bool {
+    fn matches_chain_at(
+        &self,
+        id: NodeId,
+        chain: &[(Option<char>, SimpleCompound)],
+        len: usize,
+        hovered: Option<NodeId>,
+        focused: Option<NodeId>,
+    ) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let (comb, comp) = &chain[len - 1];
+        if !self.matches_compound(id, comp, hovered, focused) {
+            return false;
+        }
+        if len == 1 {
+            return true;
+        }
+        match comb.unwrap_or(' ') {
+            '>' => self.nodes[id.0]
+                .parent
+                .is_some_and(|p| self.matches_chain_at(p, chain, len - 1, hovered, focused)),
+            '+' => self
+                .prev_element_sibling(id)
+                .is_some_and(|prev| self.matches_chain_at(prev, chain, len - 1, hovered, focused)),
+            '~' => {
+                let mut cur = self.prev_element_sibling(id);
+                while let Some(prev) = cur {
+                    if self.matches_chain_at(prev, chain, len - 1, hovered, focused) {
+                        return true;
+                    }
+                    cur = self.prev_element_sibling(prev);
+                }
+                false
+            }
+            _ => {
+                let mut cur = self.nodes[id.0].parent;
+                while let Some(anc) = cur {
+                    if self.matches_chain_at(anc, chain, len - 1, hovered, focused) {
+                        return true;
+                    }
+                    cur = self.nodes[anc.0].parent;
+                }
+                false
+            }
+        }
+    }
+
+    fn matches_compound(
+        &self,
+        id: NodeId,
+        comp: &SimpleCompound,
+        hovered: Option<NodeId>,
+        focused: Option<NodeId>,
+    ) -> bool {
         let Some(e) = self.elem(id) else { return false };
         if let Some(tag) = &comp.tag {
             if tag != "*" && !e.tag.eq_ignore_ascii_case(tag) {
@@ -921,7 +974,97 @@ impl Document {
                 }
             }
         }
+        for pseudo in &comp.pseudos {
+            if !self.matches_pseudo(id, pseudo, hovered, focused) {
+                return false;
+            }
+        }
         true
+    }
+
+    fn matches_pseudo(
+        &self,
+        id: NodeId,
+        pseudo: &str,
+        hovered: Option<NodeId>,
+        focused: Option<NodeId>,
+    ) -> bool {
+        if pseudo.starts_with(':') {
+            return false;
+        }
+        let (name_raw, arg) = match pseudo.find('(') {
+            Some(pos) => (
+                &pseudo[..pos],
+                pseudo.strip_suffix(')').map(|s| &s[pos + 1..]),
+            ),
+            None => (pseudo, None),
+        };
+        let name = name_raw.to_ascii_lowercase();
+        let Some(e) = self.elem(id) else { return false };
+        match name.as_str() {
+            "before" | "after" | "selection" | "placeholder" | "backdrop" | "first-line"
+            | "first-letter" => false,
+            "root" => self.document_element() == Some(id),
+            "hover" => hovered.is_some_and(|h| h == id || self.is_ancestor(id, h)),
+            "focus" => focused == Some(id),
+            "not" => {
+                let Some(inner) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                !split_selector_list(inner).into_iter().any(|s| {
+                    let t = s.trim();
+                    !t.is_empty() && self.matches_selector_with_state(id, t, hovered, focused)
+                })
+            }
+            "is" | "where" => {
+                let Some(inner) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                split_selector_list(inner).into_iter().any(|s| {
+                    let t = s.trim();
+                    !t.is_empty() && self.matches_selector_with_state(id, t, hovered, focused)
+                })
+            }
+            "first-child" => self.parent_of(id).is_some() && self.prev_element_sibling(id).is_none(),
+            "last-child" => self.parent_of(id).is_some() && self.next_element_sibling(id).is_none(),
+            "only-child" => {
+                self.parent_of(id).is_some()
+                    && self.prev_element_sibling(id).is_none()
+                    && self.next_element_sibling(id).is_none()
+            }
+            "nth-child" => {
+                let Some(expr) = arg else { return false };
+                let Some(parent) = self.parent_of(id) else { return false };
+                let Some(pos) = self
+                    .element_children_of(parent)
+                    .into_iter()
+                    .position(|c| c == id)
+                else {
+                    return false;
+                };
+                matches_nth(expr, pos + 1)
+            }
+            "empty" => self.nodes[id.0].children.iter().all(|&c| match &self.nodes[c.0].kind {
+                NodeKind::Comment(_) => true,
+                NodeKind::Text(t) => t.is_empty(),
+                _ => false,
+            }),
+            "disabled" => {
+                matches!(
+                    e.tag.as_str(),
+                    "button" | "input" | "select" | "textarea" | "option" | "fieldset"
+                ) && e.get_attr("disabled").is_some()
+            }
+            "enabled" => {
+                matches!(
+                    e.tag.as_str(),
+                    "button" | "input" | "select" | "textarea" | "option" | "fieldset"
+                ) && e.get_attr("disabled").is_none()
+            }
+            "checked" => e.checked || (e.tag == "option" && e.get_attr("selected").is_some()),
+            "link" | "any-link" => matches!(e.tag.as_str(), "a" | "area") && e.get_attr("href").is_some(),
+            _ => false,
+        }
     }
 
     pub fn closest_tag(&self, mut id: NodeId, tag: &str) -> Option<NodeId> {
@@ -1061,6 +1204,80 @@ struct SimpleCompound {
     id: Option<String>,
     classes: Vec<String>,
     attrs: Vec<(String, Option<String>, Option<String>)>,
+    pseudos: Vec<String>,
+}
+
+fn split_selector_list(sel: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let b = sel.as_bytes();
+    let mut start = 0usize;
+    let mut parens = 0i32;
+    let mut brackets = 0i32;
+    let mut quote: Option<u8> = None;
+    for i in 0..b.len() {
+        if let Some(q) = quote {
+            if b[i] == q && (i == 0 || b[i - 1] != b'\\') {
+                quote = None;
+            }
+            continue;
+        }
+        match b[i] {
+            b'"' | b'\'' => quote = Some(b[i]),
+            b'(' => parens += 1,
+            b')' => parens = (parens - 1).max(0),
+            b'[' => brackets += 1,
+            b']' => brackets = (brackets - 1).max(0),
+            b',' if parens == 0 && brackets == 0 => {
+                out.push(&sel[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < sel.len() {
+        out.push(&sel[start..]);
+    }
+    out
+}
+
+fn matches_nth(expr: &str, idx: usize) -> bool {
+    let cleaned: String = expr
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if cleaned == "odd" {
+        return idx % 2 == 1;
+    }
+    if cleaned == "even" {
+        return idx % 2 == 0;
+    }
+    let i = idx as i32;
+    if let Some((a_str, b_str)) = cleaned.split_once('n') {
+        let a = match a_str {
+            "" | "+" => 1,
+            "-" => -1,
+            s => match s.parse::<i32>() {
+                Ok(v) => v,
+                Err(_) => return false,
+            },
+        };
+        let b = if b_str.is_empty() {
+            0
+        } else {
+            match b_str.parse::<i32>() {
+                Ok(v) => v,
+                Err(_) => return false,
+            }
+        };
+        if a == 0 {
+            return i == b;
+        }
+        let diff = i - b;
+        diff % a == 0 && diff / a >= 0
+    } else {
+        cleaned.parse::<i32>().is_ok_and(|n| n > 0 && i == n)
+    }
 }
 
 fn parse_selector_chain(sel: &str) -> Vec<(Option<char>, SimpleCompound)> {
@@ -1078,14 +1295,17 @@ fn parse_selector_chain(sel: &str) -> Vec<(Option<char>, SimpleCompound)> {
         if i >= bytes.len() {
             break;
         }
-        if bytes[i] == b'>' {
-            pending_comb = Some('>');
+        if matches!(bytes[i], b'>' | b'+' | b'~') {
+            pending_comb = Some(bytes[i] as char);
             i += 1;
             continue;
         }
         let mut comp = SimpleCompound::default();
         let mut matched_any = false;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'>' | b'+' | b'~')
+        {
             matched_any = true;
             match bytes[i] {
                 b'#' => {
@@ -1106,6 +1326,9 @@ fn parse_selector_chain(sel: &str) -> Vec<(Option<char>, SimpleCompound)> {
                 }
                 b'[' => {
                     i += 1;
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
                     let name_start = i;
                     while i < bytes.len()
                         && !matches!(bytes[i], b'=' | b'^' | b'$' | b'*' | b'~' | b']')
@@ -1134,7 +1357,7 @@ fn parse_selector_chain(sel: &str) -> Vec<(Option<char>, SimpleCompound)> {
                         let vstart = i;
                         while i < bytes.len() {
                             if let Some(q) = quote {
-                                if bytes[i] == q {
+                                if bytes[i] == q && (i == 0 || bytes[i - 1] != b'\\') {
                                     break;
                                 }
                             } else if bytes[i] == b']' {
@@ -1142,7 +1365,12 @@ fn parse_selector_chain(sel: &str) -> Vec<(Option<char>, SimpleCompound)> {
                             }
                             i += 1;
                         }
-                        val = Some(sel[vstart..i].to_string());
+                        let raw_val = &sel[vstart..i];
+                        val = Some(if quote.is_some() {
+                            raw_val.to_string()
+                        } else {
+                            raw_val.trim().to_string()
+                        });
                         if quote.is_some() && i < bytes.len() {
                             i += 1;
                         }
@@ -1158,15 +1386,43 @@ fn parse_selector_chain(sel: &str) -> Vec<(Option<char>, SimpleCompound)> {
                     }
                 }
                 b':' => {
-                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                    let start = i;
+                    if i < bytes.len() && bytes[i] == b':' {
                         i += 1;
+                    }
+                    while i < bytes.len() && is_ident_char(bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] == b'(' {
+                        let mut depth = 1i32;
+                        let mut quote: Option<u8> = None;
+                        i += 1;
+                        while i < bytes.len() && depth > 0 {
+                            if let Some(q) = quote {
+                                if bytes[i] == q && (i == 0 || bytes[i - 1] != b'\\') {
+                                    quote = None;
+                                }
+                                i += 1;
+                                continue;
+                            }
+                            match bytes[i] {
+                                b'"' | b'\'' => quote = Some(bytes[i]),
+                                b'(' => depth += 1,
+                                b')' => depth -= 1,
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                    }
+                    let p = sel[start..i].to_string();
+                    if !p.is_empty() {
+                        comp.pseudos.push(p);
                     }
                 }
                 _ => {
                     let start = i;
-                    while i < bytes.len()
-                        && (is_ident_char(bytes[i]) || bytes[i] == b'*')
-                    {
+                    while i < bytes.len() && (is_ident_char(bytes[i]) || bytes[i] == b'*') {
                         i += 1;
                     }
                     if i > start {
@@ -1271,6 +1527,58 @@ mod tests {
         assert_eq!(v["items"].as_array().unwrap().len(), 2);
         assert_eq!(v["items"][0]["src"], "https://example.com/v/clip.mp4");
         assert_eq!(v["items"][0]["t"], "Clip One");
+        assert_eq!(v["items"][0]["p"], false);
         assert_eq!(v["items"][1]["kind"], "hls");
+    }
+
+    #[test]
+    fn base_href_combinators_and_pseudos() {
+        let doc = html::parse_html(
+            r#"<html><head><base href="https://example.com/app/"></head>
+            <body>
+              <div id="wrap" title="a b" data-x="a,b">
+                <p id="p1" class="lead"><a id="lnk" href="/go">Go</a></p>
+                <span id="s1">One</span>
+                <p id="p2" class="note">Two</p>
+                <em id="e1"></em>
+                <input id="chk" type="checkbox" checked disabled>
+                <input id="txt" type="text">
+              </div>
+            </body></html>"#,
+        );
+        assert_eq!(doc.base_href().as_deref(), Some("https://example.com/app/"));
+
+        let html_el = doc.document_element().unwrap();
+        let wrap = doc.get_element_by_id("wrap").unwrap();
+        let p1 = doc.get_element_by_id("p1").unwrap();
+        let lnk = doc.get_element_by_id("lnk").unwrap();
+        let p2 = doc.get_element_by_id("p2").unwrap();
+        let e1 = doc.get_element_by_id("e1").unwrap();
+        let chk = doc.get_element_by_id("chk").unwrap();
+        let txt = doc.get_element_by_id("txt").unwrap();
+
+        assert!(doc.matches_selector(html_el, ":root"));
+        assert!(!doc.matches_selector(wrap, ":root"));
+        assert!(doc.matches_selector(wrap, "[title=\"a b\"][data-x=\"a,b\"]"));
+        assert!(doc.matches_selector(p2, "span + p"));
+        assert!(doc.matches_selector(p2, "p.lead ~ p.note"));
+        assert!(doc.matches_selector(p1, "p:first-child"));
+        assert!(doc.matches_selector(txt, "input:last-child"));
+        assert!(doc.matches_selector(p2, "div > :nth-child(odd)"));
+        assert!(doc.matches_selector(p2, "p:not(.lead)"));
+        assert!(doc.matches_selector(p2, ":is(span, p.note)"));
+        assert!(doc.matches_selector(p1, ":where(.lead)"));
+        assert!(doc.matches_selector(e1, ":empty"));
+        assert!(!doc.matches_selector(p1, ":empty"));
+        assert!(doc.matches_selector(chk, ":checked:disabled"));
+        assert!(doc.matches_selector(txt, ":enabled"));
+        assert!(doc.matches_selector(lnk, ":link:any-link"));
+        assert!(!doc.matches_selector(p1, "p::before"));
+        assert!(!doc.matches_selector(p1, "p:before"));
+        assert!(!doc.matches_selector(p1, "p:unknown-pseudo"));
+        assert!(doc.matches_selector_with_state(wrap, "div:hover", Some(lnk), None));
+        assert!(doc.matches_selector_with_state(p1, "p:hover", Some(lnk), None));
+        assert!(doc.matches_selector_with_state(txt, "input:focus", None, Some(txt)));
+        assert!(!doc.matches_selector_with_state(p2, "div:hover", Some(lnk), None));
     }
 }

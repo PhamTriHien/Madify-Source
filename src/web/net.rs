@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{s, w, HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
@@ -111,6 +111,10 @@ pub struct StoredCookie {
     pub http_only: bool,
     #[serde(default)]
     pub same_site: Option<String>,
+    #[serde(default)]
+    pub host_only: bool,
+    #[serde(default)]
+    pub expires_epoch: Option<u64>,
 }
 
 #[derive(Default)]
@@ -121,10 +125,12 @@ pub struct CookieJar {
 
 impl CookieJar {
     pub fn new(persist_path: Option<PathBuf>) -> Arc<Self> {
+        let now = now_epoch_secs();
         let initial = persist_path
             .as_ref()
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice::<Vec<StoredCookie>>(&b).ok())
+            .map(|list| list.into_iter().filter(|c| !is_expired(c, now)).collect())
             .unwrap_or_default();
         Arc::new(Self {
             cookies: Mutex::new(initial),
@@ -142,13 +148,16 @@ impl CookieJar {
     }
 
     fn header_for_inner(&self, url: &ParsedUrl, include_http_only: bool) -> String {
-        let Ok(g) = self.cookies.lock() else { return String::new() };
+        let Ok(mut g) = self.cookies.lock() else { return String::new() };
+        if self.evict_expired(&mut g, now_epoch_secs()) {
+            self.save_locked(&g);
+        }
         let secure = url.scheme == "https";
         let path = if url.path.is_empty() { "/" } else { &url.path };
         g.iter()
             .filter(|c| {
-                domain_matches(&url.host, &c.domain)
-                    && path.starts_with(&c.path)
+                cookie_domain_matches(&url.host, c)
+                    && path_matches(path, &c.path)
                     && (!c.secure || secure)
                     && (include_http_only || !c.http_only)
             })
@@ -159,14 +168,21 @@ impl CookieJar {
 
     pub fn set_from_document(&self, url: &str, raw: &str) {
         let Some(parsed) = ParsedUrl::parse(url) else { return };
-        if raw.split(';').skip(1).any(|a| a.trim().eq_ignore_ascii_case("httponly")) {
+        if raw.split(';').skip(1).any(|a| {
+            let t = a.trim();
+            t.eq_ignore_ascii_case("httponly")
+                || (t.eq_ignore_ascii_case("secure") && !parsed.scheme.eq_ignore_ascii_case("https"))
+        }) {
             return;
         }
         let Some(pair) = raw.split(';').next() else { return };
         let Some((name, _)) = pair.split_once('=') else { return };
         let name = name.trim();
-        if let Ok(g) = self.cookies.lock() {
-            if g.iter().any(|c| domain_matches(&parsed.host, &c.domain) && c.name == name && c.http_only) {
+        if let Ok(mut g) = self.cookies.lock() {
+            if self.evict_expired(&mut g, now_epoch_secs()) {
+                self.save_locked(&g);
+            }
+            if g.iter().any(|c| cookie_domain_matches(&parsed.host, c) && c.name == name && c.http_only) {
                 return;
             }
         }
@@ -175,21 +191,27 @@ impl CookieJar {
 
     pub fn ext_get(&self, url: &str, name: &str) -> Option<Value> {
         let u = ParsedUrl::parse(url)?;
-        let g = self.cookies.lock().ok()?;
+        let mut g = self.cookies.lock().ok()?;
+        if self.evict_expired(&mut g, now_epoch_secs()) {
+            self.save_locked(&g);
+        }
         let path = if u.path.is_empty() { "/" } else { &u.path };
         g.iter()
-            .find(|c| domain_matches(&u.host, &c.domain) && path.starts_with(&c.path) && c.name == name)
+            .find(|c| cookie_domain_matches(&u.host, c) && path_matches(path, &c.path) && c.name == name)
             .map(cookie_to_json)
     }
 
     pub fn ext_get_all(&self, url: Option<&str>, domain: Option<&str>, name: Option<&str>) -> Vec<Value> {
         let parsed_url = url.and_then(ParsedUrl::parse);
-        let Ok(g) = self.cookies.lock() else { return Vec::new() };
+        let Ok(mut g) = self.cookies.lock() else { return Vec::new() };
+        if self.evict_expired(&mut g, now_epoch_secs()) {
+            self.save_locked(&g);
+        }
         g.iter()
             .filter(|c| {
                 parsed_url.as_ref().is_none_or(|u| {
                     let path = if u.path.is_empty() { "/" } else { &u.path };
-                    domain_matches(&u.host, &c.domain) && path.starts_with(&c.path)
+                    cookie_domain_matches(&u.host, c) && path_matches(path, &c.path)
                 }) && domain.is_none_or(|d| domain_matches(&c.domain, d))
                     && name.is_none_or(|n| c.name == n)
             })
@@ -200,14 +222,18 @@ impl CookieJar {
     pub fn ext_set(&self, val: &Value) {
         let url = val["url"].as_str().unwrap_or("");
         let parsed_host = ParsedUrl::parse(url).map(|u| u.host).unwrap_or_default();
-        let domain = val["domain"]
+        let explicit_domain = val["domain"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .map(|d| d.trim_start_matches('.').to_ascii_lowercase())
-            .unwrap_or(parsed_host);
+            .map(|d| d.trim_start_matches('.').to_ascii_lowercase());
+        let (domain, host_only) = match explicit_domain {
+            Some(d) => (d, false),
+            None => (parsed_host, true),
+        };
         if domain.is_empty() {
             return;
         }
+        let expires_epoch = val["expirationDate"].as_f64().filter(|f| *f > 0.0).map(|f| f as u64);
         self.set(StoredCookie {
             domain,
             path: val["path"].as_str().filter(|s| !s.is_empty()).unwrap_or("/").to_string(),
@@ -216,21 +242,26 @@ impl CookieJar {
             secure: val["secure"].as_bool().unwrap_or(url.starts_with("https://")),
             http_only: val["httpOnly"].as_bool().unwrap_or(false),
             same_site: val["sameSite"].as_str().map(String::from),
+            host_only,
+            expires_epoch,
         });
     }
 
     pub fn ext_remove(&self, url: &str, name: &str) {
         let Some(u) = ParsedUrl::parse(url) else { return };
         if let Ok(mut g) = self.cookies.lock() {
-            g.retain(|c| !(domain_matches(&u.host, &c.domain) && c.name == name));
+            g.retain(|c| !(cookie_domain_matches(&u.host, c) && c.name == name));
+            self.evict_expired(&mut g, now_epoch_secs());
             self.save_locked(&g);
         }
     }
 
     pub fn set(&self, cookie: StoredCookie) {
         if let Ok(mut g) = self.cookies.lock() {
+            let now = now_epoch_secs();
+            self.evict_expired(&mut g, now);
             g.retain(|c| !(c.domain == cookie.domain && c.path == cookie.path && c.name == cookie.name));
-            if !cookie.name.is_empty() {
+            if !cookie.name.is_empty() && !is_expired(&cookie, now) {
                 g.push(cookie);
             }
             self.save_locked(&g);
@@ -252,12 +283,16 @@ impl CookieJar {
         if name.is_empty() {
             return;
         }
-        let mut domain = url.host.clone();
-        let mut path = "/".to_string();
+        let now = now_epoch_secs();
+        let mut domain = url.host.to_ascii_lowercase();
+        let mut host_only = true;
+        let mut path = default_cookie_path(&url.path);
         let mut secure = false;
         let mut http_only = false;
         let mut same_site = None;
-        let mut expired = false;
+        let mut max_age_exp: Option<u64> = None;
+        let mut max_age_set = false;
+        let mut expires_attr: Option<u64> = None;
         for attr in parts {
             let a = attr.trim();
             if a.eq_ignore_ascii_case("secure") {
@@ -268,19 +303,33 @@ impl CookieJar {
                 let kl = k.trim().to_ascii_lowercase();
                 let vv = v.trim();
                 if kl == "domain" && !vv.is_empty() {
-                    domain = vv.trim_start_matches('.').to_ascii_lowercase();
-                } else if kl == "path" && !vv.is_empty() {
+                    if !is_valid_cookie_domain(&url.host, vv) {
+                        return;
+                    }
+                    domain = vv.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+                    host_only = false;
+                } else if kl == "path" && vv.starts_with('/') {
                     path = vv.to_string();
                 } else if kl == "samesite" && !vv.is_empty() {
                     same_site = Some(vv.to_ascii_lowercase());
-                } else if kl == "max-age" && vv.parse::<i64>().is_ok_and(|n| n <= 0) {
-                    expired = true;
+                } else if kl == "max-age" {
+                    if let Ok(n) = vv.parse::<i64>() {
+                        max_age_set = true;
+                        max_age_exp = if n <= 0 { Some(0) } else { Some(now.saturating_add(n as u64)) };
+                    }
+                } else if kl == "expires" {
+                    if let Some(ts) = parse_http_date(vv) {
+                        expires_attr = Some(ts);
+                    }
                 }
             }
         }
+        let expires_epoch = if max_age_set { max_age_exp } else { expires_attr };
+        let expired = expires_epoch.is_some_and(|exp| exp <= now);
         if expired {
             if let Ok(mut g) = self.cookies.lock() {
                 g.retain(|c| !(c.domain == domain && c.path == path && c.name == name));
+                self.evict_expired(&mut g, now);
                 self.save_locked(&g);
             }
         } else {
@@ -292,13 +341,22 @@ impl CookieJar {
                 secure,
                 http_only,
                 same_site,
+                host_only,
+                expires_epoch,
             });
         }
     }
 
+    fn evict_expired(&self, list: &mut Vec<StoredCookie>, now: u64) -> bool {
+        let before = list.len();
+        list.retain(|c| !is_expired(c, now));
+        list.len() != before
+    }
+
     fn save_locked(&self, list: &[StoredCookie]) {
         if let Some(p) = &self.file {
-            if let Ok(bytes) = serde_json::to_vec(list) {
+            let persisted: Vec<&StoredCookie> = list.iter().filter(|c| c.expires_epoch.is_some()).collect();
+            if let Ok(bytes) = serde_json::to_vec(&persisted) {
                 let tmp = p.with_extension("tmp");
                 if std::fs::write(&tmp, bytes).is_ok() {
                     let _ = std::fs::rename(&tmp, p);
@@ -308,18 +366,168 @@ impl CookieJar {
     }
 }
 
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn is_expired(c: &StoredCookie, now: u64) -> bool {
+    c.expires_epoch.is_some_and(|exp| exp <= now)
+}
+
 fn cookie_to_json(c: &StoredCookie) -> Value {
-    json!({
+    let mut obj = json!({
         "name": c.name,
         "value": c.value,
         "domain": c.domain,
         "path": c.path,
         "secure": c.secure,
         "httpOnly": c.http_only,
-        "hostOnly": !c.domain.starts_with('.'),
+        "hostOnly": c.host_only,
         "sameSite": c.same_site.as_deref().unwrap_or("unspecified"),
-        "session": true,
-    })
+        "session": c.expires_epoch.is_none(),
+    });
+    if let Some(exp) = c.expires_epoch {
+        obj["expirationDate"] = json!(exp as f64);
+    }
+    obj
+}
+
+fn cookie_domain_matches(host: &str, c: &StoredCookie) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    let d = c.domain.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+    if c.host_only {
+        h == d
+    } else {
+        domain_matches(&h, &d)
+    }
+}
+
+fn is_valid_cookie_domain(host: &str, attr_domain: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    let d = attr_domain.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+    if d.is_empty() || !d.contains('.') || d.contains("..") {
+        return false;
+    }
+    if h.parse::<IpAddr>().is_ok() || h.starts_with('[') {
+        return h == d;
+    }
+    domain_matches(&h, &d)
+}
+
+fn default_cookie_path(uri_path: &str) -> String {
+    if uri_path.is_empty() || !uri_path.starts_with('/') {
+        return "/".to_string();
+    }
+    match uri_path.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(i) => uri_path[..i].to_string(),
+    }
+}
+
+fn path_matches(req_path: &str, cookie_path: &str) -> bool {
+    if req_path == cookie_path {
+        return true;
+    }
+    if let Some(rest) = req_path.strip_prefix(cookie_path) {
+        return cookie_path.ends_with('/') || rest.starts_with('/');
+    }
+    false
+}
+
+fn parse_http_date(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let (day, month, year, hms) = if let Some((_, after_comma)) = s.split_once(',') {
+        let toks: Vec<&str> = after_comma.split_ascii_whitespace().collect();
+        if toks.len() >= 4 {
+            let d = toks[0].parse::<u32>().ok()?;
+            let m = parse_month(toks[1])?;
+            let y = toks[2].parse::<i64>().ok()?;
+            (d, m, y, toks[3])
+        } else if toks.len() >= 3 && toks[0].contains('-') {
+            let mut dmy = toks[0].split('-');
+            let d = dmy.next()?.parse::<u32>().ok()?;
+            let m = parse_month(dmy.next()?)?;
+            let y_raw = dmy.next()?.parse::<i64>().ok()?;
+            let y = if y_raw < 100 {
+                if y_raw >= 70 { y_raw + 1900 } else { y_raw + 2000 }
+            } else {
+                y_raw
+            };
+            (d, m, y, toks[1])
+        } else {
+            return None;
+        }
+    } else {
+        let toks: Vec<&str> = s.split_ascii_whitespace().collect();
+        if toks.len() < 5 {
+            return None;
+        }
+        let m = parse_month(toks[1])?;
+        let d = toks[2].parse::<u32>().ok()?;
+        let y = toks[4].parse::<i64>().ok()?;
+        (d, m, y, toks[3])
+    };
+    if !(1..=12).contains(&month) || year < 1900 || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    let (hour, min, sec) = parse_hms(hms)?;
+    let days = days_from_civil(year, month, day);
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add((hour as i64) * 3_600 + (min as i64) * 60 + sec as i64)?;
+    Some(secs.max(0) as u64)
+}
+
+fn parse_month(m: &str) -> Option<u32> {
+    match m.get(..3)?.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_hms(t: &str) -> Option<(u32, u32, u32)> {
+    let mut it = t.split(':');
+    let h = it.next()?.parse::<u32>().ok()?;
+    let m = it.next()?.parse::<u32>().ok()?;
+    let s = it.next()?.parse::<u32>().ok()?;
+    if it.next().is_some() || h > 23 || m > 59 || s > 60 {
+        return None;
+    }
+    Some((h, m, s.min(59)))
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + day as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
 }
 
 fn domain_matches(host: &str, cookie_domain: &str) -> bool {
@@ -457,12 +665,12 @@ fn bootstrap_ips(host: &str) -> Vec<IpAddr> {
 fn apply_os_doh(template: &str) -> bool {
     let Some(func) = dns_set_app_settings_fn() else { return false };
     unsafe {
+        let reset = DnsApplicationSettings {
+            version: DNS_APP_SETTINGS_VERSION1,
+            flags: 0,
+        };
+        let _ = func(0, std::ptr::null(), &reset);
         if template.is_empty() {
-            let settings = DnsApplicationSettings {
-                version: DNS_APP_SETTINGS_VERSION1,
-                flags: 0,
-            };
-            let _ = func(0, std::ptr::null(), &settings);
             return false;
         }
         let Some(parsed) = ParsedUrl::parse(template) else { return false };
@@ -551,7 +759,7 @@ fn skip_dns_name(pkt: &[u8], mut off: usize) -> Option<usize> {
 }
 
 pub fn parse_dns_response(pkt: &[u8]) -> Result<DohAnswer, i32> {
-    if pkt.len() < 12 {
+    if pkt.len() < 12 || (pkt[2] & 0x80) == 0 || (pkt[2] & 0x02) != 0 {
         return Err(ERR_DNS);
     }
     let rcode = pkt[3] & 0x0F;
@@ -615,16 +823,24 @@ pub fn parse_dns_response(pkt: &[u8]) -> Result<DohAnswer, i32> {
 
 fn resolve_doh_wire(doh_url: &str, host: &str, jar: &CookieJar) -> Result<DohAnswer, NetErr> {
     let parsed = ParsedUrl::parse(doh_url).ok_or(NetErr { code: ERR_DNS })?;
-    let wire = build_dns_query(host, 1).ok_or(NetErr { code: ERR_DNS })?;
     let hdrs = [
         ("Content-Type".to_string(), "application/dns-message".to_string()),
         ("Accept".to_string(), "application/dns-message".to_string()),
     ];
-    let (resp, _) = winhttp_once(&parsed, "POST", Some(&wire), &hdrs, &[], jar, false, false, None, Some(6_000))?;
-    if resp.status != 200 {
-        return Err(NetErr { code: ERR_DNS });
+    let query_qtype = |qtype: u16| -> Result<DohAnswer, NetErr> {
+        let wire = build_dns_query(host, qtype).ok_or(NetErr { code: ERR_DNS })?;
+        let (resp, _) = winhttp_once(&parsed, "POST", Some(&wire), &hdrs, &[], jar, false, false, None, Some(6_000))?;
+        if resp.status != 200 {
+            return Err(NetErr { code: ERR_DNS });
+        }
+        parse_dns_response(&resp.body).map_err(|code| NetErr { code })
+    };
+    let ans = query_qtype(1)?;
+    if ans.ips.is_empty() && !ans.blocked {
+        query_qtype(28)
+    } else {
+        Ok(ans)
     }
-    parse_dns_response(&resp.body).map_err(|code| NetErr { code })
 }
 
 fn resolve_doh_cached(doh_url: &str, host: &str, jar: &CookieJar) -> Result<DohAnswer, NetErr> {
@@ -982,12 +1198,26 @@ fn winhttp_once(
         let mut buf = [0u8; 32 * 1024];
         loop {
             let mut avail = 0u32;
-            if WinHttpQueryDataAvailable(req, &mut avail).is_err() || avail == 0 {
+            if WinHttpQueryDataAvailable(req, &mut avail).is_err() {
+                let err = map_winhttp_err();
+                let _ = WinHttpCloseHandle(req);
+                let _ = WinHttpCloseHandle(conn);
+                let _ = WinHttpCloseHandle(session);
+                return Err(err);
+            }
+            if avail == 0 {
                 break;
             }
             let want = (avail as usize).min(buf.len()) as u32;
             let mut read_n = 0u32;
-            if WinHttpReadData(req, buf.as_mut_ptr() as *mut _, want, &mut read_n).is_err() || read_n == 0 {
+            if WinHttpReadData(req, buf.as_mut_ptr() as *mut _, want, &mut read_n).is_err() {
+                let err = map_winhttp_err();
+                let _ = WinHttpCloseHandle(req);
+                let _ = WinHttpCloseHandle(conn);
+                let _ = WinHttpCloseHandle(session);
+                return Err(err);
+            }
+            if read_n == 0 {
                 break;
             }
             let space = MAX_RESPONSE_BYTES.saturating_sub(out.len());
@@ -1093,7 +1323,7 @@ fn map_winhttp_err() -> NetErr {
     let mapped = match code {
         12007 => ERR_DNS,
         12002 => ERR_TIMEOUT,
-        12037 | 12038 | 12044 | 12045 | 12057 | 12175 => ERR_TLS,
+        12037 | 12038 | 12044 | 12045 | 12057 | 12157 | 12175 | 12179 => ERR_TLS,
         _ => ERR_CONNECT,
     };
     NetErr { code: mapped }
@@ -1114,18 +1344,28 @@ struct NativeDl {
     paused: AtomicBool,
     canceled: AtomicBool,
     can_resume: AtomicBool,
+    active: AtomicBool,
+    jar: Option<Arc<CookieJar>>,
+    referer: Option<String>,
 }
 
 #[derive(Clone)]
 pub struct DlOp(Arc<NativeDl>);
 
 impl DlOp {
-    pub fn start(url: &str, suggested: Option<&str>) -> Self {
+    pub fn start(url: &str, suggested: Option<&str>, jar: Option<Arc<CookieJar>>, referer: Option<String>) -> Self {
         let fname = suggested
             .filter(|s| !s.is_empty())
             .map(sanitize_name)
             .unwrap_or_else(|| {
-                url.split(['?', '#']).next().unwrap_or(url).rsplit('/').next().filter(|s| !s.is_empty()).map(sanitize_name).unwrap_or_else(|| "download.bin".into())
+                url.split(['?', '#'])
+                    .next()
+                    .unwrap_or(url)
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| sanitize_name(&percent_decode(s)))
+                    .unwrap_or_else(|| "download.bin".into())
             });
         let dest = unique_path(&downloads_dir(), &fname);
         let dl = Arc::new(NativeDl {
@@ -1138,6 +1378,9 @@ impl DlOp {
             paused: AtomicBool::new(false),
             canceled: AtomicBool::new(false),
             can_resume: AtomicBool::new(true),
+            active: AtomicBool::new(true),
+            jar,
+            referer,
         });
         spawn_dl(dl.clone(), false);
         Self(dl)
@@ -1150,12 +1393,23 @@ impl DlOp {
     }
 
     pub fn resume(&self) -> Result<(), ()> {
-        let restart = self.0.state.load(Ordering::Relaxed) == DL_STOPPED;
-        self.0.paused.store(false, Ordering::Relaxed);
-        self.0.canceled.store(false, Ordering::Relaxed);
-        self.0.state.store(DL_RUN, Ordering::Relaxed);
-        if restart {
-            spawn_dl(self.0.clone(), true);
+        let st = self.0.state.load(Ordering::Acquire);
+        if st == DL_STOPPED {
+            if self
+                .0
+                .active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.0.paused.store(false, Ordering::Release);
+                self.0.canceled.store(false, Ordering::Release);
+                self.0.state.store(DL_RUN, Ordering::Release);
+                spawn_dl(self.0.clone(), true);
+            }
+        } else if st == DL_PAUSED {
+            self.0.paused.store(false, Ordering::Release);
+            self.0.canceled.store(false, Ordering::Release);
+            self.0.state.store(DL_RUN, Ordering::Release);
         }
         Ok(())
     }
@@ -1192,22 +1446,24 @@ pub const DL_STATE_STOPPED: u8 = DL_STOPPED;
 fn spawn_dl(dl: Arc<NativeDl>, resume: bool) {
     std::thread::spawn(move || {
         match run_dl(&dl, resume) {
-            Ok(()) => dl.state.store(DL_DONE, Ordering::Relaxed),
+            Ok(()) => dl.state.store(DL_DONE, Ordering::Release),
             Err(why) => {
                 if let Ok(mut w) = dl.why.lock() {
                     *w = why;
                 }
-                dl.state.store(DL_STOPPED, Ordering::Relaxed);
+                dl.state.store(DL_STOPPED, Ordering::Release);
             }
         }
+        dl.active.store(false, Ordering::Release);
     });
 }
 
 fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
     let parsed = ParsedUrl::parse(&dl.url).ok_or("Alamat tidak valid")?;
     unsafe {
+        let ua = format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Madify/{}", env!("CARGO_PKG_VERSION"));
         let session = WinHttpOpen(
-            &HSTRING::from(format!("Madify/{}", env!("CARGO_PKG_VERSION"))),
+            &HSTRING::from(ua),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -1228,9 +1484,25 @@ fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
             let _ = WinHttpCloseHandle(session);
             return Err("Koneksi terputus");
         }
+        let _ = WinHttpSetTimeouts(req, 15_000, 15_000, 15_000, 30_000);
+        let mut hdrs = String::new();
         let offset = if resume { dl.got.load(Ordering::Relaxed) } else { 0 };
         if offset > 0 {
-            let _ = WinHttpAddRequestHeaders(req, &HSTRING::from(format!("Range: bytes={offset}-\r\n")), WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+            hdrs.push_str(&format!("Range: bytes={offset}-\r\n"));
+        }
+        if let Some(jar) = &dl.jar {
+            let cookie_hdr = jar.header_for(&parsed);
+            if !cookie_hdr.is_empty() {
+                hdrs.push_str(&format!("Cookie: {cookie_hdr}\r\n"));
+            }
+        }
+        if let Some(ref_url) = &dl.referer {
+            if !ref_url.is_empty() {
+                hdrs.push_str(&format!("Referer: {ref_url}\r\n"));
+            }
+        }
+        if !hdrs.is_empty() {
+            let _ = WinHttpAddRequestHeaders(req, &HSTRING::from(hdrs), WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
         }
         if WinHttpSendRequest(req, None, None, 0, 0, 0).and_then(|_| WinHttpReceiveResponse(req, std::ptr::null_mut())).is_err() {
             let _ = WinHttpCloseHandle(req);
@@ -1310,6 +1582,8 @@ fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
             file.write_all(&buf[..got as usize]).map_err(|_| "Berkas gagal ditulis")?;
             dl.got.fetch_add(got as i64, Ordering::Relaxed);
         }
+        drop(file);
+        write_zone_identifier(&dst, &parsed.host);
         let _ = WinHttpCloseHandle(req);
         let _ = WinHttpCloseHandle(conn);
         let _ = WinHttpCloseHandle(session);
@@ -1317,11 +1591,86 @@ fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
     }
 }
 
-fn parse_cd_name(cd: &str) -> Option<String> {
-    let idx = cd.to_ascii_lowercase().find("filename=")?;
-    let rest = cd[idx + 9..].trim().trim_start_matches('"');
-    let name = rest.split(['"', ';']).next()?.trim();
-    (!name.is_empty()).then(|| name.to_string())
+fn write_zone_identifier(path: &Path, host: &str) {
+    let h = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if h.is_empty() || h == "localhost" || h.starts_with("127.") || h == "::1" {
+        return;
+    }
+    let mut ads = path.as_os_str().to_os_string();
+    ads.push(":Zone.Identifier");
+    let _ = std::fs::write(PathBuf::from(ads), b"[ZoneTransfer]\r\nZoneId=3\r\n");
+}
+
+fn split_cd_params(cd: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0;
+    for (i, b) in cd.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes && b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            in_quotes = !in_quotes;
+        } else if b == b';' && !in_quotes {
+            out.push(cd[start..i].trim());
+            start = i + 1;
+        }
+    }
+    out.push(cd[start..].trim());
+    out
+}
+
+fn unquote_cd_value(raw: &str) -> String {
+    let s = raw.trim();
+    let inner = s
+        .strip_prefix('"')
+        .and_then(|r| r.strip_suffix('"'))
+        .unwrap_or(s);
+    if !inner.contains('\\') {
+        return inner.to_string();
+    }
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub fn parse_cd_name(cd: &str) -> Option<String> {
+    let mut ext_name: Option<String> = None;
+    let mut plain_name: Option<String> = None;
+    for param in split_cd_params(cd) {
+        let Some((k, v)) = param.split_once('=') else { continue };
+        let kl = k.trim().to_ascii_lowercase();
+        let vt = v.trim();
+        if kl == "filename*" {
+            let unq = vt.trim_matches('"');
+            if let Some((_, rest)) = unq.split_once('\'') {
+                let encoded = rest.split_once('\'').map_or(rest, |(_, e)| e);
+                let decoded = percent_decode(encoded);
+                if !decoded.trim().is_empty() {
+                    ext_name = Some(decoded);
+                }
+            }
+        } else if kl == "filename" {
+            let name = unquote_cd_value(vt);
+            if !name.trim().is_empty() {
+                plain_name = Some(name);
+            }
+        }
+    }
+    ext_name.or(plain_name)
 }
 
 pub fn downloads_dir() -> PathBuf {
@@ -1342,9 +1691,32 @@ pub fn downloads_dir() -> PathBuf {
 }
 
 fn sanitize_name(raw: &str) -> String {
-    let s: String = raw.chars().map(|c| if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
-    let t = s.trim();
-    if t.is_empty() { "download.bin".into() } else { t.to_string() }
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let t = s.trim().trim_end_matches(['.', ' ']);
+    if t.is_empty() {
+        return "download.bin".into();
+    }
+    let stem = t.split('.').next().unwrap_or(t).to_ascii_uppercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    );
+    if reserved {
+        format!("_{t}")
+    } else {
+        t.to_string()
+    }
 }
 
 fn unique_path(dir: &Path, name: &str) -> PathBuf {
@@ -1423,7 +1795,7 @@ mod tests {
         assert!(ans_nx.ips.is_empty());
 
         // Sinkhole 0.0.0.0
-        let mut resp_sink = q;
+        let mut resp_sink = q.clone();
         resp_sink[2] = 0x81;
         resp_sink[3] = 0x80;
         resp_sink[7] = 1;
@@ -1433,5 +1805,78 @@ mod tests {
         let ans_sink = parse_dns_response(&resp_sink).unwrap();
         assert!(ans_sink.blocked);
         assert!(ans_sink.ips.is_empty());
+
+        // Reject query packet (QR=0) and truncated packet (TC=1)
+        assert!(parse_dns_response(&q).is_err());
+        let mut resp_tc = resp_a;
+        resp_tc[2] |= 0x02;
+        assert!(parse_dns_response(&resp_tc).is_err());
+    }
+
+    #[test]
+    fn cookie_jar_security_expiry_and_path_boundary() {
+        let tmp = std::env::temp_dir().join(format!("madify-cookie-test-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let jar = CookieJar::new(Some(tmp.clone()));
+        let app_url = ParsedUrl::parse("https://sub.example.com/app/page").unwrap();
+        let application_url = ParsedUrl::parse("https://sub.example.com/application").unwrap();
+        let deep_url = ParsedUrl::parse("https://deep.sub.example.com/app/x").unwrap();
+        let http_url = ParsedUrl::parse("http://sub.example.com/app/page").unwrap();
+
+        // Cross-site and single-label TLD rejected
+        jar.ingest_set_cookie(&app_url, "evil=1; Domain=other.com");
+        jar.ingest_set_cookie(&app_url, "tld=1; Domain=com");
+        assert!(jar.header_for(&app_url).is_empty());
+
+        // host_only cookie must not leak to subdomain; default Path is /app
+        jar.ingest_set_cookie(&app_url, "ho=1");
+        assert_eq!(jar.header_for(&app_url), "ho=1");
+        assert!(jar.header_for(&deep_url).is_empty());
+        assert!(jar.header_for(&application_url).is_empty());
+
+        // Domain cookie matches subdomain; session cookies not persisted
+        jar.ingest_set_cookie(&app_url, "dom=2; Domain=.example.com; Path=/");
+        assert!(jar.header_for(&deep_url).contains("dom=2"));
+        let disk_raw = std::fs::read_to_string(&tmp).unwrap();
+        assert_eq!(disk_raw, "[]");
+
+        // Expires (IMF-fixdate / RFC 850 / asctime) and Max-Age
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"), Some(784_111_777));
+        assert_eq!(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"), Some(784_111_777));
+        assert_eq!(parse_http_date("Sun Nov  6 08:49:37 1994"), Some(784_111_777));
+
+        jar.ingest_set_cookie(&app_url, "perm=3; Expires=Wed, 21 Oct 2099 07:28:00 GMT; Path=/");
+        assert!(std::fs::read_to_string(&tmp).unwrap().contains("perm"));
+        jar.ingest_set_cookie(&app_url, "old=4; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/");
+        assert!(!jar.header_for(&app_url).contains("old="));
+        jar.ingest_set_cookie(&app_url, "perm=3; Max-Age=0; Path=/");
+        assert!(!jar.header_for(&app_url).contains("perm="));
+
+        // Secure cookie rejected via set_from_document on http://
+        jar.set_from_document(&http_url.raw, "sec=9; Secure");
+        assert!(!jar.header_for(&app_url).contains("sec="));
+        jar.set_from_document(&app_url.raw, "sec=9; Secure");
+        assert!(jar.header_for(&app_url).contains("sec=9"));
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn cd_name_and_sanitize_name() {
+        assert_eq!(
+            parse_cd_name(r#"attachment; filename="old.txt"; filename*=UTF-8''caf%C3%A9.pdf"#).as_deref(),
+            Some("café.pdf")
+        );
+        assert_eq!(
+            parse_cd_name(r#"attachment; *filename="decoy.txt"; filename="a;b.txt""#).as_deref(),
+            Some("a;b.txt")
+        );
+        assert_eq!(parse_cd_name(r#"attachment; *filename="decoy.txt""#), None);
+
+        assert_eq!(sanitize_name("CON"), "_CON");
+        assert_eq!(sanitize_name("lpt1.txt"), "_lpt1.txt");
+        assert_eq!(sanitize_name(".."), "download.bin");
+        assert_eq!(sanitize_name("."), "download.bin");
+        assert_eq!(sanitize_name("report.pdf. ."), "report.pdf");
     }
 }

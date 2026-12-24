@@ -59,13 +59,16 @@ impl ParsedUrl {
                         let h = &host_port[..=end];
                         let p = host_port[end + 1..]
                             .strip_prefix(':')
+                            .filter(|ps| !ps.is_empty())
                             .and_then(|ps| ps.parse::<u16>().ok());
                         (h.to_ascii_lowercase(), p)
                     }
                     None => (host_port.to_ascii_lowercase(), None),
                 }
             } else if let Some((h, ps)) = host_port.rsplit_once(':') {
-                if let Ok(p) = ps.parse::<u16>() {
+                if ps.is_empty() {
+                    (h.to_ascii_lowercase(), None)
+                } else if let Ok(p) = ps.parse::<u16>() {
                     (h.to_ascii_lowercase(), Some(p))
                 } else {
                     (host_port.to_ascii_lowercase(), None)
@@ -118,8 +121,10 @@ impl ParsedUrl {
                 ..self.clone()
             });
         }
-        if let Some(parsed) = Self::parse(r) {
-            return Some(parsed);
+        if has_explicit_scheme(r) {
+            if let Some(parsed) = Self::parse(r) {
+                return Some(parsed);
+            }
         }
         if r.starts_with("//") {
             return Self::parse(&format!("{}:{r}", self.scheme));
@@ -232,8 +237,8 @@ impl ParsedUrl {
             return None;
         }
         let (meta, body) = self.path.split_once(',')?;
-        let is_b64 = meta.ends_with(";base64");
-        let mime_part = meta.strip_suffix(";base64").unwrap_or(meta);
+        let is_b64 = meta.len() >= 7 && meta.as_bytes()[meta.len() - 7..].eq_ignore_ascii_case(b";base64");
+        let mime_part = if is_b64 { &meta[..meta.len() - 7] } else { meta };
         let mime = if mime_part.is_empty() {
             "text/plain;charset=US-ASCII".to_string()
         } else {
@@ -288,12 +293,36 @@ fn build_raw(
     out
 }
 
+fn has_explicit_scheme(s: &str) -> bool {
+    let Some((prefix, rest)) = s.split_once(':') else {
+        return false;
+    };
+    if prefix.is_empty()
+        || !prefix.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        || !prefix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return false;
+    }
+    rest.starts_with("//")
+        || matches!(
+            prefix,
+            "mailto" | "data" | "javascript" | "blob" | "about" | "tel" | "file" | "chrome-extension"
+        )
+}
+
 pub fn normalize_path(path: &str) -> String {
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
     let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
+    let mut segs: Vec<&str> = trimmed.split('/').collect();
+    if path.ends_with('/') && !segs.is_empty() {
+        segs.pop();
+    }
     let mut stack: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
+    for seg in segs {
         match seg {
-            "" | "." => {}
+            "." => {}
             ".." => {
                 stack.pop();
             }
@@ -504,5 +533,40 @@ mod tests {
         assert_eq!(b64_decode(&b64_encode(msg)).unwrap(), msg);
         assert_eq!(encode_form_component("a b&é"), "a+b%26%C3%A9");
         assert_eq!(percent_decode(&encode_uri_component("xin chào/1?2")), "xin chào/1?2");
+    }
+
+    #[test]
+    fn relative_colon_empty_port_double_slash_and_ci_base64() {
+        let wiki = ParsedUrl::parse("https://en.wikipedia.org/wiki/Main_Page").unwrap();
+        assert_eq!(
+            wiki.resolve("Category:Rust").unwrap().raw,
+            "https://en.wikipedia.org/wiki/Category:Rust"
+        );
+        assert_eq!(
+            wiki.resolve("mailto:user@example.com").unwrap().scheme,
+            "mailto"
+        );
+
+        let empty_port = ParsedUrl::parse("https://example.com:/foo").unwrap();
+        assert_eq!(empty_port.port, None);
+        assert_eq!(empty_port.raw, "https://example.com/foo");
+
+        let empty_v6_port = ParsedUrl::parse("https://[::1]:/foo").unwrap();
+        assert_eq!(empty_v6_port.port, None);
+        assert_eq!(empty_v6_port.raw, "https://[::1]/foo");
+
+        assert_eq!(
+            normalize_path("/web/2026/https://a.com"),
+            "/web/2026/https://a.com"
+        );
+        assert_eq!(
+            normalize_path("/web/2026/./x/../https://a.com"),
+            "/web/2026/https://a.com"
+        );
+
+        let d = ParsedUrl::parse("data:text/plain;BASE64,SGVsbG8=").unwrap();
+        let (mime, bytes) = d.decode_data().unwrap();
+        assert_eq!(mime, "text/plain");
+        assert_eq!(bytes, b"Hello");
     }
 }

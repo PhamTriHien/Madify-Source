@@ -1077,6 +1077,11 @@ impl App {
             t.media.clear();
             t.media_yt.clear();
         }
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            if t.page == Page::Web {
+                t.creating = true;
+            }
+        }
         self.ext_pop = None;
         self.ext_synced = false;
         self.page_full = false;
@@ -2373,7 +2378,9 @@ impl App {
             }
             HostCmd::Download { url, filename } => {
                 let id = self.tabs.get(self.active).map_or(0, |t| t.id);
-                engine::start_download(id, &url, filename.as_deref());
+                let referer = self.tabs.get(self.active).map(|t| t.url.clone());
+                let jar = self.env.as_ref().map(|e| e.jar.clone());
+                engine::start_download(id, &url, filename.as_deref(), jar, referer);
             }
             HostCmd::InjectScript { ext_id, tab_id, js, world } => {
                 let idx = self.index(tab_id).unwrap_or(self.active);

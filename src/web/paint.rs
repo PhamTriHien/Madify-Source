@@ -2,6 +2,7 @@ use crate::gfx::{Canvas, Image, Surface};
 use crate::web::css::{Color, Position, TextDeco};
 use crate::web::font::WebFontRegistry;
 use crate::web::layout::{paint_child_order, sticky_delta, BoxKind, LayoutBox, Mat2D, RectF, TextMetrics};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use windows::core::HSTRING;
@@ -16,6 +17,7 @@ use windows::Win32::Graphics::Gdi::{
 pub struct GdiMetrics<'a> {
     dc: HDC,
     webfonts: &'a WebFontRegistry,
+    fonts: RefCell<HashMap<(String, u16, bool, bool), HFONT>>,
 }
 
 impl<'a> GdiMetrics<'a> {
@@ -23,6 +25,7 @@ impl<'a> GdiMetrics<'a> {
         Self {
             dc: unsafe { CreateCompatibleDC(None) },
             webfonts,
+            fonts: RefCell::new(HashMap::new()),
         }
     }
 }
@@ -30,6 +33,9 @@ impl<'a> GdiMetrics<'a> {
 impl Drop for GdiMetrics<'_> {
     fn drop(&mut self) {
         unsafe {
+            for (_, f) in self.fonts.get_mut().drain() {
+                let _ = DeleteObject(f.into());
+            }
             let _ = DeleteDC(self.dc);
         }
     }
@@ -49,14 +55,19 @@ impl TextMetrics for GdiMetrics<'_> {
             return (0.0, font_px * 1.2);
         }
         let face = resolve_face(self.webfonts, families, mono, bold, italic);
+        let key = (face, font_px.round().clamp(8.0, 96.0) as u16, bold, italic);
+        let font = {
+            let mut cache = self.fonts.borrow_mut();
+            *cache.entry(key.clone()).or_insert_with(|| unsafe {
+                make_font(&key.0, key.1 as f32, key.2, key.3, false, false)
+            })
+        };
         unsafe {
-            let font = make_font(&face, font_px, bold, italic, false, false);
             let old = SelectObject(self.dc, font.into());
             let mut buf: Vec<u16> = text.encode_utf16().collect();
             let mut r = RECT::default();
             DrawTextW(self.dc, &mut buf, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(self.dc, old);
-            let _ = DeleteObject(font.into());
             (r.right.max(0) as f32, r.bottom.max(font_px as i32) as f32)
         }
     }
@@ -73,12 +84,25 @@ fn resolve_face(
         if let Some(gdi) = webfonts.resolve(fam, bold, italic) {
             return gdi.to_string();
         }
+    }
+    for fam in families {
         let low = fam.trim().to_ascii_lowercase();
         match low.as_str() {
-            "monospace" | "ui-monospace" => return "Consolas".into(),
-            "serif" | "ui-serif" => return "Georgia".into(),
-            "sans-serif" | "system-ui" | "ui-sans-serif" => return "Segoe UI".into(),
-            "" => {}
+            ""
+            | "-apple-system"
+            | "blinkmacsystemfont"
+            | "system-ui"
+            | "ui-sans-serif"
+            | "ui-serif"
+            | "ui-monospace"
+            | "sf pro"
+            | "sf pro text"
+            | "sf pro display"
+            | "sf mono"
+            | "helvetica neue" => {}
+            "sans-serif" => return "Segoe UI".into(),
+            "serif" => return "Georgia".into(),
+            "monospace" => return "Consolas".into(),
             _ => return fam.trim().to_string(),
         }
     }
@@ -255,11 +279,36 @@ fn paint_box(
         return;
     }
 
-    if b.style.opacity < 0.999 && b.style.transform.is_empty() {
-        let bx = (screen_rect.x.floor() as i32).max(0);
-        let by = (screen_rect.y.floor() as i32).max(0);
-        let br = ((screen_rect.x + screen_rect.w).ceil() as i32).min(vw.ceil() as i32);
-        let bb = ((screen_rect.y + screen_rect.h).ceil() as i32).min(vh.ceil() as i32);
+    let mat = (!b.style.transform.is_empty()).then(|| Mat2D::for_box(screen_rect, &b.style));
+    if b.style.opacity < 0.999 {
+        let bounds = if let Some(m) = mat {
+            let corners = [
+                m.apply(screen_rect.x, screen_rect.y),
+                m.apply(screen_rect.x + screen_rect.w, screen_rect.y),
+                m.apply(screen_rect.x + screen_rect.w, screen_rect.y + screen_rect.h),
+                m.apply(screen_rect.x, screen_rect.y + screen_rect.h),
+            ];
+            let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+            let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for (px, py) in corners {
+                min_x = min_x.min(px);
+                min_y = min_y.min(py);
+                max_x = max_x.max(px);
+                max_y = max_y.max(py);
+            }
+            RectF {
+                x: min_x,
+                y: min_y,
+                w: (max_x - min_x).max(0.0),
+                h: (max_y - min_y).max(0.0),
+            }
+        } else {
+            screen_rect
+        };
+        let bx = (bounds.x.floor() as i32).max(0);
+        let by = (bounds.y.floor() as i32).max(0);
+        let br = ((bounds.x + bounds.w).ceil() as i32).min(vw.ceil() as i32);
+        let bb = ((bounds.y + bounds.h).ceil() as i32).min(vh.ceil() as i32);
         let tw = br - bx;
         let th = bb - by;
         if tw > 0 && th > 0 {
@@ -268,6 +317,9 @@ fn paint_box(
             {
                 let tc = Canvas::new(tmp.dc);
                 tc.concat_transform(&Mat2D::translate(-bx as f32, -by as f32).0);
+                if let Some(m) = mat {
+                    tc.concat_transform(&m.0);
+                }
                 paint_box_contents(&tc, b, screen_rect, images, vw, vh, scroll_y, now_fixed, next_sticky, fonts);
             }
             let alpha = (b.style.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -276,14 +328,11 @@ fn paint_box(
         return;
     }
 
-    let tf_state = if !b.style.transform.is_empty() {
+    let tf_state = mat.map(|m| {
         let st = c.save_state();
-        let mat = Mat2D::for_box(screen_rect, &b.style);
-        c.concat_transform(&mat.0);
-        Some(st)
-    } else {
-        None
-    };
+        c.concat_transform(&m.0);
+        st
+    });
 
     paint_box_contents(c, b, screen_rect, images, vw, vh, scroll_y, now_fixed, next_sticky, fonts);
 
@@ -437,29 +486,37 @@ fn paint_box_contents(
 }
 
 fn draw_text_raw(c: &Canvas, s: &str, r: &RECT, font: HFONT, col: Color) {
+    if col.a == 0 {
+        return;
+    }
     let mut buf: Vec<u16> = s.encode_utf16().collect();
     if buf.is_empty() {
         return;
     }
     let mut rc = *r;
     unsafe {
-        SelectObject(c.dc, font.into());
+        let old = SelectObject(c.dc, font.into());
         SetBkMode(c.dc, TRANSPARENT);
         SetTextColor(c.dc, crate::gfx::cr(col.rgb()));
         DrawTextW(c.dc, &mut buf, &mut rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(c.dc, old);
     }
 }
 
 fn draw_text_raw_center(c: &Canvas, s: &str, r: &RECT, font: HFONT, col: Color) {
+    if col.a == 0 {
+        return;
+    }
     let mut buf: Vec<u16> = s.encode_utf16().collect();
     if buf.is_empty() {
         return;
     }
     let mut rc = *r;
     unsafe {
-        SelectObject(c.dc, font.into());
+        let old = SelectObject(c.dc, font.into());
         SetBkMode(c.dc, TRANSPARENT);
         SetTextColor(c.dc, crate::gfx::cr(col.rgb()));
         DrawTextW(c.dc, &mut buf, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(c.dc, old);
     }
 }

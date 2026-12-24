@@ -301,13 +301,24 @@ impl App {
     /// Perbarui semua unduhan yang belum selesai.
     pub(super) fn dl_poll(&mut self) {
         let mut changed = false;
+        let mut finished_tabs = Vec::new();
         for d in self.dls.iter_mut().filter(|d| d.op.is_some() || d.job.is_some()) {
             let was = d.state == State::Done;
-            if d.poll() {
+            let was_open = d.op.is_some() && matches!(d.state, State::Run | State::Paused);
+            let done = d.poll();
+            if was_open && matches!(d.state, State::Done | State::Stopped) {
+                finished_tabs.push(d.tab);
+            }
+            if done {
                 d.op = None;
                 d.job = None;
             }
             changed |= was != (d.state == State::Done);
+        }
+        for tid in finished_tabs {
+            if let Some(i) = self.index(tid) {
+                self.tabs[i].downloads = (self.tabs[i].downloads - 1).max(0);
+            }
         }
         if changed {
             self.save_dls();

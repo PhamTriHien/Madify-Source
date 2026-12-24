@@ -180,10 +180,16 @@ impl Drop for Font {
 }
 
 fn add_round(path: *mut GpPath, r: &RECT, radius: i32) {
-    let d = (radius * 2).min(r.right - r.left).min(r.bottom - r.top);
-    if d <= 0 {
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    if w <= 0 || h <= 0 {
         return;
     }
+    if radius <= 0 {
+        unsafe { GdipAddPathRectangleI(path, r.left, r.top, w, h) };
+        return;
+    }
+    let d = (radius * 2).min(w).min(h);
     unsafe {
         GdipStartPathFigure(path);
         GdipAddPathArcI(path, r.left, r.top, d, d, 180.0, 90.0);

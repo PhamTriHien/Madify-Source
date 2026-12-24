@@ -495,7 +495,7 @@ pub fn parse_sfnt_family(sfnt: &[u8]) -> Option<String> {
     }
     let count = read_u16_be(tbl, 2)? as usize;
     let str_base = read_u16_be(tbl, 4)? as usize;
-    let mut mac_fallback: Option<String> = None;
+    let mut best: Option<(u8, String)> = None;
     for i in 0..count {
         let rec = 6 + i * 12;
         if rec + 12 > tbl.len() {
@@ -503,8 +503,23 @@ pub fn parse_sfnt_family(sfnt: &[u8]) -> Option<String> {
         }
         let platform = read_u16_be(tbl, rec)?;
         let encoding = read_u16_be(tbl, rec + 2)?;
+        let lang_id = read_u16_be(tbl, rec + 4)?;
         let name_id = read_u16_be(tbl, rec + 6)?;
         if name_id != 1 {
+            continue;
+        }
+        let score = if platform == 3 && (encoding == 1 || encoding == 10) && lang_id == 0x0409 {
+            4u8
+        } else if platform == 0 {
+            3u8
+        } else if platform == 3 && (encoding == 1 || encoding == 10) {
+            2u8
+        } else if platform == 1 && encoding == 0 && lang_id == 0 {
+            1u8
+        } else {
+            continue;
+        };
+        if best.as_ref().is_some_and(|(bs, _)| *bs >= score) {
             continue;
         }
         let len = read_u16_be(tbl, rec + 8)? as usize;
@@ -512,7 +527,15 @@ pub fn parse_sfnt_family(sfnt: &[u8]) -> Option<String> {
         let s_start = str_base.checked_add(off)?;
         let s_end = s_start.checked_add(len)?;
         let bytes = tbl.get(s_start..s_end)?;
-        if platform == 3 && encoding == 1 && bytes.len() >= 2 {
+        let s = if platform == 1 {
+            bytes
+                .iter()
+                .take(LF_FACESIZE_MAX)
+                .map(|&b| b as char)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        } else if bytes.len() >= 2 {
             let mut u16s = Vec::with_capacity(bytes.len() / 2);
             for chunk in bytes.chunks_exact(2) {
                 u16s.push(u16::from_be_bytes([chunk[0], chunk[1]]));
@@ -520,23 +543,15 @@ pub fn parse_sfnt_family(sfnt: &[u8]) -> Option<String> {
             if u16s.len() > LF_FACESIZE_MAX {
                 u16s.truncate(LF_FACESIZE_MAX);
             }
-            let s = String::from_utf16_lossy(&u16s).trim().to_string();
-            if !s.is_empty() {
-                return Some(s);
-            }
-        } else if platform == 1 && encoding == 0 && mac_fallback.is_none() && !bytes.is_empty() {
-            let s: String = bytes
-                .iter()
-                .take(LF_FACESIZE_MAX)
-                .map(|&b| b as char)
-                .collect();
-            let s = s.trim().to_string();
-            if !s.is_empty() {
-                mac_fallback = Some(s);
-            }
+            String::from_utf16_lossy(&u16s).trim().to_string()
+        } else {
+            String::new()
+        };
+        if !s.is_empty() {
+            best = Some((score, s));
         }
     }
-    mac_fallback
+    best.map(|(_, s)| s)
 }
 
 #[derive(Default)]
@@ -729,5 +744,44 @@ mod tests {
         assert_eq!(&sfnt[..4], &[0, 1, 0, 0]);
         assert_eq!(parse_sfnt_family(&sfnt).as_deref(), Some("MadifyTestFont"));
         assert!(decode_to_sfnt(b"wOF21234").is_err());
+    }
+
+    #[test]
+    fn name_table_prefers_windows_en_us_0409() {
+        let records: &[(u16, u16, u16, Vec<u8>)] = &[
+            (1, 0, 0, b"MacFace".to_vec()),
+            (3, 1, 0x0411, "JpFace".encode_utf16().flat_map(|u| u.to_be_bytes()).collect()),
+            (0, 3, 0, "UniFace".encode_utf16().flat_map(|u| u.to_be_bytes()).collect()),
+            (3, 1, 0x0409, "EnUsFace".encode_utf16().flat_map(|u| u.to_be_bytes()).collect()),
+        ];
+        let build_sfnt = |recs: &[(u16, u16, u16, Vec<u8>)]| {
+            let str_base = 6 + recs.len() * 12;
+            let mut tbl = Vec::new();
+            let mut strings = Vec::new();
+            tbl.extend_from_slice(&0u16.to_be_bytes());
+            tbl.extend_from_slice(&(recs.len() as u16).to_be_bytes());
+            tbl.extend_from_slice(&(str_base as u16).to_be_bytes());
+            for (plat, enc, lang, data) in recs {
+                tbl.extend_from_slice(&plat.to_be_bytes());
+                tbl.extend_from_slice(&enc.to_be_bytes());
+                tbl.extend_from_slice(&lang.to_be_bytes());
+                tbl.extend_from_slice(&1u16.to_be_bytes());
+                tbl.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                tbl.extend_from_slice(&(strings.len() as u16).to_be_bytes());
+                strings.extend_from_slice(data);
+            }
+            tbl.extend_from_slice(&strings);
+            let mut sfnt = vec![0, 1, 0, 0, 0, 1, 0, 16, 0, 0, 0, 0];
+            sfnt.extend_from_slice(b"name");
+            sfnt.extend_from_slice(&0u32.to_be_bytes());
+            sfnt.extend_from_slice(&28u32.to_be_bytes());
+            sfnt.extend_from_slice(&(tbl.len() as u32).to_be_bytes());
+            sfnt.extend_from_slice(&tbl);
+            sfnt
+        };
+        assert_eq!(parse_sfnt_family(&build_sfnt(records)).as_deref(), Some("EnUsFace"));
+        assert_eq!(parse_sfnt_family(&build_sfnt(&records[..3])).as_deref(), Some("UniFace"));
+        assert_eq!(parse_sfnt_family(&build_sfnt(&records[..2])).as_deref(), Some("JpFace"));
+        assert_eq!(parse_sfnt_family(&build_sfnt(&records[..1])).as_deref(), Some("MacFace"));
     }
 }
