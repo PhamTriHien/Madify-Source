@@ -1,0 +1,733 @@
+use std::collections::HashMap;
+use std::ffi::c_void;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Graphics::Gdi::{AddFontMemResourceEx, RemoveFontMemResourceEx};
+
+const MAX_FONT_BYTES: usize = 16 * 1024 * 1024;
+const LF_FACESIZE_MAX: usize = 31;
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u64,
+    bits: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0, buf: 0, bits: 0 }
+    }
+
+    fn ensure(&mut self, n: u32) -> Result<(), String> {
+        while self.bits < n {
+            if self.pos >= self.data.len() {
+                return Err("unexpected end of deflate stream".into());
+            }
+            self.buf |= (self.data[self.pos] as u64) << self.bits;
+            self.pos += 1;
+            self.bits += 8;
+        }
+        Ok(())
+    }
+
+    fn read_bits(&mut self, n: u32) -> Result<u32, String> {
+        if n == 0 {
+            return Ok(0);
+        }
+        self.ensure(n)?;
+        let val = (self.buf & ((1u64 << n) - 1)) as u32;
+        self.buf >>= n;
+        self.bits -= n;
+        Ok(val)
+    }
+
+    fn align_byte(&mut self) {
+        let drop = self.bits & 7;
+        self.buf >>= drop;
+        self.bits -= drop;
+    }
+
+    fn read_bytes(&mut self, n: usize) -> Result<Vec<u8>, String> {
+        self.align_byte();
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            if self.bits >= 8 {
+                out.push((self.buf & 0xFF) as u8);
+                self.buf >>= 8;
+                self.bits -= 8;
+            } else {
+                if self.pos >= self.data.len() {
+                    return Err("unexpected end of uncompressed block".into());
+                }
+                out.push(self.data[self.pos]);
+                self.pos += 1;
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct HuffTable {
+    max_bits: u32,
+    counts: [u32; 16],
+    symbols: Vec<u16>,
+}
+
+impl HuffTable {
+    fn from_lengths(lengths: &[u8]) -> Result<Self, String> {
+        let mut counts = [0u32; 16];
+        let mut max_bits = 0u32;
+        for &len in lengths {
+            if len > 15 {
+                return Err("huffman code length > 15".into());
+            }
+            if len > 0 {
+                counts[len as usize] += 1;
+                if (len as u32) > max_bits {
+                    max_bits = len as u32;
+                }
+            }
+        }
+        if max_bits == 0 {
+            return Ok(Self { max_bits: 0, counts, symbols: Vec::new() });
+        }
+        let mut left = 1i32;
+        for c in &counts[1..=15] {
+            left = (left << 1) - (*c as i32);
+            if left < 0 {
+                return Err("oversubscribed huffman tree".into());
+            }
+        }
+        let mut offsets = [0usize; 16];
+        for i in 1..15 {
+            offsets[i + 1] = offsets[i] + counts[i] as usize;
+        }
+        let total: usize = counts[1..=15].iter().map(|&c| c as usize).sum();
+        let mut symbols = vec![0u16; total];
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                let l = len as usize;
+                symbols[offsets[l]] = sym as u16;
+                offsets[l] += 1;
+            }
+        }
+        Ok(Self { max_bits, counts, symbols })
+    }
+
+    fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, String> {
+        if self.max_bits == 0 {
+            return Err("empty huffman tree".into());
+        }
+        let mut code = 0u32;
+        let mut first = 0u32;
+        let mut index = 0usize;
+        for len in 1..=15 {
+            code |= br.read_bits(1)?;
+            let count = self.counts[len];
+            if code < first + count {
+                return Ok(self.symbols[index + (code - first) as usize]);
+            }
+            index += count as usize;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        Err("invalid huffman symbol".into())
+    }
+}
+
+fn fixed_lit_table() -> HuffTable {
+    let mut lens = [0u8; 288];
+    for l in &mut lens[0..=143] {
+        *l = 8;
+    }
+    for l in &mut lens[144..=255] {
+        *l = 9;
+    }
+    for l in &mut lens[256..=279] {
+        *l = 7;
+    }
+    for l in &mut lens[280..=287] {
+        *l = 8;
+    }
+    HuffTable::from_lengths(&lens).unwrap()
+}
+
+fn fixed_dist_table() -> HuffTable {
+    let lens = [5u8; 32];
+    HuffTable::from_lengths(&lens).unwrap()
+}
+
+const LEN_BASE: [usize; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LEN_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [usize; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+const CL_ORDER: [usize; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+];
+
+fn decode_dynamic_tables(br: &mut BitReader<'_>) -> Result<(HuffTable, HuffTable), String> {
+    let hlit = br.read_bits(5)? as usize + 257;
+    let hdist = br.read_bits(5)? as usize + 1;
+    let hclen = br.read_bits(4)? as usize + 4;
+    if hlit > 286 || hdist > 30 {
+        return Err("invalid dynamic huffman header".into());
+    }
+    let mut cl_lens = [0u8; 19];
+    for &idx in CL_ORDER.iter().take(hclen) {
+        cl_lens[idx] = br.read_bits(3)? as u8;
+    }
+    let cl_table = HuffTable::from_lengths(&cl_lens)?;
+    let total = hlit + hdist;
+    let mut lens = vec![0u8; total];
+    let mut i = 0usize;
+    while i < total {
+        let sym = cl_table.decode(br)? as usize;
+        match sym {
+            0..=15 => {
+                lens[i] = sym as u8;
+                i += 1;
+            }
+            16 => {
+                if i == 0 {
+                    return Err("repeat code at start of lengths".into());
+                }
+                let prev = lens[i - 1];
+                let rep = br.read_bits(2)? as usize + 3;
+                if i + rep > total {
+                    return Err("repeat code overflows lengths".into());
+                }
+                for _ in 0..rep {
+                    lens[i] = prev;
+                    i += 1;
+                }
+            }
+            17 => {
+                let rep = br.read_bits(3)? as usize + 3;
+                if i + rep > total {
+                    return Err("zero repeat overflows lengths".into());
+                }
+                i += rep;
+            }
+            18 => {
+                let rep = br.read_bits(7)? as usize + 11;
+                if i + rep > total {
+                    return Err("zero repeat overflows lengths".into());
+                }
+                i += rep;
+            }
+            _ => return Err("invalid code length symbol".into()),
+        }
+    }
+    Ok((
+        HuffTable::from_lengths(&lens[..hlit])?,
+        HuffTable::from_lengths(&lens[hlit..])?,
+    ))
+}
+
+pub fn inflate_deflate(data: &[u8]) -> Result<(Vec<u8>, usize), String> {
+    let mut br = BitReader::new(data);
+    let mut out = Vec::new();
+    loop {
+        let bfinal = br.read_bits(1)?;
+        let btype = br.read_bits(2)?;
+        match btype {
+            0 => {
+                let hdr = br.read_bytes(4)?;
+                let len = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
+                let nlen = u16::from_le_bytes([hdr[2], hdr[3]]);
+                if len as u16 != !nlen {
+                    return Err("invalid uncompressed block length".into());
+                }
+                if out.len() + len > MAX_FONT_BYTES {
+                    return Err("font exceeds max decompressed size".into());
+                }
+                let chunk = br.read_bytes(len)?;
+                out.extend_from_slice(&chunk);
+            }
+            1 | 2 => {
+                let (lit_tab, dist_tab) = if btype == 1 {
+                    (fixed_lit_table(), fixed_dist_table())
+                } else {
+                    decode_dynamic_tables(&mut br)?
+                };
+                loop {
+                    let sym = lit_tab.decode(&mut br)? as usize;
+                    if sym < 256 {
+                        if out.len() >= MAX_FONT_BYTES {
+                            return Err("font exceeds max decompressed size".into());
+                        }
+                        out.push(sym as u8);
+                    } else if sym == 256 {
+                        break;
+                    } else if sym <= 285 {
+                        let li = sym - 257;
+                        let length = LEN_BASE[li] + br.read_bits(LEN_EXTRA[li])? as usize;
+                        let di = dist_tab.decode(&mut br)? as usize;
+                        if di >= 30 {
+                            return Err("invalid distance code".into());
+                        }
+                        let dist = DIST_BASE[di] + br.read_bits(DIST_EXTRA[di])? as usize;
+                        if dist == 0 || dist > out.len() {
+                            return Err("invalid back-reference distance".into());
+                        }
+                        if out.len() + length > MAX_FONT_BYTES {
+                            return Err("font exceeds max decompressed size".into());
+                        }
+                        for _ in 0..length {
+                            let b = out[out.len() - dist];
+                            out.push(b);
+                        }
+                    } else {
+                        return Err("invalid literal/length code".into());
+                    }
+                }
+            }
+            _ => return Err("reserved deflate block type".into()),
+        }
+        if bfinal == 1 {
+            break;
+        }
+    }
+    br.align_byte();
+    let consumed = br.pos - (br.bits as usize / 8);
+    Ok((out, consumed))
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in bytes {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    (s2 << 16) | s1
+}
+
+pub fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() < 6 {
+        return Err("zlib stream too short".into());
+    }
+    let cmf = data[0];
+    let flg = data[1];
+    if (cmf & 0x0F) != 8 || (cmf >> 4) > 7 {
+        return Err("invalid zlib compression method".into());
+    }
+    if (((cmf as u16) << 8) | flg as u16) % 31 != 0 {
+        return Err("invalid zlib header checksum".into());
+    }
+    if (flg & 0x20) != 0 {
+        return Err("zlib preset dictionary unsupported".into());
+    }
+    let (out, consumed) = inflate_deflate(&data[2..])?;
+    let trailer = 2 + consumed;
+    if trailer + 4 <= data.len() {
+        let expected = u32::from_be_bytes([
+            data[trailer],
+            data[trailer + 1],
+            data[trailer + 2],
+            data[trailer + 3],
+        ]);
+        if expected != adler32(&out) {
+            return Err("zlib adler32 mismatch".into());
+        }
+    }
+    Ok(out)
+}
+
+fn read_u16_be(b: &[u8], off: usize) -> Option<u16> {
+    let s = b.get(off..off + 2)?;
+    Some(u16::from_be_bytes([s[0], s[1]]))
+}
+
+fn read_u32_be(b: &[u8], off: usize) -> Option<u32> {
+    let s = b.get(off..off + 4)?;
+    Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn validate_sfnt(sfnt: &[u8]) -> Result<(), String> {
+    if sfnt.len() < 12 {
+        return Err("SFNT too short".into());
+    }
+    let num_tables = read_u16_be(sfnt, 4).unwrap() as usize;
+    let dir_end = 12usize.checked_add(num_tables.saturating_mul(16)).ok_or("SFNT overflow")?;
+    if dir_end > sfnt.len() {
+        return Err("SFNT directory truncated".into());
+    }
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        let off = read_u32_be(sfnt, rec + 8).unwrap() as usize;
+        let len = read_u32_be(sfnt, rec + 12).unwrap() as usize;
+        let end = off.checked_add(len).ok_or("SFNT table overflow")?;
+        if end > sfnt.len() {
+            return Err("SFNT table out of bounds".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn decode_to_sfnt(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if raw.len() < 4 {
+        return Err("font data too short".into());
+    }
+    let sig = &raw[..4];
+    if sig == [0, 1, 0, 0] || sig == b"OTTO" || sig == b"true" {
+        validate_sfnt(raw)?;
+        return Ok(raw.to_vec());
+    }
+    if sig == b"wOF2" {
+        return Err("WOFF2 not supported yet".into());
+    }
+    if sig != b"wOFF" {
+        return Err("unrecognized font format".into());
+    }
+    if raw.len() < 44 {
+        return Err("WOFF header truncated".into());
+    }
+    let flavor = read_u32_be(raw, 4).unwrap();
+    let num_tables = read_u16_be(raw, 12).unwrap() as usize;
+    let total_sfnt = read_u32_be(raw, 16).unwrap() as usize;
+    if total_sfnt > MAX_FONT_BYTES {
+        return Err("WOFF declares excessive SFNT size".into());
+    }
+    let dir_end = 44usize.checked_add(num_tables.saturating_mul(20)).ok_or("WOFF overflow")?;
+    if dir_end > raw.len() {
+        return Err("WOFF directory truncated".into());
+    }
+
+    let mut tables: Vec<([u8; 4], u32, Vec<u8>)> = Vec::with_capacity(num_tables);
+    for i in 0..num_tables {
+        let rec = 44 + i * 20;
+        let tag = [raw[rec], raw[rec + 1], raw[rec + 2], raw[rec + 3]];
+        let off = read_u32_be(raw, rec + 4).unwrap() as usize;
+        let comp_len = read_u32_be(raw, rec + 8).unwrap() as usize;
+        let orig_len = read_u32_be(raw, rec + 12).unwrap() as usize;
+        let orig_checksum = read_u32_be(raw, rec + 16).unwrap();
+        let comp_end = off.checked_add(comp_len).ok_or("WOFF table overflow")?;
+        if comp_end > raw.len() || orig_len > MAX_FONT_BYTES {
+            return Err("WOFF table out of bounds".into());
+        }
+        let slice = &raw[off..comp_end];
+        let payload = if comp_len < orig_len {
+            let dec = inflate_zlib(slice)?;
+            if dec.len() != orig_len {
+                return Err("WOFF table length mismatch".into());
+            }
+            dec
+        } else {
+            if comp_len != orig_len {
+                return Err("WOFF uncompressed table size mismatch".into());
+            }
+            slice.to_vec()
+        };
+        tables.push((tag, orig_checksum, payload));
+    }
+
+    let mut entry_selector = 0u16;
+    let mut pow2 = 1u16;
+    while (pow2 * 2) as usize <= num_tables {
+        pow2 *= 2;
+        entry_selector += 1;
+    }
+    let search_range = pow2 * 16;
+    let range_shift = (num_tables as u16).saturating_mul(16).saturating_sub(search_range);
+
+    let data_start = 12 + num_tables * 16;
+    let mut out = Vec::with_capacity(total_sfnt.max(data_start));
+    out.extend_from_slice(&flavor.to_be_bytes());
+    out.extend_from_slice(&(num_tables as u16).to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_selector.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+
+    let mut cur_off = data_start;
+    let mut record_offsets = Vec::with_capacity(num_tables);
+    for (tag, checksum, payload) in &tables {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&checksum.to_be_bytes());
+        out.extend_from_slice(&(cur_off as u32).to_be_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        let pad = (4 - (payload.len() % 4)) % 4;
+        record_offsets.push(pad);
+        cur_off += payload.len() + pad;
+    }
+    for ((_, _, payload), pad) in tables.into_iter().zip(record_offsets) {
+        out.extend_from_slice(&payload);
+        out.resize(out.len() + pad, 0);
+    }
+    validate_sfnt(&out)?;
+    Ok(out)
+}
+
+pub fn parse_sfnt_family(sfnt: &[u8]) -> Option<String> {
+    if sfnt.len() < 12 {
+        return None;
+    }
+    let num_tables = read_u16_be(sfnt, 4)? as usize;
+    let mut name_off = None;
+    let mut name_len = 0usize;
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        if rec + 16 > sfnt.len() {
+            return None;
+        }
+        if &sfnt[rec..rec + 4] == b"name" {
+            name_off = Some(read_u32_be(sfnt, rec + 8)? as usize);
+            name_len = read_u32_be(sfnt, rec + 12)? as usize;
+            break;
+        }
+    }
+    let start = name_off?;
+    let end = start.checked_add(name_len)?;
+    let tbl = sfnt.get(start..end)?;
+    if tbl.len() < 6 {
+        return None;
+    }
+    let count = read_u16_be(tbl, 2)? as usize;
+    let str_base = read_u16_be(tbl, 4)? as usize;
+    let mut mac_fallback: Option<String> = None;
+    for i in 0..count {
+        let rec = 6 + i * 12;
+        if rec + 12 > tbl.len() {
+            break;
+        }
+        let platform = read_u16_be(tbl, rec)?;
+        let encoding = read_u16_be(tbl, rec + 2)?;
+        let name_id = read_u16_be(tbl, rec + 6)?;
+        if name_id != 1 {
+            continue;
+        }
+        let len = read_u16_be(tbl, rec + 8)? as usize;
+        let off = read_u16_be(tbl, rec + 10)? as usize;
+        let s_start = str_base.checked_add(off)?;
+        let s_end = s_start.checked_add(len)?;
+        let bytes = tbl.get(s_start..s_end)?;
+        if platform == 3 && encoding == 1 && bytes.len() >= 2 {
+            let mut u16s = Vec::with_capacity(bytes.len() / 2);
+            for chunk in bytes.chunks_exact(2) {
+                u16s.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+            }
+            if u16s.len() > LF_FACESIZE_MAX {
+                u16s.truncate(LF_FACESIZE_MAX);
+            }
+            let s = String::from_utf16_lossy(&u16s).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        } else if platform == 1 && encoding == 0 && mac_fallback.is_none() && !bytes.is_empty() {
+            let s: String = bytes
+                .iter()
+                .take(LF_FACESIZE_MAX)
+                .map(|&b| b as char)
+                .collect();
+            let s = s.trim().to_string();
+            if !s.is_empty() {
+                mac_fallback = Some(s);
+            }
+        }
+    }
+    mac_fallback
+}
+
+#[derive(Default)]
+pub struct WebFontRegistry {
+    handles: Vec<HANDLE>,
+    exact: HashMap<(String, bool, bool), String>,
+    fallback: HashMap<String, String>,
+}
+
+impl WebFontRegistry {
+    pub fn register(
+        &mut self,
+        css_family: &str,
+        bold: bool,
+        italic: bool,
+        raw: &[u8],
+    ) -> Result<String, String> {
+        let sfnt = decode_to_sfnt(raw)?;
+        let gdi_face = parse_sfnt_family(&sfnt)
+            .ok_or_else(|| "font missing SFNT name table family".to_string())?;
+        let mut num_fonts = 0u32;
+        let handle = unsafe {
+            AddFontMemResourceEx(
+                sfnt.as_ptr() as *const c_void,
+                sfnt.len() as u32,
+                None,
+                &mut num_fonts,
+            )
+        };
+        if handle.is_invalid() || num_fonts == 0 {
+            return Err("AddFontMemResourceEx rejected font data".into());
+        }
+        let key = css_family.trim().to_ascii_lowercase();
+        self.handles.push(handle);
+        self.exact.insert((key.clone(), bold, italic), gdi_face.clone());
+        self.fallback.entry(key).or_insert_with(|| gdi_face.clone());
+        Ok(gdi_face)
+    }
+
+    pub fn resolve(&self, css_family: &str, bold: bool, italic: bool) -> Option<&str> {
+        let key = css_family.trim().to_ascii_lowercase();
+        self.exact
+            .get(&(key.clone(), bold, italic))
+            .or_else(|| self.fallback.get(&key))
+            .map(|s| s.as_str())
+    }
+
+    pub fn clear(&mut self) {
+        for h in self.handles.drain(..) {
+            unsafe {
+                let _ = RemoveFontMemResourceEx(h);
+            }
+        }
+        self.exact.clear();
+        self.fallback.clear();
+    }
+}
+
+impl Drop for WebFontRegistry {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn zlib_stored(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01];
+        out.push(0x01);
+        let len = data.len() as u16;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(data);
+        out.extend_from_slice(&adler32(data).to_be_bytes());
+        out
+    }
+
+    fn build_name_table(family: &str) -> Vec<u8> {
+        let utf16: Vec<u8> = family.encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
+        let mut tbl = Vec::new();
+        tbl.extend_from_slice(&0u16.to_be_bytes());
+        tbl.extend_from_slice(&1u16.to_be_bytes());
+        tbl.extend_from_slice(&18u16.to_be_bytes());
+        tbl.extend_from_slice(&3u16.to_be_bytes());
+        tbl.extend_from_slice(&1u16.to_be_bytes());
+        tbl.extend_from_slice(&0x0409u16.to_be_bytes());
+        tbl.extend_from_slice(&1u16.to_be_bytes());
+        tbl.extend_from_slice(&(utf16.len() as u16).to_be_bytes());
+        tbl.extend_from_slice(&0u16.to_be_bytes());
+        tbl.extend_from_slice(&utf16);
+        tbl
+    }
+
+    fn build_woff_from_table(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let comp = zlib_stored(payload);
+        let use_comp = comp.len() < payload.len();
+        let data = if use_comp { comp.as_slice() } else { payload };
+        let mut woff = Vec::new();
+        let sfnt_size = 12 + 16 + ((payload.len() + 3) & !3);
+        woff.extend_from_slice(b"wOFF");
+        woff.extend_from_slice(&[0, 1, 0, 0]);
+        woff.extend_from_slice(&((44 + 20 + data.len()) as u32).to_be_bytes());
+        woff.extend_from_slice(&1u16.to_be_bytes());
+        woff.extend_from_slice(&0u16.to_be_bytes());
+        woff.extend_from_slice(&(sfnt_size as u32).to_be_bytes());
+        woff.extend_from_slice(&1u16.to_be_bytes());
+        woff.extend_from_slice(&0u16.to_be_bytes());
+        woff.extend_from_slice(&0u32.to_be_bytes());
+        woff.extend_from_slice(&0u32.to_be_bytes());
+        woff.extend_from_slice(&0u32.to_be_bytes());
+        woff.extend_from_slice(&0u32.to_be_bytes());
+        woff.extend_from_slice(&0u32.to_be_bytes());
+        woff.extend_from_slice(tag);
+        woff.extend_from_slice(&64u32.to_be_bytes());
+        woff.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        woff.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        woff.extend_from_slice(&0u32.to_be_bytes());
+        woff.extend_from_slice(data);
+        woff
+    }
+
+    #[test]
+    fn inflate_fixed_and_stored_deflate() {
+        let fixed_hello: &[u8] = &[
+            0xf3, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x28, 0xcf, 0x2f, 0xca, 0x49, 0x01, 0x00,
+        ];
+        let (out, _) = inflate_deflate(fixed_hello).unwrap();
+        assert_eq!(out, b"Hello world");
+
+        let repeated = b"ABCDABCDABCDABCDABCDABCD";
+        let z = zlib_stored(repeated);
+        assert_eq!(inflate_zlib(&z).unwrap(), repeated);
+    }
+
+    #[test]
+    fn inflate_dynamic_huffman() {
+        let mut bits = 0u64;
+        let mut nb = 0u32;
+        let mut buf = Vec::new();
+        let mut push = |val: u32, len: u32| {
+            bits |= (val as u64) << nb;
+            nb += len;
+            while nb >= 8 {
+                buf.push((bits & 0xff) as u8);
+                bits >>= 8;
+                nb -= 8;
+            }
+        };
+        push(1, 1);
+        push(2, 2);
+        push(0, 5);
+        push(0, 5);
+        push(15, 4);
+        let mut cl = [0u32; 19];
+        cl[1] = 2;
+        cl[2] = 2;
+        cl[3] = 2;
+        cl[17] = 2;
+        for &c in &cl {
+            push(c, 3);
+        }
+        let rev2 = |x: u32| ((x & 1) << 1) | ((x >> 1) & 1);
+        push(rev2(3), 2);
+        push(86, 7);
+        push(rev2(1), 2);
+        push(rev2(3), 2);
+        push(127, 7);
+        push(rev2(3), 2);
+        push(9, 7);
+        push(rev2(1), 2);
+        push(rev2(0), 2);
+        push(0, 1);
+        push(0, 1);
+        push(0, 1);
+        push(1, 1);
+        if nb > 0 {
+            buf.push((bits & 0xff) as u8);
+        }
+        let (out, _) = inflate_deflate(&buf).unwrap();
+        assert_eq!(out, b"aaa");
+    }
+
+    #[test]
+    fn woff_to_sfnt_and_name_table_extraction() {
+        let name_tbl = build_name_table("MadifyTestFont");
+        let woff = build_woff_from_table(b"name", &name_tbl);
+        let sfnt = decode_to_sfnt(&woff).unwrap();
+        assert_eq!(&sfnt[..4], &[0, 1, 0, 0]);
+        assert_eq!(parse_sfnt_family(&sfnt).as_deref(), Some("MadifyTestFont"));
+        assert!(decode_to_sfnt(b"wOF21234").is_err());
+    }
+}

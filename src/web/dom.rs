@@ -46,8 +46,18 @@ impl ElemData {
 }
 
 #[derive(Clone, Debug)]
+pub struct ScriptTag {
+    pub src: Option<String>,
+    pub code: String,
+    pub is_module: bool,
+    pub is_defer: bool,
+    pub is_async: bool,
+}
+
+#[derive(Clone, Debug)]
 pub enum NodeKind {
     Document,
+    Fragment,
     Element(ElemData),
     Text(String),
     Comment(String),
@@ -64,6 +74,7 @@ pub struct Node {
 pub struct Document {
     pub nodes: Vec<Node>,
     pub root: NodeId,
+    pub mutation_ver: u64,
 }
 
 impl Default for Document {
@@ -82,7 +93,18 @@ impl Document {
                 kind: NodeKind::Document,
             }],
             root,
+            mutation_ver: 0,
         }
+    }
+
+    pub fn create_document_fragment(&mut self) -> NodeId {
+        let id = NodeId(self.nodes.len());
+        self.nodes.push(Node {
+            parent: None,
+            children: Vec::new(),
+            kind: NodeKind::Fragment,
+        });
+        id
     }
 
     pub fn create_element(&mut self, tag: &str, attrs: Vec<(String, String)>) -> NodeId {
@@ -140,9 +162,144 @@ impl Document {
         if parent == child || self.is_ancestor(child, parent) {
             return;
         }
+        if matches!(self.nodes[child.0].kind, NodeKind::Fragment) {
+            let kids = std::mem::take(&mut self.nodes[child.0].children);
+            for k in kids {
+                self.nodes[k.0].parent = None;
+                self.append_child(parent, k);
+            }
+            return;
+        }
         self.detach(child);
         self.nodes[child.0].parent = Some(parent);
         self.nodes[parent.0].children.push(child);
+        self.mutation_ver = self.mutation_ver.wrapping_add(1);
+    }
+
+    pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: Option<NodeId>) {
+        if parent == new_child || self.is_ancestor(new_child, parent) {
+            return;
+        }
+        if matches!(self.nodes[new_child.0].kind, NodeKind::Fragment) {
+            let kids = std::mem::take(&mut self.nodes[new_child.0].children);
+            for k in kids {
+                self.nodes[k.0].parent = None;
+                self.insert_before(parent, k, ref_child);
+            }
+            return;
+        }
+        let Some(ref_id) = ref_child else {
+            self.append_child(parent, new_child);
+            return;
+        };
+        if let Some(pos) = self.nodes[parent.0].children.iter().position(|&c| c == ref_id) {
+            self.detach(new_child);
+            let adj_pos = self.nodes[parent.0]
+                .children
+                .iter()
+                .position(|&c| c == ref_id)
+                .unwrap_or(pos);
+            self.nodes[new_child.0].parent = Some(parent);
+            self.nodes[parent.0].children.insert(adj_pos, new_child);
+            self.mutation_ver = self.mutation_ver.wrapping_add(1);
+        } else {
+            self.append_child(parent, new_child);
+        }
+    }
+
+    pub fn replace_child(&mut self, parent: NodeId, new_child: NodeId, old_child: NodeId) {
+        if old_child == new_child {
+            return;
+        }
+        self.insert_before(parent, new_child, Some(old_child));
+        if self.nodes[old_child.0].parent == Some(parent) {
+            self.remove_node(old_child);
+        }
+    }
+
+    pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
+        let new_id = match self.nodes[id.0].kind.clone() {
+            NodeKind::Document => self.create_document_fragment(),
+            NodeKind::Fragment => self.create_document_fragment(),
+            NodeKind::Element(e) => {
+                let nid = self.create_element(&e.tag, e.attrs);
+                if let Some(dst) = self.elem_mut(nid) {
+                    dst.value = e.value;
+                    dst.checked = e.checked;
+                }
+                nid
+            }
+            NodeKind::Text(t) => self.create_text(&t),
+            NodeKind::Comment(c) => self.create_comment(&c),
+        };
+        if deep {
+            let kids = self.nodes[id.0].children.clone();
+            for c in kids {
+                let cloned = self.clone_node(c, true);
+                self.append_child(new_id, cloned);
+            }
+        }
+        new_id
+    }
+
+    pub fn parent_of(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes.get(id.0)?.parent
+    }
+
+    pub fn children_of(&self, id: NodeId) -> Vec<NodeId> {
+        self.nodes
+            .get(id.0)
+            .map(|n| n.children.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn element_children_of(&self, id: NodeId) -> Vec<NodeId> {
+        self.nodes
+            .get(id.0)
+            .map(|n| {
+                n.children
+                    .iter()
+                    .copied()
+                    .filter(|&c| matches!(self.nodes[c.0].kind, NodeKind::Element(_)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
+        let p = self.parent_of(id)?;
+        let kids = &self.nodes[p.0].children;
+        let idx = kids.iter().position(|&c| c == id)?;
+        kids.get(idx + 1).copied()
+    }
+
+    pub fn prev_sibling(&self, id: NodeId) -> Option<NodeId> {
+        let p = self.parent_of(id)?;
+        let kids = &self.nodes[p.0].children;
+        let idx = kids.iter().position(|&c| c == id)?;
+        idx.checked_sub(1).and_then(|i| kids.get(i).copied())
+    }
+
+    pub fn next_element_sibling(&self, id: NodeId) -> Option<NodeId> {
+        let mut cur = self.next_sibling(id);
+        while let Some(n) = cur {
+            if matches!(self.nodes[n.0].kind, NodeKind::Element(_)) {
+                return Some(n);
+            }
+            cur = self.next_sibling(n);
+        }
+        None
+    }
+
+    pub fn prev_element_sibling(&self, id: NodeId) -> Option<NodeId> {
+        let mut cur = self.prev_sibling(id);
+        while let Some(n) = cur {
+            if matches!(self.nodes[n.0].kind, NodeKind::Element(_)) {
+                return Some(n);
+            }
+            cur = self.prev_sibling(n);
+        }
+        None
     }
 
     pub fn remove_node(&mut self, node: NodeId) {
@@ -150,10 +307,14 @@ impl Document {
             return;
         }
         self.detach(node);
+        self.mutation_ver = self.mutation_ver.wrapping_add(1);
     }
 
     pub fn clear_children(&mut self, parent: NodeId) {
         let old = std::mem::take(&mut self.nodes[parent.0].children);
+        if !old.is_empty() {
+            self.mutation_ver = self.mutation_ver.wrapping_add(1);
+        }
         for c in old {
             self.nodes[c.0].parent = None;
         }
@@ -196,6 +357,30 @@ impl Document {
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
         if let Some(e) = self.elem_mut(id) {
             e.set_attr(name, value);
+            self.mutation_ver = self.mutation_ver.wrapping_add(1);
+        }
+    }
+
+    pub fn remove_attr(&mut self, id: NodeId, name: &str) {
+        let low = name.to_ascii_lowercase();
+        let mut changed = false;
+        if let Some(e) = self.elem_mut(id) {
+            let before = e.attrs.len();
+            e.attrs.retain(|(k, _)| *k != low);
+            if low == "checked" && e.checked {
+                e.checked = false;
+                changed = true;
+            }
+            if low == "value" && !e.value.is_empty() {
+                e.value.clear();
+                changed = true;
+            }
+            if e.attrs.len() != before {
+                changed = true;
+            }
+        }
+        if changed {
+            self.mutation_ver = self.mutation_ver.wrapping_add(1);
         }
     }
 
@@ -214,6 +399,7 @@ impl Document {
         }
         cur.push_str(cls);
         e.set_attr("class", &cur);
+        self.mutation_ver = self.mutation_ver.wrapping_add(1);
     }
 
     pub fn remove_class(&mut self, id: NodeId, cls: &str) {
@@ -221,6 +407,7 @@ impl Document {
         let Some(cur) = e.get_attr("class") else { return };
         let next: Vec<&str> = cur.split_whitespace().filter(|c| *c != cls).collect();
         e.set_attr("class", &next.join(" "));
+        self.mutation_ver = self.mutation_ver.wrapping_add(1);
     }
 
     pub fn toggle_class(&mut self, id: NodeId, cls: &str) -> bool {
@@ -257,6 +444,7 @@ impl Document {
             let t = self.create_text(text);
             self.append_child(id, t);
         }
+        self.mutation_ver = self.mutation_ver.wrapping_add(1);
     }
 
     pub fn set_inner_html(&mut self, id: NodeId, markup: &str) {
@@ -267,11 +455,12 @@ impl Document {
             let cloned = self.import_subtree(&frag, c);
             self.append_child(id, cloned);
         }
+        self.mutation_ver = self.mutation_ver.wrapping_add(1);
     }
 
     fn import_subtree(&mut self, src: &Document, id: NodeId) -> NodeId {
         let new_id = match &src.nodes[id.0].kind {
-            NodeKind::Document => self.create_element("div", Vec::new()),
+            NodeKind::Document | NodeKind::Fragment => self.create_element("div", Vec::new()),
             NodeKind::Element(e) => {
                 let nid = self.create_element(&e.tag, e.attrs.clone());
                 if let Some(dst) = self.elem_mut(nid) {
@@ -306,7 +495,7 @@ impl Document {
 
     fn serialize_node(&self, id: NodeId, out: &mut String) {
         match &self.nodes[id.0].kind {
-            NodeKind::Document => {
+            NodeKind::Document | NodeKind::Fragment => {
                 for &c in &self.nodes[id.0].children {
                     self.serialize_node(c, out);
                 }
@@ -406,6 +595,7 @@ impl Document {
         let t = self.create_element("title", Vec::new());
         self.set_text_content(t, text);
         self.append_child(parent, t);
+        self.mutation_ver = self.mutation_ver.wrapping_add(1);
     }
 
     pub fn favicon_urls(&self, base: &ParsedUrl) -> Vec<String> {
@@ -458,7 +648,7 @@ impl Document {
         out
     }
 
-    pub fn scripts(&self, base: &ParsedUrl) -> Vec<(Option<String>, String)> {
+    pub fn scripts(&self, base: &ParsedUrl) -> Vec<ScriptTag> {
         let mut out = Vec::new();
         for id in self.iter_elements(self.root) {
             let Some(e) = self.elem(id) else { continue };
@@ -466,26 +656,162 @@ impl Document {
                 continue;
             }
             let kind = e.get_attr("type").unwrap_or("").trim().to_ascii_lowercase();
+            let is_module = kind == "module";
             if !kind.is_empty()
-                && !matches!(
-                    kind.as_str(),
-                    "text/javascript" | "application/javascript" | "module"
-                )
+                && !is_module
+                && !matches!(kind.as_str(), "text/javascript" | "application/javascript")
             {
                 continue;
             }
+            let is_defer = e.get_attr("defer").is_some();
+            let is_async = e.get_attr("async").is_some();
             if let Some(src) = e.get_attr("src").filter(|s| !s.is_empty()) {
                 if let Some(u) = base.resolve(src) {
-                    out.push((Some(u.raw), String::new()));
+                    out.push(ScriptTag {
+                        src: Some(u.raw),
+                        code: String::new(),
+                        is_module,
+                        is_defer,
+                        is_async,
+                    });
                 }
             } else {
                 let code = self.text_content(id);
                 if !code.trim().is_empty() {
-                    out.push((None, code));
+                    out.push(ScriptTag {
+                        src: None,
+                        code,
+                        is_module,
+                        is_defer,
+                        is_async,
+                    });
                 }
             }
         }
         out
+    }
+
+    pub fn get_elements_by_tag_name(&self, scope: NodeId, tag: &str) -> Vec<NodeId> {
+        let want_all = tag == "*";
+        let low = tag.to_ascii_lowercase();
+        self.iter_elements(scope)
+            .into_iter()
+            .filter(|&id| {
+                !(id == scope && matches!(self.nodes[scope.0].kind, NodeKind::Element(_)))
+                    && self
+                        .elem(id)
+                        .is_some_and(|e| want_all || e.tag.eq_ignore_ascii_case(&low))
+            })
+            .collect()
+    }
+
+    pub fn get_elements_by_class_name(&self, scope: NodeId, names: &str) -> Vec<NodeId> {
+        let need: Vec<&str> = names.split_whitespace().collect();
+        if need.is_empty() {
+            return Vec::new();
+        }
+        self.iter_elements(scope)
+            .into_iter()
+            .filter(|&id| {
+                !(id == scope && matches!(self.nodes[scope.0].kind, NodeKind::Element(_)))
+                    && need.iter().all(|cls| self.has_class(id, cls))
+            })
+            .collect()
+    }
+
+    pub fn extract_media_dom_json(&self, base: &ParsedUrl, ua: &str) -> Option<String> {
+        let mut items = Vec::new();
+        for id in self.iter_elements(self.root) {
+            if items.len() >= 20 {
+                break;
+            }
+            let Some(e) = self.elem(id) else { continue };
+            if e.tag != "video" && e.tag != "audio" {
+                continue;
+            }
+            let default_kind = if e.tag == "audio" { "audio" } else { "video" };
+            let w = e.get_attr("width").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let h = e.get_attr("height").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let caption = self.media_caption(id);
+            let mut candidates = Vec::new();
+            if let Some(src) = e.get_attr("src").filter(|s| !s.is_empty()) {
+                candidates.push((src.to_string(), e.get_attr("type").unwrap_or("").to_string()));
+            }
+            for child in self.iter_elements(id) {
+                if let Some(ce) = self.elem(child).filter(|x| x.tag == "source") {
+                    if let Some(src) = ce.get_attr("src").filter(|s| !s.is_empty()) {
+                        candidates.push((src.to_string(), ce.get_attr("type").unwrap_or("").to_string()));
+                    }
+                }
+            }
+            for (raw_src, mime) in candidates {
+                if items.len() >= 20 {
+                    break;
+                }
+                let Some(resolved) = base.resolve(&raw_src) else { continue };
+                if resolved.scheme != "http" && resolved.scheme != "https" {
+                    continue;
+                }
+                let low_url = resolved.raw.to_ascii_lowercase();
+                let low_mime = mime.to_ascii_lowercase();
+                let kind = if low_url.contains(".m3u8") || low_mime.contains("mpegurl") {
+                    "hls"
+                } else if default_kind == "audio" || low_mime.starts_with("audio/") {
+                    "audio"
+                } else {
+                    "video"
+                };
+                items.push(serde_json::json!({
+                    "src": resolved.raw,
+                    "kind": kind,
+                    "w": w,
+                    "h": h,
+                    "d": 0,
+                    "p": base.raw,
+                    "t": caption,
+                }));
+            }
+        }
+        if items.is_empty() {
+            return None;
+        }
+        let payload = serde_json::json!({
+            "__madify_media": true,
+            "title": self.title(),
+            "ua": ua,
+            "items": items,
+        });
+        serde_json::to_string(&payload).ok()
+    }
+
+    fn media_caption(&self, id: NodeId) -> String {
+        if let Some(e) = self.elem(id) {
+            for attr in ["aria-label", "title", "data-title"] {
+                if let Some(v) = e.get_attr(attr).map(str::trim).filter(|s| !s.is_empty()) {
+                    return v.to_string();
+                }
+            }
+        }
+        let mut cur = self.parent_of(id);
+        for _ in 0..4 {
+            let Some(p) = cur else { break };
+            if let Some(pe) = self.elem(p) {
+                if matches!(pe.tag.as_str(), "figure" | "article" | "section") {
+                    for ch in self.iter_elements(p) {
+                        if let Some(ce) = self.elem(ch) {
+                            if matches!(ce.tag.as_str(), "figcaption" | "h1" | "h2" | "h3" | "h4") {
+                                let txt = self.text_content(ch).split_whitespace().collect::<Vec<_>>().join(" ");
+                                if !txt.is_empty() {
+                                    return txt;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cur = self.parent_of(p);
+        }
+        String::new()
     }
 
     pub fn get_element_by_id(&self, id_str: &str) -> Option<NodeId> {
@@ -919,5 +1245,32 @@ mod tests {
         doc.append_child(app, span);
         assert!(doc.text_content(app).contains("OK"));
         assert!(doc.inner_html(app).contains("<span class=\"badge\">OK</span>"));
+    }
+
+    #[test]
+    fn script_tags_and_media_dom_extraction() {
+        let doc = html::parse_html(
+            r#"<html><head><title>Media</title>
+            <script type="module" src="app.mjs"></script>
+            <script defer src="lib.js"></script>
+            <script async src="stat.js"></script></head>
+            <body><figure><figcaption>Clip One</figcaption>
+            <video width="1280" height="720"><source src="/v/clip.mp4" type="video/mp4"></video>
+            </figure><audio src="https://cdn.example/a.m3u8"></audio></body></html>"#,
+        );
+        let base = ParsedUrl::parse("https://example.com/page/").unwrap();
+        let scripts = doc.scripts(&base);
+        assert_eq!(scripts.len(), 3);
+        assert!(scripts[0].is_module);
+        assert!(scripts[1].is_defer);
+        assert!(scripts[2].is_async);
+
+        let json = doc.extract_media_dom_json(&base, "MadifyTest").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["__madify_media"], true);
+        assert_eq!(v["items"].as_array().unwrap().len(), 2);
+        assert_eq!(v["items"][0]["src"], "https://example.com/v/clip.mp4");
+        assert_eq!(v["items"][0]["t"], "Clip One");
+        assert_eq!(v["items"][1]["kind"], "hls");
     }
 }

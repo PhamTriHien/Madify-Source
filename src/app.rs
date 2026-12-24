@@ -129,7 +129,6 @@ pub enum ExtEv {
 pub enum Ev {
     EnvReady(windows::core::Result<Env>),
     ViewReady(u64, windows::core::Result<ViewHandle>),
-    EngineDied,
     Title(u64, String),
     Source(u64, String, bool),
     Loading(u64),
@@ -137,9 +136,7 @@ pub enum Ev {
     Loaded(u64, bool, i32),
     Nav(u64, bool, bool),
     Favicon(u64, Option<Image>, Vec<u8>),
-    Audio(u64, bool),
     Download(u64, i32),
-    PageFullscreen(u64, bool),
     OpenTab(u64, String),
     CloseTab(u64),
     ForceClose(u64),
@@ -469,7 +466,6 @@ pub struct App {
     save_warned: bool,
     env: Option<Env>,
     env_creating: bool,
-    last_death: Option<Instant>,
     tabs: Vec<Tab>,
     active: usize,
     next_id: u64,
@@ -696,7 +692,6 @@ impl App {
             save_warned: false,
             env: None,
             env_creating: false,
-            last_death: None,
             tabs: vec![],
             active: 0,
             next_id: 1,
@@ -1475,33 +1470,6 @@ impl App {
             }
             Ev::EnvReady(Err(e)) => self.env_failed(&e),
             Ev::ViewReady(id, r) => self.view_ready(id, r),
-            Ev::EngineDied => {
-                if self.env.take().is_some() {
-                    self.ext_pop = None;
-                    self.ext_synced = false;
-                    for t in &mut self.tabs {
-                        t.view = None;
-                        t.creating = false;
-                        t.shown = false;
-                        t.loading = false;
-                        t.downloads = 0;
-                        t.audio = false;
-                        t.translated = false;
-                        t.translating = false;
-                        t.media.clear();
-                        t.media_yt.clear();
-                    }
-                    self.page_full = false;
-                    let again = self.last_death.is_some_and(|d| d.elapsed() < Duration::from_secs(20));
-                    self.last_death = Some(Instant::now());
-                    if again {
-                        self.cur().page = Page::Home;
-                        self.modals.push(Modal::Msg(tr("Mesin web berhenti berulang kali. Tab dikembalikan ke home page.").into()));
-                    } else {
-                        self.entered_page();
-                    }
-                }
-            }
             Ev::Title(id, t) => {
                 if let Some(i) = self.index(id) {
                     let url = self.tabs[i].url.clone();
@@ -1600,23 +1568,11 @@ impl App {
                     self.tabs[i].icon = img;
                 }
             }
-            Ev::Audio(id, on) => {
-                if let Some(i) = self.index(id) {
-                    self.tabs[i].audio = on;
-                    self.tabs[i].seen = Instant::now();
-                    self.sync_ext_tabs();
-                }
-            }
             Ev::Download(id, d) => {
                 if let Some(i) = self.index(id) {
                     self.tabs[i].downloads = (self.tabs[i].downloads + d).max(0);
                 }
                 self.dl_poll();
-            }
-            Ev::PageFullscreen(id, on) => {
-                if self.tabs[self.active].id == id {
-                    self.page_full = on;
-                }
             }
             Ev::OpenTab(id, u) => {
                 // Tautan dari Tab Bara tetap di Tab Bara, dengan sisa waktu yang sama.
@@ -1974,9 +1930,24 @@ impl App {
                     let was_empty = self.tabs[i].media.is_empty();
                     let referer = self.tabs[i].url.clone();
                     let page_title = if title.is_empty() { self.tabs[i].title.clone() } else { title };
+                    let prev_hls: std::collections::HashSet<String> = self.tabs[i]
+                        .media
+                        .iter()
+                        .filter(|m| m.kind == crate::media::Kind::Hls)
+                        .map(|m| m.canonical.clone())
+                        .collect();
                     crate::media::enrich_from_dom(&mut self.tabs[i].media, &page_title, &ua, &items, &referer);
+                    let new_hls: Vec<crate::media::MediaItem> = self.tabs[i]
+                        .media
+                        .iter()
+                        .filter(|m| m.kind == crate::media::Kind::Hls && !prev_hls.contains(&m.canonical))
+                        .cloned()
+                        .collect();
                     if was_empty && !self.tabs[i].media.is_empty() && i == self.active {
                         self.sync();
+                    }
+                    for hls in new_hls {
+                        post(Ev::MediaProbeReady(id, hls));
                     }
                 }
             }
@@ -2336,7 +2307,7 @@ impl App {
                 muted: t.muted,
             })
             .collect();
-        env.ext.update_tabs(snaps);
+        crate::engine::sync_tabs_and_events(env, snaps);
     }
 
     fn handle_ext_rpc(&mut self, cmd: crate::web::ext_runtime::HostCmd) {
@@ -2393,31 +2364,40 @@ impl App {
                     if !opts.is_empty() { self.open_new(&format!("chrome-extension://{ext_id}/{opts}")); }
                 }
             }
-            HostCmd::ActionClicked => {}
+            HostCmd::ActionClicked { ext_id } => {
+                let tid = self.tabs.get(self.active).map_or(0, |t| t.id);
+                engine::dispatch_action_click(&ext_id, tid);
+            }
+            HostCmd::ActionUpdated => {
+                unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
+            }
             HostCmd::Download { url, filename } => {
                 let id = self.tabs.get(self.active).map_or(0, |t| t.id);
                 engine::start_download(id, &url, filename.as_deref());
             }
-            HostCmd::InjectScript { tab_id, js } => {
+            HostCmd::InjectScript { ext_id, tab_id, js, world } => {
                 let idx = self.index(tab_id).unwrap_or(self.active);
-                if let Some(v) = self.tabs.get(idx).and_then(|t| t.view.as_ref()) { v.eval_js(&js); }
+                if let Some(v) = self.tabs.get(idx).and_then(|t| t.view.as_ref()) {
+                    v.eval_ext_js(&ext_id, &js, &world);
+                }
             }
-            HostCmd::InjectCss { tab_id, css } => {
+            HostCmd::InjectCss { ext_id, tab_id, css } => {
                 let idx = self.index(tab_id).unwrap_or(self.active);
-                if let Some(v) = self.tabs.get(idx).and_then(|t| t.view.as_ref()) { v.inject_css(&css); }
+                if let Some(v) = self.tabs.get(idx).and_then(|t| t.view.as_ref()) {
+                    v.inject_ext_css(&ext_id, &css);
+                }
+            }
+            HostCmd::RemoveCss { ext_id, tab_id } => {
+                let idx = self.index(tab_id).unwrap_or(self.active);
+                if let Some(v) = self.tabs.get(idx).and_then(|t| t.view.as_ref()) {
+                    v.remove_ext_css(&ext_id);
+                }
+            }
+            HostCmd::StorageChanged { ext_id, area, changes } => {
+                engine::broadcast_storage_changed(&ext_id, &area, &changes);
             }
             HostCmd::Notify { title, message } => {
                 self.modals.push(Modal::Msg(format!("{title}\n\n{message}")));
-            }
-            HostCmd::CookiesGet { url, name, reply } => {
-                if let Some(env) = &self.env { engine::get_cookies_json(env, &url, name, reply); }
-                else { let _ = reply.send(serde_json::Value::Null); }
-            }
-            HostCmd::CookiesSet { url, name, value, domain, path } => {
-                if let Some(env) = &self.env { engine::set_cookie(env, &url, &name, &value, domain.as_deref(), path.as_deref()); }
-            }
-            HostCmd::CookiesRemove { url, name } => {
-                if let Some(env) = &self.env { engine::remove_cookie(env, &url, &name); }
             }
         }
     }

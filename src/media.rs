@@ -2094,58 +2094,6 @@ pub fn start_download(item: MediaItem) -> Arc<Job> {
     job
 }
 
-pub const MEDIA_JS: &str = r#"(()=>{try{
-if(window.__madify_media_hook)return;
-window.__madify_media_hook=true;
-let last='';let timer=null;let obs=null;
-const captionOf=(el)=>{try{
-  const own=(el.getAttribute('aria-label')||el.title||'').trim();
-  if(own.length>=4)return own.slice(0,72);
-  const card=el.closest('[data-e2e="recommend-list-item-container"],[data-e2e="explore-item"],article,figure,section');
-  if(card){
-    const node=card.querySelector('[data-e2e="video-desc"],[data-e2e="browse-video-desc"],[data-e2e="explore-card-desc"],figcaption,h1,h2');
-    const txt=(node&&node.textContent||'').replace(/\s+/g,' ').trim();
-    if(txt.length>=2)return txt.slice(0,72);
-  }
-}catch(e){}return '';};
-const report=()=>{try{
-  const items=[];
-  for(const el of document.querySelectorAll('video,audio')){
-    const kind=el.tagName==='AUDIO'?'audio':'video';
-    const src=(el.currentSrc||el.src||'').trim();
-    const w=el.videoWidth||0,h=el.videoHeight||0;
-    const d=Number.isFinite(el.duration)?el.duration:0;
-    const p=(!el.paused&&!el.ended&&el.readyState>=2)?1:0;
-    const t=captionOf(el);
-    if(src||h>0||d>0)items.push({src,kind,w,h,d,p,t});
-    for(const se of el.querySelectorAll('source[src]')){
-      const u=(se.src||se.getAttribute('src')||'').trim();
-      if(u.startsWith('http://')||u.startsWith('https://'))items.push({src:u,kind,w,h,d,p,t});
-      if(items.length>=20)break;
-    }
-    if(items.length>=20)break;
-  }
-  const sig=JSON.stringify({t:document.title||'',i:items});
-  if(items.length&&sig!==last){
-    last=sig;
-    window.chrome&&window.chrome.webview&&window.chrome.webview.postMessage({__madify_media:true,title:document.title||'',ua:navigator.userAgent||'',items});
-  }
-}catch(e){}};
-const watch=()=>{try{
-  if(!obs&&document.documentElement){
-    obs=new MutationObserver(kick);
-    obs.observe(document.documentElement,{childList:true,subtree:true});
-  }
-}catch(e){}};
-const kick=()=>{watch();if(timer)clearTimeout(timer);timer=setTimeout(report,400);};
-document.addEventListener('loadedmetadata',kick,true);
-document.addEventListener('play',kick,true);
-document.addEventListener('DOMContentLoaded',kick);
-window.addEventListener('popstate',()=>{last='';kick();});
-window.addEventListener('yt-navigate-finish',()=>{last='';kick();});
-watch();
-}catch(e){}})()"#;
-
 #[cfg(test)]
 mod tests {
     use super::*;

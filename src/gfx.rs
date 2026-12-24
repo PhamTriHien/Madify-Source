@@ -352,13 +352,80 @@ impl Canvas {
     /// Gambar yang dipotong menjadi bersudut bulat.
     pub fn image_round(&self, img: &Image, r: &RECT, radius: i32) {
         unsafe {
+            let mut state = 0u32;
+            GdipSaveGraphics(self.g, &mut state);
             let mut p = null_mut();
             GdipCreatePath(FillModeAlternate, &mut p);
             add_round(p, r, radius);
-            GdipSetClipPath(self.g, p, CombineModeReplace);
+            GdipSetClipPath(self.g, p, CombineModeIntersect);
             self.image(img, r);
-            GdipResetClip(self.g);
+            GdipRestoreGraphics(self.g, state);
             GdipDeletePath(p);
+        }
+    }
+
+    pub fn save_state(&self) -> (i32, u32) {
+        unsafe {
+            let dc_state = SaveDC(self.dc);
+            let mut gp_state = 0u32;
+            GdipSaveGraphics(self.g, &mut gp_state);
+            (dc_state, gp_state)
+        }
+    }
+
+    pub fn restore_state(&self, st: (i32, u32)) {
+        unsafe {
+            GdipRestoreGraphics(self.g, st.1);
+            let _ = RestoreDC(self.dc, st.0);
+        }
+    }
+
+    pub fn clip_rect(&self, x: i32, y: i32, w: i32, h: i32) {
+        let cw = w.max(0);
+        let ch = h.max(0);
+        unsafe {
+            let _ = IntersectClipRect(self.dc, x, y, x + cw, y + ch);
+            GdipSetClipRectI(self.g, x, y, cw, ch, CombineModeIntersect);
+        }
+    }
+
+    pub fn concat_transform(&self, m: &[f32; 6]) {
+        let xf = XFORM {
+            eM11: m[0],
+            eM12: m[1],
+            eM21: m[2],
+            eM22: m[3],
+            eDx: m[4],
+            eDy: m[5],
+        };
+        unsafe {
+            let _ = SetGraphicsMode(self.dc, GM_ADVANCED);
+            let _ = ModifyWorldTransform(self.dc, Some(&xf), MWT_LEFTMULTIPLY);
+            let mut mat = null_mut();
+            if GdipCreateMatrix2(m[0], m[1], m[2], m[3], m[4], m[5], &mut mat) == Status(0)
+                && !mat.is_null()
+            {
+                GdipMultiplyWorldTransform(self.g, mat, MatrixOrderPrepend);
+                GdipDeleteMatrix(mat);
+            }
+        }
+    }
+
+    pub fn copy_backdrop_to(&self, dst: &Surface, sx: i32, sy: i32, w: i32, h: i32) {
+        unsafe {
+            let _ = BitBlt(dst.dc, 0, 0, w, h, Some(self.dc), sx, sy, SRCCOPY);
+        }
+    }
+
+    pub fn alpha_blend_surface(&self, src: &Surface, dx: i32, dy: i32, w: i32, h: i32, alpha: u8) {
+        let bf = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: alpha,
+            AlphaFormat: 0,
+        };
+        unsafe {
+            let _ = GdiAlphaBlend(self.dc, dx, dy, w, h, src.dc, 0, 0, w, h, bf);
         }
     }
 

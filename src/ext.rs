@@ -425,14 +425,21 @@ impl App {
 
     fn open_ext(&mut self, id: &str) {
         let Some(e) = self.exts.iter().find(|e| e.id == id && !e.gone) else { return };
-        // Tanpa popup: halaman tersembunyi ini hanya meneruskan kliknya ke ekstensi.
         let click = e.info.click;
-        let page = if click { "madify-klik.html" } else if e.info.popup.is_empty() { &e.info.options } else { &e.info.popup };
+        if click {
+            if !e.on {
+                return self.open_page(Page::Extensions);
+            }
+            let tid = self.tabs.get(self.active).map_or(0, |t| t.id);
+            engine::dispatch_action_click(id, tid);
+            return;
+        }
+        let page = if e.info.popup.is_empty() { &e.info.options } else { &e.info.popup };
         if page.is_empty() || !e.on {
             return self.open_page(Page::Extensions);
         }
         let url = format!("chrome-extension://{id}/{page}");
-        let env = self.env.clone().filter(|_| click || !e.info.popup.is_empty());
+        let env = self.env.clone().filter(|_| !e.info.popup.is_empty());
         let Some(env) = env else { return self.open_new(&url) };
         let at = self.hits.iter().rev().find(|h| h.1 == Hit::Ext(0, PUZZLE)).or_else(|| self.hits.iter().rev().find(|h| h.1 == Hit::Menu)).map_or(RECT::default(), |h| h.0);
         let mut p = POINT { x: at.right, y: at.bottom + self.s(6) };
@@ -443,9 +450,7 @@ impl App {
             let round = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, 4);
             self.ext_pop = Some(ExtPop { hwnd, url, view: None, right: p.x, top: p.y });
-            if !click {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-            }
+            let _ = ShowWindow(hwnd, SW_SHOW);
             if let Err(e) = engine::create_view(&env, hwnd, POP_ID, false) {
                 self.ext_pop = None;
                 self.modals.push(Modal::Msg(format!("{}\n\n{e}", tr("Halaman tidak bisa dibuka."))));

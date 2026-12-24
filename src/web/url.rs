@@ -208,17 +208,7 @@ impl ParsedUrl {
 
     #[cfg(test)]
     pub fn query_pairs(&self) -> Vec<(String, String)> {
-        let Some(q) = &self.query else { return Vec::new() };
-        q.split('&')
-            .filter(|p| !p.is_empty())
-            .map(|p| match p.split_once('=') {
-                Some((k, v)) => (
-                    percent_decode(&k.replace('+', " ")),
-                    percent_decode(&v.replace('+', " ")),
-                ),
-                None => (percent_decode(&p.replace('+', " ")), String::new()),
-            })
-            .collect()
+        self.query.as_deref().map(parse_query).unwrap_or_default()
     }
 
     pub fn to_file_path(&self) -> Option<std::path::PathBuf> {
@@ -322,6 +312,19 @@ pub fn normalize_path(path: &str) -> String {
         out.push('/');
     }
     out
+}
+
+pub fn parse_query(q: &str) -> Vec<(String, String)> {
+    q.split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| match p.split_once('=') {
+            Some((k, v)) => (
+                percent_decode(&k.replace('+', " ")),
+                percent_decode(&v.replace('+', " ")),
+            ),
+            None => (percent_decode(&p.replace('+', " ")), String::new()),
+        })
+        .collect()
 }
 
 pub fn percent_decode(s: &str) -> String {

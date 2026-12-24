@@ -343,6 +343,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_SETFOCUS => dispatch(Ev::Focus),
         WM_TIMER => {
             engine::tick_engine();
+            if wp.0 == engine::TIMER_LOOP_ID {
+                return LRESULT(0);
+            }
             dispatch(match wp.0 {
                 2 => Ev::Anim,
                 3 => Ev::DlTick,
