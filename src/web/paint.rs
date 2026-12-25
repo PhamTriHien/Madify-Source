@@ -1,13 +1,13 @@
 use crate::gfx::{Canvas, Image, Surface};
 use crate::web::css::{
-    parse_color, BackgroundImage, BgRepeat, BgSize, Color, GradientStop, ObjectFit, Overflow,
-    Position, TextDeco, Visibility,
+    parse_color, BackgroundImage, BgPos, BgRepeat, BgSize, Color, ComputedStyle, GradientStop,
+    ObjectFit, Overflow, Position, SizeVal, TextDeco, Visibility,
 };
 use crate::web::dom::{CanvasBuffer, NodeId};
 use crate::web::font::WebFontRegistry;
 use crate::web::layout::{
-    collect_stacking_layers, is_promoted_child, sticky_delta, text_run_sel_span, BoxKind,
-    FindMatch, LayoutBox, Mat2D, RectF, TextMetrics, TextSel,
+    collect_stacking_layers, is_promoted_child, is_scrollable_style, sticky_delta_in_port,
+    text_run_sel_span, BoxKind, FindMatch, LayoutBox, Mat2D, RectF, TextMetrics, TextSel,
 };
 use crate::web::os_d2d::{
     draw_linear_gradient_bgra, draw_radial_gradient_bgra, draw_rounded_shadow_bgra, rasterize_svg,
@@ -424,7 +424,7 @@ pub fn render_page_v2(
         ime_preedit: overlay.ime_preedit,
         iframes: Some(overlay.iframes),
     };
-    paint_box(c, &env, root, scroll_x, scroll_y, 0.0, true, false, None, fonts);
+    paint_box(c, &env, root, scroll_x, scroll_y, 0.0, scroll_y, true, false, None, fonts);
 
     for (idx, m) in overlay.find_matches.iter().enumerate() {
         let active = idx == overlay.find_cur;
@@ -438,18 +438,34 @@ pub fn render_page_v2(
         } else {
             m.rect.y - scroll_y - m.scroll_dy
         };
+        let mut x0 = mx;
+        let mut y0 = my;
+        let mut x1 = mx + m.rect.w;
+        let mut y1 = my + m.rect.h;
+        if let Some(cr) = m.clip_rect {
+            let cx0 = if m.is_fixed { cr.x } else { cr.x - scroll_x };
+            let cy0 = if m.is_fixed { cr.y } else { cr.y - scroll_y };
+            x0 = x0.max(cx0);
+            y0 = y0.max(cy0);
+            x1 = x1.min(cx0 + cr.w);
+            y1 = y1.min(cy0 + cr.h);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+        }
         let mr = RECT {
-            left: mx.round() as i32,
-            top: my.round() as i32,
-            right: (mx + m.rect.w).round() as i32,
-            bottom: (my + m.rect.h).round() as i32,
+            left: x0.round() as i32,
+            top: y0.round() as i32,
+            right: x1.round() as i32,
+            bottom: y1.round() as i32,
         };
         if mr.right > 0 && mr.left < vw && mr.bottom > 0 && mr.top < vh && mr.right > mr.left && mr.bottom > mr.top {
             c.round(&mr, 2, if active { 0xccff_9800 } else { 0x88ff_e066 });
         }
     }
 
-    paint_chrome_overlays(c, vw, vh, scroll_x, scroll_y, total_w, total_h, find_bar, quick_tip, fonts);
+    let find_ime = if overlay.caret.is_none() { overlay.ime_preedit } else { None };
+    paint_chrome_overlays(c, vw, vh, scroll_x, scroll_y, total_w, total_h, find_bar, find_ime, quick_tip, fonts);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -462,6 +478,7 @@ fn paint_chrome_overlays(
     total_w: f32,
     total_h: f32,
     find_bar: Option<&FindOverlay<'_>>,
+    find_ime: Option<&str>,
     quick_tip: Option<&QuickTip<'_>>,
     fonts: &mut FontCache,
 ) {
@@ -497,10 +514,19 @@ fn paint_chrome_overlays(
     }
 
     if let Some(fb) = find_bar {
-        draw_find_bar(c, fb, vw, vh, has_v, fonts);
+        draw_find_bar(c, fb, find_ime, vw, vh, has_v, fonts);
     }
     if let Some(tip) = quick_tip {
         draw_quick_tip(c, tip, vw, vh, fonts);
+    }
+}
+
+#[inline]
+fn effective_border_radius(st: &ComputedStyle, w: f32, h: f32) -> f32 {
+    if let Some(pct) = st.border_radius_pct {
+        (w.min(h) * pct / 100.0).max(0.0)
+    } else {
+        st.border_radius.max(0.0)
     }
 }
 
@@ -512,6 +538,7 @@ fn paint_box(
     scroll_x: f32,
     scroll_y: f32,
     sticky_off: f32,
+    scrollport_top: f32,
     as_sc: bool,
     has_transform_cb: bool,
     ellipsis_right: Option<i32>,
@@ -521,10 +548,10 @@ fn paint_box(
         return;
     }
     let is_fixed = b.style.position == Position::Fixed;
-    let (eff_sx, eff_sy, next_sticky) = if is_fixed && !has_transform_cb {
-        (0.0, 0.0, 0.0)
+    let (eff_sx, eff_sy, next_sticky, cur_sp_top) = if is_fixed && !has_transform_cb {
+        (0.0, 0.0, 0.0, 0.0)
     } else {
-        (scroll_x, scroll_y, sticky_off + sticky_delta(b, scroll_y))
+        (scroll_x, scroll_y, sticky_off + sticky_delta_in_port(b, scrollport_top), scrollport_top)
     };
     let screen_rect = RectF {
         x: b.rect.x - eff_sx,
@@ -588,7 +615,7 @@ fn paint_box(
                 if let Some(m) = mat {
                     tc.concat_transform(&m.0);
                 }
-                paint_box_contents(&tc, env, b, screen_rect, eff_sx, eff_sy, next_sticky, as_sc, next_tf_cb, ellipsis_right, fonts);
+                paint_box_contents(&tc, env, b, screen_rect, eff_sx, eff_sy, next_sticky, cur_sp_top, as_sc, next_tf_cb, ellipsis_right, fonts);
             }
             let alpha = (b.style.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
             c.alpha_blend_surface(&tmp, bx, by, tw, th, alpha);
@@ -602,7 +629,7 @@ fn paint_box(
         st
     });
 
-    paint_box_contents(c, env, b, screen_rect, eff_sx, eff_sy, next_sticky, as_sc, next_tf_cb, ellipsis_right, fonts);
+    paint_box_contents(c, env, b, screen_rect, eff_sx, eff_sy, next_sticky, cur_sp_top, as_sc, next_tf_cb, ellipsis_right, fonts);
 
     if let Some(st) = tf_state {
         c.restore_state(st);
@@ -618,6 +645,7 @@ fn paint_stacking_path(
     child_sx: f32,
     child_sy: f32,
     sticky_off: f32,
+    scrollport_top: f32,
     has_transform_cb: bool,
     ellipsis_right: Option<i32>,
     fonts: &mut FontCache,
@@ -626,6 +654,7 @@ fn paint_stacking_path(
     let mut sx = child_sx;
     let mut sy = child_sy;
     let mut st = sticky_off;
+    let mut sp_top = scrollport_top;
     let mut tf_cb = has_transform_cb;
     let mut ell_r = ellipsis_right;
     let mut saved: Vec<(i32, u32)> = Vec::new();
@@ -636,10 +665,10 @@ fn paint_stacking_path(
             }
             return;
         };
-        let (eff_sx, eff_sy, next_st) = if anc.style.position == Position::Fixed && !tf_cb {
-            (0.0, 0.0, 0.0)
+        let (eff_sx, eff_sy, next_st, cur_sp_top) = if anc.style.position == Position::Fixed && !tf_cb {
+            (0.0, 0.0, 0.0, 0.0)
         } else {
-            (sx, sy, st + sticky_delta(anc, sy))
+            (sx, sy, st + sticky_delta_in_port(anc, sp_top), sp_top)
         };
         if anc.style.clips_overflow() {
             let sr = RectF {
@@ -654,7 +683,7 @@ fn paint_stacking_path(
                 right: (sr.x + sr.w).round() as i32,
                 bottom: (sr.y + sr.h).round() as i32,
             };
-            let rad = anc.style.border_radius.round() as i32;
+            let rad = effective_border_radius(&anc.style, sr.w, sr.h).round() as i32;
             let state = c.save_state();
             if rad > 0 {
                 c.clip_round(&r, rad);
@@ -670,11 +699,12 @@ fn paint_stacking_path(
         sx = eff_sx + anc.scroll_x;
         sy = eff_sy + anc.scroll_y;
         st = next_st;
+        sp_top = if is_scrollable_style(&anc.style) { anc.rect.y + anc.scroll_y } else { cur_sp_top };
         cur = anc;
     }
     if let Some(&last) = path.last() {
         if let Some(target) = cur.children.get(last) {
-            paint_box(c, env, target, sx, sy, st, target.style.is_stacking_context(), tf_cb, ell_r, fonts);
+            paint_box(c, env, target, sx, sy, st, sp_top, target.style.is_stacking_context(), tf_cb, ell_r, fonts);
         }
     }
     for s in saved.into_iter().rev() {
@@ -746,7 +776,7 @@ fn paint_box_shadows(
     if bw <= 0 || bh <= 0 || b.style.box_shadows.is_empty() {
         return;
     }
-    let rad = b.style.border_radius.max(0.0);
+    let rad = effective_border_radius(&b.style, bw as f32, bh as f32);
     let rad_i = rad.round() as i32;
     for sh in b.style.box_shadows.iter().rev() {
         if sh.inset != inset || sh.color.a == 0 {
@@ -860,6 +890,7 @@ fn draw_image_fitted(c: &Canvas, img: &Image, r: &RECT, rad: i32, fit: ObjectFit
     c.restore_state(st);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_bg_url(
     c: &Canvas,
     img: &Image,
@@ -867,6 +898,8 @@ fn paint_bg_url(
     rad: i32,
     size: BgSize,
     repeat: BgRepeat,
+    pos_x: BgPos,
+    pos_y: BgPos,
 ) {
     let bw = r.right - r.left;
     let bh = r.bottom - r.top;
@@ -877,17 +910,46 @@ fn paint_bg_url(
     if iw <= 0 || ih <= 0 {
         return;
     }
-    let (tw, th, centered) = match size {
+    let (tw, th) = match size {
         BgSize::Cover => {
             let s = (bw as f32 / iw as f32).max(bh as f32 / ih as f32);
-            (((iw as f32 * s).round() as i32).max(1), ((ih as f32 * s).round() as i32).max(1), true)
+            (((iw as f32 * s).round() as i32).max(1), ((ih as f32 * s).round() as i32).max(1))
         }
         BgSize::Contain => {
             let s = (bw as f32 / iw as f32).min(bh as f32 / ih as f32);
-            (((iw as f32 * s).round() as i32).max(1), ((ih as f32 * s).round() as i32).max(1), true)
+            (((iw as f32 * s).round() as i32).max(1), ((ih as f32 * s).round() as i32).max(1))
         }
-        BgSize::Auto => (iw.max(1), ih.max(1), false),
+        BgSize::Auto => (iw.max(1), ih.max(1)),
+        BgSize::Dims(sw, sh) => {
+            let rw = match sw {
+                SizeVal::Px(px) => Some(px),
+                SizeVal::Pct(p) => Some(bw as f32 * p / 100.0),
+                SizeVal::Auto => None,
+            };
+            let rh = match sh {
+                SizeVal::Px(px) => Some(px),
+                SizeVal::Pct(p) => Some(bh as f32 * p / 100.0),
+                SizeVal::Auto => None,
+            };
+            let (fw, fh) = match (rw, rh) {
+                (Some(w), Some(h)) => (w, h),
+                (Some(w), None) => (w, w * ih as f32 / iw as f32),
+                (None, Some(h)) => (h * iw as f32 / ih as f32, h),
+                (None, None) => (iw as f32, ih as f32),
+            };
+            ((fw.round() as i32).max(1), (fh.round() as i32).max(1))
+        }
     };
+    let ox = r.left
+        + match pos_x {
+            BgPos::Pct(p) => ((bw - tw) as f32 * p / 100.0).round() as i32,
+            BgPos::Px(px) => px.round() as i32,
+        };
+    let oy = r.top
+        + match pos_y {
+            BgPos::Pct(p) => ((bh - th) as f32 * p / 100.0).round() as i32,
+            BgPos::Px(py) => py.round() as i32,
+        };
     let st = c.save_state();
     if rad > 0 {
         c.clip_round(r, rad);
@@ -896,36 +958,44 @@ fn paint_bg_url(
     }
     match repeat {
         BgRepeat::NoRepeat => {
-            let (ox, oy) = if centered {
-                (r.left + (bw - tw) / 2, r.top + (bh - th) / 2)
-            } else {
-                (r.left, r.top)
-            };
             c.image(img, &RECT { left: ox, top: oy, right: ox + tw, bottom: oy + th });
         }
         BgRepeat::RepeatX => {
-            let mut x = r.left;
+            let mut x = ox;
+            if x > r.left {
+                x -= ((x - r.left + tw - 1) / tw) * tw;
+            }
             let mut n = 0;
             while x < r.right && n < 256 {
-                c.image(img, &RECT { left: x, top: r.top, right: x + tw, bottom: r.top + th });
+                c.image(img, &RECT { left: x, top: oy, right: x + tw, bottom: oy + th });
                 x += tw;
                 n += 1;
             }
         }
         BgRepeat::RepeatY => {
-            let mut y = r.top;
+            let mut y = oy;
+            if y > r.top {
+                y -= ((y - r.top + th - 1) / th) * th;
+            }
             let mut n = 0;
             while y < r.bottom && n < 256 {
-                c.image(img, &RECT { left: r.left, top: y, right: r.left + tw, bottom: y + th });
+                c.image(img, &RECT { left: ox, top: y, right: ox + tw, bottom: y + th });
                 y += th;
                 n += 1;
             }
         }
         BgRepeat::Repeat => {
-            let mut y = r.top;
+            let mut start_x = ox;
+            if start_x > r.left {
+                start_x -= ((start_x - r.left + tw - 1) / tw) * tw;
+            }
+            let mut y = oy;
+            if y > r.top {
+                y -= ((y - r.top + th - 1) / th) * th;
+            }
             let mut ny = 0;
             while y < r.bottom && ny < 256 {
-                let mut x = r.left;
+                let mut x = start_x;
                 let mut nx = 0;
                 while x < r.right && nx < 256 {
                     c.image(img, &RECT { left: x, top: y, right: x + tw, bottom: y + th });
@@ -957,7 +1027,16 @@ fn paint_background_image(
         BackgroundImage::None => {}
         BackgroundImage::Url(url) => {
             if let Some(img) = env.images.get(url) {
-                paint_bg_url(c, img, r, rad, b.style.background_size, b.style.background_repeat);
+                paint_bg_url(
+                    c,
+                    img,
+                    r,
+                    rad,
+                    b.style.background_size,
+                    b.style.background_repeat,
+                    b.style.bg_pos_x,
+                    b.style.bg_pos_y,
+                );
             }
         }
         BackgroundImage::LinearGradient { angle_deg, stops } => {
@@ -967,7 +1046,7 @@ fn paint_background_image(
             }
             let rw = (bw as u32).clamp(1, MAX_D2D_DIM);
             let rh = (bh as u32).clamp(1, MAX_D2D_DIM);
-            let radius = b.style.border_radius.max(0.0);
+            let radius = effective_border_radius(&b.style, bw as f32, bh as f32);
             let mut h = DefaultHasher::new();
             0u8.hash(&mut h);
             angle_deg.to_bits().hash(&mut h);
@@ -997,7 +1076,7 @@ fn paint_background_image(
             }
             let rw = (bw as u32).clamp(1, MAX_D2D_DIM);
             let rh = (bh as u32).clamp(1, MAX_D2D_DIM);
-            let radius = b.style.border_radius.max(0.0);
+            let radius = effective_border_radius(&b.style, bw as f32, bh as f32);
             let mut h = DefaultHasher::new();
             1u8.hash(&mut h);
             radius.to_bits().hash(&mut h);
@@ -1227,6 +1306,7 @@ fn paint_box_contents(
     eff_sx: f32,
     eff_sy: f32,
     next_sticky: f32,
+    cur_sp_top: f32,
     as_sc: bool,
     has_transform_cb: bool,
     ellipsis_right: Option<i32>,
@@ -1238,7 +1318,7 @@ fn paint_box_contents(
         right: (sr.x + sr.w).round() as i32,
         bottom: (sr.y + sr.h).round() as i32,
     };
-    let rad = b.style.border_radius.round() as i32;
+    let rad = effective_border_radius(&b.style, sr.w, sr.h).round() as i32;
     let self_visible = b.style.visibility == Visibility::Visible;
     let is_bg_box = !matches!(
         b.kind,
@@ -1551,29 +1631,30 @@ fn paint_box_contents(
 
     let child_sx = eff_sx + b.scroll_x;
     let child_sy = eff_sy + b.scroll_y;
+    let child_sp_top = if is_scrollable_style(&b.style) { b.rect.y + b.scroll_y } else { cur_sp_top };
     if as_sc {
         let layers = collect_stacking_layers(b);
         for path in &layers.neg {
-            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, has_transform_cb, next_ell_r, fonts);
+            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, child_sp_top, has_transform_cb, next_ell_r, fonts);
         }
         for ch in &b.children {
             if is_promoted_child(ch) {
                 continue;
             }
-            paint_box(c, env, ch, child_sx, child_sy, next_sticky, false, has_transform_cb, next_ell_r, fonts);
+            paint_box(c, env, ch, child_sx, child_sy, next_sticky, child_sp_top, false, has_transform_cb, next_ell_r, fonts);
         }
         for path in &layers.zero {
-            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, has_transform_cb, next_ell_r, fonts);
+            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, child_sp_top, has_transform_cb, next_ell_r, fonts);
         }
         for path in &layers.pos {
-            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, has_transform_cb, next_ell_r, fonts);
+            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, child_sp_top, has_transform_cb, next_ell_r, fonts);
         }
     } else {
         for ch in &b.children {
             if is_promoted_child(ch) {
                 continue;
             }
-            paint_box(c, env, ch, child_sx, child_sy, next_sticky, false, has_transform_cb, next_ell_r, fonts);
+            paint_box(c, env, ch, child_sx, child_sy, next_sticky, child_sp_top, false, has_transform_cb, next_ell_r, fonts);
         }
     }
 
@@ -1627,7 +1708,15 @@ fn paint_box_contents(
     }
 }
 
-fn draw_find_bar(c: &Canvas, fb: &FindOverlay<'_>, vw: i32, vh: i32, has_v: bool, fonts: &mut FontCache) {
+fn draw_find_bar(
+    c: &Canvas,
+    fb: &FindOverlay<'_>,
+    ime_preedit: Option<&str>,
+    vw: i32,
+    vh: i32,
+    has_v: bool,
+    fonts: &mut FontCache,
+) {
     if vw < 120 || vh < 48 {
         return;
     }
@@ -1642,21 +1731,45 @@ fn draw_find_bar(c: &Canvas, fb: &FindOverlay<'_>, vw: i32, vh: i32, has_v: bool
     };
     c.round(&bar, 6, 0xf5ff_ffff);
     c.ring(&bar, 6, 1, 0xffd0_d7de, 0xffd0_d7de);
-    let font = fonts.get(&[], 13.0, 400, false, false, false, false);
+    let pre = ime_preedit.filter(|s| !s.is_empty());
+    let sample = if fb.query.is_empty() { pre.unwrap_or("") } else { fb.query };
+    let font = fonts.get_for_text(&[], 13.0, 400, false, false, false, false, sample);
     let query_rc = RECT {
         left: bar.left + 10,
         top: bar.top,
         right: (bar.right - 64).max(bar.left + 10),
         bottom: bar.bottom,
     };
-    draw_text_flags(
-        c,
-        fb.query,
-        &query_rc,
-        font,
-        Color { r: 32, g: 33, b: 36, a: 255 },
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-    );
+    let fg_col = Color { r: 32, g: 33, b: 36, a: 255 };
+    if let Some(pre_s) = pre {
+        let pre_font = fonts.get_for_text(&[], 13.0, 400, false, false, false, false, pre_s);
+        let qw = measure_text_wh(c, fb.query, font).0;
+        let (pw, ph) = measure_text_wh(c, pre_s, pre_font);
+        let avail = (query_rc.right - query_rc.left).max(0);
+        let scroll_off = single_line_scroll_off(qw + pw, avail);
+        let st = c.save_state();
+        c.clip_rect(query_rc.left, query_rc.top, avail, (query_rc.bottom - query_rc.top).max(0));
+        let base_x = query_rc.left - scroll_off;
+        if !fb.query.is_empty() {
+            draw_text_raw(c, fb.query, &RECT { left: base_x, ..query_rc }, font, fg_col);
+        }
+        let pre_x = base_x + qw;
+        draw_text_raw(c, pre_s, &RECT { left: pre_x, ..query_rc }, pre_font, fg_col);
+        if pw > 0 {
+            let ul_y = ((query_rc.top + query_rc.bottom + ph) / 2).clamp(query_rc.top, query_rc.bottom - 2);
+            c.shade(&RECT { left: pre_x, top: ul_y, right: pre_x + pw, bottom: ul_y + 1 }, 0xff0b_57d0);
+        }
+        c.restore_state(st);
+    } else {
+        draw_text_flags(
+            c,
+            fb.query,
+            &query_rc,
+            font,
+            fg_col,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+    }
     let count = if fb.total == 0 {
         "0/0".to_string()
     } else {
@@ -1844,9 +1957,10 @@ fn draw_quick_tip(c: &Canvas, tip: &QuickTip<'_>, vw: i32, vh: i32, fonts: &mut 
     c.restore_state(clip_st);
 }
 
-pub fn render_inspector_overlay(
+pub fn render_inspector_overlay_with_ime(
     c: &Canvas,
     ov: &InspectorOverlay<'_>,
+    ime_preedit: Option<&str>,
     vw: i32,
     vh: i32,
     fonts: &mut FontCache,
@@ -1964,14 +2078,37 @@ pub fn render_inspector_overlay(
         prompt_col,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
-    draw_text_flags(
-        c,
-        ov.repl_input,
-        &RECT { left: 26, top: body_bot, right: vw - 12, bottom: vh },
-        mono_font,
-        fg,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-    );
+    let repl_text_rc = RECT { left: 26, top: body_bot, right: vw - 12, bottom: vh };
+    if let Some(pre_s) = ime_preedit.filter(|s| !s.is_empty()) {
+        let pre_font = fonts.get_for_text(&[], 11.5, 400, false, true, false, false, pre_s);
+        let rw = measure_text_wh(c, ov.repl_input, mono_font).0;
+        let (pw, ph) = measure_text_wh(c, pre_s, pre_font);
+        let avail = (repl_text_rc.right - repl_text_rc.left).max(0);
+        let scroll_off = single_line_scroll_off(rw + pw, avail);
+        let st = c.save_state();
+        c.clip_rect(repl_text_rc.left, repl_text_rc.top, avail, (repl_text_rc.bottom - repl_text_rc.top).max(0));
+        let base_x = repl_text_rc.left - scroll_off;
+        if !ov.repl_input.is_empty() {
+            draw_text_raw(c, ov.repl_input, &RECT { left: base_x, ..repl_text_rc }, mono_font, fg);
+        }
+        let pre_x = base_x + rw;
+        draw_text_raw(c, pre_s, &RECT { left: pre_x, ..repl_text_rc }, pre_font, fg);
+        if pw > 0 {
+            let ul_y = ((repl_text_rc.top + repl_text_rc.bottom + ph) / 2)
+                .clamp(repl_text_rc.top, repl_text_rc.bottom - 2);
+            c.shade(&RECT { left: pre_x, top: ul_y, right: pre_x + pw, bottom: ul_y + 1 }, 0xff0b_57d0);
+        }
+        c.restore_state(st);
+    } else {
+        draw_text_flags(
+            c,
+            ov.repl_input,
+            &repl_text_rc,
+            mono_font,
+            fg,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+    }
 }
 
 fn char_prefix(s: &str, count: usize) -> &str {
@@ -1984,18 +2121,92 @@ fn char_prefix(s: &str, count: usize) -> &str {
     }
 }
 
-fn measure_text_wh(c: &Canvas, text: &str, font: HFONT) -> (i32, i32) {
-    if text.is_empty() {
+thread_local! {
+    static HELPER_FONTS: RefCell<FontCache> = RefCell::new(FontCache::default());
+}
+
+fn measure_text_wh_dc(dc: HDC, text: &str, font: HFONT) -> (i32, i32) {
+    if text.is_empty() || dc.is_invalid() {
         return (0, 0);
     }
     let mut buf: Vec<u16> = text.encode_utf16().collect();
     let mut rc = RECT::default();
     unsafe {
-        let old = SelectObject(c.dc, font.into());
-        DrawTextW(c.dc, &mut buf, &mut rc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-        SelectObject(c.dc, old);
+        let old = SelectObject(dc, font.into());
+        DrawTextW(dc, &mut buf, &mut rc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, old);
     }
     (rc.right.max(0), rc.bottom.max(0))
+}
+
+fn measure_text_wh(c: &Canvas, text: &str, font: HFONT) -> (i32, i32) {
+    measure_text_wh_dc(c.dc, text, font)
+}
+
+#[inline]
+fn input_line_h(dc: HDC, font: HFONT, font_px: f32) -> i32 {
+    measure_text_wh_dc(dc, "Ag", font).1.max((font_px * 1.2).round() as i32)
+}
+
+#[inline]
+fn single_line_scroll_off(caret_x: i32, inner_w: i32) -> i32 {
+    if caret_x > inner_w - 6 {
+        (caret_x - (inner_w - 10).max(0)).max(0)
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn textarea_scroll_y(caret_line_idx: usize, line_h: i32, inner_h: i32) -> i32 {
+    ((caret_line_idx as i32 + 1) * line_h - inner_h).max(0)
+}
+
+fn find_caret_visual_line(vis_lines: &[VisualLine], cpos: usize) -> usize {
+    vis_lines
+        .iter()
+        .position(|vl| {
+            if vl.is_soft_wrap {
+                cpos >= vl.char_start && cpos < vl.char_end
+            } else {
+                cpos >= vl.char_start && cpos <= vl.hard_break_end
+            }
+        })
+        .unwrap_or_else(|| vis_lines.len().saturating_sub(1))
+}
+
+fn nearest_char_in_line(dc: HDC, line_text: &str, font: HFONT, target_x: i32) -> usize {
+    if target_x <= 0 || line_text.is_empty() {
+        return 0;
+    }
+    let mut offsets: Vec<usize> = line_text.char_indices().map(|(i, _)| i).collect();
+    offsets.push(line_text.len());
+    let n = offsets.len() - 1;
+    let full_w = measure_text_wh_dc(dc, line_text, font).0;
+    if target_x >= full_w {
+        return n;
+    }
+    let mut lo = 0usize;
+    let mut hi = n;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let w = measure_text_wh_dc(dc, &line_text[..offsets[mid]], font).0;
+        if w < target_x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        return 0;
+    }
+    let w_prev = measure_text_wh_dc(dc, &line_text[..offsets[lo - 1]], font).0;
+    let w_cur = measure_text_wh_dc(dc, &line_text[..offsets[lo]], font).0;
+    if (target_x - w_prev) <= (w_cur - target_x) {
+        lo - 1
+    } else {
+        lo
+    }
 }
 
 fn draw_caret_bar(c: &Canvas, x: i32, top: i32, bottom: i32) {
@@ -2014,7 +2225,7 @@ struct VisualLine {
     is_soft_wrap: bool,
 }
 
-fn wrap_textarea_lines(c: &Canvas, text: &str, font: HFONT, max_w: i32) -> Vec<VisualLine> {
+fn wrap_textarea_lines_dc(dc: HDC, text: &str, font: HFONT, max_w: i32) -> Vec<VisualLine> {
     let mut out = Vec::new();
     let mut char_off = 0usize;
     for raw_line in text.split('\n') {
@@ -2022,7 +2233,7 @@ fn wrap_textarea_lines(c: &Canvas, text: &str, font: HFONT, max_w: i32) -> Vec<V
         let raw_chars = raw_line.chars().count();
         let vis_chars = vis.chars().count();
         let para_hard_end = char_off + raw_chars;
-        if vis.is_empty() || max_w <= 8 || measure_text_wh(c, vis, font).0 <= max_w {
+        if vis.is_empty() || max_w <= 8 || measure_text_wh_dc(dc, vis, font).0 <= max_w {
             out.push(VisualLine {
                 text: vis.to_string(),
                 char_start: char_off,
@@ -2034,7 +2245,7 @@ fn wrap_textarea_lines(c: &Canvas, text: &str, font: HFONT, max_w: i32) -> Vec<V
             let mut rem = vis;
             let mut rem_char_off = char_off;
             while !rem.is_empty() {
-                if measure_text_wh(c, rem, font).0 <= max_w {
+                if measure_text_wh_dc(dc, rem, font).0 <= max_w {
                     let rc = rem.chars().count();
                     out.push(VisualLine {
                         text: rem.to_string(),
@@ -2053,7 +2264,7 @@ fn wrap_textarea_lines(c: &Canvas, text: &str, font: HFONT, max_w: i32) -> Vec<V
                 let mut fit = 1usize;
                 while lo <= hi {
                     let mid = (lo + hi) / 2;
-                    if measure_text_wh(c, &rem[..offsets[mid]], font).0 <= max_w {
+                    if measure_text_wh_dc(dc, &rem[..offsets[mid]], font).0 <= max_w {
                         fit = mid;
                         lo = mid + 1;
                     } else if mid == 1 {
@@ -2103,6 +2314,191 @@ fn wrap_textarea_lines(c: &Canvas, text: &str, font: HFONT, max_w: i32) -> Vec<V
         });
     }
     out
+}
+
+fn wrap_textarea_lines(c: &Canvas, text: &str, font: HFONT, max_w: i32) -> Vec<VisualLine> {
+    wrap_textarea_lines_dc(c.dc, text, font, max_w)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn measure_input_caret_for_click(
+    text: &str,
+    font_px: f32,
+    bold: bool,
+    italic: bool,
+    mono: bool,
+    families: &[String],
+    box_w: f32,
+    box_h: f32,
+    multiline: bool,
+    cur_caret: usize,
+    rel_x: f32,
+    rel_y: f32,
+) -> usize {
+    let total_chars = text.chars().count();
+    let cpos = cur_caret.min(total_chars);
+    let weight = if bold { 700 } else { 400 };
+    HELPER_FONTS.with(|cell| {
+        let mut fc = cell.borrow_mut();
+        let font = fc.get_for_text(families, font_px, weight, italic, mono, false, false, text);
+        let dc = fc.scratch_dc;
+        let inner_w = (box_w.round() as i32 - 16).max(0);
+        if !multiline {
+            let caret_x = measure_text_wh_dc(dc, char_prefix(text, cpos), font).0;
+            let scroll_off = single_line_scroll_off(caret_x, inner_w);
+            let target_x = (rel_x.round() as i32 - 8) + scroll_off;
+            return nearest_char_in_line(dc, text, font, target_x).min(total_chars);
+        }
+        let inner_h = (box_h.round() as i32 - 12).max(0);
+        let line_h = input_line_h(dc, font, font_px).max(1);
+        let vis_lines = wrap_textarea_lines_dc(dc, text, font, inner_w);
+        let cur_li = find_caret_visual_line(&vis_lines, cpos);
+        let scroll_y = textarea_scroll_y(cur_li, line_h, inner_h);
+        let content_y = (rel_y.round() as i32 - 6) + scroll_y;
+        let target_li = if content_y < 0 {
+            0
+        } else {
+            ((content_y / line_h) as usize).min(vis_lines.len().saturating_sub(1))
+        };
+        let vl = &vis_lines[target_li];
+        let target_x = rel_x.round() as i32 - 8;
+        let mut col = nearest_char_in_line(dc, &vl.text, font, target_x);
+        let vlen = vl.text.chars().count();
+        if vl.is_soft_wrap && col >= vlen && vlen > 0 {
+            col = vlen - 1;
+        }
+        (vl.char_start + col).min(total_chars)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn textarea_visual_move_vert(
+    text: &str,
+    font_px: f32,
+    bold: bool,
+    italic: bool,
+    mono: bool,
+    families: &[String],
+    box_w: f32,
+    caret: usize,
+    delta: i32,
+) -> usize {
+    let total_chars = text.chars().count();
+    let cpos = caret.min(total_chars);
+    if delta == 0 {
+        return cpos;
+    }
+    let weight = if bold { 700 } else { 400 };
+    HELPER_FONTS.with(|cell| {
+        let mut fc = cell.borrow_mut();
+        let font = fc.get_for_text(families, font_px, weight, italic, mono, false, false, text);
+        let dc = fc.scratch_dc;
+        let inner_w = (box_w.round() as i32 - 16).max(0);
+        let vis_lines = wrap_textarea_lines_dc(dc, text, font, inner_w);
+        let cur_li = find_caret_visual_line(&vis_lines, cpos);
+        if delta < 0 && cur_li == 0 {
+            return 0;
+        }
+        if delta > 0 && cur_li + 1 >= vis_lines.len() {
+            return total_chars;
+        }
+        let target_li = (cur_li as isize + delta as isize)
+            .clamp(0, vis_lines.len().saturating_sub(1) as isize) as usize;
+        let cur_vl = &vis_lines[cur_li];
+        let cur_col = cpos.saturating_sub(cur_vl.char_start).min(cur_vl.text.chars().count());
+        let cur_x = measure_text_wh_dc(dc, char_prefix(&cur_vl.text, cur_col), font).0;
+        let dst_vl = &vis_lines[target_li];
+        let mut dst_col = nearest_char_in_line(dc, &dst_vl.text, font, cur_x);
+        let dst_len = dst_vl.text.chars().count();
+        if dst_vl.is_soft_wrap && dst_col >= dst_len && dst_len > 0 {
+            dst_col = dst_len - 1;
+        }
+        (dst_vl.char_start + dst_col).min(total_chars)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn textarea_visual_line_bounds(
+    text: &str,
+    font_px: f32,
+    bold: bool,
+    italic: bool,
+    mono: bool,
+    families: &[String],
+    box_w: f32,
+    caret: usize,
+) -> (usize, usize) {
+    let total_chars = text.chars().count();
+    let cpos = caret.min(total_chars);
+    let weight = if bold { 700 } else { 400 };
+    HELPER_FONTS.with(|cell| {
+        let mut fc = cell.borrow_mut();
+        let font = fc.get_for_text(families, font_px, weight, italic, mono, false, false, text);
+        let dc = fc.scratch_dc;
+        let inner_w = (box_w.round() as i32 - 16).max(0);
+        let vis_lines = wrap_textarea_lines_dc(dc, text, font, inner_w);
+        let li = find_caret_visual_line(&vis_lines, cpos);
+        let vl = &vis_lines[li];
+        let end = if vl.is_soft_wrap {
+            vl.char_end.saturating_sub(1).max(vl.char_start)
+        } else {
+            vl.char_end
+        };
+        (vl.char_start.min(total_chars), end.min(total_chars))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_input_caret_xy(
+    text: &str,
+    font_px: f32,
+    bold: bool,
+    italic: bool,
+    mono: bool,
+    families: &[String],
+    box_w: f32,
+    box_h: f32,
+    multiline: bool,
+    caret: usize,
+) -> (f32, f32) {
+    let total_chars = text.chars().count();
+    let cpos = caret.min(total_chars);
+    let weight = if bold { 700 } else { 400 };
+    HELPER_FONTS.with(|cell| {
+        let mut fc = cell.borrow_mut();
+        let font = fc.get_for_text(families, font_px, weight, italic, mono, false, false, text);
+        let dc = fc.scratch_dc;
+        let line_h = input_line_h(dc, font, font_px);
+        if multiline {
+            let inner_left = 8;
+            let inner_top = 6;
+            let inner_w = (box_w.round() as i32 - 16).max(0);
+            let inner_h = (box_h.round() as i32 - 12).max(0);
+            let vis_lines = wrap_textarea_lines_dc(dc, text, font, inner_w);
+            let li = find_caret_visual_line(&vis_lines, cpos);
+            let scroll_y = textarea_scroll_y(li, line_h, inner_h);
+            let vl = &vis_lines[li];
+            let col = cpos.saturating_sub(vl.char_start).min(vl.text.chars().count());
+            let cx = (inner_left + measure_text_wh_dc(dc, char_prefix(&vl.text, col), font).0)
+                .clamp(inner_left, (inner_left + inner_w - 2).max(inner_left));
+            let ly = inner_top + li as i32 * line_h - scroll_y;
+            let lb = (ly + line_h).clamp(inner_top, inner_top + inner_h);
+            (cx as f32, lb as f32)
+        } else {
+            let inner_left = 8;
+            let inner_top = 2;
+            let inner_w = (box_w.round() as i32 - 16).max(0);
+            let inner_h = (box_h.round() as i32 - 4).max(0);
+            let ch_h = line_h.min(inner_h.max(4));
+            let cy_top = inner_top + ((inner_h - ch_h) / 2).max(0);
+            let cy_bot = (cy_top + ch_h).min(inner_top + inner_h);
+            let caret_x = measure_text_wh_dc(dc, char_prefix(text, cpos), font).0;
+            let scroll_off = single_line_scroll_off(caret_x, inner_w);
+            let cx = (inner_left + caret_x - scroll_off)
+                .clamp(inner_left, (inner_left + inner_w - 2).max(inner_left));
+            (cx as f32, cy_bot as f32)
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2302,7 +2698,7 @@ fn draw_input_box(
     if inner_w <= 0 || inner_h <= 0 {
         return;
     }
-    let line_h = measure_text_wh(c, "Ag", font).1.max((b.style.font_size * 1.2).round() as i32);
+    let line_h = input_line_h(c.dc, font, b.style.font_size);
     let clip_st = c.save_state();
     c.clip_rect(inner.left, inner.top, inner_w, inner_h);
     let mut caret_pos: Option<(i32, i32, i32)> = None;
@@ -2355,23 +2751,14 @@ fn draw_input_box(
             if showing_placeholder {
                 Some(0usize)
             } else {
-                vis_lines
-                    .iter()
-                    .position(|vl| {
-                        if vl.is_soft_wrap {
-                            eff_cpos >= vl.char_start && eff_cpos < vl.char_end
-                        } else {
-                            eff_cpos >= vl.char_start && eff_cpos <= vl.hard_break_end
-                        }
-                    })
-                    .or_else(|| Some(vis_lines.len().saturating_sub(1)))
+                Some(find_caret_visual_line(&vis_lines, eff_cpos))
             }
         } else {
             None
         };
 
         let scroll_y = caret_line_idx
-            .map(|li| ((li as i32 + 1) * line_h - inner_h).max(0))
+            .map(|li| textarea_scroll_y(li, line_h, inner_h))
             .unwrap_or(0);
 
         for (li, vl) in vis_lines.iter().enumerate() {
@@ -2439,7 +2826,6 @@ fn draw_input_box(
         let ch_h = line_h.min(inner_h.max(4));
         let cy_top = inner.top + ((inner_h - ch_h) / 2).max(0);
         let cy_bot = (cy_top + ch_h).min(inner.bottom);
-        let mut scroll_off = 0i32;
 
         if let Some(ic) = active_caret {
             let total_chars = disp.chars().count();
@@ -2461,9 +2847,7 @@ fn draw_input_box(
                 let before_w = measure_text_wh(c, before, font).0;
                 let pre_w = measure_text_wh(c, pre, pre_font).0;
                 let caret_x = before_w + pre_w;
-                if caret_x > inner_w - 6 {
-                    scroll_off = (caret_x - (inner_w - 10).max(0)).max(0);
-                }
+                let scroll_off = single_line_scroll_off(caret_x, inner_w);
                 let base_x = inner.left - scroll_off;
                 if !before.is_empty() {
                     let brc = RECT { left: base_x, top: inner.top, right: inner.right, bottom: inner.bottom };
@@ -2485,9 +2869,7 @@ fn draw_input_box(
                 caret_pos = Some((cx, cy_top, cy_bot));
             } else {
                 let caret_x = measure_text_wh(c, char_prefix(disp, cpos), font).0;
-                if caret_x > inner_w - 6 {
-                    scroll_off = (caret_x - (inner_w - 10).max(0)).max(0);
-                }
+                let scroll_off = single_line_scroll_off(caret_x, inner_w);
                 if let Some(anchor) = ic.sel_anchor {
                     let a = anchor.min(total_chars);
                     if a != cpos {
@@ -2553,4 +2935,54 @@ fn draw_text_raw(c: &Canvas, s: &str, r: &RECT, font: HFONT, col: Color) {
 
 fn draw_text_raw_center(c: &Canvas, s: &str, r: &RECT, font: HFONT, col: Color) {
     draw_text_flags(c, s, r, font, col, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pass4_wave1b_input_caret_wrap_scroll_and_radius_pct() {
+        let mut st = ComputedStyle::default();
+        st.border_radius_pct = Some(50.0);
+        assert!((effective_border_radius(&st, 80.0, 40.0) - 20.0).abs() < 0.01);
+        st.border_radius_pct = None;
+        st.border_radius = 12.0;
+        assert!((effective_border_radius(&st, 80.0, 40.0) - 12.0).abs() < 0.01);
+
+        let long = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let end_idx = long.chars().count();
+        let (cx_end, cy_end) = compute_input_caret_xy(long, 14.0, false, false, false, &[], 120.0, 28.0, false, end_idx);
+        assert!(cx_end >= 8.0 && cx_end <= 112.0 && cy_end > 4.0 && cy_end <= 26.0);
+        let clicked_end = measure_input_caret_for_click(long, 14.0, false, false, false, &[], 120.0, 28.0, false, end_idx, cx_end, 14.0);
+        assert!((clicked_end as isize - end_idx as isize).abs() <= 1, "clicked={clicked_end}, end={end_idx}");
+
+        let para = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
+        let (s0, e0) = textarea_visual_line_bounds(para, 14.0, false, false, false, &[], 120.0, 0);
+        assert_eq!(s0, 0);
+        assert!(e0 > 0 && e0 < para.chars().count());
+        let moved_down = textarea_visual_move_vert(para, 14.0, false, false, false, &[], 120.0, 2, 1);
+        assert!(moved_down > e0, "moved_down={moved_down}, e0={e0}");
+        let moved_back = textarea_visual_move_vert(para, 14.0, false, false, false, &[], 120.0, moved_down, -1);
+        assert!(moved_back <= e0, "moved_back={moved_back}, e0={e0}");
+
+        let (tx, ty) = compute_input_caret_xy(para, 14.0, false, false, false, &[], 120.0, 60.0, true, moved_down);
+        let clicked_ta = measure_input_caret_for_click(para, 14.0, false, false, false, &[], 120.0, 60.0, true, moved_down, tx, ty - 4.0);
+        assert!((clicked_ta as isize - moved_down as isize).abs() <= 1, "clicked_ta={clicked_ta}, moved_down={moved_down}");
+
+        let doc = crate::web::html::parse_html(
+            r##"<html><body>
+                <svg style="display:none">
+                    <symbol id="star" viewBox="0 0 24 24"><path fill="currentColor" d="M0 0h24v24H0z"/></symbol>
+                </svg>
+                <div style="color:#f8fafc; fill:currentColor;">
+                    <svg id="u" viewBox="0 0 24 24"><use href="#star"/></svg>
+                </div>
+            </body></html>"##,
+        );
+        let styles = crate::web::css::compute_styles(&doc, &[], true, 800.0, 600.0, None, None);
+        let xml = doc.serialize_svg_xml_styled(doc.get_element_by_id("u").unwrap(), &styles);
+        let (_, _, px) = rasterize_svg(&xml, 16, 16).expect("d2d rasterize cross-svg use");
+        assert!(px.iter().any(|&p| p != 0), "expected rendered sprite pixels, xml={xml}");
+    }
 }

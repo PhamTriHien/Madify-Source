@@ -442,10 +442,14 @@ impl HttpResponse {
 }
 
 pub fn is_likely_download_response(status: u16, ct: &str, cd: &str, url: &str) -> bool {
-    if !(200..300).contains(&status) {
+    if !(200..300).contains(&status) || status == 204 || status == 205 {
         return false;
     }
-    if cd.to_ascii_lowercase().contains("attachment") {
+    if cd
+        .split(';')
+        .next()
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("attachment"))
+    {
         return true;
     }
     let base = ct
@@ -656,15 +660,44 @@ impl CookieJar {
             }
             let path = if u.path.is_empty() { "/" } else { &u.path };
             g.iter()
-                .find(|c| cookie_domain_matches(&u.host, c) && path_matches(path, &c.path) && c.name == name)
+                .find(|c| {
+                    cookie_domain_matches(&u.host, c)
+                        && path_matches(path, &c.path)
+                        && (!c.secure || u.scheme == "https")
+                        && c.name == name
+                })
                 .map(cookie_to_json)
         };
         self.emit_changes(events);
         found
     }
 
+    #[cfg(test)]
     pub fn ext_get_all(&self, url: Option<&str>, domain: Option<&str>, name: Option<&str>) -> Vec<Value> {
-        let parsed_url = url.and_then(ParsedUrl::parse);
+        self.ext_get_all_ext(url, domain, name, None, None, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ext_get_all_ext(
+        &self,
+        url: Option<&str>,
+        domain: Option<&str>,
+        name: Option<&str>,
+        path: Option<&str>,
+        secure: Option<bool>,
+        session: Option<bool>,
+        store_id: Option<&str>,
+    ) -> Vec<Value> {
+        if store_id.is_some_and(|s| s != "0") {
+            return Vec::new();
+        }
+        let parsed_url = match url {
+            Some(raw) => match ParsedUrl::parse(raw) {
+                Some(u) => Some(u),
+                None => return Vec::new(),
+            },
+            None => None,
+        };
         let mut events = Vec::new();
         let list = {
             let Ok(mut g) = self.cookies.lock() else { return Vec::new() };
@@ -678,10 +711,15 @@ impl CookieJar {
             g.iter()
                 .filter(|c| {
                     parsed_url.as_ref().is_none_or(|u| {
-                        let path = if u.path.is_empty() { "/" } else { &u.path };
-                        cookie_domain_matches(&u.host, c) && path_matches(path, &c.path)
+                        let req_path = if u.path.is_empty() { "/" } else { &u.path };
+                        cookie_domain_matches(&u.host, c)
+                            && path_matches(req_path, &c.path)
+                            && (!c.secure || u.scheme == "https")
                     }) && domain.is_none_or(|d| domain_matches(&c.domain, d))
                         && name.is_none_or(|n| c.name == n)
+                        && path.is_none_or(|p| c.path == p)
+                        && secure.is_none_or(|want| c.secure == want)
+                        && session.is_none_or(|want| c.expires_epoch.is_none() == want)
                 })
                 .map(cookie_to_json)
                 .collect()
@@ -729,7 +767,11 @@ impl CookieJar {
             }
             let mut kept = Vec::with_capacity(g.len());
             for c in g.drain(..) {
-                if cookie_domain_matches(&u.host, &c) && path_matches(req_path, &c.path) && c.name == name {
+                if cookie_domain_matches(&u.host, &c)
+                    && path_matches(req_path, &c.path)
+                    && (!c.secure || u.scheme == "https")
+                    && c.name == name
+                {
                     if removed_json.is_none() {
                         removed_json = Some(cookie_to_json(&c));
                     }
@@ -919,10 +961,15 @@ fn is_expired(c: &StoredCookie, now: u64) -> bool {
 }
 
 fn cookie_to_json(c: &StoredCookie) -> Value {
+    let domain = if c.host_only {
+        c.domain.clone()
+    } else {
+        format!(".{}", c.domain.trim_start_matches('.'))
+    };
     let mut obj = json!({
         "name": c.name,
         "value": c.value,
-        "domain": c.domain,
+        "domain": domain,
         "path": c.path,
         "secure": c.secure,
         "httpOnly": c.http_only,
@@ -1872,12 +1919,126 @@ fn parse_expires_duration(headers: &[(String, String)], now_epoch: u64) -> Optio
     Some(Duration::from_secs(exp_ts.saturating_sub(base_ts)))
 }
 
+const DEFAULT_ACCEPT: &str = "text/html,application/xhtml+xml,*/*;q=0.8";
+const DEFAULT_SEC_CH_UA: &str = "\"Chromium\";v=\"134\", \"Google Chrome\";v=\"134\", \"Madify\";v=\"1\"";
+const DEFAULT_SEC_CH_UA_MOBILE: &str = "?0";
+const DEFAULT_SEC_CH_UA_PLATFORM: &str = "\"Windows\"";
+
 fn default_accept_language() -> String {
     let code = crate::lang::code();
     if code.is_empty() {
         "en-US,en;q=0.9".to_string()
     } else {
         format!("{code},en;q=0.9")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sent_request_headers(
+    parsed: &ParsedUrl,
+    method: &str,
+    hdrs: &[(String, String)],
+    rem: &HashSet<String>,
+    jar: &CookieJar,
+    send_creds: bool,
+    initiator: Option<&str>,
+    init_parsed: Option<&ParsedUrl>,
+    resource_type: &str,
+) -> Vec<(String, String)> {
+    let mut sent_hdrs = hdrs.to_vec();
+    let is_top_nav = resource_type.eq_ignore_ascii_case("main_frame");
+    let is_safe_method = matches!(
+        method.to_ascii_uppercase().as_str(),
+        "GET" | "HEAD" | "OPTIONS" | "TRACE"
+    );
+    if send_creds && should_inject_default("cookie", hdrs, rem) {
+        let cookie_hdr = jar.header_for_inner(parsed, true, init_parsed, is_top_nav, is_safe_method);
+        if !cookie_hdr.is_empty() {
+            sent_hdrs.push(("Cookie".into(), cookie_hdr));
+        }
+    }
+    if should_inject_default("accept", hdrs, rem) {
+        sent_hdrs.push(("Accept".into(), DEFAULT_ACCEPT.into()));
+    }
+    if should_inject_default("accept-language", hdrs, rem) {
+        sent_hdrs.push(("Accept-Language".into(), default_accept_language()));
+    }
+    if should_inject_default("sec-ch-ua", hdrs, rem) {
+        sent_hdrs.push(("Sec-CH-UA".into(), DEFAULT_SEC_CH_UA.into()));
+    }
+    if should_inject_default("sec-ch-ua-mobile", hdrs, rem) {
+        sent_hdrs.push(("Sec-CH-UA-Mobile".into(), DEFAULT_SEC_CH_UA_MOBILE.into()));
+    }
+    if should_inject_default("sec-ch-ua-platform", hdrs, rem) {
+        sent_hdrs.push(("Sec-CH-UA-Platform".into(), DEFAULT_SEC_CH_UA_PLATFORM.into()));
+    }
+    for (k, v) in build_fetch_metadata_headers(
+        parsed,
+        method,
+        initiator,
+        resource_type,
+        hdrs,
+        rem,
+    ) {
+        sent_hdrs.push((k.to_string(), v));
+    }
+    sent_hdrs
+}
+
+enum HeadersReceivedOutcome {
+    Continue,
+    Cancel,
+    Redirect(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_response_headers_and_cookies(
+    resp: &mut HttpResponse,
+    resp_header_ops: &[DnrHeaderOp],
+    ext: Option<&ExtRuntime>,
+    tab_id: Option<u64>,
+    req_id: &str,
+    event_url: &str,
+    method: &str,
+    resource_type: &str,
+    parsed: &ParsedUrl,
+    jar: &CookieJar,
+    send_creds: bool,
+    ingest_cookies: bool,
+) -> HeadersReceivedOutcome {
+    apply_resp_header_ops(resp, resp_header_ops);
+    let mut forced_redirect: Option<String> = None;
+    if let Some(action) = call_web_request_blocking(ext, "onHeadersReceived", tab_id, || {
+        json!({
+            "requestId": req_id,
+            "url": event_url,
+            "method": method,
+            "type": resource_type,
+            "timeStamp": now_epoch_ms(),
+            "statusCode": resp.status,
+            "responseHeaders": headers_to_wr_json(&resp.headers),
+        })
+    }) {
+        if action.get("cancel").and_then(Value::as_bool) == Some(true) {
+            return HeadersReceivedOutcome::Cancel;
+        }
+        if let Some(new_hdrs) = action.get("responseHeaders").and_then(parse_wr_headers_json) {
+            apply_wr_response_headers(resp, new_hdrs);
+        }
+        if let Some(redir) = action.get("redirectUrl").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            forced_redirect = Some(redir.to_string());
+        }
+    }
+    if ingest_cookies && send_creds && forced_redirect.is_none() {
+        for (k, v) in &resp.headers {
+            if k.eq_ignore_ascii_case("set-cookie") {
+                jar.ingest_set_cookie(parsed, v);
+            }
+        }
+    }
+    match forced_redirect {
+        Some(redir) => HeadersReceivedOutcome::Redirect(redir),
+        None => HeadersReceivedOutcome::Continue,
     }
 }
 
@@ -2284,20 +2445,6 @@ pub fn fetch(
             _ => return Err(NetErr { code: ERR_CONNECT }),
         }
 
-        emit_web_request(ext, "onBeforeRequest", tab_id, || {
-            let mut obj = json!({
-                "requestId": req_id,
-                "url": cur_url,
-                "method": method,
-                "type": resource_type,
-                "timeStamp": now_epoch_ms(),
-            });
-            if let Some(init) = initiator {
-                obj["initiator"] = json!(init);
-            }
-            obj
-        });
-
         if let Some(action) = call_web_request_blocking(ext, "onBeforeRequest", tab_id, || {
             let mut obj = json!({
                 "requestId": req_id,
@@ -2349,6 +2496,20 @@ pub fn fetch(
                 continue;
             }
         }
+
+        emit_web_request(ext, "onBeforeRequest", tab_id, || {
+            let mut obj = json!({
+                "requestId": req_id,
+                "url": cur_url,
+                "method": method,
+                "type": resource_type,
+                "timeStamp": now_epoch_ms(),
+            });
+            if let Some(init) = initiator {
+                obj["initiator"] = json!(init);
+            }
+            obj
+        });
 
         let mut req_headers = cur_headers.clone();
         let mut removed_req: HashSet<String> = HashSet::new();
@@ -2450,19 +2611,22 @@ pub fn fetch(
                 Some(CacheLookup::Fresh(mut cached)) => {
                     cached.final_url = parsed.raw.clone();
                     cached.redirected = redirected;
-                    apply_resp_header_ops(&mut cached, &resp_header_ops);
-                    if let Some(action) = call_web_request_blocking(ext, "onHeadersReceived", tab_id, || {
-                        json!({
-                            "requestId": req_id,
-                            "url": cached.final_url,
-                            "method": method,
-                            "type": resource_type,
-                            "timeStamp": now_epoch_ms(),
-                            "statusCode": cached.status,
-                            "responseHeaders": headers_to_wr_json(&cached.headers),
-                        })
-                    }) {
-                        if action.get("cancel").and_then(Value::as_bool) == Some(true) {
+                    let event_url = cached.final_url.clone();
+                    match process_response_headers_and_cookies(
+                        &mut cached,
+                        &resp_header_ops,
+                        ext,
+                        tab_id,
+                        &req_id,
+                        &event_url,
+                        &method,
+                        resource_type,
+                        &parsed,
+                        jar,
+                        send_creds,
+                        false,
+                    ) {
+                        HeadersReceivedOutcome::Cancel => {
                             on_blocked();
                             emit_web_request(ext, "onErrorOccurred", tab_id, || {
                                 json!({
@@ -2476,15 +2640,12 @@ pub fn fetch(
                             });
                             return Err(NetErr { code: ERR_BLOCKED });
                         }
-                        if let Some(new_hdrs) = action.get("responseHeaders").and_then(parse_wr_headers_json) {
-                            apply_wr_response_headers(&mut cached, new_hdrs);
-                        }
-                        if let Some(redir) = action.get("redirectUrl").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                            let next_url = if let Some(next_p) = parsed.resolve(redir) {
+                        HeadersReceivedOutcome::Redirect(redir) => {
+                            let next_url = if let Some(next_p) = parsed.resolve(&redir) {
                                 strip_cross_origin_redirect_headers(&parsed, &next_p, &mut cur_headers);
                                 next_p.raw
                             } else {
-                                redir.to_string()
+                                redir
                             };
                             emit_web_request(ext, "onHeadersReceived", tab_id, || {
                                 json!({
@@ -2513,6 +2674,7 @@ pub fn fetch(
                             redirected = true;
                             continue;
                         }
+                        HeadersReceivedOutcome::Continue => {}
                     }
                     emit_web_request(ext, "onHeadersReceived", tab_id, || {
                         json!({
@@ -2560,29 +2722,17 @@ pub fn fetch(
         }
 
         let build_sent_hdrs = |hdrs: &[(String, String)], rem: &HashSet<String>| {
-            let mut sent_hdrs = hdrs.to_vec();
-            let is_top_nav = resource_type.eq_ignore_ascii_case("main_frame");
-            let is_safe_method = matches!(
-                method.to_ascii_uppercase().as_str(),
-                "GET" | "HEAD" | "OPTIONS" | "TRACE"
-            );
-            if send_creds && should_inject_default("cookie", hdrs, rem) {
-                let cookie_hdr = jar.header_for_inner(&parsed, true, init_parsed.as_ref(), is_top_nav, is_safe_method);
-                if !cookie_hdr.is_empty() {
-                    sent_hdrs.push(("Cookie".into(), cookie_hdr));
-                }
-            }
-            for (k, v) in build_fetch_metadata_headers(
+            build_sent_request_headers(
                 &parsed,
                 &method,
-                initiator,
-                resource_type,
                 hdrs,
                 rem,
-            ) {
-                sent_hdrs.push((k.to_string(), v));
-            }
-            sent_hdrs
+                jar,
+                send_creds,
+                initiator,
+                init_parsed.as_ref(),
+                resource_type,
+            )
         };
 
         let mut sent_hdrs_before = None;
@@ -2674,20 +2824,22 @@ pub fn fetch(
             req.stop_if_attachment,
         ) {
             Ok((mut resp, Some(mut loc), _)) => {
-                apply_resp_header_ops(&mut resp, &resp_header_ops);
-                let mut forced_redirect_url: Option<String> = None;
-                if let Some(action) = call_web_request_blocking(ext, "onHeadersReceived", tab_id, || {
-                    json!({
-                        "requestId": req_id,
-                        "url": cur_url,
-                        "method": method,
-                        "type": resource_type,
-                        "timeStamp": now_epoch_ms(),
-                        "statusCode": resp.status,
-                        "responseHeaders": headers_to_wr_json(&resp.headers),
-                    })
-                }) {
-                    if action.get("cancel").and_then(Value::as_bool) == Some(true) {
+                let ingest_cookies = !matches!(req.redirect, RedirectMode::Error);
+                let forced_redirect_url = match process_response_headers_and_cookies(
+                    &mut resp,
+                    &resp_header_ops,
+                    ext,
+                    tab_id,
+                    &req_id,
+                    &cur_url,
+                    &method,
+                    resource_type,
+                    &parsed,
+                    jar,
+                    send_creds,
+                    ingest_cookies,
+                ) {
+                    HeadersReceivedOutcome::Cancel => {
                         on_blocked();
                         emit_web_request(ext, "onErrorOccurred", tab_id, || {
                             json!({
@@ -2701,16 +2853,14 @@ pub fn fetch(
                         });
                         return Err(NetErr { code: ERR_BLOCKED });
                     }
-                    if let Some(new_hdrs) = action.get("responseHeaders").and_then(parse_wr_headers_json) {
-                        apply_wr_response_headers(&mut resp, new_hdrs);
+                    HeadersReceivedOutcome::Redirect(redir) => Some(redir),
+                    HeadersReceivedOutcome::Continue => {
                         if let Some(new_loc) = header_value(&resp.headers, "location") {
                             loc = new_loc;
                         }
+                        None
                     }
-                    if let Some(redir) = action.get("redirectUrl").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                        forced_redirect_url = Some(redir.to_string());
-                    }
-                }
+                };
                 emit_web_request(ext, "onHeadersReceived", tab_id, || {
                     json!({
                         "requestId": req_id,
@@ -2818,6 +2968,12 @@ pub fn fetch(
                 let mut from_cache = false;
                 if use_cache {
                     if sent_conditional && resp.status == 304 {
+                        let sc_304: Vec<(String, String)> = resp
+                            .headers
+                            .iter()
+                            .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+                            .cloned()
+                            .collect();
                         if let Some(mut cached) = http_cache()
                             .lock()
                             .ok()
@@ -2825,6 +2981,8 @@ pub fn fetch(
                         {
                             cached.final_url = parsed.raw.clone();
                             cached.redirected = redirected;
+                            cached.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("set-cookie"));
+                            cached.headers.extend(sc_304);
                             resp = cached;
                             from_cache = true;
                         }
@@ -2834,19 +2992,22 @@ pub fn fetch(
                         }
                     }
                 }
-                apply_resp_header_ops(&mut resp, &resp_header_ops);
-                if let Some(action) = call_web_request_blocking(ext, "onHeadersReceived", tab_id, || {
-                    json!({
-                        "requestId": req_id,
-                        "url": resp.final_url,
-                        "method": method,
-                        "type": resource_type,
-                        "timeStamp": now_epoch_ms(),
-                        "statusCode": resp.status,
-                        "responseHeaders": headers_to_wr_json(&resp.headers),
-                    })
-                }) {
-                    if action.get("cancel").and_then(Value::as_bool) == Some(true) {
+                let event_url = resp.final_url.clone();
+                match process_response_headers_and_cookies(
+                    &mut resp,
+                    &resp_header_ops,
+                    ext,
+                    tab_id,
+                    &req_id,
+                    &event_url,
+                    &method,
+                    resource_type,
+                    &parsed,
+                    jar,
+                    send_creds,
+                    true,
+                ) {
+                    HeadersReceivedOutcome::Cancel => {
                         on_blocked();
                         emit_web_request(ext, "onErrorOccurred", tab_id, || {
                             json!({
@@ -2860,15 +3021,12 @@ pub fn fetch(
                         });
                         return Err(NetErr { code: ERR_BLOCKED });
                     }
-                    if let Some(new_hdrs) = action.get("responseHeaders").and_then(parse_wr_headers_json) {
-                        apply_wr_response_headers(&mut resp, new_hdrs);
-                    }
-                    if let Some(redir) = action.get("redirectUrl").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                        let next_url = if let Some(next_p) = parsed.resolve(redir) {
+                    HeadersReceivedOutcome::Redirect(redir) => {
+                        let next_url = if let Some(next_p) = parsed.resolve(&redir) {
                             strip_cross_origin_redirect_headers(&parsed, &next_p, &mut cur_headers);
                             next_p.raw
                         } else {
-                            redir.to_string()
+                            redir
                         };
                         emit_web_request(ext, "onHeadersReceived", tab_id, || {
                             json!({
@@ -2897,6 +3055,7 @@ pub fn fetch(
                         redirected = true;
                         continue;
                     }
+                    HeadersReceivedOutcome::Continue => {}
                 }
                 emit_web_request(ext, "onHeadersReceived", tab_id, || {
                     json!({
@@ -3023,19 +3182,19 @@ fn winhttp_once(
             }
         }
         if should_inject_default("accept", extra_headers, removed_req) {
-            hdr_block.push_str("Accept: text/html,application/xhtml+xml,*/*;q=0.8\r\n");
+            hdr_block.push_str(&format!("Accept: {DEFAULT_ACCEPT}\r\n"));
         }
         if should_inject_default("accept-language", extra_headers, removed_req) {
             hdr_block.push_str(&format!("Accept-Language: {}\r\n", default_accept_language()));
         }
         if should_inject_default("sec-ch-ua", extra_headers, removed_req) {
-            hdr_block.push_str("Sec-CH-UA: \"Chromium\";v=\"134\", \"Google Chrome\";v=\"134\", \"Madify\";v=\"1\"\r\n");
+            hdr_block.push_str(&format!("Sec-CH-UA: {DEFAULT_SEC_CH_UA}\r\n"));
         }
         if should_inject_default("sec-ch-ua-mobile", extra_headers, removed_req) {
-            hdr_block.push_str("Sec-CH-UA-Mobile: ?0\r\n");
+            hdr_block.push_str(&format!("Sec-CH-UA-Mobile: {DEFAULT_SEC_CH_UA_MOBILE}\r\n"));
         }
         if should_inject_default("sec-ch-ua-platform", extra_headers, removed_req) {
-            hdr_block.push_str("Sec-CH-UA-Platform: \"Windows\"\r\n");
+            hdr_block.push_str(&format!("Sec-CH-UA-Platform: {DEFAULT_SEC_CH_UA_PLATFORM}\r\n"));
         }
         for (k, v) in build_fetch_metadata_headers(
             url,
@@ -3075,7 +3234,12 @@ fn winhttp_once(
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(200);
         let raw_hdrs = query_header(req, WINHTTP_QUERY_RAW_HEADERS_CRLF).unwrap_or_default();
-        let (status_text, headers) = parse_raw_headers(&raw_hdrs);
+        let (status_text, mut headers) = parse_raw_headers(&raw_hdrs);
+        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("set-cookie")) {
+            for sc in query_all_set_cookies(req) {
+                headers.push(("set-cookie".into(), sc));
+            }
+        }
         let eff_headers = if dnr_resp_ops.is_empty() {
             None
         } else {
@@ -3108,20 +3272,6 @@ fn winhttp_once(
             .map(|(_, v)| v.clone())
             .or_else(|| query_header(req, WINHTTP_QUERY_CONTENT_RANGE))
             .unwrap_or_default();
-
-        if send_creds {
-            let set_cookies: Vec<String> = if let Some(ref eff) = eff_headers {
-                eff.iter()
-                    .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
-                    .map(|(_, v)| v.clone())
-                    .collect()
-            } else {
-                query_all_set_cookies(req)
-            };
-            for sc in set_cookies {
-                jar.ingest_set_cookie(url, &sc);
-            }
-        }
 
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let loc_hdrs = eff_headers.as_deref().unwrap_or(&headers);
@@ -4112,6 +4262,50 @@ fn accepts_byte_ranges(header: Option<&str>) -> bool {
     header.is_some_and(|v| v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("bytes")))
 }
 
+fn parse_content_range(header: &str) -> Option<(u64, u64, Option<u64>)> {
+    let trimmed = header.trim();
+    let (unit, rest) = trimmed.split_once(char::is_whitespace)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range_part, total_part) = rest.trim().split_once('/')?;
+    let (start_s, end_s) = range_part.trim().split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let total_s = total_part.trim();
+    let total = if total_s == "*" {
+        None
+    } else {
+        let t = total_s.parse::<u64>().ok()?;
+        if t <= end {
+            return None;
+        }
+        Some(t)
+    };
+    Some((start, end, total))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Resume206Plan {
+    AppendAt(i64),
+    RestartFromZero,
+    RetryWithoutRange,
+}
+
+fn plan_206_resume(offset: i64, cr: Option<(u64, u64, Option<u64>)>) -> Resume206Plan {
+    if offset <= 0 {
+        return Resume206Plan::RestartFromZero;
+    }
+    match cr {
+        Some((start, _, _)) if start == offset as u64 => Resume206Plan::AppendAt(offset),
+        Some((0, _, _)) => Resume206Plan::RestartFromZero,
+        _ => Resume206Plan::RetryWithoutRange,
+    }
+}
+
 fn resolve_resume_offset(
     part_exists: bool,
     dst_exists: bool,
@@ -4251,7 +4445,7 @@ fn run_dl_http(
 ) -> Result<(), &'static str> {
     let initial_dst = dl.path.lock().map_err(|_| "Berkas gagal ditulis")?.clone();
     let initial_part = crdownload_path(&initial_dst);
-    let offset = if resume {
+    let mut offset = if resume {
         let part_meta = std::fs::metadata(&initial_part).ok();
         let dst_meta = std::fs::metadata(&initial_dst).ok();
         let off = resolve_resume_offset(
@@ -4268,12 +4462,14 @@ fn run_dl_http(
     } else {
         0
     };
+    let mut retried_full = false;
+    let mut redirects = 0usize;
     let empty_jar = CookieJar::default();
     let jar_ref = dl.jar.as_deref().unwrap_or(&empty_jar);
     let mut cur_referer = dl.referer.clone();
     let session = shared_session().map_err(|_| "Koneksi terputus")?;
 
-    for _ in 0..=MAX_REDIRECTS {
+    loop {
         let parsed = ParsedUrl::parse(cur_url)
             .filter(|p| matches!(p.scheme.as_str(), "http" | "https"))
             .ok_or_else(|| {
@@ -4313,6 +4509,10 @@ fn run_dl_http(
                         })
                     });
                     *cur_url = next_p.raw;
+                    redirects += 1;
+                    if redirects > MAX_REDIRECTS {
+                        break;
+                    }
                     continue;
                 }
                 DnrVerdict::Allow | DnrVerdict::None => {
@@ -4437,13 +4637,48 @@ fn run_dl_http(
                         })
                     });
                     *cur_url = next_p.raw;
+                    redirects += 1;
+                    if redirects > MAX_REDIRECTS {
+                        break;
+                    }
                     continue;
                 }
+            }
+            if status == 416 && offset > 0 && !retried_full {
+                retried_full = true;
+                offset = 0;
+                dl.got.store(0, Ordering::Relaxed);
+                continue;
             }
             if status >= 400 {
                 dl.can_resume.store(false, Ordering::Relaxed);
                 return Err("Server menolak unduhan ini");
             }
+            let cr_parsed = if status == 206 {
+                query_header(req, WINHTTP_QUERY_CONTENT_RANGE)
+                    .as_deref()
+                    .and_then(parse_content_range)
+            } else {
+                None
+            };
+            let write_offset = if offset > 0 && status == 206 {
+                match plan_206_resume(offset, cr_parsed) {
+                    Resume206Plan::AppendAt(off) => off,
+                    Resume206Plan::RestartFromZero => 0,
+                    Resume206Plan::RetryWithoutRange => {
+                        if !retried_full {
+                            retried_full = true;
+                            offset = 0;
+                            dl.got.store(0, Ordering::Relaxed);
+                            continue;
+                        }
+                        dl.can_resume.store(false, Ordering::Relaxed);
+                        return Err("Server menolak unduhan ini");
+                    }
+                }
+            } else {
+                0
+            };
             *final_status = status;
             if status == 200 && offset > 0 {
                 let ar = query_custom_header(req, "Accept-Ranges");
@@ -4454,18 +4689,22 @@ fn run_dl_http(
             let cl = query_header(req, WINHTTP_QUERY_CONTENT_LENGTH)
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0);
-            if status == 206 && cl > 0 {
-                dl.total.store(offset + cl, Ordering::Relaxed);
+            if status == 206 {
+                if cl > 0 {
+                    dl.total.store(write_offset + cl, Ordering::Relaxed);
+                } else if let Some(total) = cr_parsed.and_then(|(_, _, t)| t) {
+                    dl.total.store(total.min(i64::MAX as u64) as i64, Ordering::Relaxed);
+                }
             } else if cl > 0 {
                 dl.total.store(cl, Ordering::Relaxed);
             }
-            if offset == 0 || status == 200 {
+            if write_offset == 0 || status == 200 {
                 if let Some(cd) = query_header(req, WINHTTP_QUERY_CONTENT_DISPOSITION) {
                     if let Some(name) = parse_cd_name(&cd) {
                         let safe = sanitize_name(&name);
                         if let Ok(mut p) = dl.path.lock() {
                             let same = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == safe);
-                            if offset == 0 || !same {
+                            if write_offset == 0 || !same {
                                 *p = unique_path(&downloads_dir(), &safe);
                             }
                         }
@@ -4474,7 +4713,7 @@ fn run_dl_http(
             }
             let dst = dl.path.lock().map_err(|_| "Berkas gagal ditulis")?.clone();
             let part_path = crdownload_path(&dst);
-            let mut file = if offset > 0 && status == 206 {
+            let mut file = if write_offset > 0 && status == 206 {
                 if !part_path.exists() && dst.exists() {
                     let _ = std::fs::rename(&dst, &part_path);
                 }
@@ -4483,8 +4722,9 @@ fn run_dl_http(
                     .write(true)
                     .open(&part_path)
                     .map_err(|_| "Berkas gagal ditulis")?;
-                f.seek(SeekFrom::Start(offset as u64)).map_err(|_| "Berkas gagal ditulis")?;
-                dl.got.store(offset, Ordering::Relaxed);
+                let _ = f.set_len(write_offset as u64);
+                f.seek(SeekFrom::Start(write_offset as u64)).map_err(|_| "Berkas gagal ditulis")?;
+                dl.got.store(write_offset, Ordering::Relaxed);
                 f
             } else {
                 dl.got.store(0, Ordering::Relaxed);
@@ -5340,6 +5580,9 @@ mod tests {
         assert!(!is_likely_download_response(200, "text/plain; charset=utf-8", "", "https://ex.com/readme.txt"));
         assert!(!is_likely_download_response(200, "application/ld+json", "", "https://ex.com/data"));
         assert!(!is_likely_download_response(200, "image/svg+xml", "", "https://ex.com/icon.svg"));
+        assert!(!is_likely_download_response(200, "text/html", "inline; filename=\"email-attachment.html\"", "https://ex.com/mail"));
+        assert!(!is_likely_download_response(204, "application/octet-stream", "attachment; filename=a.zip", "https://ex.com/a.zip"));
+        assert!(!is_likely_download_response(205, "application/octet-stream", "attachment; filename=a.zip", "https://ex.com/a.zip"));
     }
 
     #[test]
@@ -5511,8 +5754,11 @@ mod tests {
         assert_eq!(post_headers.len(), 1);
     }
 
+    static WR_HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn caller_ext_id_and_web_request_blocking_hook_with_tab_id() {
+        let _lock = WR_HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct ResetHooks;
         impl Drop for ResetHooks {
             fn drop(&mut self) {
@@ -5550,6 +5796,8 @@ mod tests {
         assert_eq!(ok_resp.body, b"top-secret");
 
         rt.add_web_request_listener_id("ext_self", "onBeforeRequest", vec!["<all_urls>".into()], vec![], None, true);
+        rt.add_web_request_listener_id("ext_self", "onBeforeSendHeaders", vec!["<all_urls>".into()], vec![], None, true);
+        rt.add_web_request_listener_id("ext_self", "onBeforeRedirect", vec!["<all_urls>".into()], vec![], None, false);
         rt.add_web_request_listener_id("ext_self", "onErrorOccurred", vec!["<all_urls>".into()], vec![], None, false);
 
         let seen_events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
@@ -5558,12 +5806,25 @@ mod tests {
             seen_c.lock().unwrap().push((ev.to_string(), details));
         })));
 
-        set_web_request_blocking_hook(Some(Arc::new(|ev, details| {
+        let seen_send_hdrs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let send_hdrs_c = Arc::clone(&seen_send_hdrs);
+        set_web_request_blocking_hook(Some(Arc::new(move |ev, details| {
             if ev == "onBeforeRequest" && details["url"].as_str() == Some("https://blocked.example/x") {
                 return Some(json!({ "cancel": true }));
             }
             if ev == "onBeforeRequest" && details["url"].as_str() == Some("https://redir.example/x") {
                 return Some(json!({ "redirectUrl": "data:text/plain,intercepted" }));
+            }
+            if ev == "onBeforeSendHeaders" && details["url"].as_str() == Some("https://pass.example/x") {
+                if let Some(arr) = details["requestHeaders"].as_array() {
+                    let mut names = send_hdrs_c.lock().unwrap();
+                    for h in arr {
+                        if let Some(n) = h["name"].as_str() {
+                            names.push(n.to_ascii_lowercase());
+                        }
+                    }
+                }
+                return Some(json!({ "cancel": true }));
             }
             None
         })));
@@ -5579,10 +5840,207 @@ mod tests {
         assert_eq!(redir_resp.text(), "intercepted");
         assert!(redir_resp.redirected);
 
+        let mut cont_req = HttpRequest::get("https://pass.example/x");
+        cont_req.tab_id = Some(88);
+        let cont_err = fetch(&cont_req, &jar, Some(&rt), false, None, "xmlhttprequest", &|| {}).unwrap_err();
+        assert_eq!(cont_err.code, ERR_BLOCKED);
+
         let events = seen_events.lock().unwrap();
-        assert!(events.iter().any(|(ev, d)| ev == "onBeforeRequest" && d["tabId"] == 42 && d["frameId"] == 0));
+        assert!(!events.iter().any(|(ev, d)| ev == "onBeforeRequest" && d["tabId"] == 42));
         assert!(events.iter().any(|(ev, d)| ev == "onErrorOccurred" && d["tabId"] == 42 && d["frameId"] == 0));
-        assert!(events.iter().any(|(ev, d)| ev == "onBeforeRequest" && d["tabId"] == 77 && d["frameId"] == 0));
+        assert!(!events.iter().any(|(ev, d)| ev == "onBeforeRequest" && d["tabId"] == 77));
+        assert!(events.iter().any(|(ev, d)| ev == "onBeforeRedirect" && d["tabId"] == 77 && d["frameId"] == 0));
+        assert!(events.iter().any(|(ev, d)| ev == "onBeforeRequest" && d["tabId"] == 88 && d["frameId"] == 0));
+
+        let hdr_names = seen_send_hdrs.lock().unwrap();
+        for expected in ["accept", "accept-language", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"] {
+            assert!(hdr_names.iter().any(|n| n == expected), "missing default header {expected}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_content_range_and_resume_plan_cases() {
+        assert_eq!(parse_content_range("bytes 100-199/500"), Some((100, 199, Some(500))));
+        assert_eq!(parse_content_range("BYTES 0-99/*"), Some((0, 99, None)));
+        assert_eq!(parse_content_range("bytes 0-0/1"), Some((0, 0, Some(1))));
+        assert_eq!(parse_content_range("bytes */500"), None);
+        assert_eq!(parse_content_range("bytes 200-100/500"), None);
+        assert_eq!(parse_content_range("bytes 0-500/500"), None);
+        assert_eq!(parse_content_range("items 0-9/10"), None);
+        assert_eq!(parse_content_range(""), None);
+
+        assert_eq!(plan_206_resume(100, Some((100, 199, Some(500)))), Resume206Plan::AppendAt(100));
+        assert_eq!(plan_206_resume(100, Some((0, 499, Some(500)))), Resume206Plan::RestartFromZero);
+        assert_eq!(plan_206_resume(100, Some((50, 199, Some(500)))), Resume206Plan::RetryWithoutRange);
+        assert_eq!(plan_206_resume(100, None), Resume206Plan::RetryWithoutRange);
+        assert_eq!(plan_206_resume(0, Some((0, 99, Some(100)))), Resume206Plan::RestartFromZero);
+    }
+
+    #[test]
+    fn cookie_jar_ext_get_all_ext_and_security_filters() {
+        let jar = CookieJar::new(None);
+        let https_url = ParsedUrl::parse("https://app.example.com/admin/index").unwrap();
+        jar.ingest_set_cookie(&https_url, "sec_tok=s1; Path=/admin; Secure; Max-Age=3600");
+        jar.ingest_set_cookie(&https_url, "pub_sess=p1; Domain=example.com; Path=/");
+
+        assert!(jar.ext_get("http://app.example.com/admin/index", "sec_tok").is_none());
+        let sec_https = jar.ext_get("https://app.example.com/admin/index", "sec_tok").expect("https sees secure cookie");
+        assert_eq!(sec_https["domain"], "app.example.com");
+        assert_eq!(sec_https["hostOnly"], true);
+
+        let dom_cookie = jar.ext_get("http://app.example.com/", "pub_sess").expect("domain cookie visible");
+        assert_eq!(dom_cookie["domain"], ".example.com");
+        assert_eq!(dom_cookie["hostOnly"], false);
+
+        assert!(jar.ext_remove("http://app.example.com/admin/index", "sec_tok").is_none());
+        assert!(jar.ext_get("https://app.example.com/admin/index", "sec_tok").is_some());
+
+        assert!(jar.ext_get_all_ext(Some(":::not-a-url"), None, None, None, None, None, None).is_empty());
+        assert!(jar.ext_get_all_ext(None, None, None, None, None, None, Some("1")).is_empty());
+        assert_eq!(jar.ext_get_all_ext(None, None, None, None, None, None, Some("0")).len(), 2);
+
+        let over_http = jar.ext_get_all_ext(Some("http://app.example.com/admin/index"), None, None, None, None, None, None);
+        assert_eq!(over_http.len(), 1);
+        assert_eq!(over_http[0]["name"], "pub_sess");
+
+        let by_path = jar.ext_get_all_ext(None, None, None, Some("/admin"), None, None, None);
+        assert_eq!(by_path.len(), 1);
+        assert_eq!(by_path[0]["name"], "sec_tok");
+
+        let only_secure = jar.ext_get_all_ext(None, None, None, None, Some(true), None, None);
+        assert_eq!(only_secure.len(), 1);
+        assert_eq!(only_secure[0]["name"], "sec_tok");
+
+        let only_session = jar.ext_get_all_ext(None, None, None, None, None, Some(true), None);
+        assert_eq!(only_session.len(), 1);
+        assert_eq!(only_session[0]["name"], "pub_sess");
+
+        let only_persistent = jar.ext_get_all_ext(None, None, None, None, None, Some(false), None);
+        assert_eq!(only_persistent.len(), 1);
+        assert_eq!(only_persistent[0]["name"], "sec_tok");
+
+        assert!(jar.ext_remove("https://app.example.com/admin/index", "sec_tok").is_some());
+        assert!(jar.ext_get("https://app.example.com/admin/index", "sec_tok").is_none());
+    }
+
+    #[test]
+    fn set_cookie_deferred_after_blocking_on_headers_received() {
+        let _lock = WR_HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct ResetHooks;
+        impl Drop for ResetHooks {
+            fn drop(&mut self) {
+                set_web_request_blocking_hook(None);
+                set_web_request_sink(None);
+            }
+        }
+        let _guard = ResetHooks;
+
+        let dir = std::env::temp_dir().join(format!("madify-net-sc-defer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ext_dir = dir.join("ext_sc");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"ScDefer","version":"1.0"}"#,
+        )
+        .unwrap();
+
+        let jar = CookieJar::new(None);
+        let rt = ExtRuntime::new(dir.clone(), "en", Arc::clone(&jar));
+        rt.reload_one("ext_sc", &ext_dir, true).unwrap();
+        rt.add_web_request_listener_id("ext_sc", "onHeadersReceived", vec!["<all_urls>".into()], vec![], None, true);
+
+        let url = "https://cookies.example/login";
+        let parsed = ParsedUrl::parse(url).unwrap();
+
+        set_web_request_blocking_hook(Some(Arc::new(|ev, details| {
+            if ev == "onHeadersReceived" && details["url"].as_str() == Some("https://cookies.example/cancel") {
+                return Some(json!({ "cancel": true }));
+            }
+            if ev == "onHeadersReceived" && details["url"].as_str() == Some("https://cookies.example/strip") {
+                return Some(json!({
+                    "responseHeaders": [
+                        { "name": "content-type", "value": "text/plain" },
+                        { "name": "set-cookie", "value": "kept=ok; Path=/" }
+                    ]
+                }));
+            }
+            None
+        })));
+
+        let mut resp_cancel = make_resp(
+            "https://cookies.example/cancel",
+            200,
+            vec![("set-cookie", "blocked_sid=secret; Path=/")],
+            b"ok",
+        );
+        let parsed_cancel = ParsedUrl::parse("https://cookies.example/cancel").unwrap();
+        let out_cancel = process_response_headers_and_cookies(
+            &mut resp_cancel,
+            &[],
+            Some(&rt),
+            Some(1),
+            "r1",
+            "https://cookies.example/cancel",
+            "GET",
+            "main_frame",
+            &parsed_cancel,
+            &jar,
+            true,
+            true,
+        );
+        assert!(matches!(out_cancel, HeadersReceivedOutcome::Cancel));
+        assert!(jar.ext_get("https://cookies.example/", "blocked_sid").is_none());
+
+        let mut resp_strip = make_resp(
+            "https://cookies.example/strip",
+            200,
+            vec![("set-cookie", "stripped_sid=nope; Path=/"), ("content-type", "text/plain")],
+            b"ok",
+        );
+        let parsed_strip = ParsedUrl::parse("https://cookies.example/strip").unwrap();
+        let out_strip = process_response_headers_and_cookies(
+            &mut resp_strip,
+            &[],
+            Some(&rt),
+            Some(1),
+            "r2",
+            "https://cookies.example/strip",
+            "GET",
+            "main_frame",
+            &parsed_strip,
+            &jar,
+            true,
+            true,
+        );
+        assert!(matches!(out_strip, HeadersReceivedOutcome::Continue));
+        assert!(jar.ext_get("https://cookies.example/", "stripped_sid").is_none());
+        assert_eq!(jar.ext_get("https://cookies.example/", "kept").unwrap()["value"], "ok");
+
+        let mut resp_redir = make_resp(
+            url,
+            302,
+            vec![("location", "https://cookies.example/home"), ("set-cookie", "redir_sid=yes; Path=/")],
+            b"",
+        );
+        let out_redir = process_response_headers_and_cookies(
+            &mut resp_redir,
+            &[],
+            Some(&rt),
+            Some(1),
+            "r3",
+            url,
+            "GET",
+            "main_frame",
+            &parsed,
+            &jar,
+            true,
+            true,
+        );
+        assert!(matches!(out_redir, HeadersReceivedOutcome::Continue));
+        assert_eq!(jar.ext_get("https://cookies.example/", "redir_sid").unwrap()["value"], "yes");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

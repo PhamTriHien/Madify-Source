@@ -224,6 +224,12 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
     Ok(())
 }
 
+unsafe fn is_engine_hwnd(h: HWND) -> bool {
+    let mut cls = [0u16; 32];
+    let n = GetClassNameW(h, &mut cls);
+    n > 0 && &cls[..n as usize] == ENGINEWIN.as_wide()
+}
+
 /// Pintasan keyboard dan tombol khusus kotak alamat. Benar bila pesan sudah ditangani.
 unsafe fn pre_translate(m: &MSG, hwnd: HWND, edit: HWND) -> bool {
     if m.hwnd != hwnd && m.hwnd != edit {
@@ -275,11 +281,13 @@ unsafe fn pre_translate(m: &MSG, hwnd: HWND, edit: HWND) -> bool {
     let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
     let alt = GetKeyState(VK_MENU.0 as i32) < 0;
     let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+    let v = VIRTUAL_KEY(vk);
     let bare_mod = matches!(
-        VIRTUAL_KEY(vk),
+        v,
         VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_MENU | VK_LMENU | VK_RMENU
     );
-    if (ctrl || alt) && !bare_mod {
+    let edit_shortcut = ctrl && !alt && !shift && matches!(v, VK_A | VK_C | VK_V | VK_X);
+    if (ctrl || alt) && !bare_mod && !edit_shortcut && m.hwnd != edit && !is_engine_hwnd(m.hwnd) {
         let _ = app::take_ext_cmd_hit();
         dispatch(Ev::ExtCommand(ctrl, alt, shift, vk as u32));
         if app::take_ext_cmd_hit() {
@@ -443,10 +451,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_DPICHANGED => {
             let r = *(lp.0 as *const RECT);
-            dispatch(Ev::Dpi(wp.0 as u32 & 0xffff));
             let _ = SetWindowPos(
                 hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            dispatch(Ev::Dpi(wp.0 as u32 & 0xffff));
         }
         WM_GETMINMAXINFO => {
             let d = GetDpiForWindow(hwnd).max(96) as i32;

@@ -137,6 +137,7 @@ pub enum Ev {
     Loaded(u64, bool, i32),
     Nav(u64, bool, bool),
     Favicon(u64, Option<Image>, Vec<u8>),
+    FaviconUrl(u64, String),
     Download(u64, i32),
     OpenTab(u64, String),
     CloseTab(u64),
@@ -360,6 +361,7 @@ struct Tab {
     url: String,
     title: String,
     icon: Option<Rc<Image>>,
+    fav_url: String,
     view: Option<View>,
     creating: bool,
     shown: bool,
@@ -1024,6 +1026,7 @@ impl App {
             url: if internal { String::new() } else { url.into() },
             title: if internal { String::new() } else if title.is_empty() { host_of(url).into() } else { title.into() },
             icon: self.icons.get(host_of(url)).cloned(),
+            fav_url: String::new(),
             view: None, creating: false, shown: false, err: None, loading: false, back: false, fwd: false,
             audio: false, muted: false, downloads: 0, seen: Instant::now(), pip: false, burn: None, pinned: false, group: 0,
             translated: false, translating: false, tidy: 0, tidied: None,
@@ -1036,6 +1039,11 @@ impl App {
 
     fn activate(&mut self, i: usize) {
         let i = i.min(self.tabs.len() - 1);
+        if self.page_full && i != self.active {
+            if let Some(v) = self.tabs.get(self.active).and_then(|t| t.view.as_ref()) {
+                v.exit_fullscreen();
+            }
+        }
         self.cur().seen = Instant::now();
         self.active = i;
         if self.tabs[i].group != 0 {
@@ -1257,11 +1265,15 @@ impl App {
         self.scroll = 0;
         if url.to_ascii_lowercase().starts_with("madify://") {
             self.cur().page = Page::from_url(url);
+            self.cur().fav_url.clear();
             self.entered_page();
             self.sync_ext_tabs();
         } else {
             let icon = self.icons.get(host_of(url)).cloned();
             let t = self.cur();
+            if host_of(url) != host_of(&t.url) {
+                t.fav_url.clear();
+            }
             t.page = Page::Web;
             t.url = url.into();
             t.title = host_of(url).into();
@@ -1578,6 +1590,7 @@ impl App {
                 if let Some(i) = self.index(id) {
                     if host_of(&url) != host_of(&self.tabs[i].url) {
                         self.tabs[i].icon = self.icons.get(host_of(&url)).cloned();
+                        self.tabs[i].fav_url.clear();
                     }
                     // Situs seperti YouTube berpindah halaman tanpa memuat ulang.
                     let t = &mut self.tabs[i];
@@ -1605,6 +1618,7 @@ impl App {
                     self.tabs[i].loading = true;
                     self.tabs[i].err = None;
                     self.tabs[i].pip = false;
+                    self.tabs[i].fav_url.clear();
                     self.tabs[i].media.clear();
                     self.tabs[i].media_yt.clear();
                     if had && i == self.active {
@@ -1662,6 +1676,15 @@ impl App {
                     }
                     self.tabs[i].icon = img;
                 }
+            }
+            Ev::FaviconUrl(id, url) => {
+                if let Some(i) = self.index(id) {
+                    if self.tabs[i].fav_url != url {
+                        self.tabs[i].fav_url = url;
+                        self.sync_ext_tabs();
+                    }
+                }
+                paint = false;
             }
             Ev::Download(id, d) => {
                 if let Some(i) = self.index(id) {
@@ -1927,6 +1950,7 @@ impl App {
                 }
                 if let Some(v) = self.ext_pop.as_ref().and_then(|p| p.view.as_ref()) {
                     v.on_dpi_changed();
+                    v.measure(0);
                 }
             }
             Ev::Focus => {
@@ -2508,6 +2532,7 @@ impl App {
             pinned: t.pinned,
             url: t.address().to_string(),
             title: t.title.clone(),
+            fav_icon_url: t.fav_url.clone(),
             loading: t.loading,
             audible: t.audio,
             muted: t.muted,
@@ -2625,10 +2650,14 @@ impl App {
                         t.page = Page::from_url(&u);
                         t.url.clear();
                         t.title.clear();
+                        t.fav_url.clear();
                         t.loading = false;
                     } else {
                         let icon = self.icons.get(host_of(&u)).cloned();
                         let t = &mut self.tabs[idx];
+                        if host_of(&u) != host_of(&t.url) {
+                            t.fav_url.clear();
+                        }
                         t.page = Page::Web;
                         t.url = u.clone();
                         t.title = host_of(&u).into();

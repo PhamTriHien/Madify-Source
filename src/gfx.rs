@@ -42,11 +42,8 @@ impl Image {
     }
     #[allow(dead_code)]
     pub fn from_web_bytes(raw: &[u8], content_type: &str) -> Option<Self> {
-        if looks_like_svg(raw, content_type) {
-            let xml = String::from_utf8_lossy(raw);
-            let (w, h) = parse_svg_intrinsic_size(&xml);
-            let png = crate::web::os_d2d::rasterize_svg_to_png(&xml, w, h)?;
-            return Self::from_bytes(&png);
+        if is_svg_payload(raw, content_type) {
+            return from_svg_scaled(raw, 1.0);
         }
         Self::from_bytes(raw)
             .or_else(|| crate::icon::to_png(raw).and_then(|png| Self::from_bytes(&png)))
@@ -586,8 +583,7 @@ impl Drop for Canvas {
     }
 }
 
-#[allow(dead_code)]
-fn looks_like_svg(raw: &[u8], content_type: &str) -> bool {
+pub fn is_svg_payload(raw: &[u8], content_type: &str) -> bool {
     if content_type.to_ascii_lowercase().contains("svg") {
         return true;
     }
@@ -598,6 +594,16 @@ fn looks_like_svg(raw: &[u8], content_type: &str) -> bool {
         .map_or(&[][..], |i| &s[i..]);
     (trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case(b"<svg"))
         || (trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case(b"<?xml"))
+}
+
+pub fn from_svg_scaled(raw: &[u8], scale: f32) -> Option<Image> {
+    let xml = String::from_utf8_lossy(raw);
+    let (w, h) = parse_svg_intrinsic_size(&xml);
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let rw = (w as f32 * s).round().clamp(1.0, 4096.0) as u32;
+    let rh = (h as f32 * s).round().clamp(1.0, 4096.0) as u32;
+    let png = crate::web::os_d2d::rasterize_svg_to_png(&xml, rw, rh)?;
+    Image::from_bytes(&png)
 }
 
 #[allow(dead_code)]
@@ -760,5 +766,14 @@ mod tests {
 
         assert_eq!(parse_svg_intrinsic_size("<svg></svg>"), (256, 256));
         assert_eq!(parse_svg_intrinsic_size("<svg width='4' height='5000'/>"), (16, 2048));
+
+        assert!(is_svg_payload(svg, "image/svg+xml"));
+        assert!(is_svg_payload(xml_svg, ""));
+        assert!(!is_svg_payload(b"\x89PNG\r\n\x1a\n", "image/png"));
+
+        let img_2x = from_svg_scaled(svg, 2.0).expect("scaled svg rasterized");
+        assert_eq!(img_2x.size(), (240, 160));
+        let img_bad_scale = from_svg_scaled(svg, f32::NAN).expect("fallback 1x svg");
+        assert_eq!(img_bad_scale.size(), (120, 80));
     }
 }

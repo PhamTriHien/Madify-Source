@@ -29,6 +29,7 @@ pub struct TabSnap {
     pub pinned: bool,
     pub url: String,
     pub title: String,
+    pub fav_icon_url: String,
     pub loading: bool,
     pub audible: bool,
     pub muted: bool,
@@ -426,6 +427,9 @@ struct LoadedExt {
     action: ActionState,
     context_menus: Vec<ContextMenuItem>,
     notifications: HashMap<String, Value>,
+    side_panel_options: HashMap<Option<u64>, Value>,
+    side_panel_behavior: Value,
+    offscreen_doc: Option<Value>,
     web_accessible: Vec<WebAccessibleRule>,
     #[cfg(test)]
     web_request_listeners: HashMap<String, Vec<WebRequestFilter>>,
@@ -1460,6 +1464,9 @@ impl ExtRuntime {
                 };
                 let mut changes = serde_json::Map::new();
                 for (k, v) in items {
+                    if map.get(k) == Some(v) {
+                        continue;
+                    }
                     let old = map.insert(k.clone(), v.clone());
                     let mut entry = serde_json::Map::new();
                     if let Some(ov) = old {
@@ -1468,10 +1475,10 @@ impl ExtRuntime {
                     entry.insert("newValue".into(), v.clone());
                     changes.insert(k.clone(), Value::Object(entry));
                 }
-                if area != "session" {
-                    save_storage(&data_dir, ext_id, &ext.storage);
-                }
                 if !changes.is_empty() {
+                    if area != "session" {
+                        save_storage(&data_dir, ext_id, &ext.storage);
+                    }
                     emit_host(HostCmd::StorageChanged {
                         ext_id: ext_id.into(),
                         area,
@@ -2442,6 +2449,103 @@ impl ExtRuntime {
                 }
                 Ok(Value::Object(out))
             }
+            "webNavigation.getFrame" => {
+                let tab_id = json_opt_tab_id(args.get("tabId"));
+                let frame_id = json_opt_i64(args.get("frameId")).unwrap_or(0);
+                let frame = tab_id
+                    .filter(|_| frame_id == 0)
+                    .and_then(|id| g.tabs.iter().find(|t| t.id == id))
+                    .map(|t| {
+                        json!({
+                            "tabId": t.id,
+                            "frameId": 0,
+                            "parentFrameId": -1,
+                            "url": t.url,
+                            "errorOccurred": false,
+                        })
+                    });
+                Ok(frame.unwrap_or(Value::Null))
+            }
+            "webNavigation.getAllFrames" => {
+                let frames = json_opt_tab_id(args.get("tabId"))
+                    .and_then(|id| g.tabs.iter().find(|t| t.id == id))
+                    .map(|t| {
+                        json!([{
+                            "tabId": t.id,
+                            "frameId": 0,
+                            "parentFrameId": -1,
+                            "url": t.url,
+                            "errorOccurred": false,
+                        }])
+                    });
+                Ok(frames.unwrap_or(Value::Null))
+            }
+            "management.getSelf" => Ok(ext_management_info(g.exts.get(ext_id).unwrap())),
+            "management.getAll" => {
+                let mut items: Vec<&LoadedExt> = g.exts.values().collect();
+                items.sort_by(|a, b| a.id.cmp(&b.id));
+                Ok(Value::Array(items.into_iter().map(ext_management_info).collect()))
+            }
+            "sidePanel.setOptions" => {
+                let ext = g.exts.get_mut(ext_id).unwrap();
+                let tab_id = json_opt_tab_id(args.get("tabId"));
+                let entry = ext.side_panel_options.entry(tab_id).or_insert_with(|| json!({}));
+                if let (Some(dst), Some(src)) = (entry.as_object_mut(), args.as_object()) {
+                    for (k, v) in src {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+                Ok(Value::Null)
+            }
+            "sidePanel.getOptions" => {
+                let ext = g.exts.get(ext_id).unwrap();
+                let tab_id = json_opt_tab_id(args.get("tabId"));
+                let mut merged = ext
+                    .side_panel_options
+                    .get(&None)
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(tid) = tab_id {
+                    if let Some(tab_opts) = ext.side_panel_options.get(&Some(tid)).and_then(Value::as_object) {
+                        for (k, v) in tab_opts {
+                            merged.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                Ok(Value::Object(merged))
+            }
+            "sidePanel.setPanelBehavior" => {
+                let ext = g.exts.get_mut(ext_id).unwrap();
+                if let (Some(dst), Some(src)) = (ext.side_panel_behavior.as_object_mut(), args.as_object()) {
+                    for (k, v) in src {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+                Ok(Value::Null)
+            }
+            "sidePanel.getPanelBehavior" => Ok(g.exts.get(ext_id).unwrap().side_panel_behavior.clone()),
+            "offscreen.createDocument" => {
+                let ext = g.exts.get_mut(ext_id).unwrap();
+                if ext.offscreen_doc.is_some() {
+                    return Err("Only a single offscreen document may be created.".into());
+                }
+                let url = args["url"].as_str().filter(|s| !s.is_empty()).ok_or("url required")?;
+                ext.offscreen_doc = Some(json!({
+                    "url": url,
+                    "reasons": args.get("reasons").cloned().unwrap_or_else(|| json!([])),
+                    "justification": args["justification"].as_str().unwrap_or(""),
+                }));
+                Ok(Value::Null)
+            }
+            "offscreen.closeDocument" => {
+                let ext = g.exts.get_mut(ext_id).unwrap();
+                if ext.offscreen_doc.take().is_none() {
+                    return Err("No current offscreen document.".into());
+                }
+                Ok(Value::Null)
+            }
+            "offscreen.hasDocument" => Ok(Value::Bool(g.exts.get(ext_id).unwrap().offscreen_doc.is_some())),
             _ => Err(format!("501 NOT_IMPLEMENTED: chrome.{method} is not implemented on Madify Engine")),
         };
         out.map(Some)
@@ -2458,7 +2562,17 @@ impl ExtRuntime {
                 let url = args["url"].as_str();
                 let domain = args["domain"].as_str();
                 let name = args["name"].as_str();
-                Ok(Value::Array(self.jar.ext_get_all(url, domain, name).into_iter().map(with_store_id).collect()))
+                let path = args["path"].as_str();
+                let secure = args["secure"].as_bool();
+                let session = args["session"].as_bool();
+                let store_id = args["storeId"].as_str();
+                Ok(Value::Array(
+                    self.jar
+                        .ext_get_all_ext(url, domain, name, path, secure, session, store_id)
+                        .into_iter()
+                        .map(with_store_id)
+                        .collect(),
+                ))
             }
             "set" => {
                 let url = args["url"].as_str().unwrap_or("");
@@ -3368,6 +3482,10 @@ fn load_ext_from_dir(id: &str, dir: &Path, data_dir: &Path, locale: &str, on: bo
         }
     }
     let commands = parse_manifest_commands(&manifest);
+    let mut side_panel_options = HashMap::new();
+    if let Some(default_path) = manifest["side_panel"]["default_path"].as_str().filter(|s| !s.is_empty()) {
+        side_panel_options.insert(None, json!({ "path": default_path, "enabled": true }));
+    }
     #[cfg(test)]
     let name = manifest["name"].as_str().unwrap_or(id).to_string();
 
@@ -3405,6 +3523,9 @@ fn load_ext_from_dir(id: &str, dir: &Path, data_dir: &Path, locale: &str, on: bo
         },
         context_menus: Vec::new(),
         notifications: HashMap::new(),
+        side_panel_options,
+        side_panel_behavior: json!({ "openPanelOnActionClick": false }),
+        offscreen_doc: None,
         web_accessible,
         #[cfg(test)]
         web_request_listeners: HashMap::new(),
@@ -4103,13 +4224,47 @@ fn query_tabs(tabs: &[TabSnap], info: &Value) -> Vec<Value> {
 }
 
 pub fn tab_to_json(t: &TabSnap) -> Value {
-    json!({
+    let mut v = json!({
         "id": t.id, "index": t.index, "windowId": t.window_id,
         "active": t.active, "highlighted": t.active, "selected": t.active,
         "pinned": t.pinned, "url": t.url, "title": t.title,
         "status": if t.loading { "loading" } else { "complete" },
         "audible": t.audible, "mutedInfo": { "muted": t.muted },
         "lastAccessed": now_ms()
+    });
+    if !t.fav_icon_url.is_empty() {
+        v["favIconUrl"] = Value::String(t.fav_icon_url.clone());
+    }
+    v
+}
+
+fn ext_management_info(ext: &LoadedExt) -> Value {
+    let mut all: Vec<String> = ext.permissions.clone();
+    for p in &ext.optional_granted {
+        if !all.contains(p) {
+            all.push(p.clone());
+        }
+    }
+    let host_permissions: Vec<String> = all
+        .iter()
+        .filter(|p| p.contains("://") || *p == "<all_urls>")
+        .cloned()
+        .collect();
+    let permissions: Vec<String> = all
+        .into_iter()
+        .filter(|p| !p.contains("://") && p != "<all_urls>")
+        .collect();
+    json!({
+        "id": ext.id,
+        "name": ext.manifest["name"].as_str().unwrap_or(&ext.id),
+        "version": ext.manifest["version"].as_str().unwrap_or(""),
+        "description": ext.manifest["description"].as_str().unwrap_or(""),
+        "enabled": ext.on,
+        "mayDisable": true,
+        "installType": "normal",
+        "type": "extension",
+        "permissions": permissions,
+        "hostPermissions": host_permissions,
     })
 }
 
@@ -4504,6 +4659,11 @@ pub fn dnr_url_filter_matches(filter: &str, url: &str, case_sensitive: bool) -> 
     let (end_anchor, f) = f.strip_suffix('|').map_or((false, f), |r| (true, r));
     if domain_anchor {
         let Some(after) = u.split_once("://").map(|(_, r)| r) else { return false };
+        let auth_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        let after = match after[..auth_end].rfind('@') {
+            Some(at) => &after[at + 1..],
+            None => after,
+        };
         if dnr_match_at(f, after, end_anchor) {
             return true;
         }
@@ -4527,31 +4687,35 @@ fn dnr_match_at(filter: &str, text: &str, end_anchor: bool) -> bool {
     let (fb, tb) = (filter.as_bytes(), text.as_bytes());
     let (mut fi, mut ti) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
-    while fi < fb.len() {
-        let fc = fb[fi];
-        if fc == b'*' {
-            star = Some((fi + 1, ti));
-            fi += 1;
-            continue;
-        }
-        let matched = if fc == b'^' {
-            ti == tb.len() || !(tb[ti].is_ascii_alphanumeric() || matches!(tb[ti], b'_' | b'-' | b'.' | b'%'))
-        } else {
-            ti < tb.len() && tb[ti] == fc
-        };
-        if matched {
-            fi += 1;
-            if !(fc == b'^' && ti == tb.len()) {
-                ti += 1;
+    while fi < fb.len() || (end_anchor && ti < tb.len()) {
+        if fi < fb.len() {
+            let fc = fb[fi];
+            if fc == b'*' {
+                star = Some((fi + 1, ti));
+                fi += 1;
+                continue;
             }
-        } else if let Some((sf, st)) = star {
-            if st < tb.len() {
-                star = Some((sf, st + 1));
-                fi = sf;
-                ti = st + 1;
+            let matched = if fc == b'^' {
+                ti == tb.len() || !(tb[ti].is_ascii_alphanumeric() || matches!(tb[ti], b'_' | b'-' | b'.' | b'%'))
             } else {
+                ti < tb.len() && tb[ti] == fc
+            };
+            if matched {
+                fi += 1;
+                if !(fc == b'^' && ti == tb.len()) {
+                    ti += 1;
+                }
+                continue;
+            }
+        }
+        if let Some((sf, mut st)) = star {
+            st += 1;
+            if st > tb.len() {
                 return false;
             }
+            star = Some((sf, st));
+            fi = sf;
+            ti = st;
         } else {
             return false;
         }
@@ -4698,8 +4862,8 @@ mod tests {
         let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
         rt.sync(&[("ext_p2".into(), ext_dir, true, false)]);
         rt.update_tabs(vec![
-            TabSnap { id: 1, index: 0, window_id: 1, active: true, pinned: false, url: "https://a.example/x".into(), title: "Alpha Docs".into(), loading: false, audible: false, muted: true },
-            TabSnap { id: 2, index: 1, window_id: 2, active: false, pinned: true, url: "https://b.example/y".into(), title: "Beta Home".into(), loading: true, audible: true, muted: false },
+            TabSnap { id: 1, index: 0, window_id: 1, active: true, pinned: false, url: "https://a.example/x".into(), title: "Alpha Docs".into(), fav_icon_url: String::new(), loading: false, audible: false, muted: true },
+            TabSnap { id: 2, index: 1, window_id: 2, active: false, pinned: true, url: "https://b.example/y".into(), title: "Beta Home".into(), fav_icon_url: String::new(), loading: true, audible: true, muted: false },
         ]);
 
         let q1 = rt.handle_rpc("ext_p2", "tabs.query", json!({ "currentWindow": true, "status": "complete", "mutedInfo": { "muted": true }, "title": "*Docs", "index": 0 }), &mut |_| {}).unwrap();
@@ -6083,6 +6247,132 @@ mod tests {
 
         rt.sync(&[("ext_mv3".into(), ext_mv3, false, false)]);
         assert!(!rt.has_host_permission("ext_mv3", "https://api.example.com/v1"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pass4_wave1c_dnr_backtrack_storage_noop_cookies_webnav_mgmt_sidepanel_offscreen() {
+        assert!(dnr_url_filter_matches("||ads.example.com/*.js|", "https://ads.example.com/a.js/b.js", false));
+        assert!(!dnr_url_filter_matches("||ads.example.com/*.js|", "https://ads.example.com/a.js/b.css", false));
+        assert!(dnr_url_filter_matches("*foo|", "https://x.com/foo/bar/foo", false));
+        assert!(!dnr_url_filter_matches("*foo|", "https://x.com/foo/bar/baz", false));
+        assert!(dnr_url_filter_matches("|https://example.com/*|", "https://example.com/abc", false));
+        assert!(!dnr_url_filter_matches("|https://example.com/*|", "https://other.com/abc", false));
+        assert!(dnr_url_filter_matches("||example.com/", "https://user:pass@sub.example.com/a", false));
+        assert!(dnr_url_filter_matches("||example.com/", "https://user:pass@example.com/a", false));
+        assert!(!dnr_url_filter_matches("||user:pass", "https://user:pass@example.com/a", false));
+
+        let tmp = std::env::temp_dir().join(format!("madify-p4-w1c-{}", std::process::id()));
+        let ext_a = tmp.join("ext_a");
+        let ext_b = tmp.join("ext_b");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&ext_a).unwrap();
+        std::fs::create_dir_all(&ext_b).unwrap();
+
+        std::fs::write(
+            ext_a.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Alpha Ext","version":"2.1.0","description":"Alpha desc","permissions":["storage","cookies","management","sidePanel","offscreen"],"host_permissions":["https://api.example.com/*"],"side_panel":{"default_path":"default.html"}}"#,
+        ).unwrap();
+        std::fs::write(
+            ext_b.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Beta Ext","version":"0.5","permissions":["tabs"]}"#,
+        ).unwrap();
+
+        let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        rt.sync(&[
+            ("ext_a".into(), ext_a, true, false),
+            ("ext_b".into(), ext_b, false, false),
+        ]);
+
+        let mut cmds = Vec::new();
+        rt.handle_rpc("ext_a", "storage.set", json!({"area":"local","items":{"k":"v1","n":42}}), &mut |c| cmds.push(c)).unwrap();
+        assert_eq!(cmds.len(), 1);
+        cmds.clear();
+        rt.handle_rpc("ext_a", "storage.set", json!({"area":"local","items":{"k":"v1","n":42}}), &mut |c| cmds.push(c)).unwrap();
+        assert!(cmds.is_empty());
+        rt.handle_rpc("ext_a", "storage.set", json!({"area":"local","items":{"k":"v1","n":43}}), &mut |c| cmds.push(c)).unwrap();
+        assert_eq!(cmds.len(), 1);
+        if let HostCmd::StorageChanged { changes, .. } = &cmds[0] {
+            assert!(changes.get("k").is_none());
+            assert_eq!(changes["n"]["oldValue"], 42);
+            assert_eq!(changes["n"]["newValue"], 43);
+        } else {
+            panic!("expected StorageChanged");
+        }
+
+        rt.handle_rpc("ext_a", "cookies.set", json!({"url":"https://app.example/sub","name":"sec","value":"1","path":"/sub","secure":true}), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_a", "cookies.set", json!({"url":"http://app.example/pub","name":"pub","value":"2","path":"/pub","secure":false,"expirationDate":4_000_000_000u64}), &mut |_| {}).unwrap();
+        let sec_only = rt.handle_rpc("ext_a", "cookies.getAll", json!({"domain":"app.example","path":"/sub","secure":true,"session":true,"storeId":"0"}), &mut |_| {}).unwrap();
+        assert_eq!(sec_only.as_array().unwrap().len(), 1);
+        assert_eq!(sec_only[0]["name"], "sec");
+        let wrong_store = rt.handle_rpc("ext_a", "cookies.getAll", json!({"domain":"app.example","storeId":"99"}), &mut |_| {}).unwrap();
+        assert!(wrong_store.as_array().unwrap().is_empty());
+
+        let tab_with_icon = TabSnap {
+            id: 10,
+            index: 0,
+            window_id: 1,
+            active: true,
+            url: "https://nav.example/page".into(),
+            title: "Nav Page".into(),
+            fav_icon_url: "https://nav.example/favicon.ico".into(),
+            ..TabSnap::default()
+        };
+        let tab_no_icon = TabSnap {
+            id: 11,
+            index: 1,
+            window_id: 1,
+            url: "https://plain.example/".into(),
+            ..TabSnap::default()
+        };
+        assert_eq!(tab_to_json(&tab_with_icon)["favIconUrl"], "https://nav.example/favicon.ico");
+        assert!(tab_to_json(&tab_no_icon).get("favIconUrl").is_none());
+        rt.update_tabs(vec![tab_with_icon, tab_no_icon]);
+
+        let f0 = rt.handle_rpc("ext_a", "webNavigation.getFrame", json!({"tabId":10,"frameId":0}), &mut |_| {}).unwrap();
+        assert_eq!(f0, json!({"tabId":10,"frameId":0,"parentFrameId":-1,"url":"https://nav.example/page","errorOccurred":false}));
+        assert_eq!(rt.handle_rpc("ext_a", "webNavigation.getFrame", json!({"tabId":10,"frameId":1}), &mut |_| {}).unwrap(), Value::Null);
+        assert_eq!(rt.handle_rpc("ext_a", "webNavigation.getFrame", json!({"tabId":999,"frameId":0}), &mut |_| {}).unwrap(), Value::Null);
+        let all_f = rt.handle_rpc("ext_a", "webNavigation.getAllFrames", json!({"tabId":10}), &mut |_| {}).unwrap();
+        assert_eq!(all_f, json!([{"tabId":10,"frameId":0,"parentFrameId":-1,"url":"https://nav.example/page","errorOccurred":false}]));
+        assert_eq!(rt.handle_rpc("ext_a", "webNavigation.getAllFrames", json!({"tabId":999}), &mut |_| {}).unwrap(), Value::Null);
+
+        let self_info = rt.handle_rpc("ext_a", "management.getSelf", json!({}), &mut |_| {}).unwrap();
+        assert_eq!(self_info["id"], "ext_a");
+        assert_eq!(self_info["name"], "Alpha Ext");
+        assert_eq!(self_info["version"], "2.1.0");
+        assert_eq!(self_info["description"], "Alpha desc");
+        assert_eq!(self_info["enabled"], true);
+        assert_eq!(self_info["mayDisable"], true);
+        assert_eq!(self_info["installType"], "normal");
+        assert_eq!(self_info["type"], "extension");
+        assert_eq!(self_info["hostPermissions"], json!(["https://api.example.com/*"]));
+        assert!(self_info["permissions"].as_array().unwrap().iter().any(|p| p == "management"));
+        let all_info = rt.handle_rpc("ext_a", "management.getAll", json!({}), &mut |_| {}).unwrap();
+        assert_eq!(all_info.as_array().unwrap().len(), 2);
+        assert_eq!(all_info[0]["id"], "ext_a");
+        assert_eq!(all_info[1]["id"], "ext_b");
+        assert_eq!(all_info[1]["enabled"], false);
+
+        assert_eq!(rt.handle_rpc("ext_a", "sidePanel.getOptions", json!({}), &mut |_| {}).unwrap()["path"], "default.html");
+        rt.handle_rpc("ext_a", "sidePanel.setOptions", json!({"path":"global.html","enabled":true}), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_a", "sidePanel.setOptions", json!({"tabId":10,"path":"tab10.html"}), &mut |_| {}).unwrap();
+        let sp_tab = rt.handle_rpc("ext_a", "sidePanel.getOptions", json!({"tabId":10}), &mut |_| {}).unwrap();
+        assert_eq!(sp_tab["path"], "tab10.html");
+        assert_eq!(sp_tab["enabled"], true);
+        assert_eq!(rt.handle_rpc("ext_a", "sidePanel.getOptions", json!({}), &mut |_| {}).unwrap()["path"], "global.html");
+        assert_eq!(rt.handle_rpc("ext_a", "sidePanel.getPanelBehavior", json!({}), &mut |_| {}).unwrap()["openPanelOnActionClick"], false);
+        rt.handle_rpc("ext_a", "sidePanel.setPanelBehavior", json!({"openPanelOnActionClick":true}), &mut |_| {}).unwrap();
+        assert_eq!(rt.handle_rpc("ext_a", "sidePanel.getPanelBehavior", json!({}), &mut |_| {}).unwrap()["openPanelOnActionClick"], true);
+
+        assert_eq!(rt.handle_rpc("ext_a", "offscreen.hasDocument", json!({}), &mut |_| {}).unwrap(), false);
+        assert!(rt.handle_rpc("ext_a", "offscreen.closeDocument", json!({}), &mut |_| {}).is_err());
+        rt.handle_rpc("ext_a", "offscreen.createDocument", json!({"url":"offscreen.html","reasons":["CLIPBOARD"],"justification":"read"}), &mut |_| {}).unwrap();
+        assert_eq!(rt.handle_rpc("ext_a", "offscreen.hasDocument", json!({}), &mut |_| {}).unwrap(), true);
+        assert!(rt.handle_rpc("ext_a", "offscreen.createDocument", json!({"url":"second.html","reasons":["CLIPBOARD"],"justification":"dup"}), &mut |_| {}).is_err());
+        rt.handle_rpc("ext_a", "offscreen.closeDocument", json!({}), &mut |_| {}).unwrap();
+        assert_eq!(rt.handle_rpc("ext_a", "offscreen.hasDocument", json!({}), &mut |_| {}).unwrap(), false);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

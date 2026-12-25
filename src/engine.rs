@@ -9,8 +9,8 @@ use crate::web::js::{
     OriginStorage, OutAction, OutExtMsg, OutMediaCmd, OutWsCmd, PromiseHandle, RuntimeMsgResult,
 };
 use crate::web::layout::{
-    self, extract_selected_text_2d, find_scrollable_at, find_text_matches_ext, hit_test,
-    max_content_width, sticky_delta, BoxKind, FindMatch, LayoutBox, RectF, TextMetrics, TextSel,
+    self, extract_selected_text_2d_scrolled, find_scrollable_at, find_text_matches_ext, hit_test,
+    max_content_width, sticky_delta, BoxKind, FindMatch, LayoutBox, RectF, TextSel,
 };
 use crate::web::net::{
     self, CacheMode, CookieJar, HttpRequest, HttpResponse, WsEvent, WsOut, DEFAULT_UA, ERR_BLOCKED,
@@ -19,8 +19,9 @@ use crate::web::net::{
 use crate::web::os_d2d;
 use crate::web::os_media;
 use crate::web::paint::{
-    render_inspector_overlay, render_page_v2, FindOverlay, FontCache, InputCaret, InspectorOverlay,
-    PaintOverlay, QuickTip,
+    compute_input_caret_xy, measure_input_caret_for_click, render_inspector_overlay_with_ime,
+    render_page_v2, textarea_visual_line_bounds, textarea_visual_move_vert, FindOverlay,
+    FontCache, InputCaret, InspectorOverlay, PaintOverlay, QuickTip,
 };
 use crate::web::url::{
     b64_decode, b64_encode, encode_form_component, encode_uri_component, percent_decode,
@@ -39,10 +40,11 @@ use windows::Win32::Foundation::{
     CloseHandle, COLORREF, E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, DeleteDC, EndPaint, GetCurrentObject, GetDC, GetDIBits,
-    GetDeviceCaps, InvalidateRect, ReleaseDC, ScreenToClient, StretchBlt, BITMAPINFO,
-    BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HDC, HORZRES, OBJ_BITMAP, PAINTSTRUCT, SRCCOPY,
-    VERTRES,
+    BeginPaint, ClientToScreen, DeleteDC, DrawTextW, EndPaint, GetCurrentObject, GetDC, GetDIBits,
+    GetDeviceCaps, InvalidateRect, ReleaseDC, ScreenToClient, SelectObject, SetBkMode,
+    SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchBlt, BITMAPINFO, BITMAPINFOHEADER,
+    DIB_RGB_COLORS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HALFTONE, HBITMAP, HDC,
+    HORZRES, OBJ_BITMAP, PAINTSTRUCT, SRCCOPY, TRANSPARENT, VERTRES,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
@@ -213,6 +215,7 @@ pub type Env = Rc<EngineEnv>;
 enum JsTarget {
     Page(u64),
     ContentScript(u64, (String, String)),
+    SubFrame(u64, NodeId),
     Background(String),
 }
 
@@ -233,6 +236,9 @@ enum NetEvent {
     ScriptLoaded { tab_id: u64, seq: u64, url: String, code: String, is_module: bool, ok: bool },
     ModuleDepLoaded { tab_id: u64, seq: u64, url: String, code: Result<String, String> },
     IframeLoaded { tab_id: u64, seq: u64, node: NodeId, url: String, html: String, ok: bool },
+    IframeCssLoaded { tab_id: u64, seq: u64, node: NodeId, base_url: String, css: String, ok: bool },
+    IframeImgLoaded { tab_id: u64, seq: u64, node: NodeId, src: String, resolved: String, ct: String, bytes: Vec<u8>, ok: bool },
+    IframeScriptLoaded { tab_id: u64, seq: u64, node: NodeId, code: String, ok: bool },
     JsFetchDone { target: JsTarget, seq: u64, fetch_id: u64, result: Result<HttpResponse, net::NetErr> },
     SubresourceMedia { tab_id: u64, seq: u64, resp: HttpResponse },
     MediaFetched {
@@ -244,7 +250,7 @@ enum NetEvent {
         ext_hint: String,
         bytes: Vec<u8>,
     },
-    FaviconLoaded { tab_id: u64, seq: u64, bytes: Vec<u8>, ct: String },
+    FaviconLoaded { tab_id: u64, seq: u64, url: String, bytes: Vec<u8>, ct: String },
     WsEvent { target: JsTarget, seq: u64, ws_id: u64, ev: WsEvent },
     CookieChanged(Value),
     WebRequest { event: String, details: Value },
@@ -469,19 +475,34 @@ fn origin_matches(target_origin: &str, dest_url: &str) -> bool {
     ParsedUrl::parse(dest_url).map(|u| u.origin()).as_deref() == Some(want.as_str())
 }
 
-fn dispatch_window_message(js: &mut JsEngine, data: &Value, origin: &str) {
-    let data_json = serde_json::to_string(data)
-        .unwrap_or_else(|_| "null".into())
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029");
-    let origin_json = serde_json::to_string(origin)
-        .unwrap_or_else(|_| "\"null\"".into())
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029");
-    let code = format!(
-        "window.dispatchEvent(new MessageEvent(\"message\",{{data:{data_json},origin:{origin_json},lastEventId:\"\"}}));"
-    );
-    let _ = js.eval(&code);
+fn now_epoch_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
+}
+
+fn default_media_snapshot() -> MediaStateSnapshot {
+    MediaStateSnapshot {
+        current_time: 0.0,
+        duration: 0.0,
+        paused: true,
+        ended: false,
+        muted: false,
+        volume: 1.0,
+        playback_rate: 1.0,
+        video_width: 0,
+        video_height: 0,
+    }
+}
+
+fn decode_web_image(bytes: &[u8], content_type: &str, scale: f32) -> (Option<Image>, Option<f32>) {
+    if crate::gfx::is_svg_payload(bytes, content_type) {
+        let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        (crate::gfx::from_svg_scaled(bytes, s), (s > 1.0).then_some(s))
+    } else {
+        (Image::from_web_bytes(bytes, content_type), None)
+    }
 }
 
 fn pick_open_files_dialog(owner: HWND, multiple: bool) -> Vec<PathBuf> {
@@ -812,7 +833,7 @@ fn cleanup_tab_ext_state(env: &Env, tab_id: u64) {
         });
     }
     env.pending_async_replies.borrow_mut().retain(|_, (tid, _, _, _)| *tid != Some(tab_id));
-    env.host_rpc_waiters.borrow_mut().retain(|_, t| !matches!(t, JsTarget::Page(tid) | JsTarget::ContentScript(tid, _) if *tid == tab_id));
+    env.host_rpc_waiters.borrow_mut().retain(|_, t| !matches!(t, JsTarget::Page(tid) | JsTarget::ContentScript(tid, _) | JsTarget::SubFrame(tid, _) if *tid == tab_id));
 }
 
 fn is_domain_match(host: &str, domain: &str) -> bool {
@@ -1152,6 +1173,12 @@ struct SubFrame {
     url: String,
     doc: Rc<RefCell<Document>>,
     sheets: Vec<CssSheet>,
+    ext_sheets: Vec<CssSheet>,
+    requested_css: HashSet<String>,
+    images: HashMap<String, Rc<Image>>,
+    svg_scales: HashMap<String, f32>,
+    requested_images: HashSet<String>,
+    requested_scripts: HashSet<String>,
     layout: Option<LayoutBox>,
     js: JsEngine,
     scroll_x: f32,
@@ -1161,6 +1188,8 @@ struct SubFrame {
     surface: Option<Surface>,
     last_w: i32,
     last_h: i32,
+    last_dom_ver: u64,
+    last_scale: f32,
     loaded: bool,
     dirty: bool,
 }
@@ -1223,6 +1252,7 @@ struct PageState {
     total_w: f32,
     total_h: f32,
     images: HashMap<String, Rc<Image>>,
+    svg_scales: HashMap<String, f32>,
     requested_images: HashSet<String>,
     requested_css: HashSet<String>,
     favicon_queue: VecDeque<String>,
@@ -1234,6 +1264,7 @@ struct PageState {
     ready_state: &'static str,
     subframes: HashMap<NodeId, SubFrame>,
     requested_iframes: HashMap<NodeId, String>,
+    focused_subframe: Option<(NodeId, NodeId)>,
     requested_fonts: HashSet<String>,
     modules: ModuleGraph,
     pending_scripts: VecDeque<PendingScript>,
@@ -1247,6 +1278,7 @@ struct PageState {
     subresource_cache_mode: CacheMode,
     pending_replace: bool,
     pending_hist_idx: Option<usize>,
+    pending_transition: &'static str,
     ready_dispatched: bool,
     pending_hash: Option<String>,
     opened_by_script: bool,
@@ -1283,6 +1315,7 @@ struct PageState {
     find_idx: usize,
     high_surrogate: Option<u16>,
     ime_preedit: String,
+    ime_composing: bool,
     quick_on: bool,
     quick_rid: u64,
     quick_pos: (i32, i32),
@@ -1317,7 +1350,7 @@ impl PageState {
             .and_then(|sel| {
                 self.layout
                     .as_ref()
-                    .map(|r| extract_selected_text_2d(r, sel, &HashMap::new()))
+                    .map(|r| extract_selected_text_2d_scrolled(r, sel, self.scroll_x, self.scroll_y, &HashMap::new()))
             })
             .unwrap_or_default();
         self.layout_bridge.borrow_mut().selection_text = txt;
@@ -1470,7 +1503,19 @@ impl PageState {
     }
 
     fn scroll_to_active_match(&mut self) {
-        let Some(m) = self.find_matches.get(self.find_idx).copied() else { return };
+        let Some(mut m) = self.find_matches.get(self.find_idx).copied() else { return };
+        if let Some((cid, sx_phys, sy_phys)) = m.scroll_container {
+            let inv_scale = 1.0 / self.effective_scale();
+            let next = ((sx_phys * inv_scale).max(0.0), (sy_phys * inv_scale).max(0.0));
+            let cur = self.box_scrolls.get(&cid).copied().unwrap_or((0.0, 0.0));
+            if (cur.0 - next.0).abs() > 0.5 || (cur.1 - next.1).abs() > 0.5 {
+                self.box_scrolls.insert(cid, next);
+                self.relayout();
+                if let Some(updated) = self.find_matches.get(self.find_idx).copied() {
+                    m = updated;
+                }
+            }
+        }
         if m.is_fixed {
             return;
         }
@@ -1730,6 +1775,11 @@ impl PageState {
         let active_ids: HashSet<NodeId> = iframe_specs.iter().map(|(id, _, _)| *id).collect();
         self.subframes.retain(|id, _| active_ids.contains(id));
         self.requested_iframes.retain(|id, _| active_ids.contains(id));
+        if let Some((sf_nid, _)) = self.focused_subframe {
+            if !active_ids.contains(&sf_nid) {
+                self.focused_subframe = None;
+            }
+        }
 
         for (nid, srcdoc_opt, src_opt) in iframe_specs {
             if let Some(srcdoc) = srcdoc_opt {
@@ -1871,16 +1921,22 @@ impl PageState {
         js.dispatch_window_event("DOMContentLoaded");
         js.set_ready_state("complete");
         js.dispatch_window_event("load");
-        let sf_actions = std::mem::take(&mut js.ctx.out_actions);
-        let child_origin = ParsedUrl::parse(&url)
-            .map(|u| u.origin())
-            .unwrap_or_else(|| "null".into());
+        let init_ver = doc_rc.borrow().mutation_ver;
+        if self.focused_subframe.is_some_and(|(sf_n, _)| sf_n == node) {
+            self.focused_subframe = None;
+        }
         self.subframes.insert(
             node,
             SubFrame {
                 url,
                 doc: doc_rc,
                 sheets,
+                ext_sheets: Vec::new(),
+                requested_css: HashSet::new(),
+                images: HashMap::new(),
+                svg_scales: HashMap::new(),
+                requested_images: HashSet::new(),
+                requested_scripts: HashSet::new(),
                 layout: None,
                 js,
                 scroll_x: 0.0,
@@ -1890,17 +1946,174 @@ impl PageState {
                 surface: None,
                 last_w: 0,
                 last_h: 0,
+                last_dom_ver: init_ver,
+                last_scale: 0.0,
                 loaded: true,
                 dirty: true,
             },
         );
         self.sync_iframe_docs_to_bridge();
-        for act in sf_actions {
-            if let OutAction::PostFrameMessage { target_node: None, msg, target_origin } = act {
-                if origin_matches(&target_origin, &self.url) {
-                    dispatch_window_message(&mut self.js, &msg, &child_origin);
+        let seq = self.nav_seq;
+        self.queue_subframe_resources(seq, node);
+        self.flush_subframe_messages(node);
+    }
+
+    fn spawn_iframe_subresource(
+        &self,
+        seq: u64,
+        node: NodeId,
+        initiator: String,
+        url: String,
+        kind: &'static str,
+        orig_key: String,
+    ) {
+        sync_adblock_flag();
+        let tx = self.env.net_tx.clone();
+        let jar = self.jar.clone();
+        let ext = if self.private { None } else { Some(self.env.ext.clone()) };
+        let tab_id = self.tab_id;
+        let caller_ext_id = caller_ext_from_url(&initiator).or_else(|| caller_ext_from_url(&self.url));
+        let cache_mode = self.subresource_cache_mode;
+        let adblock = GLOBAL_ADBLOCK.load(Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let mut req = HttpRequest::get(&url);
+            req.tab_id = Some(tab_id);
+            req.cache_mode = cache_mode;
+            req.caller_ext_id = caller_ext_id;
+            let res = net::fetch(
+                &req,
+                &jar,
+                ext.as_deref(),
+                adblock,
+                (!initiator.is_empty()).then_some(initiator.as_str()),
+                kind,
+                &|| { GLOBAL_BLOCK_COUNT.fetch_add(1, Ordering::Relaxed); wake_engine(); },
+            );
+            let ev = match res {
+                Ok(resp) if resp.status < 400 => match kind {
+                    "stylesheet" => NetEvent::IframeCssLoaded {
+                        tab_id,
+                        seq,
+                        node,
+                        base_url: resp.final_url.clone(),
+                        css: resp.text(),
+                        ok: true,
+                    },
+                    "image" => NetEvent::IframeImgLoaded {
+                        tab_id,
+                        seq,
+                        node,
+                        src: orig_key,
+                        resolved: resp.final_url,
+                        ct: resp.content_type.to_ascii_lowercase(),
+                        bytes: resp.body,
+                        ok: true,
+                    },
+                    "script" => NetEvent::IframeScriptLoaded {
+                        tab_id,
+                        seq,
+                        node,
+                        code: resp.text(),
+                        ok: true,
+                    },
+                    _ => return,
+                },
+                _ => match kind {
+                    "stylesheet" => NetEvent::IframeCssLoaded { tab_id, seq, node, base_url: url, css: String::new(), ok: false },
+                    "image" => NetEvent::IframeImgLoaded { tab_id, seq, node, src: orig_key, resolved: url, ct: String::new(), bytes: Vec::new(), ok: false },
+                    "script" => NetEvent::IframeScriptLoaded { tab_id, seq, node, code: String::new(), ok: false },
+                    _ => return,
+                },
+            };
+            let _ = tx.send(ev);
+            wake_engine();
+        });
+    }
+
+    fn queue_subframe_resources(&mut self, seq: u64, node: NodeId) {
+        let scale = self.effective_scale();
+        let (sf_url, css_to_fetch, imgs_to_fetch, scripts_to_fetch, blob_dirty) = {
+            let Some(sf) = self.subframes.get_mut(&node) else { return };
+            let base = ParsedUrl::parse(&sf.url);
+            let mut css_list = Vec::new();
+            let mut img_list = Vec::new();
+            let mut script_list = Vec::new();
+            let mut decoded_blob = false;
+            let (css_urls, img_srcs, script_srcs) = {
+                let d = sf.doc.borrow();
+                let c = base.as_ref().map(|b| d.stylesheet_urls(b)).unwrap_or_default();
+                let mut imgs = Vec::new();
+                let mut scripts = Vec::new();
+                for id in d.iter_elements(d.root) {
+                    let Some(e) = d.elem(id) else { continue };
+                    if e.tag == "img" {
+                        if let Some((src, _)) = d.effective_img_src_with_density(id, scale).filter(|(s, _)| !s.is_empty()) {
+                            let resolved = base.as_ref().and_then(|b| b.resolve(&src)).map(|u| u.raw).unwrap_or_else(|| src.clone());
+                            imgs.push((src, resolved));
+                        }
+                    } else if e.tag == "script" {
+                        let kind = e.get_attr("type").unwrap_or("").trim().to_ascii_lowercase();
+                        if !kind.is_empty() && !matches!(kind.as_str(), "text/javascript" | "application/javascript") {
+                            continue;
+                        }
+                        if let Some(src) = e.get_attr("src").filter(|s| !s.is_empty()) {
+                            if let Some(resolved) = base.as_ref().and_then(|b| b.resolve(src)).map(|u| u.raw) {
+                                scripts.push(resolved);
+                            }
+                        }
+                    }
+                }
+                (c, imgs, scripts)
+            };
+            for u in css_urls.into_iter().take(8) {
+                if sf.requested_css.insert(u.clone()) {
+                    css_list.push(u);
                 }
             }
+            for (raw_src, full_url) in img_srcs {
+                if sf.requested_images.len() >= 32 {
+                    break;
+                }
+                if sf.requested_images.insert(raw_src.clone()) {
+                    if full_url.starts_with("blob:") {
+                        if let Some((bytes, mime)) = sf.js.resolve_blob_url(&full_url) {
+                            if let (Some(img), svg_s) = decode_web_image(&bytes, &mime, scale) {
+                                let rc_img = Rc::new(img);
+                                if let Some(s) = svg_s {
+                                    sf.svg_scales.insert(raw_src.clone(), s);
+                                    sf.svg_scales.entry(full_url.clone()).or_insert(s);
+                                }
+                                sf.images.insert(raw_src, rc_img.clone());
+                                sf.images.entry(full_url).or_insert(rc_img);
+                                decoded_blob = true;
+                            }
+                        }
+                    } else {
+                        img_list.push((raw_src, full_url));
+                    }
+                }
+            }
+            for u in script_srcs.into_iter().take(16) {
+                if sf.requested_scripts.insert(u.clone()) {
+                    script_list.push(u);
+                }
+            }
+            if decoded_blob {
+                sf.dirty = true;
+            }
+            (sf.url.clone(), css_list, img_list, script_list, decoded_blob)
+        };
+        for u in css_to_fetch {
+            self.spawn_iframe_subresource(seq, node, sf_url.clone(), u, "stylesheet", String::new());
+        }
+        for (raw_src, full_url) in imgs_to_fetch {
+            self.spawn_iframe_subresource(seq, node, sf_url.clone(), full_url, "image", raw_src);
+        }
+        for u in scripts_to_fetch {
+            self.spawn_iframe_subresource(seq, node, sf_url.clone(), u, "script", String::new());
+        }
+        if blob_dirty {
+            unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
         }
     }
 
@@ -1934,8 +2147,7 @@ impl PageState {
         }
         let scale = self.effective_scale();
         let dark = self.dark;
-        let empty_imgs: HashMap<String, Rc<Image>> = HashMap::new();
-        let empty_img_sizes: HashMap<String, (u32, u32)> = HashMap::new();
+        let focused_sf = self.focused_subframe;
         let empty_scrolls: HashMap<NodeId, (f32, f32)> = HashMap::new();
         let empty_iframes: HashMap<NodeId, (&Surface, i32, i32)> = HashMap::new();
         for (nid, cw, ch) in targets {
@@ -1943,19 +2155,45 @@ impl PageState {
                 continue;
             }
             let Some(sf) = self.subframes.get_mut(&nid) else { continue };
+            let doc_ver = sf.doc.borrow().mutation_ver;
             let needs_rebuild = sf.dirty
                 || sf.layout.is_none()
                 || sf.last_w != cw
                 || sf.last_h != ch
-                || sf.surface.is_none();
+                || sf.surface.is_none()
+                || doc_ver != sf.last_dom_ver
+                || (sf.last_scale - scale).abs() > 0.001;
             if !needs_rebuild {
                 continue;
             }
             let eff_w = (cw as f32 / scale).max(1.0);
             let eff_h = (ch as f32 / scale).max(1.0);
             let doc_ref = sf.doc.borrow();
-            let styles = css::compute_styles_ext(&doc_ref, &sf.sheets, dark, eff_w, eff_h, None, None, None);
-            let pseudos = css::compute_pseudo_styles_ext(&doc_ref, &sf.sheets, dark, eff_w, eff_h, None, None, None, &styles);
+            if doc_ver != sf.last_dom_ver {
+                let mut merged: Vec<CssSheet> = doc_ref
+                    .inline_styles()
+                    .into_iter()
+                    .map(|s| css::parse_css_with_base(&s, Some(sf.url.clone())))
+                    .collect();
+                merged.extend(sf.ext_sheets.iter().cloned());
+                sf.sheets = merged;
+            }
+            let sf_focus = focused_sf.and_then(|(ifn, inp)| (ifn == nid).then_some(inp));
+            let sf_img_sizes: HashMap<String, (u32, u32)> = sf
+                .images
+                .iter()
+                .map(|(k, img)| {
+                    let (iw, ih) = img.size();
+                    let (lw, lh) = if let Some(&s) = sf.svg_scales.get(k).filter(|&&s| s > 1.0) {
+                        ((iw.max(1) as f32 / s).round().max(1.0) as u32, (ih.max(1) as f32 / s).round().max(1.0) as u32)
+                    } else {
+                        (iw.max(1) as u32, ih.max(1) as u32)
+                    };
+                    (k.clone(), (lw, lh))
+                })
+                .collect();
+            let styles = css::compute_styles_ext(&doc_ref, &sf.sheets, dark, eff_w, eff_h, None, sf_focus, None);
+            let pseudos = css::compute_pseudo_styles_ext(&doc_ref, &sf.sheets, dark, eff_w, eff_h, None, sf_focus, None, &styles);
             let (sub_root, sub_h) = {
                 let metrics = self.fonts.metrics();
                 layout::build_layout_ext(
@@ -1964,9 +2202,9 @@ impl PageState {
                     cw as f32,
                     ch as f32,
                     scale,
-                    None,
+                    sf_focus,
                     &metrics,
-                    &empty_img_sizes,
+                    &sf_img_sizes,
                     &empty_scrolls,
                     Some(&pseudos),
                 )
@@ -1976,20 +2214,24 @@ impl PageState {
             let max_sy = (sub_h - ch as f32).max(0.0);
             sf.scroll_x = sf.scroll_x.clamp(0.0, max_sx);
             sf.scroll_y = sf.scroll_y.clamp(0.0, max_sy);
+            let sf_caret = sf_focus.map(|fid| {
+                let len = doc_ref.elem(fid).map(|e| e.value.chars().count()).unwrap_or(0);
+                InputCaret { node: fid, caret: len, sel_anchor: None }
+            });
             let surf = Surface::new(dc, cw, ch);
             let canvas = Canvas::new(surf.dc);
             let ov = PaintOverlay {
                 selection_2d: None,
                 find_matches: &[],
                 find_cur: 0,
-                caret: None,
+                caret: sf_caret,
                 ime_preedit: None,
                 iframes: &empty_iframes,
             };
             render_page_v2(
                 &canvas,
                 &sub_root,
-                &empty_imgs,
+                &sf.images,
                 cw,
                 ch,
                 sf.scroll_x,
@@ -2011,23 +2253,72 @@ impl PageState {
             sf.surface = Some(surf);
             sf.last_w = cw;
             sf.last_h = ch;
+            sf.last_dom_ver = doc_ver;
+            sf.last_scale = scale;
             sf.dirty = false;
         }
     }
 
     fn flush_subframe_messages(&mut self, node: NodeId) {
-        let (child_origin, actions) = {
+        let (sf_url, child_origin, actions, fetches, mut next_nav) = {
             let Some(sf) = self.subframes.get_mut(&node) else { return };
             let orig = ParsedUrl::parse(&sf.url)
                 .map(|u| u.origin())
                 .unwrap_or_else(|| "null".into());
-            (orig, std::mem::take(&mut sf.js.ctx.out_actions))
+            (
+                sf.url.clone(),
+                orig,
+                std::mem::take(&mut sf.js.ctx.out_actions),
+                std::mem::take(&mut sf.js.ctx.pending_fetches),
+                sf.js.ctx.nav_request.take(),
+            )
         };
+        let env = self.env.clone();
+        let jar = self.jar.clone();
+        let use_ext = !self.private;
+        let seq = self.nav_seq;
+        let tab_id = self.tab_id;
+        for req in fetches {
+            spawn_js_fetch(&env, &jar, use_ext, JsTarget::SubFrame(tab_id, node), seq, &sf_url, req);
+        }
         for act in actions {
-            if let OutAction::PostFrameMessage { target_node: None, msg, target_origin } = act {
-                if origin_matches(&target_origin, &self.url) {
-                    dispatch_window_message(&mut self.js, &msg, &child_origin);
+            match act {
+                OutAction::PostFrameMessage { target_node: None, msg, target_origin } => {
+                    if origin_matches(&target_origin, &self.url) {
+                        self.js.dispatch_window_message_with_source(&msg, &child_origin, Some(node));
+                    }
                 }
+                OutAction::Navigate { url, .. } => {
+                    if next_nav.is_none() {
+                        next_nav = Some(url);
+                    }
+                }
+                OutAction::Reload => {
+                    if next_nav.is_none() && !sf_url.is_empty() {
+                        next_nav = Some(sf_url.clone());
+                    }
+                }
+                OutAction::OpenTab(u) => {
+                    let resolved = ParsedUrl::parse(&sf_url)
+                        .and_then(|b| b.resolve(&u))
+                        .map(|r| r.raw)
+                        .unwrap_or(u);
+                    post(Ev::OpenTab(tab_id, resolved));
+                }
+                _ => {}
+            }
+        }
+        if let Some(raw_next) = next_nav {
+            let resolved = ParsedUrl::parse(&sf_url)
+                .and_then(|b| b.resolve(&raw_next))
+                .map(|u| u.raw)
+                .unwrap_or(raw_next);
+            if resolved.eq_ignore_ascii_case("about:blank") {
+                self.requested_iframes.insert(node, "about:blank".into());
+                self.init_subframe(node, "about:blank".into(), String::new());
+            } else if !resolved.is_empty() && !resolved.eq_ignore_ascii_case(&self.url) {
+                self.requested_iframes.insert(node, resolved.clone());
+                self.spawn_iframe_fetch(seq, node, resolved);
             }
         }
     }
@@ -2265,6 +2556,42 @@ impl PageState {
         }
     }
 
+    fn resolve_fullscreen_video(&self, fs_nid: NodeId) -> Option<NodeId> {
+        if self.media_players.contains_key(&fs_nid) {
+            return Some(fs_nid);
+        }
+        let doc = self.doc.borrow();
+        let mut first_video = None;
+        for id in doc.iter_elements(fs_nid) {
+            if doc.elem(id).is_some_and(|e| e.tag == "video") {
+                if self.media_players.contains_key(&id) {
+                    return Some(id);
+                }
+                if first_video.is_none() {
+                    first_video = Some(id);
+                }
+            }
+        }
+        first_video
+    }
+
+    fn fullscreen_video_and_bar_h(&self) -> Option<(NodeId, i32)> {
+        let fs_nid = self.fullscreen_node?;
+        let vid_nid = self.resolve_fullscreen_video(fs_nid)?;
+        if !self.media_players.contains_key(&vid_nid) {
+            return None;
+        }
+        let vw_i = self.vw.max(1);
+        let vh_i = self.vh.max(1);
+        let has_controls = self.doc.borrow().elem(vid_nid).is_some_and(|e| e.get_attr("controls").is_some());
+        let bar_h = if has_controls && vh_i >= 48 && vw_i >= 80 {
+            ((36.0 * self.effective_scale()).round() as i32).min(vh_i / 2).max(24)
+        } else {
+            0
+        };
+        Some((vid_nid, bar_h))
+    }
+
     fn sync_media_bounds(&mut self) {
         if self.media_players.is_empty() {
             return;
@@ -2291,6 +2618,10 @@ impl PageState {
                 post(Ev::PageFullscreen(self.tab_id, false));
             }
         }
+        if self.fullscreen_node.is_some_and(|fs| !is_node_attached(&self.doc.borrow(), fs)) {
+            self.fullscreen_node = None;
+            post(Ev::PageFullscreen(self.tab_id, false));
+        }
         if self.media_players.is_empty() {
             self.update_audio_indicator();
             return;
@@ -2298,20 +2629,19 @@ impl PageState {
         let vw_i = self.vw.max(1);
         let vh_i = self.vh.max(1);
         let can_show = self.tab_visible && !self.suspended && self.reader_overlay.is_none();
-        if let Some(fs_nid) = self.fullscreen_node {
-            if self.media_players.contains_key(&fs_nid) {
-                for (&nid, player) in &self.media_players {
-                    if player.is_pip() {
-                        continue;
-                    }
-                    if nid == fs_nid {
-                        player.sync_bounds(0, 0, vw_i, vh_i, can_show);
-                    } else {
-                        player.sync_bounds(0, 0, 1, 1, false);
-                    }
+        if let Some((vid_nid, bar_h)) = self.fullscreen_video_and_bar_h() {
+            let vid_h = (vh_i - bar_h).max(1);
+            for (&nid, player) in &self.media_players {
+                if player.is_pip() {
+                    continue;
                 }
-                return;
+                if nid == vid_nid {
+                    player.sync_bounds(0, 0, vw_i, vid_h, can_show);
+                } else {
+                    player.sync_bounds(0, 0, 1, 1, false);
+                }
             }
+            return;
         }
         let Some(root) = self.layout.as_ref() else {
             for player in self.media_players.values() {
@@ -2419,7 +2749,7 @@ impl PageState {
         let init_vol = prev_state
             .as_ref()
             .map(|s| s.volume)
-            .filter(|v| v.is_finite() && *v > 0.0)
+            .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(1.0)
             .clamp(0.0, 1.0);
         let init_rate = prev_state
@@ -2460,7 +2790,7 @@ impl PageState {
         }
         {
             let mut ms = self.media_states.borrow_mut();
-            ms.entry(node).or_default().paused = true;
+            ms.entry(node).or_insert_with(default_media_snapshot).paused = true;
         }
         self.update_audio_indicator();
         self.js.dispatch_media_event(node, "error");
@@ -2659,7 +2989,13 @@ impl PageState {
             .iter()
             .map(|(k, img)| {
                 let (w, h) = img.size();
-                (k.clone(), (w.max(1) as u32, h.max(1) as u32))
+                let svg_s = self.svg_scales.get(k).copied().filter(|s| *s > 1.0);
+                let (lw, lh) = if let Some(s) = svg_s {
+                    ((w.max(1) as f32 / s).round().max(1.0) as u32, (h.max(1) as f32 / s).round().max(1.0) as u32)
+                } else {
+                    (w.max(1) as u32, h.max(1) as u32)
+                };
+                (k.clone(), (lw, lh))
             })
             .collect();
         if scale > 1.0 {
@@ -2729,7 +3065,12 @@ impl PageState {
             lb.image_bitmaps.clear();
             for (k, img) in &self.images {
                 let (w, h) = img.size();
-                lb.image_sizes.insert(k.clone(), (w.max(0), h.max(0)));
+                let (lw, lh) = if let Some(&s) = self.svg_scales.get(k).filter(|&&s| s > 1.0) {
+                    ((w.max(0) as f32 / s).round() as i32, (h.max(0) as f32 / s).round() as i32)
+                } else {
+                    (w.max(0), h.max(0))
+                };
+                lb.image_sizes.insert(k.clone(), (lw, lh));
                 lb.image_bitmaps.insert(k.clone(), Rc::clone(img));
             }
         }
@@ -2915,7 +3256,7 @@ impl PageState {
                     }
                     OutMediaCmd::SetMute(node, m) => {
                         if let Some(p) = self.media_players.get(&node) { p.set_mute(m || self.tab_muted); }
-                        if let Some(s) = self.media_states.borrow_mut().get_mut(&node) { s.muted = m; }
+                        self.media_states.borrow_mut().entry(node).or_insert_with(default_media_snapshot).muted = m;
                         self.dispatch_media_event_all(node, "volumechange");
                         self.update_audio_indicator();
                         unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
@@ -2923,12 +3264,12 @@ impl PageState {
                     OutMediaCmd::SetVolume(node, v) => {
                         let clamped = v.clamp(0.0, 1.0);
                         if let Some(p) = self.media_players.get(&node) { p.set_volume(clamped); }
-                        if let Some(s) = self.media_states.borrow_mut().get_mut(&node) { s.volume = clamped; }
+                        self.media_states.borrow_mut().entry(node).or_insert_with(default_media_snapshot).volume = clamped;
                         self.dispatch_media_event_all(node, "volumechange");
                     }
                     OutMediaCmd::SetRate(node, r) => {
                         if let Some(p) = self.media_players.get(&node) { p.set_rate(r); }
-                        if let Some(s) = self.media_states.borrow_mut().get_mut(&node) { s.playback_rate = r; }
+                        self.media_states.borrow_mut().entry(node).or_insert_with(default_media_snapshot).playback_rate = r;
                     }
                     OutMediaCmd::Reload(node, src) => {
                         if let Some(mut old) = self.media_players.remove(&node) {
@@ -3043,7 +3384,7 @@ impl PageState {
                         broadcast_bg_event(
                             &self.env,
                             "webNavigation.onHistoryStateUpdated",
-                            vec![json!({ "tabId": self.tab_id, "url": self.url, "frameId": 0 })],
+                            vec![json!({ "tabId": self.tab_id, "url": self.url, "frameId": 0, "parentFrameId": -1, "timeStamp": now_epoch_ms() })],
                         );
                     }
                 }
@@ -3060,7 +3401,7 @@ impl PageState {
                         broadcast_bg_event(
                             &self.env,
                             "webNavigation.onHistoryStateUpdated",
-                            vec![json!({ "tabId": self.tab_id, "url": self.url, "frameId": 0 })],
+                            vec![json!({ "tabId": self.tab_id, "url": self.url, "frameId": 0, "parentFrameId": -1, "timeStamp": now_epoch_ms() })],
                         );
                     }
                 }
@@ -3081,6 +3422,7 @@ impl PageState {
                 OutAction::Reload => {
                     let u = self.url.clone();
                     if !u.is_empty() {
+                        self.pending_transition = "reload";
                         self.start_http_nav_mode(&u, false, false, CacheMode::Revalidate);
                         return;
                     }
@@ -3168,7 +3510,7 @@ impl PageState {
                             .unwrap_or_else(|| "null".into());
                         if let Some(sf) = self.subframes.get_mut(&nid) {
                             if origin_matches(&target_origin, &sf.url) {
-                                dispatch_window_message(&mut sf.js, &msg, &parent_origin);
+                                sf.js.dispatch_window_message_with_source(&msg, &parent_origin, None);
                                 sf.dirty = true;
                             }
                         }
@@ -3281,6 +3623,7 @@ impl PageState {
     }
 
     fn queue_bg_image_urls(&mut self, seq: u64, urls: &[String]) {
+        let scale = self.effective_scale();
         let base_str = self.base_url_override.as_deref().unwrap_or(&self.url);
         let base = ParsedUrl::parse(base_str);
         let mut blob_decoded = false;
@@ -3288,13 +3631,11 @@ impl PageState {
             if self.requested_images.len() >= MAX_DOC_IMAGES { break; }
             if raw.starts_with("blob:") {
                 if self.requested_images.insert(raw.clone()) {
-                    if let Some(img) = self
-                        .js
-                        .resolve_blob_url(raw)
-                        .and_then(|(bytes, mime)| Image::from_web_bytes(&bytes, &mime))
-                    {
-                        self.register_decoded_img(raw, img);
-                        blob_decoded = true;
+                    if let Some((bytes, mime)) = self.js.resolve_blob_url(raw) {
+                        if let (Some(img), svg_s) = decode_web_image(&bytes, &mime, scale) {
+                            self.register_decoded_img_with_svg_scale(raw, img, svg_s);
+                            blob_decoded = true;
+                        }
                     }
                 }
                 continue;
@@ -3302,13 +3643,11 @@ impl PageState {
             if let Some(resolved) = base.as_ref().and_then(|b| b.resolve(raw)) {
                 if self.requested_images.insert(raw.clone()) {
                     if resolved.raw.starts_with("blob:") {
-                        if let Some(img) = self
-                            .js
-                            .resolve_blob_url(&resolved.raw)
-                            .and_then(|(bytes, mime)| Image::from_web_bytes(&bytes, &mime))
-                        {
-                            self.register_decoded_img(raw, img);
-                            blob_decoded = true;
+                        if let Some((bytes, mime)) = self.js.resolve_blob_url(&resolved.raw) {
+                            if let (Some(img), svg_s) = decode_web_image(&bytes, &mime, scale) {
+                                self.register_decoded_img_with_svg_scale(raw, img, svg_s);
+                                blob_decoded = true;
+                            }
                         }
                     } else {
                         self.spawn_subresource(seq, resolved.raw, "image", raw.clone());
@@ -3320,7 +3659,12 @@ impl PageState {
             let mut lb = self.layout_bridge.borrow_mut();
             for (k, img) in &self.images {
                 let (w, h) = img.size();
-                lb.image_sizes.insert(k.clone(), (w.max(0), h.max(0)));
+                let (lw, lh) = if let Some(&s) = self.svg_scales.get(k).filter(|&&s| s > 1.0) {
+                    ((w.max(0) as f32 / s).round() as i32, (h.max(0) as f32 / s).round() as i32)
+                } else {
+                    (w.max(0), h.max(0))
+                };
+                lb.image_sizes.insert(k.clone(), (lw, lh));
                 lb.image_bitmaps.insert(k.clone(), Rc::clone(img));
             }
             unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
@@ -3352,11 +3696,21 @@ impl PageState {
     }
 
     fn register_decoded_img(&mut self, raw_key: &str, img: Image) -> Vec<NodeId> {
+        self.register_decoded_img_with_svg_scale(raw_key, img, None)
+    }
+
+    fn register_decoded_img_with_svg_scale(&mut self, raw_key: &str, img: Image, svg_scale: Option<f32>) -> Vec<NodeId> {
         let rc_img = Rc::new(img);
         self.images.insert(raw_key.to_string(), rc_img.clone());
+        if let Some(s) = svg_scale {
+            self.svg_scales.insert(raw_key.to_string(), s);
+        }
         let base_str = self.base_url_override.as_deref().unwrap_or(&self.url);
         let base = ParsedUrl::parse(base_str);
         if let Some(res) = base.as_ref().and_then(|b| b.resolve(raw_key)).map(|u| u.raw) {
+            if let Some(s) = svg_scale {
+                self.svg_scales.entry(res.clone()).or_insert(s);
+            }
             self.images.entry(res).or_insert_with(|| rc_img.clone());
         }
         let matched = self.matching_img_nodes(raw_key);
@@ -3377,6 +3731,9 @@ impl PageState {
             out
         };
         for alias in aliases {
+            if let Some(s) = svg_scale {
+                self.svg_scales.entry(alias.clone()).or_insert(s);
+            }
             self.images.entry(alias).or_insert_with(|| rc_img.clone());
         }
         matched
@@ -3444,9 +3801,9 @@ impl PageState {
                     let decoded = self
                         .js
                         .resolve_blob_url(&full_url)
-                        .and_then(|(bytes, mime)| Image::from_web_bytes(&bytes, &mime));
-                    if let Some(img) = decoded {
-                        let matched = self.register_decoded_img(&raw_src, img);
+                        .map(|(bytes, mime)| decode_web_image(&bytes, &mime, dpr));
+                    if let Some((Some(img), svg_s)) = decoded {
+                        let matched = self.register_decoded_img_with_svg_scale(&raw_src, img, svg_s);
                         blob_decoded = true;
                         for nid in matched { blob_events.push((nid, "load")); }
                     } else {
@@ -3461,7 +3818,12 @@ impl PageState {
             let mut lb = self.layout_bridge.borrow_mut();
             for (k, img) in &self.images {
                 let (w, h) = img.size();
-                lb.image_sizes.insert(k.clone(), (w.max(0), h.max(0)));
+                let (lw, lh) = if let Some(&s) = self.svg_scales.get(k).filter(|&&s| s > 1.0) {
+                    ((w.max(0) as f32 / s).round() as i32, (h.max(0) as f32 / s).round() as i32)
+                } else {
+                    (w.max(0), h.max(0))
+                };
+                lb.image_sizes.insert(k.clone(), (lw, lh));
                 lb.image_bitmaps.insert(k.clone(), Rc::clone(img));
             }
             unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
@@ -3560,7 +3922,7 @@ impl PageState {
             broadcast_bg_event(
                 &self.env,
                 "webNavigation.onReferenceFragmentUpdated",
-                vec![json!({ "tabId": self.tab_id, "url": self.url, "frameId": 0 })],
+                vec![json!({ "tabId": self.tab_id, "url": self.url, "frameId": 0, "parentFrameId": -1, "timeStamp": now_epoch_ms() })],
             );
         }
         self.flush_js_all();
@@ -3595,7 +3957,7 @@ impl PageState {
                 broadcast_bg_event(
                     &self.env,
                     "webNavigation.onHistoryStateUpdated",
-                    vec![json!({ "tabId": self.tab_id, "url": self.url, "frameId": 0 })],
+                    vec![json!({ "tabId": self.tab_id, "url": self.url, "frameId": 0, "parentFrameId": -1, "timeStamp": now_epoch_ms() })],
                 );
             }
             self.flush_js_all();
@@ -3633,7 +3995,7 @@ impl PageState {
             broadcast_bg_event(
                 &self.env,
                 "webNavigation.onDOMContentLoaded",
-                vec![json!({ "tabId": self.tab_id, "url": self.url, "frameId": 0 })],
+                vec![json!({ "tabId": self.tab_id, "url": self.url, "frameId": 0, "parentFrameId": -1, "timeStamp": now_epoch_ms() })],
             );
         }
         self.run_content_phase("document_idle");
@@ -3645,7 +4007,7 @@ impl PageState {
             broadcast_bg_event(
                 &self.env,
                 "webNavigation.onCompleted",
-                vec![json!({ "tabId": self.tab_id, "url": self.url, "frameId": 0 })],
+                vec![json!({ "tabId": self.tab_id, "url": self.url, "frameId": 0, "parentFrameId": -1, "timeStamp": now_epoch_ms() })],
             );
         }
         self.start_autoplay_media();
@@ -3710,7 +4072,7 @@ impl PageState {
             broadcast_bg_event(
                 &self.env,
                 "webNavigation.onBeforeNavigate",
-                vec![json!({ "tabId": self.tab_id, "url": raw_url, "frameId": 0 })],
+                vec![json!({ "tabId": self.tab_id, "url": raw_url, "frameId": 0, "parentFrameId": -1, "timeStamp": now_epoch_ms() })],
             );
         }
 
@@ -3797,6 +4159,7 @@ impl PageState {
         let was_post = std::mem::take(&mut self.pending_nav_is_post);
         let replace = std::mem::take(&mut self.pending_replace);
         let hist_target = self.pending_hist_idx.take();
+        let transition = std::mem::replace(&mut self.pending_transition, "link");
         let (push_hist, prev_referer) = pending.map(|(_, _, ph, r)| (ph, r)).unwrap_or((false, self.url.clone()));
         let resp = match result {
             Ok(r) => {
@@ -3816,7 +4179,7 @@ impl PageState {
                     broadcast_bg_event(
                         &self.env,
                         "webNavigation.onErrorOccurred",
-                        vec![json!({ "tabId": self.tab_id, "url": req_url, "frameId": 0, "error": err_name })],
+                        vec![json!({ "tabId": self.tab_id, "url": req_url, "frameId": 0, "parentFrameId": -1, "timeStamp": now_epoch_ms(), "error": err_name })],
                     );
                 }
                 post(Ev::Loaded(self.tab_id, false, e.code));
@@ -3862,6 +4225,7 @@ impl PageState {
         self.focused_initial_val.clear();
         self.high_surrogate = None;
         self.ime_preedit.clear();
+        self.ime_composing = false;
         self.active = None;
         self.mouse_down_node = None;
         self.quick_tip = None;
@@ -3884,6 +4248,7 @@ impl PageState {
         self.seen_scripts.clear();
         self.subframes.clear();
         self.requested_iframes.clear();
+        self.focused_subframe = None;
         self.favicon_queue.clear();
         self.loaded_css.clear();
         self.inline_sheet_cache.clear();
@@ -3918,7 +4283,7 @@ impl PageState {
             broadcast_bg_event(
                 &self.env,
                 "webNavigation.onCommitted",
-                vec![json!({ "tabId": self.tab_id, "url": self.url, "frameId": 0 })],
+                vec![json!({ "tabId": self.tab_id, "url": self.url, "frameId": 0, "parentFrameId": -1, "timeStamp": now_epoch_ms(), "transitionType": transition, "transitionQualifiers": [] })],
             );
         }
 
@@ -4009,6 +4374,7 @@ impl PageState {
         let doc_rc = Rc::new(RefCell::new(doc));
         self.doc = doc_rc.clone();
         self.images.clear();
+        self.svg_scales.clear();
         self.requested_images.clear();
         self.requested_css.clear();
         self.autoplay_started.clear();
@@ -4166,7 +4532,7 @@ impl PageState {
                     "script" => Some(NetEvent::ScriptLoaded { tab_id, seq, url, code: String::new(), is_module: false, ok: false }),
                     "image" => Some(NetEvent::ImgLoaded { tab_id, seq, src: orig_key, ct: String::new(), bytes: Vec::new(), ok: false }),
                     "stylesheet" => Some(NetEvent::CssLoaded { tab_id, seq, req_url: url.clone(), base_url: url, css: String::new(), ok: false }),
-                    "favicon" => Some(NetEvent::FaviconLoaded { tab_id, seq, bytes: Vec::new(), ct: String::new() }),
+                    "favicon" => Some(NetEvent::FaviconLoaded { tab_id, seq, url, bytes: Vec::new(), ct: String::new() }),
                     _ => None,
                 };
                 if let Some(ev) = fail_ev {
@@ -4180,7 +4546,7 @@ impl PageState {
                     "script" => Some(NetEvent::ScriptLoaded { tab_id, seq, url, code: String::new(), is_module: false, ok: false }),
                     "image" => Some(NetEvent::ImgLoaded { tab_id, seq, src: orig_key, ct: String::new(), bytes: Vec::new(), ok: false }),
                     "stylesheet" => Some(NetEvent::CssLoaded { tab_id, seq, req_url: url.clone(), base_url: resp.final_url, css: String::new(), ok: false }),
-                    "favicon" => Some(NetEvent::FaviconLoaded { tab_id, seq, bytes: Vec::new(), ct: String::new() }),
+                    "favicon" => Some(NetEvent::FaviconLoaded { tab_id, seq, url: resp.final_url, bytes: Vec::new(), ct: String::new() }),
                     _ => None,
                 };
                 if let Some(ev) = fail_ev {
@@ -4202,7 +4568,7 @@ impl PageState {
                 }
                 "image" => NetEvent::ImgLoaded { tab_id, seq, src: orig_key, ct, bytes: resp.body, ok: true },
                 "script" => NetEvent::ScriptLoaded { tab_id, seq, url, code: resp.text(), is_module: false, ok: true },
-                "favicon" => NetEvent::FaviconLoaded { tab_id, seq, bytes: resp.body, ct },
+                "favicon" => NetEvent::FaviconLoaded { tab_id, seq, url: resp.final_url, bytes: resp.body, ct },
                 _ => return,
             };
             let _ = tx.send(ev);
@@ -4260,7 +4626,7 @@ impl PageState {
                 broadcast_bg_event(
                     &self.env,
                     "webNavigation.onBeforeNavigate",
-                    vec![json!({ "tabId": self.tab_id, "url": target.raw, "frameId": 0 })],
+                    vec![json!({ "tabId": self.tab_id, "url": target.raw, "frameId": 0, "parentFrameId": -1, "timeStamp": now_epoch_ms() })],
                 );
             }
             let (content_type, body_bytes) = if enctype == "multipart/form-data" {
@@ -4756,10 +5122,10 @@ fn spawn_js_fetch(
         let caller_ext_id = match &target {
             JsTarget::Background(eid) => Some(eid.clone()),
             JsTarget::ContentScript(_, (eid, _)) => Some(eid.clone()),
-            JsTarget::Page(_) => caller_ext_from_url(&init),
+            JsTarget::Page(_) | JsTarget::SubFrame(_, _) => caller_ext_from_url(&init),
         };
         let tab_id_opt = match &target {
-            JsTarget::Page(tid) | JsTarget::ContentScript(tid, _) => Some(*tid),
+            JsTarget::Page(tid) | JsTarget::ContentScript(tid, _) | JsTarget::SubFrame(tid, _) => Some(*tid),
             JsTarget::Background(_) => None,
         };
         let hreq = HttpRequest {
@@ -4900,6 +5266,7 @@ pub fn resolve_host_rpc_reply(reply_id: u64, res: Result<Value, String>) {
                 }
             });
         }
+        JsTarget::SubFrame(_, _) => {}
         JsTarget::Background(eid) => {
             let _ = with_bg(&env, &eid, |bg| bg.resolve_host_rpc(reply_id, res));
         }
@@ -4987,6 +5354,8 @@ fn merge_runtime_msg_res(cur: &mut RuntimeMsgResult, next: RuntimeMsgResult) {
     *cur = match (prev, next) {
         (RuntimeMsgResult::Immediate(v), _) => RuntimeMsgResult::Immediate(v),
         (_, RuntimeMsgResult::Immediate(v)) => RuntimeMsgResult::Immediate(v),
+        (RuntimeMsgResult::Rejected(e), _) => RuntimeMsgResult::Rejected(e),
+        (_, RuntimeMsgResult::Rejected(e)) => RuntimeMsgResult::Rejected(e),
         (RuntimeMsgResult::Deferred, _) | (_, RuntimeMsgResult::Deferred) => RuntimeMsgResult::Deferred,
         (RuntimeMsgResult::NoReply, _) | (_, RuntimeMsgResult::NoReply) => RuntimeMsgResult::NoReply,
         (RuntimeMsgResult::NoListeners, RuntimeMsgResult::NoListeners) => RuntimeMsgResult::NoListeners,
@@ -5025,31 +5394,32 @@ fn drain_deferred_ext_msgs_for_tab(
                         let sender = sender_json(env, &ext_id, from_tab, from_url.as_deref());
                         let rid = env.next_reply_id.get();
                         env.next_reply_id.set(rid.wrapping_add(1));
+                        env.pending_async_replies.borrow_mut().insert(
+                            rid,
+                            (from_tab, caller_is_page, (ext_id.clone(), caller_wk.clone()), reply),
+                        );
                         let ext_prefix = format!("chrome-extension://{ext_id}/");
                         let iso_key = (ext_id.clone(), "ISOLATED".to_string());
                         let mut agg_res = active_worlds
                             .get_mut(&iso_key)
                             .map(|w| w.dispatch_runtime_message(&message, &sender, rid))
                             .unwrap_or(RuntimeMsgResult::NoListeners);
-                        if !matches!(agg_res, RuntimeMsgResult::Immediate(_)) && active_js.ctx.page_url.starts_with(&ext_prefix) {
+                        if !matches!(agg_res, RuntimeMsgResult::Immediate(_) | RuntimeMsgResult::Rejected(_))
+                            && active_js.ctx.page_url.starts_with(&ext_prefix)
+                        {
                             let r = active_js.dispatch_runtime_message(&message, &sender, rid);
                             merge_runtime_msg_res(&mut agg_res, r);
                         }
-                        match agg_res {
-                            RuntimeMsgResult::Deferred => {
-                                env.pending_async_replies.borrow_mut().insert(
-                                    rid,
-                                    (from_tab, caller_is_page, (ext_id, caller_wk.clone()), reply),
-                                );
-                            }
-                            RuntimeMsgResult::Immediate(v) => {
-                                deliver_reply_to_caller(env, &ext_id, from_tab, &caller_wk, caller_is_page, &mut None, &mut None, reply, Ok(v));
-                            }
-                            RuntimeMsgResult::NoReply => {
-                                deliver_reply_to_caller(env, &ext_id, from_tab, &caller_wk, caller_is_page, &mut None, &mut None, reply, Ok(Value::Null));
-                            }
-                            RuntimeMsgResult::NoListeners => {
-                                deliver_reply_to_caller(env, &ext_id, from_tab, &caller_wk, caller_is_page, &mut None, &mut None, reply, Err(NO_RECEIVER_ERR.into()));
+                        if !matches!(agg_res, RuntimeMsgResult::Deferred) {
+                            if let Some((_, _, _, pending_reply)) = env.pending_async_replies.borrow_mut().remove(&rid) {
+                                let reply_res = match agg_res {
+                                    RuntimeMsgResult::Immediate(v) => Ok(v),
+                                    RuntimeMsgResult::Rejected(e) => Err(e),
+                                    RuntimeMsgResult::NoReply => Ok(Value::Null),
+                                    RuntimeMsgResult::NoListeners => Err(NO_RECEIVER_ERR.into()),
+                                    RuntimeMsgResult::Deferred => unreachable!(),
+                                };
+                                deliver_reply_to_caller(env, &ext_id, from_tab, &caller_wk, caller_is_page, &mut None, &mut None, pending_reply, reply_res);
                             }
                         }
                     }
@@ -5094,9 +5464,9 @@ fn drain_deferred_ext_msgs_for_tab(
                     OutExtMsg::AsyncReply { reply_id, value } => {
                         if let Some((_, is_page, (eid, twk), reply)) = env.pending_async_replies.borrow_mut().remove(&reply_id) {
                             if is_page {
-                                active_js.resolve_ext_reply(reply, Ok(value));
+                                active_js.resolve_ext_reply(reply, value);
                             } else if let Some(w) = active_worlds.get_mut(&(eid, twk)) {
-                                w.resolve_ext_reply(reply, Ok(value));
+                                w.resolve_ext_reply(reply, value);
                             }
                         }
                     }
@@ -5153,6 +5523,9 @@ fn route_ext_messages_ext(
                 let sender = sender_json(env, &ext_id, from_tab, from_url);
                 let rid = env.next_reply_id.get();
                 env.next_reply_id.set(rid.wrapping_add(1));
+                env.pending_async_replies
+                    .borrow_mut()
+                    .insert(rid, (from_tab, from_page_js, (ext_id.clone(), caller_wk.clone()), reply));
                 let mut agg_res = if from_tab.is_some() {
                     with_bg(env, &ext_id, |bg| {
                         if from_user_script {
@@ -5166,7 +5539,7 @@ fn route_ext_messages_ext(
                     RuntimeMsgResult::NoListeners
                 };
 
-                if !matches!(agg_res, RuntimeMsgResult::Immediate(_)) {
+                if !matches!(agg_res, RuntimeMsgResult::Immediate(_) | RuntimeMsgResult::Rejected(_)) {
                     let ext_prefix = format!("chrome-extension://{ext_id}/");
                     PAGES.with(|map| {
                         let pages: Vec<Rc<RefCell<PageState>>> = map.borrow().values().cloned().collect();
@@ -5185,30 +5558,33 @@ fn route_ext_messages_ext(
                                     st.relayout();
                                 }
                                 merge_runtime_msg_res(&mut agg_res, r);
-                                if matches!(agg_res, RuntimeMsgResult::Immediate(_)) {
+                                if matches!(agg_res, RuntimeMsgResult::Immediate(_) | RuntimeMsgResult::Rejected(_)) {
                                     break;
                                 }
                             }
                         }
                     });
                 }
-                let reply_res = match agg_res {
-                    RuntimeMsgResult::Immediate(v) => Ok(v),
-                    RuntimeMsgResult::Deferred => {
-                        env.pending_async_replies
-                            .borrow_mut()
-                            .insert(rid, (from_tab, from_page_js, (ext_id.clone(), caller_wk.clone()), reply));
-                        continue;
+                if !matches!(agg_res, RuntimeMsgResult::Deferred) {
+                    if let Some((_, _, _, pending_reply)) = env.pending_async_replies.borrow_mut().remove(&rid) {
+                        let reply_res = match agg_res {
+                            RuntimeMsgResult::Immediate(v) => Ok(v),
+                            RuntimeMsgResult::Rejected(e) => Err(e),
+                            RuntimeMsgResult::NoReply => Ok(Value::Null),
+                            RuntimeMsgResult::NoListeners => Err(NO_RECEIVER_ERR.into()),
+                            RuntimeMsgResult::Deferred => unreachable!(),
+                        };
+                        deliver_reply_to_caller(env, &ext_id, from_tab, &caller_wk, from_page_js, &mut caller_js, &mut caller_worlds, pending_reply, reply_res);
                     }
-                    RuntimeMsgResult::NoReply => Ok(Value::Null),
-                    RuntimeMsgResult::NoListeners => Err(NO_RECEIVER_ERR.into()),
-                };
-                deliver_reply_to_caller(env, &ext_id, from_tab, &caller_wk, from_page_js, &mut caller_js, &mut caller_worlds, reply, reply_res);
+                }
             }
             OutExtMsg::TabSend { ext_id, tab_id, message, reply } => {
                 let sender = sender_json(env, &ext_id, from_tab, from_url);
                 let rid = env.next_reply_id.get();
                 env.next_reply_id.set(rid.wrapping_add(1));
+                env.pending_async_replies
+                    .borrow_mut()
+                    .insert(rid, (from_tab, from_page_js, (ext_id.clone(), caller_wk.clone()), reply.clone()));
                 let ext_prefix = format!("chrome-extension://{ext_id}/");
                 let mut agg_res = RuntimeMsgResult::NoListeners;
                 let iso_key = (ext_id.clone(), "ISOLATED".to_string());
@@ -5220,7 +5596,7 @@ fn route_ext_messages_ext(
                             merge_runtime_msg_res(&mut agg_res, r);
                         }
                     }
-                    if !matches!(agg_res, RuntimeMsgResult::Immediate(_)) {
+                    if !matches!(agg_res, RuntimeMsgResult::Immediate(_) | RuntimeMsgResult::Rejected(_)) {
                         if let Some(js) = caller_js.as_deref_mut() {
                             if js.ctx.page_url.starts_with(&ext_prefix) {
                                 let r = js.dispatch_runtime_message(&message, &sender, rid);
@@ -5242,7 +5618,7 @@ fn route_ext_messages_ext(
                                         let r = w.dispatch_runtime_message(&message, &sender, rid);
                                         merge_runtime_msg_res(&mut agg_res, r);
                                     }
-                                    if !matches!(agg_res, RuntimeMsgResult::Immediate(_)) && st.url.starts_with(&ext_prefix) {
+                                    if !matches!(agg_res, RuntimeMsgResult::Immediate(_) | RuntimeMsgResult::Rejected(_)) && st.url.starts_with(&ext_prefix) {
                                         let r = st.js.dispatch_runtime_message(&message, &sender, rid);
                                         merge_runtime_msg_res(&mut agg_res, r);
                                     }
@@ -5261,21 +5637,22 @@ fn route_ext_messages_ext(
                     });
                 }
                 if busy_target {
+                    env.pending_async_replies.borrow_mut().remove(&rid);
                     defer_ext_msg(env, from_tab, from_url, from_page_js, &caller_wk, OutExtMsg::TabSend { ext_id, tab_id, message, reply });
                     continue;
                 }
-                let reply_res = match agg_res {
-                    RuntimeMsgResult::Deferred => {
-                        env.pending_async_replies
-                            .borrow_mut()
-                            .insert(rid, (from_tab, from_page_js, (ext_id, caller_wk.clone()), reply));
-                        continue;
+                if !matches!(agg_res, RuntimeMsgResult::Deferred) {
+                    if let Some((_, _, _, pending_reply)) = env.pending_async_replies.borrow_mut().remove(&rid) {
+                        let reply_res = match agg_res {
+                            RuntimeMsgResult::Immediate(v) => Ok(v),
+                            RuntimeMsgResult::Rejected(e) => Err(e),
+                            RuntimeMsgResult::NoReply => Ok(Value::Null),
+                            RuntimeMsgResult::NoListeners => Err(NO_RECEIVER_ERR.into()),
+                            RuntimeMsgResult::Deferred => unreachable!(),
+                        };
+                        deliver_reply_to_caller(env, &ext_id, from_tab, &caller_wk, from_page_js, &mut caller_js, &mut caller_worlds, pending_reply, reply_res);
                     }
-                    RuntimeMsgResult::Immediate(v) => Ok(v),
-                    RuntimeMsgResult::NoReply => Ok(Value::Null),
-                    RuntimeMsgResult::NoListeners => Err(NO_RECEIVER_ERR.into()),
-                };
-                deliver_reply_to_caller(env, &ext_id, from_tab, &caller_wk, from_page_js, &mut caller_js, &mut caller_worlds, reply, reply_res);
+                }
             }
             OutExtMsg::TabConnect { ext_id, tab_id, name, port_id } => {
                 let sender = sender_json(env, &ext_id, from_tab, from_url);
@@ -5359,7 +5736,7 @@ fn route_ext_messages_ext(
                     continue;
                 };
                 if target_tab == from_tab && target_tab.is_some() {
-                    deliver_reply_to_caller(env, &ext_id, from_tab, &target_wk, is_page_js, &mut caller_js, &mut caller_worlds, reply, Ok(value));
+                    deliver_reply_to_caller(env, &ext_id, from_tab, &target_wk, is_page_js, &mut caller_js, &mut caller_worlds, reply, value);
                     continue;
                 }
                 if let Some(tid) = target_tab {
@@ -5372,10 +5749,10 @@ fn route_ext_messages_ext(
                                 Ok(mut st) => {
                                     if st.tab_id == tid {
                                         if is_page_js {
-                                            st.js.resolve_ext_reply(reply.clone(), Ok(value.clone()));
+                                            st.js.resolve_ext_reply(reply.clone(), value.clone());
                                             delivered = true;
                                         } else if let Some(w) = st.ext_worlds.get_mut(&(ext_id.clone(), target_wk.clone())) {
-                                            w.resolve_ext_reply(reply.clone(), Ok(value.clone()));
+                                            w.resolve_ext_reply(reply.clone(), value.clone());
                                             delivered = true;
                                         }
                                         st.flush_js_all();
@@ -5401,7 +5778,7 @@ fn route_ext_messages_ext(
                     }
                     continue;
                 }
-                deliver_reply_to_caller(env, &ext_id, target_tab, &target_wk, is_page_js, &mut None, &mut None, reply, Ok(value));
+                deliver_reply_to_caller(env, &ext_id, target_tab, &target_wk, is_page_js, &mut None, &mut None, reply, value);
                 rearm_loop_timer(env);
             }
             OutExtMsg::PortConnect { ext_id, port_id, name, from_user_script } => {
@@ -5604,7 +5981,7 @@ fn route_ext_messages_ext(
                     let mut waiters = env.host_rpc_waiters.borrow_mut();
                     let matches_caller = waiters.get(&reply_id).is_some_and(|t| match t {
                         JsTarget::Page(tid) | JsTarget::ContentScript(tid, _) => Some(*tid) == from_tab,
-                        JsTarget::Background(_) => false,
+                        JsTarget::Background(_) | JsTarget::SubFrame(_, _) => false,
                     });
                     if matches_caller { waiters.remove(&reply_id) } else { None }
                 };
@@ -5720,6 +6097,7 @@ pub fn sync_tabs_and_events(env: &Env, next: Vec<crate::web::ext_runtime::TabSna
             let mut change = serde_json::Map::new();
             if old.url != t.url { change.insert("url".into(), json!(t.url)); }
             if old.title != t.title { change.insert("title".into(), json!(t.title)); }
+            if old.fav_icon_url != t.fav_icon_url { change.insert("favIconUrl".into(), json!(t.fav_icon_url)); }
             if old.loading != t.loading { change.insert("status".into(), json!(if t.loading { "loading" } else { "complete" })); }
             if old.pinned != t.pinned { change.insert("pinned".into(), json!(t.pinned)); }
             if old.audible != t.audible { change.insert("audible".into(), json!(t.audible)); }
@@ -5851,7 +6229,7 @@ pub fn sync_exts_env(env: &Env, want: Vec<(String, PathBuf, bool, bool)>) {
     env.pending_async_replies.borrow_mut().retain(|_, (_, _, (eid, _), _)| enabled.contains(eid));
     env.host_rpc_waiters.borrow_mut().retain(|_, t| match t {
         JsTarget::Background(eid) | JsTarget::ContentScript(_, (eid, _)) => enabled.contains(eid),
-        JsTarget::Page(_) => true,
+        JsTarget::Page(_) | JsTarget::SubFrame(_, _) => true,
     });
     PAGES.with(|map| {
         let pages: Vec<Rc<RefCell<PageState>>> = map.borrow().values().cloned().collect();
@@ -5883,7 +6261,7 @@ pub fn reload_ext_env(env: &Env, id: String, dir: &Path, on: bool, quiet: bool) 
         env.pending_async_replies.borrow_mut().retain(|_, (_, _, (eid, _), _)| eid != &id);
         env.host_rpc_waiters.borrow_mut().retain(|_, t| match t {
             JsTarget::Background(eid) | JsTarget::ContentScript(_, (eid, _)) => eid != &id,
-            JsTarget::Page(_) => true,
+            JsTarget::Page(_) | JsTarget::SubFrame(_, _) => true,
         });
         PAGES.with(|map| {
             let pages: Vec<Rc<RefCell<PageState>>> = map.borrow().values().cloned().collect();
@@ -6217,13 +6595,14 @@ pub fn tick_engine() {
                         if let Ok(mut st) = p.try_borrow_mut() {
                             if st.nav_seq == seq {
                                 st.record_net_log(if ok { 200 } else { 0 }, &src, bytes.len());
-                                let decoded = if ok && !bytes.is_empty() {
-                                    Image::from_web_bytes(&bytes, &ct)
+                                let scale = st.effective_scale();
+                                let (decoded, svg_s) = if ok && !bytes.is_empty() {
+                                    decode_web_image(&bytes, &ct, scale)
                                 } else {
-                                    None
+                                    (None, None)
                                 };
                                 if let Some(img) = decoded {
-                                    let matched = st.register_decoded_img(&src, img);
+                                    let matched = st.register_decoded_img_with_svg_scale(&src, img, svg_s);
                                     st.relayout();
                                     for nid in matched {
                                         st.js.dispatch_event(nid, "load");
@@ -6331,6 +6710,92 @@ pub fn tick_engine() {
                         }
                     }
                 }
+                NetEvent::IframeCssLoaded { tab_id, seq, node, base_url, css, ok } => {
+                    if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                        if let Ok(mut st) = p.try_borrow_mut() {
+                            if st.nav_seq == seq && ok && !css.is_empty() {
+                                if let Some(sf) = st.subframes.get_mut(&node) {
+                                    let sheet = css::parse_css_with_base(&css, Some(base_url));
+                                    sf.ext_sheets.push(sheet.clone());
+                                    sf.sheets.push(sheet);
+                                    sf.dirty = true;
+                                    unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
+                                }
+                            }
+                        }
+                    }
+                }
+                NetEvent::IframeImgLoaded { tab_id, seq, node, src, resolved, ct, bytes, ok } => {
+                    if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                        if let Ok(mut st) = p.try_borrow_mut() {
+                            if st.nav_seq == seq && ok && !bytes.is_empty() {
+                                let scale = st.effective_scale();
+                                if let (Some(img), svg_s) = decode_web_image(&bytes, &ct, scale) {
+                                    if let Some(sf) = st.subframes.get_mut(&node) {
+                                        let rc_img = Rc::new(img);
+                                        if let Some(s) = svg_s {
+                                            sf.svg_scales.insert(src.clone(), s);
+                                        }
+                                        sf.images.insert(src.clone(), rc_img.clone());
+                                        if !resolved.is_empty() {
+                                            if let Some(s) = svg_s {
+                                                sf.svg_scales.entry(resolved.clone()).or_insert(s);
+                                            }
+                                            sf.images.entry(resolved).or_insert_with(|| rc_img.clone());
+                                        }
+                                        let aliases: Vec<String> = {
+                                            let d = sf.doc.borrow();
+                                            let mut out = Vec::new();
+                                            for id in d.iter_elements(d.root) {
+                                                if d.elem(id).is_some_and(|e| e.tag == "img")
+                                                    && (d.effective_img_src_with_density(id, scale).map(|(s, _)| s).as_deref() == Some(src.as_str())
+                                                        || d.get_attr(id, "src") == Some(src.as_str()))
+                                                {
+                                                    if let Some(s1) = d.effective_img_src(id, 1.0) { out.push(s1); }
+                                                    if let Some(a) = d.get_attr(id, "src") { out.push(a.to_string()); }
+                                                }
+                                            }
+                                            out
+                                        };
+                                        for alias in aliases {
+                                            if let Some(s) = svg_s {
+                                                sf.svg_scales.entry(alias.clone()).or_insert(s);
+                                            }
+                                            sf.images.entry(alias).or_insert_with(|| rc_img.clone());
+                                        }
+                                        sf.dirty = true;
+                                        unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                NetEvent::IframeScriptLoaded { tab_id, seq, node, code, ok } => {
+                    if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                        if let Ok(mut st) = p.try_borrow_mut() {
+                            if st.nav_seq == seq && ok && !code.is_empty() {
+                                let ran = if let Some(sf) = st.subframes.get_mut(&node) {
+                                    let _ = sf.js.eval(&code);
+                                    sf.dirty = true;
+                                    true
+                                } else {
+                                    false
+                                };
+                                if ran {
+                                    st.queue_subframe_resources(seq, node);
+                                    st.flush_subframe_messages(node);
+                                    st.flush_js_all();
+                                    if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                                        st.relayout();
+                                    } else {
+                                        unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 NetEvent::JsFetchDone { target, seq, fetch_id, result } => match target {
                     JsTarget::Page(tab_id) => {
                         if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
@@ -6381,6 +6846,34 @@ pub fn tick_engine() {
                             }
                         }
                     }
+                    JsTarget::SubFrame(tab_id, sf_node) => {
+                        if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                            if let Ok(mut st) = p.try_borrow_mut() {
+                                if st.nav_seq == seq {
+                                    let resolved = if let Some(sf) = st.subframes.get_mut(&sf_node) {
+                                        let before_v = sf.doc.borrow().mutation_ver;
+                                        sf.js.resolve_fetch(fetch_id, result);
+                                        if sf.doc.borrow().mutation_ver != before_v {
+                                            sf.dirty = true;
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    if resolved {
+                                        st.queue_subframe_resources(seq, sf_node);
+                                        st.flush_subframe_messages(sf_node);
+                                        st.flush_js_all();
+                                        if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                                            st.relayout();
+                                        } else {
+                                            unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     JsTarget::Background(eid) => {
                         let _ = with_bg(&env, &eid, |bg| bg.resolve_fetch(fetch_id, result));
                     }
@@ -6412,7 +6905,7 @@ pub fn tick_engine() {
                         }
                     }
                 }
-                NetEvent::FaviconLoaded { tab_id, seq, bytes, ct } => {
+                NetEvent::FaviconLoaded { tab_id, seq, url: fav_url, bytes, ct } => {
                     let mut decoded_ok = false;
                     if !bytes.is_empty() {
                         let png = crate::icon::to_png(&bytes).or_else(|| {
@@ -6435,6 +6928,9 @@ pub fn tick_engine() {
                                     .is_none_or(|p| p.try_borrow().is_ok_and(|s| s.nav_seq == seq));
                                 if same_seq {
                                     post(Ev::Favicon(tab_id, Some(img), png_bytes));
+                                    if !fav_url.is_empty() {
+                                        post(Ev::FaviconUrl(tab_id, fav_url));
+                                    }
                                 }
                                 decoded_ok = true;
                             }
@@ -6485,6 +6981,7 @@ pub fn tick_engine() {
                                 }
                             }
                         }
+                        JsTarget::SubFrame(_, _) => {}
                         JsTarget::Background(eid) => {
                             if is_close { env.bg_ws_txs.borrow_mut().remove(&(eid.clone(), ws_id)); }
                             let _ = with_bg(&env, &eid, |bg| bg.on_ws_event(ws_id, wsev));
@@ -6498,8 +6995,15 @@ pub fn tick_engine() {
                     let url = details.get("url").and_then(Value::as_str).unwrap_or("");
                     let rtype = details.get("type").and_then(Value::as_str).unwrap_or("");
                     let tab_id = details.get("tabId").and_then(Value::as_u64);
+                    let has_blocking_phase = matches!(
+                        event.as_str(),
+                        "onBeforeRequest" | "onBeforeSendHeaders" | "onHeadersReceived"
+                    );
                     let listeners = env.ext.matching_web_request_listeners(&event, url, rtype, tab_id);
-                    for (eid, lid, _blocking) in listeners {
+                    for (eid, lid, blocking) in listeners {
+                        if blocking && has_blocking_phase {
+                            continue;
+                        }
                         let _ = with_bg(&env, &eid, |bg| bg.dispatch_web_request_listener(lid, &details));
                         let ext_prefix = format!("chrome-extension://{eid}/");
                         for p in &pages {
@@ -6647,10 +7151,11 @@ pub fn tick_engine() {
                 let base_str = s.base_url_override.as_deref().unwrap_or(&s.url);
                 let tab_muted = s.tab_muted;
                 for (&nid, mp) in &mut s.media_players {
+                    let mut emitted_meta_this_tick = false;
                     if mp.take_mediaitem_set() {
-                        let desired = ms.entry(nid).or_default();
+                        let desired = ms.entry(nid).or_insert_with(default_media_snapshot);
                         let want_muted = desired.muted;
-                        let want_vol = if desired.volume.is_finite() && desired.volume > 0.0 {
+                        let want_vol = if desired.volume.is_finite() && desired.volume >= 0.0 {
                             desired.volume.clamp(0.0, 1.0)
                         } else {
                             1.0
@@ -6669,6 +7174,7 @@ pub fn tick_engine() {
                         if mp.is_playing() || !desired.paused {
                             media_events.push((nid, "playing"));
                         }
+                        emitted_meta_this_tick = true;
                         meta_changed = true;
                         dirty = true;
                     }
@@ -6700,14 +7206,14 @@ pub fn tick_engine() {
                     let pos = mp.position_secs();
                     let dur = mp.duration_secs();
                     let (nw, nh) = mp.native_size();
-                    let entry = ms.entry(nid).or_default();
+                    let entry = ms.entry(nid).or_insert_with(default_media_snapshot);
                     let prev_dur = entry.duration;
                     let prev_pos = entry.current_time;
                     let prev_ended = entry.ended;
                     let prev_nw = entry.video_width;
                     let mut eff_ended = ended;
                     let mut eff_paused = paused;
-                    if (prev_dur == 0.0 && dur > 0.0) || (prev_nw == 0 && nw > 0) {
+                    if !emitted_meta_this_tick && ((prev_dur == 0.0 && dur > 0.0) || (prev_nw == 0 && nw > 0)) {
                         media_events.push((nid, "loadedmetadata"));
                         meta_changed = true;
                     }
@@ -6861,6 +7367,7 @@ pub fn create_view(env: &Env, parent: HWND, id: u64, burn: bool) -> windows::cor
         total_w: 0.0,
         total_h: 0.0,
         images: HashMap::new(),
+        svg_scales: HashMap::new(),
         requested_images: HashSet::new(),
         requested_css: HashSet::new(),
         favicon_queue: VecDeque::new(),
@@ -6872,6 +7379,7 @@ pub fn create_view(env: &Env, parent: HWND, id: u64, burn: bool) -> windows::cor
         ready_state: "complete",
         subframes: HashMap::new(),
         requested_iframes: HashMap::new(),
+        focused_subframe: None,
         requested_fonts: HashSet::new(),
         modules: ModuleGraph::default(),
         pending_scripts: VecDeque::new(),
@@ -6885,6 +7393,7 @@ pub fn create_view(env: &Env, parent: HWND, id: u64, burn: bool) -> windows::cor
         subresource_cache_mode: CacheMode::Default,
         pending_replace: false,
         pending_hist_idx: None,
+        pending_transition: "link",
         ready_dispatched: false,
         pending_hash: None,
         opened_by_script: false,
@@ -6921,6 +7430,7 @@ pub fn create_view(env: &Env, parent: HWND, id: u64, burn: bool) -> windows::cor
         find_idx: 0,
         high_surrogate: None,
         ime_preedit: String::new(),
+        ime_composing: false,
         quick_on: TR_CFG.with(|c| c.borrow().1),
         quick_rid: 0,
         quick_pos: (0, 0),
@@ -7336,6 +7846,7 @@ impl View {
         if st.find_open {
             st.find_focused = true;
             st.focused = None;
+            st.focused_subframe = None;
             st.update_find_matches();
             unsafe { let _ = SetFocus(Some(st.hwnd)); }
         } else {
@@ -7374,12 +7885,16 @@ impl View {
 
     pub fn on_dpi_changed(&self) {
         let mut st = self.handle.state.borrow_mut();
+        st.selection = None;
+        st.drag_start = None;
         if !st.suspended {
             st.relayout();
             st.update_media_queries_all();
             st.flush_js_all();
             st.sync_media_bounds();
             unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
+        } else {
+            st.sync_page_selection_text();
         }
     }
 
@@ -7400,7 +7915,9 @@ impl View {
 
     pub fn go(&self, url: &str) -> bool {
         if ParsedUrl::parse(url).is_none() { return false; }
-        self.handle.state.borrow_mut().navigate(url, true);
+        let mut st = self.handle.state.borrow_mut();
+        st.pending_transition = "typed";
+        st.navigate(url, true);
         true
     }
 
@@ -7423,13 +7940,19 @@ impl View {
     pub fn reload(&self) {
         let mut st = self.handle.state.borrow_mut();
         let u = st.url.clone();
-        if !u.is_empty() { st.start_http_nav_mode(&u, false, false, CacheMode::Revalidate); }
+        if !u.is_empty() {
+            st.pending_transition = "reload";
+            st.start_http_nav_mode(&u, false, false, CacheMode::Revalidate);
+        }
     }
 
     pub fn hard_reload(&self) {
         let mut st = self.handle.state.borrow_mut();
         let u = st.url.clone();
-        if !u.is_empty() { st.start_http_nav_mode(&u, false, false, CacheMode::Bypass); }
+        if !u.is_empty() {
+            st.pending_transition = "reload";
+            st.start_http_nav_mode(&u, false, false, CacheMode::Bypass);
+        }
     }
 
     pub fn save_page(&self) {
@@ -7580,6 +8103,7 @@ impl View {
             st.layout = None;
             st.images.clear();
             st.images.shrink_to_fit();
+            st.svg_scales.clear();
             st.requested_images.clear();
             for sf in st.subframes.values_mut() {
                 sf.surface = None;
@@ -7732,6 +8256,8 @@ impl View {
                             let surf = Surface::new(screen_dc, vw, vh);
                             let canvas = Canvas::new(surf.dc);
                             render_page_v2(&canvas, &root, &imgs, vw, vh, 0.0, sy, tw, th, &po, None, None, paper, &mut s.fonts, Some(&canvases_opt), Some(&p_media));
+                            let _ = SetStretchBltMode(pdc, HALFTONE);
+                            let _ = SetBrushOrgEx(pdc, 0, 0, None);
                             let _ = StretchBlt(pdc, 0, 0, dst_w, dst_h, Some(surf.dc), 0, 0, vw, vh, SRCCOPY);
                             let _ = EndPage(pdc);
                         }
@@ -7806,6 +8332,8 @@ impl View {
     pub fn zoom(&self, step: f64) {
         let mut st = self.handle.state.borrow_mut();
         st.zoom = if step == 0.0 { 1.0 } else { (st.zoom + step as f32).clamp(0.3, 4.0) };
+        st.selection = None;
+        st.drag_start = None;
         st.relayout();
         st.update_media_queries_all();
         st.flush_js_all();
@@ -7968,7 +8496,27 @@ fn make_mouse_init(
     }
 }
 
+fn clear_subframe_focus(st: &mut PageState) {
+    if let Some((sf_nid, sf_inp)) = st.focused_subframe.take() {
+        let flushed = if let Some(sf) = st.subframes.get_mut(&sf_nid) {
+            sf.js.dispatch_event(sf_inp, "change");
+            sf.js.dispatch_focus_event(sf_inp, "blur", None);
+            sf.js.dispatch_focus_event(sf_inp, "focusout", None);
+            sf.dirty = true;
+            true
+        } else {
+            false
+        };
+        if flushed {
+            st.flush_subframe_messages(sf_nid);
+        }
+    }
+}
+
 fn set_focus_node(st: &mut PageState, next: Option<NodeId>) {
+    if next.is_some() {
+        clear_subframe_focus(st);
+    }
     let prev = st.focused;
     if prev == next {
         return;
@@ -8044,50 +8592,49 @@ fn is_color_input(d: &Document, id: NodeId) -> bool {
     })
 }
 
-fn textarea_line_bounds(val: &str, caret: usize) -> (usize, usize) {
-    let chars: Vec<char> = val.chars().collect();
-    let c = caret.min(chars.len());
-    let mut start = c;
-    while start > 0 && chars[start - 1] != '\n' {
-        start -= 1;
-    }
-    let mut end = c;
-    while end < chars.len() && chars[end] != '\n' {
-        end += 1;
-    }
-    (start, end)
+fn input_style_and_box(st: &PageState, node: NodeId) -> (f32, bool, bool, bool, Vec<String>, f32, f32) {
+    let scale = st.effective_scale();
+    let lb = st.layout_bridge.borrow();
+    let (font_px, bold, italic, mono, families) = lb
+        .styles
+        .get(node.0)
+        .map(|s| (s.font_size * scale, s.font_bold, s.font_italic, s.font_mono, s.font_family.clone()))
+        .unwrap_or_else(|| (14.0 * scale, false, false, false, Vec::new()));
+    let (bw, bh) = lb
+        .screen_rects
+        .get(&node)
+        .map(|&(_, _, sw, sh)| (sw * scale, sh * scale))
+        .unwrap_or((300.0 * scale, 100.0 * scale));
+    (font_px, bold, italic, mono, families, bw, bh)
 }
 
-fn textarea_move_vert(val: &str, caret: usize, up: bool) -> usize {
-    let chars: Vec<char> = val.chars().collect();
-    let c = caret.min(chars.len());
-    let mut lines: Vec<(usize, usize)> = Vec::new();
-    let mut line_start = 0usize;
-    for (i, &ch) in chars.iter().enumerate() {
-        if ch == '\n' {
-            lines.push((line_start, i));
-            line_start = i + 1;
-        }
-    }
-    lines.push((line_start, chars.len()));
-    let cur_idx = lines
-        .iter()
-        .position(|&(s, e)| c >= s && c <= e)
-        .unwrap_or(lines.len() - 1);
-    let col = c.saturating_sub(lines[cur_idx].0);
-    if up {
-        if cur_idx == 0 {
-            return 0;
-        }
-        let (ps, pe) = lines[cur_idx - 1];
-        ps + col.min(pe - ps)
-    } else {
-        if cur_idx + 1 >= lines.len() {
-            return chars.len();
-        }
-        let (ns, ne) = lines[cur_idx + 1];
-        ns + col.min(ne - ns)
-    }
+#[allow(clippy::too_many_arguments)]
+fn textarea_line_bounds(
+    val: &str,
+    font_px: f32,
+    bold: bool,
+    italic: bool,
+    mono: bool,
+    families: &[String],
+    box_w: f32,
+    caret: usize,
+) -> (usize, usize) {
+    textarea_visual_line_bounds(val, font_px, bold, italic, mono, families, box_w, caret)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn textarea_move_vert(
+    val: &str,
+    font_px: f32,
+    bold: bool,
+    italic: bool,
+    mono: bool,
+    families: &[String],
+    box_w: f32,
+    caret: usize,
+    up: bool,
+) -> usize {
+    textarea_visual_move_vert(val, font_px, bold, italic, mono, families, box_w, caret, if up { -1 } else { 1 })
 }
 
 fn position_ime_window(himc: isize, st: &PageState) {
@@ -8100,16 +8647,42 @@ fn position_ime_window(himc: isize, st: &PageState) {
             x: (st.vw - right_pad - bar_w + 16).max(0),
             y: 36,
         }
+    } else if st.inspector_open && st.focused.is_none() && st.focused_subframe.is_none() {
+        POINT { x: 32, y: (st.vh - 24).max(0) }
     } else if let Some(fid) = st.focused {
-        st.layout_bridge
-            .borrow()
-            .screen_rects
-            .get(&fid)
-            .map(|&(sx, sy, _sw, sh)| POINT {
-                x: (sx * scale + 8.0).round() as i32,
-                y: ((sy + sh) * scale).round() as i32,
-            })
-            .unwrap_or(POINT { x: 16, y: 32 })
+        let origin = st.layout_bridge.borrow().screen_rects.get(&fid).copied();
+        if let Some((sx, sy, sw, sh)) = origin {
+            let (val, multiline, password) = {
+                let d = st.doc.borrow();
+                d.elem(fid)
+                    .map(|e| {
+                        let ml = e.tag == "textarea";
+                        let pw = e.tag == "input" && e.get_attr("type").is_some_and(|t| t.eq_ignore_ascii_case("password"));
+                        (e.value.clone(), ml, pw)
+                    })
+                    .unwrap_or_else(|| (String::new(), false, false))
+            };
+            let disp = if password { "•".repeat(val.chars().count()) } else { val };
+            let (font_px, bold, italic, mono, families, _, _) = input_style_and_box(st, fid);
+            let (cx, cy) = compute_input_caret_xy(
+                &disp,
+                font_px,
+                bold,
+                italic,
+                mono,
+                &families,
+                sw * scale,
+                sh * scale,
+                multiline,
+                st.focused_caret,
+            );
+            POINT {
+                x: (sx * scale + cx).round() as i32,
+                y: (sy * scale + cy).round() as i32,
+            }
+        } else {
+            POINT { x: 16, y: 32 }
+        }
     } else {
         POINT { x: 16, y: 32 }
     };
@@ -8134,7 +8707,7 @@ fn insert_committed_text(st: &mut PageState, hwnd: HWND, text: &str) {
         }
         st.find_query.push_str(&text.replace(['\r', '\n'], ""));
         st.update_find_matches();
-    } else if st.inspector_open && st.focused.is_none() {
+    } else if st.inspector_open && st.focused.is_none() && st.focused_subframe.is_none() {
         st.inspector_repl.push_str(&text.replace(['\r', '\n'], ""));
         unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
     } else if let Some(fid) = st.focused {
@@ -8178,10 +8751,61 @@ fn insert_committed_text(st: &mut PageState, hwnd: HWND, text: &str) {
                 st.relayout();
             }
         }
+    } else if let Some((sf_nid, sf_inp)) = st.focused_subframe {
+        let updated = if let Some(sf) = st.subframes.get_mut(&sf_nid) {
+            let (editable, is_single_line) = {
+                let d = sf.doc.borrow();
+                (is_editable_input(&d, sf_inp), d.elem(sf_inp).is_some_and(|e| e.tag == "input"))
+            };
+            if editable {
+                let ins = if is_single_line {
+                    text.replace(['\r', '\n'], "")
+                } else {
+                    text.replace("\r\n", "\n").replace('\r', "\n")
+                };
+                if !ins.is_empty() {
+                    let changed = {
+                        let mut d = sf.doc.borrow_mut();
+                        let max_len = control_maxlength(&d, sf_inp);
+                        d.elem_mut(sf_inp).is_some_and(|e| {
+                            let len = e.value.chars().count();
+                            let before_len = e.value.len();
+                            replace_char_range(&mut e.value, len, len, &ins, max_len);
+                            e.value.len() != before_len
+                        })
+                    };
+                    if changed {
+                        sf.js.dispatch_event(sf_inp, "input");
+                        sf.dirty = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if updated {
+            st.flush_subframe_messages(sf_nid);
+            st.flush_js_all();
+            unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+        }
     }
 }
 
-fn estimate_input_caret(st: &mut PageState, node: NodeId, box_rect: RectF, x: f32, y: f32) -> usize {
+fn estimate_input_caret(
+    st: &mut PageState,
+    node: NodeId,
+    box_rect: RectF,
+    cur_caret: usize,
+    x: f32,
+    y: f32,
+) -> usize {
     let (val, multiline, password) = {
         let d = st.doc.borrow();
         let Some(e) = d.elem(node) else { return 0 };
@@ -8189,50 +8813,22 @@ fn estimate_input_caret(st: &mut PageState, node: NodeId, box_rect: RectF, x: f3
         let pw = e.tag == "input" && e.get_attr("type").is_some_and(|t| t.eq_ignore_ascii_case("password"));
         (e.value.clone(), ml, pw)
     };
-    let scale = st.effective_scale();
-    let (font_size, bold, italic, mono, family) = {
-        let lb = st.layout_bridge.borrow();
-        lb.styles
-            .get(node.0)
-            .map(|s| (s.font_size * scale, s.font_bold, s.font_italic, s.font_mono, s.font_family.clone()))
-            .unwrap_or_else(|| (14.0 * scale, false, false, false, Vec::new()))
-    };
+    let (font_px, bold, italic, mono, families, _, _) = input_style_and_box(st, node);
     let disp = if password { "•".repeat(val.chars().count()) } else { val };
-    let rel_x = (x - box_rect.x - 8.0).max(0.0);
-    let metrics = st.fonts.metrics();
-    let pick_col = |line: &str| -> usize {
-        let chars: Vec<char> = line.chars().collect();
-        let mut best = chars.len();
-        let mut prev_w = 0.0f32;
-        let mut prefix = String::new();
-        for (i, ch) in chars.iter().enumerate() {
-            prefix.push(*ch);
-            let w = metrics.measure(&prefix, font_size, bold, italic, mono, &family).0;
-            let mid = (prev_w + w) * 0.5;
-            if rel_x < mid {
-                best = i;
-                break;
-            }
-            prev_w = w;
-        }
-        best
-    };
-    if !multiline {
-        return pick_col(&disp);
-    }
-    let line_h = metrics.measure("Ag", font_size, bold, italic, mono, &family).1.max(font_size * 1.2).max(12.0 * scale);
-    let target_line = ((y - box_rect.y - 6.0).max(0.0) / line_h) as usize;
-    let mut char_off = 0usize;
-    let lines: Vec<&str> = disp.split('\n').collect();
-    let clamped_line = target_line.min(lines.len().saturating_sub(1));
-    for (idx, raw_line) in lines.iter().enumerate() {
-        let vis = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if idx == clamped_line {
-            return char_off + pick_col(vis);
-        }
-        char_off += raw_line.chars().count() + 1;
-    }
-    disp.chars().count()
+    measure_input_caret_for_click(
+        &disp,
+        font_px,
+        bold,
+        italic,
+        mono,
+        &families,
+        box_rect.w,
+        box_rect.h,
+        multiline,
+        cur_caret,
+        x - box_rect.x,
+        y - box_rect.y,
+    )
 }
 
 fn update_range_from_x(st: &mut PageState, node: NodeId, box_rect: RectF, x: f32) -> bool {
@@ -8513,7 +9109,7 @@ fn activate_click_default(
                 } else if rx >= (bw - right_icons_w) as f32 {
                     let next_mute = {
                         let mut ms = st.media_states.borrow_mut();
-                        let entry = ms.entry(h.node).or_default();
+                        let entry = ms.entry(h.node).or_insert_with(default_media_snapshot);
                         entry.muted = !entry.muted;
                         entry.muted
                     };
@@ -8542,7 +9138,7 @@ fn activate_click_default(
                 } else if rx >= (bw - 32) as f32 {
                     let next_mute = {
                         let mut ms = st.media_states.borrow_mut();
-                        let entry = ms.entry(h.node).or_default();
+                        let entry = ms.entry(h.node).or_insert_with(default_media_snapshot);
                         entry.muted = !entry.muted;
                         entry.muted
                     };
@@ -8573,6 +9169,139 @@ fn activate_click_default(
     }
 }
 
+enum IframeNavTarget {
+    SelfFrame,
+    ParentPage,
+    NewTab,
+}
+
+fn format_fs_media_time(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "0:00".to_string();
+    }
+    let total = secs.floor() as u64;
+    let m = total / 60;
+    let s = total % 60;
+    if m >= 60 {
+        format!("{}:{:02}:{:02}", m / 60, m % 60, s)
+    } else {
+        format!("{}:{:02}", m, s)
+    }
+}
+
+fn fullscreen_bar_layout(w: i32, scale: f32) -> (i32, i32, i32, i32, i32) {
+    let play_w = (36.0 * scale).round() as i32;
+    let has_fs_btn = w >= (180.0 * scale).round() as i32;
+    let right_icons_w = if has_fs_btn { (56.0 * scale).round() as i32 } else { (28.0 * scale).round() as i32 };
+    let fs_w = if has_fs_btn { (28.0 * scale).round() as i32 } else { 0 };
+    let time_w = if w >= (260.0 * scale).round() as i32 { (92.0 * scale).round() as i32 } else { 0 };
+    let track_l = play_w;
+    let track_r = (w - right_icons_w - time_w - 8).max(track_l + 16);
+    (play_w, track_l, track_r, right_icons_w, fs_w)
+}
+
+fn paint_fullscreen_video_bar(
+    c: &Canvas,
+    w: i32,
+    h: i32,
+    bar_h: i32,
+    scale: f32,
+    state: (bool, f64, f64, bool),
+    fonts: &mut FontCache,
+) {
+    let (playing, pos, dur, muted) = state;
+    let bar = RECT { left: 0, top: h - bar_h, right: w, bottom: h };
+    c.shade(&bar, 0xe614_141a);
+    let cy = (bar.top + bar.bottom) / 2;
+    let (play_w, track_l, track_r, right_icons_w, fs_w) = fullscreen_bar_layout(w, scale);
+    let px = play_w / 2;
+    if playing {
+        c.shade(&RECT { left: px - 5, top: cy - 6, right: px - 2, bottom: cy + 6 }, 0xffff_ffff);
+        c.shade(&RECT { left: px + 2, top: cy - 6, right: px + 5, bottom: cy + 6 }, 0xffff_ffff);
+    } else {
+        for col in 0..9 {
+            let half = (8 - col) / 2;
+            c.shade(
+                &RECT { left: px - 4 + col, top: cy - half, right: px - 3 + col, bottom: cy + half + 1 },
+                0xffff_ffff,
+            );
+        }
+    }
+    let track = RECT { left: track_l, top: cy - 2, right: track_r, bottom: cy + 2 };
+    c.round(&track, 2, 0x66ff_ffff);
+    let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
+    let fill_w = ((track.right - track.left) as f64 * frac).round() as i32;
+    if fill_w > 0 {
+        c.round(&RECT { right: (track.left + fill_w).min(track.right), ..track }, 2, 0xff4f_8cff);
+    }
+    if w >= (260.0 * scale).round() as i32 {
+        let label = format!("{} / {}", format_fs_media_time(pos), format_fs_media_time(dur));
+        let font = fonts.get(&[], 11.5 * scale, 400, false, false, false, false);
+        let mut trc = RECT {
+            left: track_r + 6,
+            top: bar.top,
+            right: bar.right - right_icons_w - 4,
+            bottom: bar.bottom,
+        };
+        let mut wide: Vec<u16> = label.encode_utf16().collect();
+        unsafe {
+            let old = SelectObject(c.dc, font.into());
+            SetBkMode(c.dc, TRANSPARENT);
+            SetTextColor(c.dc, COLORREF(0x00e6_dcdc));
+            DrawTextW(c.dc, &mut wide, &mut trc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(c.dc, old);
+        }
+    }
+    let mx = bar.right - if fs_w > 0 { fs_w + (right_icons_w - fs_w) / 2 } else { right_icons_w / 2 };
+    c.shade(&RECT { left: mx - 6, top: cy - 3, right: mx - 2, bottom: cy + 3 }, 0xffe8_e8f0);
+    c.shade(&RECT { left: mx - 2, top: cy - 5, right: mx, bottom: cy + 5 }, 0xffe8_e8f0);
+    if muted {
+        c.shade(&RECT { left: mx + 2, top: cy - 3, right: mx + 4, bottom: cy + 3 }, 0xffff_6b6b);
+    } else {
+        c.shade(&RECT { left: mx + 2, top: cy - 3, right: mx + 3, bottom: cy + 3 }, 0xffe8_e8f0);
+        c.shade(&RECT { left: mx + 4, top: cy - 5, right: mx + 5, bottom: cy + 5 }, 0xffe8_e8f0);
+    }
+    if fs_w > 0 {
+        let fx = bar.right - fs_w / 2;
+        c.ring(&RECT { left: fx - 6, top: cy - 4, right: fx + 6, bottom: cy + 4 }, 1, 1, 0xffe8_e8f0, 0xffe8_e8f0);
+        c.shade(&RECT { left: fx - 2, top: cy - 1, right: fx + 2, bottom: cy + 1 }, 0xffe8_e8f0);
+    }
+}
+
+fn handle_fullscreen_bar_click(st: &mut PageState, hwnd: HWND, vid_nid: NodeId, x: f32) {
+    let w = st.vw.max(1);
+    let scale = st.effective_scale();
+    let (play_w, track_l, track_r, right_icons_w, fs_w) = fullscreen_bar_layout(w, scale);
+    if x < play_w as f32 {
+        st.start_or_toggle_media(vid_nid, None, true, true);
+    } else if fs_w > 0 && x >= (w - fs_w) as f32 {
+        st.set_fullscreen_state(None, true, false);
+        st.flush_js_all();
+    } else if x >= (w - right_icons_w) as f32 {
+        let next_mute = {
+            let mut ms = st.media_states.borrow_mut();
+            let entry = ms.entry(vid_nid).or_insert_with(default_media_snapshot);
+            entry.muted = !entry.muted;
+            entry.muted
+        };
+        if let Some(mp) = st.media_players.get(&vid_nid) {
+            mp.set_mute(next_mute || st.tab_muted);
+        }
+        st.dispatch_media_event_all(vid_nid, "volumechange");
+        st.update_audio_indicator();
+        unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+    } else if x >= track_l as f32 && x <= track_r as f32 {
+        let dur = st.media_states.borrow().get(&vid_nid).map_or(0.0, |s| s.duration);
+        if dur > 0.0 {
+            let target_t = (((x - track_l as f32) / (track_r - track_l).max(1) as f32).clamp(0.0, 1.0) as f64) * dur;
+            if let Some(mp) = st.media_players.get(&vid_nid) { mp.seek(target_t); }
+            if let Some(s) = st.media_states.borrow_mut().get_mut(&vid_nid) { s.current_time = target_t; }
+            st.dispatch_media_event_all(vid_nid, "timeupdate");
+            unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+        }
+    }
+}
+
 fn handle_iframe_click(st: &mut PageState, hwnd: HWND, iframe_node: NodeId, box_rect: RectF, x: f32, y: f32) -> bool {
     let scale = st.effective_scale();
     let (pad_l, pad_t) = st
@@ -8589,7 +9318,7 @@ fn handle_iframe_click(st: &mut PageState, hwnd: HWND, iframe_node: NodeId, box_
         .unwrap_or((0.0, 0.0));
     let lx = x - box_rect.x - pad_l;
     let ly = y - box_rect.y - pad_t;
-    let nav_action: Option<(String, bool)> = {
+    let (nav_action, focus_input): (Option<(String, IframeNavTarget)>, Option<NodeId>) = {
         let Some(sf) = st.subframes.get_mut(&iframe_node) else {
             return false;
         };
@@ -8623,31 +9352,53 @@ fn handle_iframe_click(st: &mut PageState, hwnd: HWND, iframe_node: NodeId, box_
         if sf.doc.borrow().mutation_ver != before_v {
             sf.dirty = true;
         }
-        if !prevented {
+        let hit_editable = is_editable_input(&sf.doc.borrow(), sub_hit.node).then_some(sub_hit.node);
+        let nav = if !prevented {
             if let Some(ref href) = sub_hit.link_href {
-                let target_blank = sub_hit
+                let target = sub_hit
                     .link_node
-                    .and_then(|ln| sf.doc.borrow().get_attr(ln, "target").map(String::from))
-                    .is_some_and(|t| t == "_blank" || t == "_top");
+                    .and_then(|ln| sf.doc.borrow().get_attr(ln, "target").map(|t| t.trim().to_ascii_lowercase()));
+                let nav_t = match target.as_deref() {
+                    Some("_blank") => IframeNavTarget::NewTab,
+                    Some("_top") | Some("_parent") => IframeNavTarget::ParentPage,
+                    _ => IframeNavTarget::SelfFrame,
+                };
                 ParsedUrl::parse(&sf.url)
                     .and_then(|b| b.resolve(href))
-                    .map(|u| (u.raw, target_blank))
+                    .map(|u| (u.raw, nav_t))
             } else {
                 None
             }
         } else {
             None
-        }
+        };
+        (nav, hit_editable)
     };
+    if let Some(inp) = focus_input {
+        set_focus_node(st, None);
+        if st.focused_subframe != Some((iframe_node, inp)) {
+            clear_subframe_focus(st);
+            st.focused_subframe = Some((iframe_node, inp));
+            if let Some(sf) = st.subframes.get_mut(&iframe_node) {
+                sf.js.dispatch_focus_event(inp, "focus", None);
+                sf.js.dispatch_focus_event(inp, "focusin", None);
+                sf.dirty = true;
+            }
+        }
+    } else {
+        clear_subframe_focus(st);
+    }
     st.flush_subframe_messages(iframe_node);
     st.flush_js_all();
-    if let Some((next_url, open_tab)) = nav_action {
-        if open_tab {
-            post(Ev::OpenTab(st.tab_id, next_url));
-        } else {
-            let seq = st.nav_seq;
-            st.requested_iframes.insert(iframe_node, next_url.clone());
-            st.spawn_iframe_fetch(seq, iframe_node, next_url);
+    if let Some((next_url, nav_t)) = nav_action {
+        match nav_t {
+            IframeNavTarget::NewTab => post(Ev::OpenTab(st.tab_id, next_url)),
+            IframeNavTarget::ParentPage => st.navigate_opt(&next_url, true, false),
+            IframeNavTarget::SelfFrame => {
+                let seq = st.nav_seq;
+                st.requested_iframes.insert(iframe_node, next_url.clone());
+                st.spawn_iframe_fetch(seq, iframe_node, next_url);
+            }
         }
     }
     unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
@@ -8834,11 +9585,13 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                     let canvas = Canvas::new(surf.dc);
                     let p_media = st.paint_media_map();
                     let s = &mut *st;
-                    if s.fullscreen_node
-                        .is_some_and(|nid| s.media_players.contains_key(&nid))
-                        && s.reader_overlay.is_none()
-                    {
+                    if let Some((fs_vid, bar_h)) = s.fullscreen_video_and_bar_h().filter(|_| s.reader_overlay.is_none()) {
                         canvas.fill(&RECT { left: 0, top: 0, right: w, bottom: h }, 0x0000_0000);
+                        if bar_h > 0 {
+                            let mstate = p_media.get(&fs_vid).copied().unwrap_or((false, 0.0, 0.0, false));
+                            let scale = s.effective_scale();
+                            paint_fullscreen_video_bar(&canvas, w, h, bar_h, scale, mstate, &mut s.fonts);
+                        }
                     } else if let Some(ov) = s.reader_overlay.as_ref() {
                         let empty_imgs = HashMap::new();
                         let empty_iframes: HashMap<NodeId, (&Surface, i32, i32)> = HashMap::new();
@@ -8871,12 +9624,21 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                                 dark: s.dark,
                                 error: q.error,
                             });
-                            let caret = s.focused.map(|node| InputCaret {
-                                node,
-                                caret: s.focused_caret,
-                                sel_anchor: s.focused_sel,
-                            });
-                            let ime_pre = (!s.ime_preedit.is_empty()).then_some(s.ime_preedit.as_str());
+                            let find_active = s.find_open && s.find_focused;
+                            let caret = if find_active {
+                                None
+                            } else {
+                                s.focused.map(|node| InputCaret {
+                                    node,
+                                    caret: s.focused_caret,
+                                    sel_anchor: s.focused_sel,
+                                })
+                            };
+                            let ime_pre = if (find_active || s.focused.is_some()) && !s.ime_preedit.is_empty() {
+                                Some(s.ime_preedit.as_str())
+                            } else {
+                                None
+                            };
                             let iframe_map: HashMap<NodeId, (&Surface, i32, i32)> = s
                                 .subframes
                                 .iter()
@@ -8929,7 +9691,12 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                             dark: s.dark,
                             height: 220,
                         };
-                        render_inspector_overlay(&canvas, &insp, w, h, &mut s.fonts);
+                        let insp_ime = (!(s.find_open && s.find_focused)
+                            && s.focused.is_none()
+                            && s.focused_subframe.is_none()
+                            && !s.ime_preedit.is_empty())
+                            .then_some(s.ime_preedit.as_str());
+                        render_inspector_overlay_with_ime(&canvas, &insp, insp_ime, w, h, &mut s.fonts);
                     }
                     surf.copy_to(dc, 0, 0);
                 }
@@ -9028,7 +9795,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                         })
                 } else {
                     st.selection
-                        .and_then(|sel| st.layout.as_ref().map(|r| extract_selected_text_2d(r, sel, &HashMap::new())))
+                        .and_then(|sel| st.layout.as_ref().map(|r| extract_selected_text_2d_scrolled(r, sel, st.scroll_x, st.scroll_y, &HashMap::new())))
                         .filter(|s| !s.trim().is_empty())
                 };
                 let ext_items = if st.private {
@@ -9609,6 +10376,16 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 }
                 st.js.set_user_gesture(true);
                 st.quick_tip = None;
+                if st.reader_overlay.is_none() {
+                    if let Some((vid_nid, bar_h)) = st.fullscreen_video_and_bar_h() {
+                        if bar_h > 0 && y >= (st.vh - bar_h) as f32 {
+                            st.mouse_down_node = Some(vid_nid);
+                            st.mouse_down_pos = (x, y);
+                            st.js.set_user_gesture(false);
+                            return LRESULT(0);
+                        }
+                    }
+                }
                 let px = x + st.scroll_x;
                 let py = y + st.scroll_y;
                 st.selection = None;
@@ -9649,9 +10426,14 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                     };
                     let via_label = eff_node != h.node;
                     let ctrl_disabled = st.doc.borrow().is_control_disabled(eff_node);
+                    if !st.subframes.contains_key(&h.node) {
+                        clear_subframe_focus(&mut st);
+                    }
                     if !md_prevented {
                         if is_input {
                             if !ctrl_disabled {
+                                let was_focused = st.focused == Some(eff_node);
+                                let prev_caret = if was_focused { st.focused_caret } else { 0 };
                                 set_focus_node(&mut st, Some(eff_node));
                                 let (is_rng, is_file, is_clr) = {
                                     let d = st.doc.borrow();
@@ -9665,7 +10447,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                                             st.dispatch_event_all(eff_node, "change");
                                         }
                                     } else if !is_file && !is_clr {
-                                        let caret = estimate_input_caret(&mut st, eff_node, h.box_rect, x, y);
+                                        let caret = estimate_input_caret(&mut st, eff_node, h.box_rect, prev_caret, x, y);
                                         st.focused_caret = caret;
                                         st.focused_sel = None;
                                         st.sync_selection_to_bridge();
@@ -9743,6 +10525,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                         st.relayout();
                     }
                 } else {
+                    clear_subframe_focus(&mut st);
                     set_focus_node(&mut st, None);
                     st.flush_js_all();
                     st.relayout();
@@ -9840,6 +10623,15 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                     }
                 }
                 if !was_sb_drag {
+                    if st.reader_overlay.is_none() {
+                        if let Some((vid_nid, bar_h)) = st.fullscreen_video_and_bar_h() {
+                            if bar_h > 0 && y >= (st.vh - bar_h) as f32 {
+                                handle_fullscreen_bar_click(&mut st, hwnd, vid_nid, x);
+                                st.js.set_user_gesture(false);
+                                return Some(env_c);
+                            }
+                        }
+                    }
                     let hit = st.layout.as_ref().and_then(|r| hit_test(r, x, y, st.scroll_x, st.scroll_y, st.vh.max(1) as f32));
                     if let Some(h) = hit {
                         let up_init = make_mouse_init(&st, x, y, Some(h.box_rect), 0, 0, 1, None);
@@ -9963,6 +10755,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
             let mut pt = POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 };
             let _ = ScreenToClient(hwnd, &mut pt);
             let (x, y) = (pt.x as f32, pt.y as f32);
+            let mut zoom_change: Option<(u64, f64, f64)> = None;
             let env_opt = PAGES.with(|m| m.borrow().get(&key).cloned()).and_then(|st_rc| {
                 let mut st = st_rc.try_borrow_mut().ok()?;
                 let env_c = st.env.clone();
@@ -9992,11 +10785,18 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                     return Some(env_c);
                 }
                 if ctrl {
+                    let old = st.zoom as f64;
                     let step = if delta > 0.0 { 0.1f32 } else { -0.1f32 };
                     st.zoom = (st.zoom + step).clamp(0.3, 4.0);
+                    let new_z = st.zoom as f64;
+                    st.selection = None;
+                    st.drag_start = None;
                     st.relayout();
                     st.update_media_queries_all();
                     st.flush_js_all();
+                    if (new_z - old).abs() > 1e-6 {
+                        zoom_change = Some((st.tab_id, old, new_z));
+                    }
                 } else if hit
                     .as_ref()
                     .is_some_and(|h| st.subframes.contains_key(&h.node) && handle_iframe_wheel(&mut st, hwnd, h.node, delta, shift))
@@ -10041,6 +10841,9 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 }
                 Some(env_c)
             });
+            if let Some((tid, old, new_z)) = zoom_change {
+                broadcast_tab_zoom(tid, old, new_z);
+            }
             if let Some(env) = env_opt { rearm_loop_timer(&env); }
             return LRESULT(0);
         }
@@ -10112,6 +10915,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                         ImmReleaseContext(hwnd, himc);
                     }
                     st.ime_preedit.clear();
+                    st.ime_composing = true;
                     if let Some(fid) = st.focused {
                         if is_editable_input(&st.doc.borrow(), fid) {
                             st.dispatch_event_all(fid, "compositionstart");
@@ -10153,6 +10957,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                                 st.flush_js_all();
                             }
                         }
+                        st.ime_composing = false;
                         let _ = InvalidateRect(Some(hwnd), None, false);
                         handled = true;
                     }
@@ -10174,10 +10979,12 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 let env_c = st.env.clone();
                 let had_pre = !st.ime_preedit.is_empty();
                 st.ime_preedit.clear();
-                if let Some(fid) = st.focused {
-                    if is_editable_input(&st.doc.borrow(), fid) {
-                        st.dispatch_event_all(fid, "compositionend");
-                        st.flush_js_all();
+                if std::mem::take(&mut st.ime_composing) {
+                    if let Some(fid) = st.focused {
+                        if is_editable_input(&st.doc.borrow(), fid) {
+                            st.dispatch_event_all(fid, "compositionend");
+                            st.flush_js_all();
+                        }
                     }
                 }
                 if had_pre {
@@ -10337,7 +11144,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                             _ => {}
                         }
                     }
-                } else if st.inspector_open && st.focused.is_none() {
+                } else if st.inspector_open && st.focused.is_none() && st.focused_subframe.is_none() {
                     match VIRTUAL_KEY(vk) {
                         VK_BACK => {
                             st.inspector_repl.pop();
@@ -10420,7 +11227,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                             crate::clip_set_text(hwnd, &txt);
                         }
                     } else if let (Some(sel), Some(root)) = (st.selection, st.layout.as_ref()) {
-                        crate::clip_set_text(hwnd, &extract_selected_text_2d(root, sel, &HashMap::new()));
+                        crate::clip_set_text(hwnd, &extract_selected_text_2d_scrolled(root, sel, st.scroll_x, st.scroll_y, &HashMap::new()));
                     }
                     early = true;
                 } else if ctrl && !alt && !shift && VIRTUAL_KEY(vk) == VK_X {
@@ -10548,6 +11355,61 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                         }
                     }
                 }
+                if !early && st.focused.is_none() {
+                    if let Some((sf_nid, sf_inp)) = st.focused_subframe {
+                        let (kname, kcode) = vk_to_key_code(vk, shift);
+                        let handled_sf = if let Some(sf) = st.subframes.get_mut(&sf_nid) {
+                            sf.js.dispatch_keyboard_event(sf_inp, "keydown", kname, kcode, ctrl, shift, alt);
+                            let sf_prev = sf.js.was_prevented();
+                            if !sf_prev {
+                                match VIRTUAL_KEY(vk) {
+                                    VK_BACK => {
+                                        if is_editable_input(&sf.doc.borrow(), sf_inp) {
+                                            let changed = {
+                                                let mut d = sf.doc.borrow_mut();
+                                                d.elem_mut(sf_inp).is_some_and(|e| e.value.pop().is_some())
+                                            };
+                                            if changed {
+                                                sf.js.dispatch_event(sf_inp, "input");
+                                                sf.dirty = true;
+                                            }
+                                        }
+                                    }
+                                    VK_RETURN => {
+                                        let (is_ta, editable) = {
+                                            let d = sf.doc.borrow();
+                                            (d.elem(sf_inp).is_some_and(|e| e.tag == "textarea"), is_editable_input(&d, sf_inp))
+                                        };
+                                        if is_ta && editable {
+                                            let mut d = sf.doc.borrow_mut();
+                                            let max_len = control_maxlength(&d, sf_inp);
+                                            if let Some(e) = d.elem_mut(sf_inp) {
+                                                let len = e.value.chars().count();
+                                                replace_char_range(&mut e.value, len, len, "\n", max_len);
+                                            }
+                                            drop(d);
+                                            sf.js.dispatch_event(sf_inp, "input");
+                                            sf.dirty = true;
+                                        } else {
+                                            sf.js.dispatch_event(sf_inp, "change");
+                                            sf.dirty = true;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            true
+                        } else {
+                            false
+                        };
+                        if handled_sf {
+                            st.flush_subframe_messages(sf_nid);
+                            st.flush_js_all();
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                            early = true;
+                        }
+                    }
+                }
                 if !early {
                     let target = st.focused.unwrap_or_else(|| {
                         let d = st.doc.borrow();
@@ -10619,7 +11481,8 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                                             st.focused_sel = None;
                                         }
                                         st.focused_caret = if is_ta && !ctrl {
-                                            textarea_line_bounds(&val, c).0
+                                            let (font_px, bold, italic, mono, families, bw, _) = input_style_and_box(&st, fid);
+                                            textarea_line_bounds(&val, font_px, bold, italic, mono, &families, bw, c).0
                                         } else {
                                             0
                                         };
@@ -10652,7 +11515,8 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                                             st.focused_sel = None;
                                         }
                                         st.focused_caret = if is_ta && !ctrl {
-                                            textarea_line_bounds(&val, c).1
+                                            let (font_px, bold, italic, mono, families, bw, _) = input_style_and_box(&st, fid);
+                                            textarea_line_bounds(&val, font_px, bold, italic, mono, &families, bw, c).1
                                         } else {
                                             len
                                         };
@@ -10817,7 +11681,8 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                                         } else {
                                             st.focused_sel = None;
                                         }
-                                        st.focused_caret = textarea_move_vert(&val, c, VIRTUAL_KEY(vk) == VK_UP);
+                                        let (font_px, bold, italic, mono, families, bw, _) = input_style_and_box(&st, fid);
+                                        st.focused_caret = textarea_move_vert(&val, font_px, bold, italic, mono, &families, bw, c, VIRTUAL_KEY(vk) == VK_UP);
                                         st.sync_selection_to_bridge();
                                         let _ = InvalidateRect(Some(hwnd), None, false);
                                     } else {
@@ -10912,13 +11777,23 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                     let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                     let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                     let alt = GetKeyState(VK_MENU.0 as i32) < 0;
-                    let target = st.focused.unwrap_or_else(|| {
-                        let d = st.doc.borrow();
-                        d.body().unwrap_or(d.root)
-                    });
                     let (kname, kcode) = vk_to_key_code(vk, shift);
-                    st.dispatch_keyboard_event_all(target, "keyup", kname, kcode, ctrl, shift, alt);
-                    st.flush_js_all();
+                    if st.focused.is_none() && st.focused_subframe.is_some() {
+                        if let Some((sf_nid, sf_inp)) = st.focused_subframe {
+                            if let Some(sf) = st.subframes.get_mut(&sf_nid) {
+                                sf.js.dispatch_keyboard_event(sf_inp, "keyup", kname, kcode, ctrl, shift, alt);
+                            }
+                            st.flush_subframe_messages(sf_nid);
+                            st.flush_js_all();
+                        }
+                    } else {
+                        let target = st.focused.unwrap_or_else(|| {
+                            let d = st.doc.borrow();
+                            d.body().unwrap_or(d.root)
+                        });
+                        st.dispatch_keyboard_event_all(target, "keyup", kname, kcode, ctrl, shift, alt);
+                        st.flush_js_all();
+                    }
                     Some(st.env.clone())
                 } else {
                     None
@@ -11176,11 +12051,43 @@ mod tests {
         assert_eq!(yt_js.eval("rOut").unwrap().to_str_val(), "42");
 
         let txt = "abc\ndefgh\nij";
-        assert_eq!(textarea_line_bounds(txt, 5), (4, 9));
-        assert_eq!(textarea_move_vert(txt, 6, true), 2);
-        assert_eq!(textarea_move_vert(txt, 6, false), 12);
-        assert_eq!(textarea_move_vert(txt, 1, true), 0);
-        assert_eq!(textarea_move_vert(txt, 11, false), 12);
+        assert_eq!(textarea_line_bounds(txt, 14.0, false, false, true, &[], 400.0, 5), (4, 9));
+        assert_eq!(textarea_move_vert(txt, 14.0, false, false, true, &[], 400.0, 6, true), 2);
+        assert_eq!(textarea_move_vert(txt, 14.0, false, false, true, &[], 400.0, 6, false), 12);
+        assert_eq!(textarea_move_vert(txt, 14.0, false, false, true, &[], 400.0, 1, true), 0);
+        assert_eq!(textarea_move_vert(txt, 14.0, false, false, true, &[], 400.0, 11, false), 12);
+
+        let mut agg = RuntimeMsgResult::NoListeners;
+        merge_runtime_msg_res(&mut agg, RuntimeMsgResult::Rejected("boom".into()));
+        assert!(matches!(agg, RuntimeMsgResult::Rejected(ref s) if s == "boom"));
+        merge_runtime_msg_res(&mut agg, RuntimeMsgResult::Deferred);
+        assert!(matches!(agg, RuntimeMsgResult::Rejected(ref s) if s == "boom"));
+        merge_runtime_msg_res(&mut agg, RuntimeMsgResult::Immediate(json!(7)));
+        assert!(matches!(agg, RuntimeMsgResult::Immediate(ref v) if v == &json!(7)));
+
+        let ms = default_media_snapshot();
+        assert_eq!(ms.volume, 1.0);
+        assert_eq!(ms.playback_rate, 1.0);
+        assert!(ms.paused);
+
+        let (play_w, track_l, track_r, right_w, fs_w) = fullscreen_bar_layout(1280, 1.5);
+        assert_eq!(play_w, 54);
+        assert_eq!(track_l, 54);
+        assert!(track_r > track_l + 200);
+        assert!(right_w > fs_w && fs_w > 0);
+
+        let wrapped = "aaaa bbbb cccc dddd";
+        let (ws, we) = textarea_line_bounds(wrapped, 14.0, false, false, true, &[], 90.0, 0);
+        assert_eq!(ws, 0);
+        assert!(we < wrapped.len());
+        let down_c = textarea_move_vert(wrapped, 14.0, false, false, true, &[], 90.0, 1, false);
+        assert!(down_c > we);
+
+        crate::gfx::startup();
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="0 0 40 20"><rect width="40" height="20" fill="#000"/></svg>"##;
+        let (img_opt, svg_s) = decode_web_image(svg, "image/svg+xml", 2.0);
+        assert_eq!(svg_s, Some(2.0));
+        assert_eq!(img_opt.expect("scaled svg").size(), (80, 40));
 
         assert_eq!(html_escape("<script>&\"'"), "&lt;script&gt;&amp;&quot;&#39;");
         assert!(origin_matches("*", "https://a.example/x"));

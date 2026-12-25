@@ -282,17 +282,100 @@ fn close_tag(doc: &Document, open: &mut Vec<NodeId>, tag: &str) {
     }
 }
 
-fn auto_close_before(doc: &Document, open: &mut Vec<NodeId>, next_tag: &str) {
+fn closes_p(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "div"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "ul"
+            | "ol"
+            | "li"
+            | "table"
+            | "form"
+            | "header"
+            | "footer"
+            | "main"
+            | "section"
+            | "article"
+            | "nav"
+            | "aside"
+            | "blockquote"
+            | "pre"
+            | "hr"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "fieldset"
+            | "figure"
+            | "figcaption"
+            | "address"
+            | "details"
+            | "summary"
+            | "dialog"
+            | "hgroup"
+            | "menu"
+            | "search"
+    )
+}
+
+fn is_p_scope_boundary(tag: &str) -> bool {
+    matches!(
+        tag,
+        "table" | "td" | "th" | "caption" | "button" | "template" | "svg" | "math" | "body" | "html"
+    )
+}
+
+fn auto_close_before(doc: &mut Document, open: &mut Vec<NodeId>, next_tag: &str) {
     match next_tag {
         "tr" => {
             if let Some(pos) = open.iter().rposition(|&id| {
                 doc.elem(id)
                     .is_some_and(|e| matches!(e.tag.as_str(), "table" | "thead" | "tbody" | "tfoot"))
             }) {
-                if open[pos + 1..].iter().any(|&id| {
+                let blocked = open[pos + 1..].iter().any(|&id| {
                     doc.elem(id)
-                        .is_some_and(|e| matches!(e.tag.as_str(), "tr" | "td" | "th"))
-                }) {
+                        .is_some_and(|e| matches!(e.tag.as_str(), "template" | "svg" | "math"))
+                });
+                if !blocked {
+                    let ancestor_id = open[pos];
+                    let is_table = doc.elem(ancestor_id).is_some_and(|e| e.tag == "table");
+                    if is_table
+                        || open[pos + 1..].iter().any(|&id| {
+                            doc.elem(id)
+                                .is_some_and(|e| matches!(e.tag.as_str(), "tr" | "td" | "th"))
+                        })
+                    {
+                        open.truncate(pos + 1);
+                    }
+                    if is_table {
+                        let tbody = doc.create_element("tbody", Vec::new());
+                        doc.append_child(ancestor_id, tbody);
+                        open.push(tbody);
+                    }
+                }
+            }
+            return;
+        }
+        "thead" | "tbody" | "tfoot" => {
+            if let Some(pos) = open
+                .iter()
+                .rposition(|&id| doc.elem(id).is_some_and(|e| e.tag == "table"))
+            {
+                let blocked = open[pos + 1..].iter().any(|&id| {
+                    doc.elem(id)
+                        .is_some_and(|e| matches!(e.tag.as_str(), "template" | "svg" | "math"))
+                });
+                if !blocked
+                    && open[pos + 1..].iter().any(|&id| {
+                        doc.elem(id)
+                            .is_some_and(|e| matches!(e.tag.as_str(), "thead" | "tbody" | "tfoot"))
+                    })
+                {
                     open.truncate(pos + 1);
                 }
             }
@@ -324,9 +407,23 @@ fn auto_close_before(doc: &Document, open: &mut Vec<NodeId>, next_tag: &str) {
                     open.truncate(pos + 1);
                 }
             }
-            return;
         }
         _ => {}
+    }
+
+    if closes_p(next_tag) {
+        for idx in (1..open.len()).rev() {
+            let Some(tag) = doc.elem(open[idx]).map(|e| e.tag.as_str()) else {
+                continue;
+            };
+            if tag == "p" {
+                open.truncate(idx);
+                break;
+            }
+            if is_p_scope_boundary(tag) {
+                break;
+            }
+        }
     }
 
     let top_tag = open
@@ -334,35 +431,6 @@ fn auto_close_before(doc: &Document, open: &mut Vec<NodeId>, next_tag: &str) {
         .and_then(|&id| doc.elem(id))
         .map(|e| e.tag.as_str());
     let should_close = match (top_tag, next_tag) {
-        (Some("p"), t)
-            if matches!(
-                t,
-                "p" | "div"
-                    | "h1"
-                    | "h2"
-                    | "h3"
-                    | "h4"
-                    | "h5"
-                    | "h6"
-                    | "ul"
-                    | "ol"
-                    | "li"
-                    | "table"
-                    | "form"
-                    | "header"
-                    | "footer"
-                    | "main"
-                    | "section"
-                    | "article"
-                    | "nav"
-                    | "aside"
-                    | "blockquote"
-                    | "pre"
-                    | "hr"
-            ) =>
-        {
-            true
-        }
         (Some("dt" | "dd"), "dt" | "dd") => true,
         (Some("option"), "option" | "optgroup") => true,
         (Some("head"), "body") => true,
@@ -845,5 +913,54 @@ mod tests {
         assert_eq!(cd.text_content(cd.root), "AB");
         let scd = parse_html("<svg><text><![CDATA[a > b]]></text></svg>");
         assert_eq!(scd.text_content(scd.root), "a > b");
+    }
+
+    #[test]
+    fn implicit_tbody_and_nested_p_auto_closing() {
+        let tbl = parse_html("<table><tr><td>A</td></tr></table>");
+        let table = tbl.query_selector(tbl.root, "table").unwrap();
+        let tbody = tbl.query_selector(tbl.root, "tbody").unwrap();
+        let tr = tbl.query_selector(tbl.root, "tr").unwrap();
+        let td = tbl.query_selector(tbl.root, "td").unwrap();
+        assert_eq!(tbl.parent_of(tbody), Some(table));
+        assert_eq!(tbl.parent_of(tr), Some(tbody));
+        assert_eq!(tbl.parent_of(td), Some(tr));
+        assert_eq!(tbl.text_content(td), "A");
+
+        let explicit = parse_html("<table><thead><tr><th>H</th></tr></thead><tr><td>B</td></tr><tfoot><tr><td>F</td></tr></tfoot></table>");
+        let ex_table = explicit.query_selector(explicit.root, "table").unwrap();
+        let ex_thead = explicit.query_selector(explicit.root, "thead").unwrap();
+        let ex_tbody = explicit.query_selector(explicit.root, "tbody").unwrap();
+        let ex_tfoot = explicit.query_selector(explicit.root, "tfoot").unwrap();
+        assert_eq!(explicit.parent_of(ex_thead), Some(ex_table));
+        assert_eq!(explicit.parent_of(ex_tbody), Some(ex_table));
+        assert_eq!(explicit.parent_of(ex_tfoot), Some(ex_table));
+        assert_eq!(explicit.query_selector_all(ex_table, "tbody").len(), 1);
+
+        let p_div = parse_html("<p><b>Hello<div>World</div>");
+        let p = p_div.query_selector(p_div.root, "p").unwrap();
+        let b = p_div.query_selector(p_div.root, "b").unwrap();
+        let div = p_div.query_selector(p_div.root, "div").unwrap();
+        assert_eq!(p_div.parent_of(b), Some(p));
+        assert_eq!(p_div.parent_of(div), Some(p_div.root));
+        assert!(p_div.query_selector(p, "div").is_none());
+        assert_eq!(p_div.text_content(div), "World");
+
+        let html5_p = parse_html("<p><span>A<details><summary>S</summary></details><p>B<figure><figcaption>C</figcaption></figure><p>D<search>E</search><p>F<dl><dt>T<dd>V</dl>");
+        assert_eq!(html5_p.query_selector_all(html5_p.root, "p").len(), 4);
+        for p_id in html5_p.query_selector_all(html5_p.root, "p") {
+            assert!(html5_p.query_selector(p_id, "details").is_none());
+            assert!(html5_p.query_selector(p_id, "figure").is_none());
+            assert!(html5_p.query_selector(p_id, "search").is_none());
+            assert!(html5_p.query_selector(p_id, "dl").is_none());
+        }
+
+        let scoped = parse_html("<p><button><b>Hi<div>Inside</div></b></button>Tail</p>");
+        let sp = scoped.query_selector(scoped.root, "p").unwrap();
+        let sbtn = scoped.query_selector(scoped.root, "button").unwrap();
+        let sdiv = scoped.query_selector(scoped.root, "div").unwrap();
+        assert_eq!(scoped.parent_of(sbtn), Some(sp));
+        assert!(scoped.query_selector(sbtn, "div") == Some(sdiv));
+        assert!(scoped.text_content(sp).contains("Tail"));
     }
 }

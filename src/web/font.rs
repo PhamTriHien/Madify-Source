@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Gdi::{AddFontMemResourceEx, RemoveFontMemResourceEx};
 
 const MAX_FONT_BYTES: usize = 16 * 1024 * 1024;
 const LF_FACESIZE_MAX: usize = 31;
+
+static NEXT_FONT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct BitReader<'a> {
     data: &'a [u8],
@@ -566,6 +569,162 @@ pub fn parse_sfnt_family(sfnt: &[u8]) -> Option<String> {
     best.map(|(_, s)| s)
 }
 
+fn sfnt_checksum(data: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    let mut chunks = data.chunks_exact(4);
+    for c in &mut chunks {
+        sum = sum.wrapping_add(u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 4];
+        tail[..rem.len()].copy_from_slice(rem);
+        sum = sum.wrapping_add(u32::from_be_bytes(tail));
+    }
+    sum
+}
+
+fn build_windows_name_table(new_family: &str) -> Vec<u8> {
+    let fam_bytes: Vec<u8> = new_family
+        .encode_utf16()
+        .flat_map(|u| u.to_be_bytes())
+        .collect();
+    let reg_bytes: Vec<u8> = "Regular"
+        .encode_utf16()
+        .flat_map(|u| u.to_be_bytes())
+        .collect();
+    let ver_bytes: Vec<u8> = "Version 1.0"
+        .encode_utf16()
+        .flat_map(|u| u.to_be_bytes())
+        .collect();
+    let entries: [(u16, &[u8]); 6] = [
+        (1, &fam_bytes),
+        (2, &reg_bytes),
+        (3, &fam_bytes),
+        (4, &fam_bytes),
+        (5, &ver_bytes),
+        (6, &fam_bytes),
+    ];
+    let str_base = (6 + entries.len() * 12) as u16;
+    let mut tbl = Vec::new();
+    let mut strings = Vec::new();
+    tbl.extend_from_slice(&0u16.to_be_bytes());
+    tbl.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+    tbl.extend_from_slice(&str_base.to_be_bytes());
+    for (name_id, data) in entries {
+        tbl.extend_from_slice(&3u16.to_be_bytes());
+        tbl.extend_from_slice(&1u16.to_be_bytes());
+        tbl.extend_from_slice(&0x0409u16.to_be_bytes());
+        tbl.extend_from_slice(&name_id.to_be_bytes());
+        tbl.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        tbl.extend_from_slice(&(strings.len() as u16).to_be_bytes());
+        strings.extend_from_slice(data);
+    }
+    tbl.extend_from_slice(&strings);
+    tbl
+}
+
+fn rewrite_sfnt_family_name(sfnt: &[u8], new_family: &str) -> Option<Vec<u8>> {
+    if new_family.is_empty() || new_family.encode_utf16().count() > LF_FACESIZE_MAX {
+        return None;
+    }
+    if sfnt.len() < 12 {
+        return None;
+    }
+    let sig = &sfnt[..4];
+    if !matches!(sig, [0, 1, 0, 0] | b"OTTO" | b"true" | b"typ1") {
+        return None;
+    }
+    let num_tables = read_u16_be(sfnt, 4)? as usize;
+    if num_tables == 0 {
+        return None;
+    }
+    let dir_end = 12usize.checked_add(num_tables.checked_mul(16)?)?;
+    if dir_end > sfnt.len() {
+        return None;
+    }
+
+    let mut tables: Vec<([u8; 4], u32, Vec<u8>)> = Vec::with_capacity(num_tables);
+    let mut replaced_name = false;
+    let new_name = build_windows_name_table(new_family);
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        let tag: [u8; 4] = sfnt[rec..rec + 4].try_into().ok()?;
+        let orig_checksum = read_u32_be(sfnt, rec + 4)?;
+        let off = read_u32_be(sfnt, rec + 8)? as usize;
+        let len = read_u32_be(sfnt, rec + 12)? as usize;
+        let end = off.checked_add(len)?;
+        let payload = sfnt.get(off..end)?;
+        if &tag == b"name" {
+            let cs = sfnt_checksum(&new_name);
+            tables.push((tag, cs, new_name.clone()));
+            replaced_name = true;
+        } else if &tag == b"head" && payload.len() >= 12 {
+            let mut head = payload.to_vec();
+            head[8..12].fill(0);
+            let cs = sfnt_checksum(&head);
+            tables.push((tag, cs, head));
+        } else {
+            tables.push((tag, orig_checksum, payload.to_vec()));
+        }
+    }
+    if !replaced_name {
+        return None;
+    }
+    tables.sort_by_key(|(tag, _, _)| *tag);
+
+    let mut entry_selector = 0u16;
+    let mut pow2 = 1u16;
+    while (pow2 * 2) as usize <= num_tables {
+        pow2 *= 2;
+        entry_selector += 1;
+    }
+    let search_range = pow2 * 16;
+    let range_shift = (num_tables as u16)
+        .saturating_mul(16)
+        .saturating_sub(search_range);
+
+    let data_start = 12 + num_tables * 16;
+    let mut cur_off = data_start;
+    let mut pads = Vec::with_capacity(num_tables);
+    let mut head_off = None;
+    for (tag, _, payload) in &tables {
+        if tag == b"head" && payload.len() >= 12 {
+            head_off = Some(cur_off);
+        }
+        let pad = (4 - (payload.len() % 4)) % 4;
+        pads.push(pad);
+        cur_off = cur_off.checked_add(payload.len())?.checked_add(pad)?;
+    }
+
+    let mut out = Vec::with_capacity(cur_off);
+    out.extend_from_slice(sig);
+    out.extend_from_slice(&(num_tables as u16).to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_selector.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+
+    let mut write_off = data_start;
+    for ((tag, cs, payload), &pad) in tables.iter().zip(pads.iter()) {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&cs.to_be_bytes());
+        out.extend_from_slice(&(write_off as u32).to_be_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        write_off += payload.len() + pad;
+    }
+    for ((_, _, payload), pad) in tables.into_iter().zip(pads) {
+        out.extend_from_slice(&payload);
+        out.resize(out.len() + pad, 0);
+    }
+    if let Some(ho) = head_off {
+        let whole_checksum = sfnt_checksum(&out);
+        let adj = 0xB1B0_AFBAu32.wrapping_sub(whole_checksum);
+        out[ho + 8..ho + 12].copy_from_slice(&adj.to_be_bytes());
+    }
+    validate_sfnt(&out).ok()?;
+    Some(out)
+}
+
 struct RegisteredFace {
     weight: u16,
     italic: bool,
@@ -694,13 +853,19 @@ impl WebFontRegistry {
         raw: &[u8],
     ) -> Result<String, String> {
         let sfnt = decode_to_sfnt(raw)?;
-        let gdi_face = parse_sfnt_family(&sfnt)
+        let orig_face = parse_sfnt_family(&sfnt)
             .ok_or_else(|| "font missing SFNT name table family".to_string())?;
+        let seq = NEXT_FONT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let unique_face = format!("MDF_{:08X}", seq);
+        let (font_bytes, gdi_face) = match rewrite_sfnt_family_name(&sfnt, &unique_face) {
+            Some(rewritten) => (rewritten, unique_face),
+            None => (sfnt, orig_face),
+        };
         let mut num_fonts = 0u32;
         let handle = unsafe {
             AddFontMemResourceEx(
-                sfnt.as_ptr() as *const c_void,
-                sfnt.len() as u32,
+                font_bytes.as_ptr() as *const c_void,
+                font_bytes.len() as u32,
                 None,
                 &mut num_fonts,
             )
@@ -985,6 +1150,77 @@ mod tests {
             let fb = live.register_ext("TestDual", 400, false, viet, &b).unwrap();
             assert_eq!(live.resolve_ext("TestDual", 400, false, "Hello"), Some(fa.as_str()));
             assert_eq!(live.resolve_ext("TestDual", 400, false, "Tiếng Việt"), Some(fb.as_str()));
+        }
+    }
+
+    #[test]
+    fn rewrite_sfnt_family_name_produces_unique_gdi_faces_and_valid_checksums() {
+        let head_tbl = vec![0u8; 54];
+        let name_tbl = build_name_table("Roboto");
+        let extra_tbl = b"EXTRA_TABLE_DATA_123".to_vec();
+        let mut sfnt = vec![0, 1, 0, 0, 0, 3, 0, 32, 0, 1, 0, 16];
+        let data_start = 12 + 3 * 16;
+        let head_pad = (4 - (head_tbl.len() % 4)) % 4;
+        let name_pad = (4 - (name_tbl.len() % 4)) % 4;
+        let head_off = data_start;
+        let name_off = head_off + head_tbl.len() + head_pad;
+        let extra_off = name_off + name_tbl.len() + name_pad;
+        for (tag, cs, off, len) in [
+            (b"head", sfnt_checksum(&head_tbl), head_off, head_tbl.len()),
+            (b"name", sfnt_checksum(&name_tbl), name_off, name_tbl.len()),
+            (b"post", sfnt_checksum(&extra_tbl), extra_off, extra_tbl.len()),
+        ] {
+            sfnt.extend_from_slice(tag);
+            sfnt.extend_from_slice(&cs.to_be_bytes());
+            sfnt.extend_from_slice(&(off as u32).to_be_bytes());
+            sfnt.extend_from_slice(&(len as u32).to_be_bytes());
+        }
+        sfnt.extend_from_slice(&head_tbl);
+        sfnt.resize(sfnt.len() + head_pad, 0);
+        sfnt.extend_from_slice(&name_tbl);
+        sfnt.resize(sfnt.len() + name_pad, 0);
+        sfnt.extend_from_slice(&extra_tbl);
+
+        let copy_a = rewrite_sfnt_family_name(&sfnt, "MDF_000000A1").expect("rewrite A");
+        let copy_b = rewrite_sfnt_family_name(&sfnt, "MDF_000000B2").expect("rewrite B");
+        assert_eq!(parse_sfnt_family(&copy_a).as_deref(), Some("MDF_000000A1"));
+        assert_eq!(parse_sfnt_family(&copy_b).as_deref(), Some("MDF_000000B2"));
+        assert_ne!(parse_sfnt_family(&copy_a), parse_sfnt_family(&copy_b));
+        assert_eq!(sfnt_checksum(&copy_a), 0xB1B0_AFBA);
+        assert_eq!(sfnt_checksum(&copy_b), 0xB1B0_AFBA);
+
+        let num_tables = read_u16_be(&copy_a, 4).unwrap() as usize;
+        let mut saw_post = false;
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            let tag = &copy_a[rec..rec + 4];
+            let cs = read_u32_be(&copy_a, rec + 4).unwrap();
+            let off = read_u32_be(&copy_a, rec + 8).unwrap() as usize;
+            let len = read_u32_be(&copy_a, rec + 12).unwrap() as usize;
+            if tag == b"name" {
+                assert_eq!(cs, sfnt_checksum(&copy_a[off..off + len]));
+            } else if tag == b"post" {
+                assert_eq!(&copy_a[off..off + len], extra_tbl.as_slice());
+                saw_post = true;
+            }
+        }
+        assert!(saw_post);
+
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let arial_path = std::path::Path::new(&root).join("Fonts").join("arial.ttf");
+        if let Ok(arial) = std::fs::read(&arial_path) {
+            let mut reg = WebFontRegistry::default();
+            let f_latin = reg
+                .register_ext("Roboto", 400, false, Some("U+0000-00FF"), &arial)
+                .expect("register latin subset");
+            let f_viet = reg
+                .register_ext("Roboto", 400, false, Some("U+1EA0-1EF9"), &arial)
+                .expect("register viet subset");
+            assert!(f_latin.starts_with("MDF_"));
+            assert!(f_viet.starts_with("MDF_"));
+            assert_ne!(f_latin, f_viet);
+            assert_eq!(reg.resolve_ext("Roboto", 400, false, "Hello"), Some(f_latin.as_str()));
+            assert_eq!(reg.resolve_ext("Roboto", 400, false, "Tiếng Việt"), Some(f_viet.as_str()));
         }
     }
 }

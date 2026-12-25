@@ -1,5 +1,5 @@
 use crate::web::css::{self, ComputedStyle};
-use crate::web::dom::{CanvasBuffer, Document, DomMutation, NodeId, NodeKind};
+use crate::web::dom::{CanvasBuffer, Document, DomMutation, FormFieldValue, NodeId, NodeKind};
 use crate::web::ext_runtime::{ExtRuntime, HostCmd};
 use crate::web::html;
 use crate::web::net::{self, CookieJar, CredentialsMode, HttpRequest, HttpResponse, NetErr, RedirectMode, WsEvent};
@@ -13,7 +13,9 @@ use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
 
 const MAX_STEPS: usize = 8_000_000;
 const MAX_DEPTH: usize = 256;
@@ -1016,6 +1018,7 @@ fn make_error_obj_with_proto(proto: Rc<RefCell<JsObject>>, kind: &str, msg: &str
 pub struct Scope {
     vars: HashMap<String, JsVal>,
     consts: HashMap<String, ()>,
+    pub lexical_vars: HashSet<String>,
     parent: Option<EnvRef>,
     is_fn_scope: bool,
     class_id: Option<u64>,
@@ -1025,10 +1028,10 @@ pub type EnvRef = Rc<RefCell<Scope>>;
 impl Scope {
     pub fn new(parent: Option<EnvRef>) -> EnvRef {
         let is_fn_scope = parent.is_none();
-        Rc::new(RefCell::new(Self { vars: HashMap::new(), consts: HashMap::new(), parent, is_fn_scope, class_id: None }))
+        Rc::new(RefCell::new(Self { vars: HashMap::new(), consts: HashMap::new(), lexical_vars: HashSet::new(), parent, is_fn_scope, class_id: None }))
     }
     fn new_fn(parent: EnvRef) -> EnvRef {
-        Rc::new(RefCell::new(Self { vars: HashMap::new(), consts: HashMap::new(), parent: Some(parent), is_fn_scope: true, class_id: None }))
+        Rc::new(RefCell::new(Self { vars: HashMap::new(), consts: HashMap::new(), lexical_vars: HashSet::new(), parent: Some(parent), is_fn_scope: true, class_id: None }))
     }
     fn enclosing_class_id(&self) -> Option<u64> {
         if let Some(id) = self.class_id { return Some(id); }
@@ -1078,10 +1081,11 @@ pub struct PendingFetch {
 
 #[derive(Clone, Debug)]
 pub enum RuntimeMsgResult {
+    NoListeners,
     Immediate(Value),
+    Rejected(String),
     Deferred,
     NoReply,
-    NoListeners,
 }
 
 pub enum OutExtMsg {
@@ -1091,7 +1095,7 @@ pub enum OutExtMsg {
     PortConnect { ext_id: String, port_id: u64, name: String, from_user_script: bool },
     PortMessage { ext_id: String, port_id: u64, message: Value, from_bg: bool },
     PortDisconnect { ext_id: String, port_id: u64, from_bg: bool },
-    AsyncReply { reply_id: u64, value: Value },
+    AsyncReply { reply_id: u64, value: Result<Value, String> },
     ScriptEvalDone { reply_id: u64, res: Result<Value, String> },
 }
 
@@ -1446,12 +1450,15 @@ pub struct JsCtx {
     perf_entries: Vec<(String, String, f64, f64)>,
     console_timers: HashMap<String, Instant>,
     console_counts: HashMap<String, u64>,
+    active_event_paths: Vec<(usize, Vec<NodeId>, NodeId)>,
 }
 
 impl JsCtx {
     fn clear_cycles(&mut self) {
         self.global.borrow_mut().vars.clear();
         self.global.borrow_mut().consts.clear();
+        self.global.borrow_mut().lexical_vars.clear();
+        self.active_event_paths.clear();
         self.active_classes.clear();
         self.listeners.clear();
         self.node_expandos.clear();
@@ -1724,6 +1731,7 @@ impl JsEngine {
             perf_entries: Vec::new(),
             console_timers: HashMap::new(),
             console_counts: HashMap::new(),
+            active_event_paths: Vec::new(),
         };
         install_builtins(&global, &mut ctx);
         if let (Some(rt), Some(eid)) = (ext_rt, ext_id.as_deref()) {
@@ -2099,7 +2107,6 @@ impl JsEngine {
                 self.ctx.resolve_promise(&p, jv);
             }
             Err(e) => {
-                self.ctx.last_error = Some(e.clone());
                 let err = make_error_obj_with_proto(self.ctx.protos.error_proto.clone(), "Error", &e);
                 self.ctx.reject_promise(&p, err);
             }
@@ -2119,7 +2126,6 @@ impl JsEngine {
                 self.ctx.resolve_promise(&p, jv);
             }
             Err(e) => {
-                self.ctx.last_error = Some(e.clone());
                 let err = make_error_obj_with_proto(self.ctx.protos.error_proto.clone(), "Error", &e);
                 self.ctx.reject_promise(&p, err);
             }
@@ -2249,50 +2255,66 @@ impl JsEngine {
         let msg_v = JsVal::from_json_with_protos(message, &self.ctx.protos);
         let snd_v = JsVal::from_json_with_protos(sender, &self.ctx.protos);
         let reply_slot: Rc<RefCell<Option<Value>>> = Rc::new(RefCell::new(None));
+        let err_slot: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let sent = Rc::new(Cell::new(false));
+        let in_dispatch = Rc::new(Cell::new(true));
         let mut deferred = false;
-        let mut immediate: Option<RuntimeMsgResult> = None;
         for cb in list {
             let slot = reply_slot.clone();
             let sent_flag = sent.clone();
-            let in_dispatch = Rc::new(Cell::new(true));
             let in_disp_cb = in_dispatch.clone();
+            let in_sync_call = Rc::new(Cell::new(true));
+            let in_sync_cb = in_sync_call.clone();
             let allow_async = Rc::new(Cell::new(true));
             let allow_async_cb = allow_async.clone();
             let send_resp = nf(move |c, _, args| {
                 if sent_flag.get() { return Ok(JsVal::Undef); }
-                if !in_disp_cb.get() && !allow_async_cb.get() { return Ok(JsVal::Undef); }
+                if !in_sync_cb.get() && !allow_async_cb.get() { return Ok(JsVal::Undef); }
                 sent_flag.set(true);
                 let first = args.first().cloned().unwrap_or(JsVal::Undef).to_json();
                 if in_disp_cb.get() {
                     *slot.borrow_mut() = Some(first);
                 } else {
-                    c.out_ext_msgs.push(OutExtMsg::AsyncReply { reply_id, value: first });
+                    c.out_ext_msgs.push(OutExtMsg::AsyncReply { reply_id, value: Ok(first) });
                 }
                 Ok(JsVal::Undef)
             });
             self.ctx.steps = 0;
-            let ret = call_val(&mut self.ctx, &cb, JsVal::Undef, vec![msg_v.clone(), snd_v.clone(), send_resp.clone()]);
-            in_dispatch.set(false);
-            if sent.get() && immediate.is_none() {
-                if let Some(val) = reply_slot.borrow_mut().take() {
-                    immediate = Some(RuntimeMsgResult::Immediate(val));
-                }
-            }
+            let ret = call_val(&mut self.ctx, &cb, JsVal::Undef, vec![msg_v.clone(), snd_v.clone(), send_resp]);
+            in_sync_call.set(false);
             match ret {
                 Ok(JsVal::Bool(true)) => {
                     deferred = true;
                 }
                 Ok(JsVal::Promise(p)) => {
                     deferred = true;
-                    let sr_ok = send_resp.clone();
-                    let sr_err = send_resp;
+                    let slot_ok = reply_slot.clone();
+                    let sent_ok = sent.clone();
+                    let in_disp_ok = in_dispatch.clone();
                     let on_ok = nf(move |c, _, a| {
-                        let v = a.into_iter().next().unwrap_or(JsVal::Undef);
-                        call_val(c, &sr_ok, JsVal::Undef, vec![v])
+                        if sent_ok.get() { return Ok(JsVal::Undef); }
+                        sent_ok.set(true);
+                        let val = a.into_iter().next().unwrap_or(JsVal::Undef).to_json();
+                        if in_disp_ok.get() {
+                            *slot_ok.borrow_mut() = Some(val);
+                        } else {
+                            c.out_ext_msgs.push(OutExtMsg::AsyncReply { reply_id, value: Ok(val) });
+                        }
+                        Ok(JsVal::Undef)
                     });
-                    let on_err = nf(move |c, _, _| {
-                        call_val(c, &sr_err, JsVal::Undef, vec![JsVal::Undef])
+                    let err_s = err_slot.clone();
+                    let sent_err = sent.clone();
+                    let in_disp_err = in_dispatch.clone();
+                    let on_err = nf(move |c, _, a| {
+                        if sent_err.get() { return Ok(JsVal::Undef); }
+                        sent_err.set(true);
+                        let err_str = a.first().map(js_err_reason_to_string).unwrap_or_else(|| "Promise rejected".into());
+                        if in_disp_err.get() {
+                            *err_s.borrow_mut() = Some(err_str);
+                        } else {
+                            c.out_ext_msgs.push(OutExtMsg::AsyncReply { reply_id, value: Err(err_str) });
+                        }
+                        Ok(JsVal::Undef)
                     });
                     self.ctx.promise_then(&p, Some(on_ok), Some(on_err));
                 }
@@ -2300,11 +2322,21 @@ impl JsEngine {
                     allow_async.set(false);
                 }
             }
-            self.drain_microtasks();
         }
+        self.drain_microtasks();
+        in_dispatch.set(false);
         self.ctx.deadline = prev_dl;
-        if let Some(r) = immediate { r }
-        else if deferred { RuntimeMsgResult::Deferred } else { RuntimeMsgResult::NoReply }
+        let imm = reply_slot.borrow_mut().take();
+        let rej = err_slot.borrow_mut().take();
+        if let Some(v) = imm {
+            RuntimeMsgResult::Immediate(v)
+        } else if let Some(e) = rej {
+            RuntimeMsgResult::Rejected(e)
+        } else if deferred {
+            RuntimeMsgResult::Deferred
+        } else {
+            RuntimeMsgResult::NoReply
+        }
     }
 
     pub fn dispatch_port_connect(&mut self, ext_id: &str, port_id: u64, name: &str, sender: &Value, reply_from_bg: bool) {
@@ -2455,6 +2487,7 @@ impl JsEngine {
             ep.props.insert("type".into(), JsVal::Str(ev_type.into()));
             ep.props.insert("bubbles".into(), JsVal::Bool(bubbles));
             ep.props.insert("cancelable".into(), JsVal::Bool(cancelable));
+            ep.props.insert("composed".into(), JsVal::Bool(true));
             ep.props.insert("defaultPrevented".into(), JsVal::Bool(false));
             ep.props.insert("eventPhase".into(), JsVal::Num(0.0));
             ep.props.insert("isTrusted".into(), JsVal::Bool(true));
@@ -2479,6 +2512,7 @@ impl JsEngine {
             ep.props.insert("type".into(), JsVal::Str("wheel".into()));
             ep.props.insert("bubbles".into(), JsVal::Bool(true));
             ep.props.insert("cancelable".into(), JsVal::Bool(true));
+            ep.props.insert("composed".into(), JsVal::Bool(true));
             ep.props.insert("defaultPrevented".into(), JsVal::Bool(false));
             ep.props.insert("eventPhase".into(), JsVal::Num(0.0));
             ep.props.insert("isTrusted".into(), JsVal::Bool(true));
@@ -2508,6 +2542,7 @@ impl JsEngine {
             ep.props.insert("type".into(), JsVal::Str(ev_type.into()));
             ep.props.insert("bubbles".into(), JsVal::Bool(bubbles));
             ep.props.insert("cancelable".into(), JsVal::Bool(false));
+            ep.props.insert("composed".into(), JsVal::Bool(true));
             ep.props.insert("defaultPrevented".into(), JsVal::Bool(false));
             ep.props.insert("eventPhase".into(), JsVal::Num(0.0));
             ep.props.insert("isTrusted".into(), JsVal::Bool(true));
@@ -2658,6 +2693,7 @@ impl JsEngine {
             ep.props.insert("metaKey".into(), JsVal::Bool(false));
             ep.props.insert("bubbles".into(), JsVal::Bool(true));
             ep.props.insert("cancelable".into(), JsVal::Bool(true));
+            ep.props.insert("composed".into(), JsVal::Bool(true));
             ep.props.insert("defaultPrevented".into(), JsVal::Bool(false));
             ep.props.insert("eventPhase".into(), JsVal::Num(0.0));
             ep.props.insert("isTrusted".into(), JsVal::Bool(true));
@@ -2684,6 +2720,43 @@ impl JsEngine {
             ep.props.insert("eventPhase".into(), JsVal::Num(0.0));
         }
         dispatch_node_event_obj(&mut self.ctx, target, &ev);
+        self.drain_microtasks();
+        self.flush_mutations();
+        self.ctx.deadline = prev_dl;
+    }
+
+    pub fn dispatch_window_message_with_source(&mut self, data: &Value, origin: &str, source_node: Option<NodeId>) {
+        self.ctx.ev_prevent = false;
+        self.ctx.ev_stop = false;
+        let prev_dl = self.ctx.deadline;
+        if prev_dl.is_none() { self.ctx.deadline = Some(Instant::now() + Duration::from_millis(350)); }
+        let source = if let Some(nid) = source_node {
+            make_iframe_content_window(&self.ctx, nid)
+        } else if self.ctx.is_subframe {
+            make_parent_proxy(&mut self.ctx)
+        } else {
+            self.ctx.global.borrow().get("window").unwrap_or(JsVal::Null)
+        };
+        let ts = self.ctx.start_instant.elapsed().as_secs_f64() * 1000.0;
+        let data_v = JsVal::from_json_with_protos(data, &self.ctx.protos);
+        let ev = JsObject::with_proto(self.ctx.protos.message_event_proto.clone());
+        {
+            let mut ep = ev.borrow_mut();
+            ep.props.insert("type".into(), JsVal::Str("message".into()));
+            ep.props.insert("data".into(), data_v);
+            ep.props.insert("origin".into(), JsVal::Str(origin.to_string()));
+            ep.props.insert("source".into(), source);
+            ep.props.insert("lastEventId".into(), JsVal::Str(String::new()));
+            ep.props.insert("ports".into(), js_arr_empty());
+            ep.props.insert("bubbles".into(), JsVal::Bool(false));
+            ep.props.insert("cancelable".into(), JsVal::Bool(false));
+            ep.props.insert("composed".into(), JsVal::Bool(false));
+            ep.props.insert("defaultPrevented".into(), JsVal::Bool(false));
+            ep.props.insert("eventPhase".into(), JsVal::Num(0.0));
+            ep.props.insert("isTrusted".into(), JsVal::Bool(true));
+            ep.props.insert("timeStamp".into(), JsVal::Num(ts));
+        }
+        dispatch_node_event_obj(&mut self.ctx, WINDOW_NODE_ID, &ev);
         self.drain_microtasks();
         self.flush_mutations();
         self.ctx.deadline = prev_dl;
@@ -3615,18 +3688,23 @@ fn observer_id_of(this: &JsVal) -> Option<u64> {
     }
 }
 
-fn parse_listener_opts(arg: Option<&JsVal>) -> (bool, bool, bool) {
+fn parse_listener_opts(arg: Option<&JsVal>) -> (bool, bool, bool, Option<u64>) {
     match arg {
-        Some(JsVal::Bool(b)) => (*b, false, false),
+        Some(JsVal::Bool(b)) => (*b, false, false, None),
         Some(JsVal::Obj(o)) => {
             let g = o.borrow();
+            let signal_id = match g.props.get("signal") {
+                Some(JsVal::Obj(so)) => so.borrow().props.get("__madify_abort_id").map(|v| v.to_num() as u64),
+                _ => None,
+            };
             (
                 g.props.get("capture").is_some_and(JsVal::is_truthy),
                 g.props.get("once").is_some_and(JsVal::is_truthy),
                 g.props.get("passive").is_some_and(JsVal::is_truthy),
+                signal_id,
             )
         }
-        _ => (false, false, false),
+        _ => (false, false, false, None),
     }
 }
 
@@ -3649,26 +3727,66 @@ fn event_target_node_id(ctx: &JsCtx, this: &JsVal) -> Option<NodeId> {
 
 fn add_event_listener_on(ctx: &mut JsCtx, this: &JsVal, ev_type: String, cb: JsVal, opts: Option<&JsVal>) {
     if !matches!(cb, JsVal::Func(_) | JsVal::Class(_) | JsVal::Obj(_)) { return; }
-    let (capture, once, passive) = parse_listener_opts(opts);
-    let entry = EventListener { cb: cb.clone(), capture, once, passive };
-    if let Some(nid) = event_target_node_id(ctx, this) {
-        let list = ctx.listeners.entry((nid, ev_type)).or_default();
-        if !list.iter().any(|l| l.capture == capture && strict_eq(&l.cb, &cb)) {
-            list.push(entry);
+    let (capture, once, passive, signal_id) = parse_listener_opts(opts);
+    if let Some(aid) = signal_id {
+        if ctx.abort_states.get(&aid).is_some_and(|s| s.aborted) {
+            return;
         }
-        return;
     }
-    if let JsVal::Obj(o) = this {
-        let mut g = o.borrow_mut();
-        let list = g.ev_listeners.get_or_insert_with(HashMap::new).entry(ev_type).or_default();
+    let entry = EventListener { cb: cb.clone(), capture, once, passive };
+    let mut added = false;
+    let node_target = event_target_node_id(ctx, this);
+    if let Some(nid) = node_target {
+        let list = ctx.listeners.entry((nid, ev_type.clone())).or_default();
         if !list.iter().any(|l| l.capture == capture && strict_eq(&l.cb, &cb)) {
             list.push(entry);
+            added = true;
+        }
+    } else if let JsVal::Obj(o) = this {
+        let mut g = o.borrow_mut();
+        let list = g.ev_listeners.get_or_insert_with(HashMap::new).entry(ev_type.clone()).or_default();
+        if !list.iter().any(|l| l.capture == capture && strict_eq(&l.cb, &cb)) {
+            list.push(entry);
+            added = true;
+        }
+    }
+    if added {
+        if let Some(aid) = signal_id {
+            let abort_cb = if let Some(nid) = node_target {
+                let ev_k = ev_type;
+                let cb_k = cb;
+                nf(move |c, _, _| {
+                    if let Some(list) = c.listeners.get_mut(&(nid, ev_k.clone())) {
+                        list.retain(|l| !(l.capture == capture && strict_eq(&l.cb, &cb_k)));
+                    }
+                    Ok(JsVal::Undef)
+                })
+            } else if let JsVal::Obj(o) = this {
+                let weak_o = Rc::downgrade(o);
+                let ev_k = ev_type;
+                let cb_k = cb;
+                nf(move |_, _, _| {
+                    if let Some(obj) = weak_o.upgrade() {
+                        if let Some(map) = obj.borrow_mut().ev_listeners.as_mut() {
+                            if let Some(list) = map.get_mut(&ev_k) {
+                                list.retain(|l| !(l.capture == capture && strict_eq(&l.cb, &cb_k)));
+                            }
+                        }
+                    }
+                    Ok(JsVal::Undef)
+                })
+            } else {
+                return;
+            };
+            if let Some(st) = ctx.abort_states.get_mut(&aid) {
+                st.listeners.push(abort_cb);
+            }
         }
     }
 }
 
 fn remove_event_listener_on(ctx: &mut JsCtx, this: &JsVal, ev_type: &str, cb: &JsVal, opts: Option<&JsVal>) {
-    let (capture, _, _) = parse_listener_opts(opts);
+    let (capture, _, _, _) = parse_listener_opts(opts);
     if let Some(nid) = event_target_node_id(ctx, this) {
         if let Some(list) = ctx.listeners.get_mut(&(nid, ev_type.to_string())) {
             list.retain(|l| !(l.capture == capture && strict_eq(&l.cb, cb)));
@@ -3795,61 +3913,166 @@ fn invoke_inline_handler(
     }
 }
 
+fn tree_root_of(db: &Document, id: NodeId) -> NodeId {
+    let mut cur = id;
+    let mut guard = 0usize;
+    while guard <= 512 {
+        guard += 1;
+        match db.parent_of(cur) {
+            Some(p) => cur = p,
+            None => return cur,
+        }
+    }
+    cur
+}
+
+fn shadow_including_ancestor_of(db: &Document, ancestor: NodeId, node: NodeId) -> bool {
+    if node == WINDOW_NODE_ID {
+        return ancestor == WINDOW_NODE_ID;
+    }
+    let mut cur = Some(node);
+    let mut guard = 0usize;
+    while let Some(n) = cur {
+        if n == ancestor { return true; }
+        if guard > 512 { break; }
+        guard += 1;
+        cur = db.parent_of(n).or_else(|| {
+            match db.nodes.get(n.0).map(|x| &x.kind) {
+                Some(NodeKind::ShadowRoot { host, .. }) => Some(*host),
+                _ => None,
+            }
+        });
+    }
+    false
+}
+
+fn retarget_node(db: &Document, target: NodeId, listener: NodeId) -> NodeId {
+    if target == WINDOW_NODE_ID { return WINDOW_NODE_ID; }
+    let mut a = target;
+    let mut guard = 0usize;
+    while guard <= 64 {
+        guard += 1;
+        let root = tree_root_of(db, a);
+        match db.nodes.get(root.0).map(|n| &n.kind) {
+            Some(NodeKind::ShadowRoot { host, .. }) => {
+                if shadow_including_ancestor_of(db, root, listener) {
+                    return a;
+                }
+                a = *host;
+            }
+            _ => return a,
+        }
+    }
+    a
+}
+
+fn is_hidden_in_closed_shadow(db: &Document, node: NodeId, current: NodeId) -> bool {
+    if node == WINDOW_NODE_ID { return false; }
+    let mut cur = Some(node);
+    let mut guard = 0usize;
+    while let Some(n) = cur {
+        if guard > 512 { break; }
+        guard += 1;
+        if let Some(NodeKind::ShadowRoot { host, open }) = db.nodes.get(n.0).map(|x| &x.kind) {
+            if !*open && !shadow_including_ancestor_of(db, n, current) {
+                return true;
+            }
+            cur = Some(*host);
+        } else {
+            cur = db.parent_of(n);
+        }
+    }
+    false
+}
+
+fn is_default_composed_event(ev_type: &str) -> bool {
+    matches!(
+        ev_type,
+        "click" | "dblclick" | "mousedown" | "mouseup" | "mousemove" | "mouseover" | "mouseout"
+        | "mouseenter" | "mouseleave" | "contextmenu" | "wheel" | "keydown" | "keyup" | "keypress"
+        | "input" | "beforeinput" | "focus" | "blur" | "focusin" | "focusout"
+        | "pointerdown" | "pointerup" | "pointermove" | "pointerover" | "pointerout"
+        | "pointerenter" | "pointerleave" | "touchstart" | "touchmove" | "touchend"
+        | "compositionstart" | "compositionupdate" | "compositionend"
+    )
+}
+
 fn dispatch_node_event_obj(ctx: &mut JsCtx, target: NodeId, ev: &Rc<RefCell<JsObject>>) {
-    let (ev_type, bubbles) = {
+    let (ev_type, bubbles, composed) = {
         let g = ev.borrow();
         let t = g.props.get("type").map(JsVal::to_str_val).unwrap_or_default();
         let b = g.props.get("bubbles").map_or(true, JsVal::is_truthy);
-        (t, b)
+        let comp = g.props.get("composed").map(JsVal::is_truthy).unwrap_or_else(|| is_default_composed_event(&t));
+        (t, b, comp)
     };
     let doc_root = ctx.doc.as_ref().map(|d| d.borrow().root);
     let win_val = ctx.global.borrow().get("window").unwrap_or(JsVal::Undef);
     let doc_val = ctx.global.borrow().get("document").unwrap_or(JsVal::Undef);
-    let target_val = if target == WINDOW_NODE_ID {
-        win_val.clone()
-    } else if doc_root == Some(target) {
-        doc_val.clone()
-    } else {
-        JsVal::Node(target)
+    let node_to_val = |nid: NodeId| -> JsVal {
+        if nid == WINDOW_NODE_ID { win_val.clone() }
+        else if doc_root == Some(nid) { doc_val.clone() }
+        else { JsVal::Node(nid) }
     };
+    let target_val = node_to_val(target);
     {
         let mut eg = ev.borrow_mut();
         eg.props.insert("target".into(), target_val.clone());
+        eg.props.entry("composed".into()).or_insert(JsVal::Bool(composed));
         eg.props.entry("defaultPrevented".into()).or_insert(JsVal::Bool(false));
         eg.props.insert("__madify_stopped".into(), JsVal::Bool(false));
         eg.props.insert("__madify_stop_immediate".into(), JsVal::Bool(false));
     }
 
-    let mut ancestors: Vec<NodeId> = Vec::new();
+    let mut full_path: Vec<NodeId> = vec![target];
     if target != WINDOW_NODE_ID {
+        let mut stopped_at_shadow = false;
         if let Some(d) = &ctx.doc {
             let db = d.borrow();
             let mut cur_id = target;
             let mut guard = 0usize;
             while guard <= 512 {
                 guard += 1;
-                let next = db.parent_of(cur_id).or_else(|| {
-                    match db.nodes.get(cur_id.0).map(|n| &n.kind) {
-                        Some(NodeKind::ShadowRoot { host, .. }) => Some(*host),
-                        _ => None,
+                if let Some(p) = db.parent_of(cur_id) {
+                    full_path.push(p);
+                    cur_id = p;
+                } else if let Some(NodeKind::ShadowRoot { host, .. }) = db.nodes.get(cur_id.0).map(|n| &n.kind) {
+                    if composed {
+                        full_path.push(*host);
+                        cur_id = *host;
+                    } else {
+                        stopped_at_shadow = true;
+                        break;
                     }
-                });
-                let Some(nid) = next else { break };
-                ancestors.push(nid);
-                cur_id = nid;
+                } else {
+                    break;
+                }
             }
         }
-        ancestors.push(WINDOW_NODE_ID);
-        ancestors.reverse();
+        if !stopped_at_shadow {
+            full_path.push(WINDOW_NODE_ID);
+        }
     }
+    let mut ancestors: Vec<NodeId> = full_path[1..].to_vec();
+    ancestors.reverse();
 
-    let node_to_val = |nid: NodeId| -> JsVal {
-        if nid == WINDOW_NODE_ID { win_val.clone() }
-        else if doc_root == Some(nid) { doc_val.clone() }
-        else { JsVal::Node(nid) }
+    let ev_ptr = Rc::as_ptr(ev) as usize;
+    ctx.active_event_paths.push((ev_ptr, full_path, target));
+
+    let retarget_for = |c: &JsCtx, listener: NodeId| -> NodeId {
+        match &c.doc {
+            Some(d) => retarget_node(&d.borrow(), target, listener),
+            None => target,
+        }
     };
+    let set_active_cur = |c: &mut JsCtx, cur: NodeId| {
+        if let Some(entry) = c.active_event_paths.iter_mut().rev().find(|e| e.0 == ev_ptr) {
+            entry.2 = cur;
+        }
+    };
+
     let on_prop = format!("on{ev_type}");
     let mut passive_flag = false;
+    let mut stopped_in_capture = false;
 
     for &nid in &ancestors {
         let key = (nid, ev_type.clone());
@@ -3860,44 +4083,46 @@ fn dispatch_node_event_obj(ctx: &mut JsCtx, target: NodeId, ev: &Rc<RefCell<JsOb
             list.retain(|e| !(e.capture && e.once));
         }
         if !cap_list.is_empty() {
-            ev.borrow_mut().props.insert("eventPhase".into(), JsVal::Num(1.0));
+            set_active_cur(ctx, nid);
+            let rt = node_to_val(retarget_for(ctx, nid));
             let ct = node_to_val(nid);
-            ev.borrow_mut().props.insert("currentTarget".into(), ct.clone());
+            {
+                let mut eg = ev.borrow_mut();
+                eg.props.insert("eventPhase".into(), JsVal::Num(1.0));
+                eg.props.insert("target".into(), rt);
+                eg.props.insert("currentTarget".into(), ct.clone());
+            }
             invoke_listener_list(ctx, &cap_list, &ct, ev, &mut passive_flag, Some(&key), None);
-            let stopped = {
-                let eg = ev.borrow();
-                if eg.props.get("__madify_stopped").is_some_and(JsVal::is_truthy)
-                    || eg.props.get("__madify_stop_immediate").is_some_and(JsVal::is_truthy)
-                {
-                    ctx.ev_prevent = eg.props.get("defaultPrevented").is_some_and(JsVal::is_truthy);
-                    ctx.ev_stop = true;
-                    true
-                } else {
-                    false
-                }
-            };
-            if stopped {
-                ev.borrow_mut().props.insert("currentTarget".into(), JsVal::Null);
-                return;
+            let eg = ev.borrow();
+            if eg.props.get("__madify_stopped").is_some_and(JsVal::is_truthy)
+                || eg.props.get("__madify_stop_immediate").is_some_and(JsVal::is_truthy)
+            {
+                stopped_in_capture = true;
+                break;
             }
         }
     }
 
-    {
+    if !stopped_in_capture {
         let key = (target, ev_type.clone());
         let t_list = ctx.listeners.get(&key).cloned().unwrap_or_default();
         if let Some(list) = ctx.listeners.get_mut(&key) {
             list.retain(|e| !e.once);
         }
-        ev.borrow_mut().props.insert("eventPhase".into(), JsVal::Num(2.0));
-        ev.borrow_mut().props.insert("currentTarget".into(), target_val.clone());
+        set_active_cur(ctx, target);
+        {
+            let mut eg = ev.borrow_mut();
+            eg.props.insert("eventPhase".into(), JsVal::Num(2.0));
+            eg.props.insert("target".into(), target_val.clone());
+            eg.props.insert("currentTarget".into(), target_val.clone());
+        }
         invoke_inline_handler(ctx, target, doc_root, &win_val, &doc_val, &on_prop, &target_val, ev);
         if !ev.borrow().props.get("__madify_stop_immediate").is_some_and(JsVal::is_truthy) && !t_list.is_empty() {
             invoke_listener_list(ctx, &t_list, &target_val, ev, &mut passive_flag, Some(&key), None);
         }
     }
 
-    if bubbles && !ev.borrow().props.get("__madify_stopped").is_some_and(JsVal::is_truthy)
+    if !stopped_in_capture && bubbles && !ev.borrow().props.get("__madify_stopped").is_some_and(JsVal::is_truthy)
         && !ev.borrow().props.get("__madify_stop_immediate").is_some_and(JsVal::is_truthy)
     {
         for &nid in ancestors.iter().rev() {
@@ -3910,9 +4135,15 @@ fn dispatch_node_event_obj(ctx: &mut JsCtx, target: NodeId, ev: &Rc<RefCell<JsOb
             }
             let has_inline = has_inline_handler(ctx, nid, doc_root, &win_val, &doc_val, &on_prop);
             if has_inline || !bub_list.is_empty() {
-                ev.borrow_mut().props.insert("eventPhase".into(), JsVal::Num(3.0));
+                set_active_cur(ctx, nid);
+                let rt = node_to_val(retarget_for(ctx, nid));
                 let ct = node_to_val(nid);
-                ev.borrow_mut().props.insert("currentTarget".into(), ct.clone());
+                {
+                    let mut eg = ev.borrow_mut();
+                    eg.props.insert("eventPhase".into(), JsVal::Num(3.0));
+                    eg.props.insert("target".into(), rt);
+                    eg.props.insert("currentTarget".into(), ct.clone());
+                }
                 if has_inline {
                     invoke_inline_handler(ctx, nid, doc_root, &win_val, &doc_val, &on_prop, &ct, ev);
                 }
@@ -3929,6 +4160,9 @@ fn dispatch_node_event_obj(ctx: &mut JsCtx, target: NodeId, ev: &Rc<RefCell<JsOb
         }
     }
 
+    if let Some(pos) = ctx.active_event_paths.iter().rposition(|e| e.0 == ev_ptr) {
+        ctx.active_event_paths.remove(pos);
+    }
     {
         let eg = ev.borrow();
         ctx.ev_prevent = eg.props.get("defaultPrevented").is_some_and(JsVal::is_truthy);
@@ -4492,15 +4726,20 @@ fn computed_style_to_obj(st: &ComputedStyle, obj_proto: &Rc<RefCell<JsObject>>, 
         ("float", float_s.into()),
         ("clear", clear_s.into()),
         ("cursor", cursor_s.into()),
+        ("content", st.content.clone().unwrap_or_else(|| "none".into())),
     ];
     let mut g = o.borrow_mut();
     for (k, v) in pairs {
         g.props.insert(k.to_string(), JsVal::Str(v));
     }
+    for (k, v) in &st.vars {
+        g.props.insert(k.clone(), JsVal::Str(v.clone()));
+    }
     let w = Rc::downgrade(&o);
     g.props.insert("getPropertyValue".into(), nf(move |_, _, a| {
         let Some(obj) = w.upgrade() else { return Ok(JsVal::Str(String::new())) };
-        let key = kebab_to_camel(&a.first().map(JsVal::to_str_val).unwrap_or_default());
+        let raw = a.first().map(JsVal::to_str_val).unwrap_or_default();
+        let key = css_prop_key(&raw);
         let v = obj.borrow().props.get(&key).filter(|v| !matches!(v, JsVal::Func(_))).map(JsVal::to_str_val).unwrap_or_default();
         Ok(JsVal::Str(v))
     }));
@@ -4523,31 +4762,64 @@ fn is_node_connected(db: &Document, id: NodeId) -> bool {
     false
 }
 
+fn collect_nodes_to_notify(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    if doc.nodes.get(id.0).is_some_and(|n| matches!(n.kind, NodeKind::Fragment)) {
+        doc.children_of(id)
+    } else {
+        vec![id]
+    }
+}
+
+fn collect_subtree_custom_elems(db: &Document, root: NodeId, custom_elements: &HashMap<String, CustomElemDef>) -> Vec<(NodeId, JsVal)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(nid) = stack.pop() {
+        if let Some(el) = db.elem(nid) {
+            if let Some(def) = custom_elements.get(&el.tag) {
+                out.push((nid, def.ctor.clone()));
+            }
+        }
+        if let Some((sr_id, _)) = db.shadow_root_of(nid) {
+            stack.push(sr_id);
+        }
+        for ch in db.children_of(nid).into_iter().rev() {
+            stack.push(ch);
+        }
+    }
+    out
+}
+
 fn notify_custom_elem_connected(ctx: &mut JsCtx, id: NodeId) {
+    if ctx.custom_elements.is_empty() { return; }
     let Some(doc_rc) = ctx.doc.clone() else { return };
-    let (tag, connected) = {
+    let hits = {
         let db = doc_rc.borrow();
-        (db.elem(id).map(|e| e.tag.clone()), is_node_connected(&db, id))
+        if !is_node_connected(&db, id) { return; }
+        collect_subtree_custom_elems(&db, id, &ctx.custom_elements)
     };
-    if !connected { return; }
-    let Some(tag) = tag else { return };
-    let Some(def_ctor) = ctx.custom_elements.get(&tag).map(|d| d.ctor.clone()) else { return };
-    if let Ok(JsVal::Obj(proto)) = get_prop(ctx, &def_ctor, "prototype") {
-        let cb = proto.borrow().props.get("connectedCallback").cloned();
-        if let Some(f) = cb.filter(|v| matches!(v, JsVal::Func(_) | JsVal::Class(_))) {
-            let _ = call_val(ctx, &f, JsVal::Node(id), Vec::new());
+    for (nid, def_ctor) in hits {
+        if let Ok(JsVal::Obj(proto)) = get_prop(ctx, &def_ctor, "prototype") {
+            let cb = proto.borrow().props.get("connectedCallback").cloned();
+            if let Some(f) = cb.filter(|v| matches!(v, JsVal::Func(_) | JsVal::Class(_))) {
+                let _ = call_val(ctx, &f, JsVal::Node(nid), Vec::new());
+            }
         }
     }
 }
 
 fn notify_custom_elem_disconnected(ctx: &mut JsCtx, id: NodeId) {
+    if ctx.custom_elements.is_empty() { return; }
     let Some(doc_rc) = ctx.doc.clone() else { return };
-    let Some(tag) = doc_rc.borrow().elem(id).map(|e| e.tag.clone()) else { return };
-    let Some(def_ctor) = ctx.custom_elements.get(&tag).map(|d| d.ctor.clone()) else { return };
-    if let Ok(JsVal::Obj(proto)) = get_prop(ctx, &def_ctor, "prototype") {
-        let cb = proto.borrow().props.get("disconnectedCallback").cloned();
-        if let Some(f) = cb.filter(|v| matches!(v, JsVal::Func(_) | JsVal::Class(_))) {
-            let _ = call_val(ctx, &f, JsVal::Node(id), Vec::new());
+    let hits = {
+        let db = doc_rc.borrow();
+        collect_subtree_custom_elems(&db, id, &ctx.custom_elements)
+    };
+    for (nid, def_ctor) in hits {
+        if let Ok(JsVal::Obj(proto)) = get_prop(ctx, &def_ctor, "prototype") {
+            let cb = proto.borrow().props.get("disconnectedCallback").cloned();
+            if let Some(f) = cb.filter(|v| matches!(v, JsVal::Func(_) | JsVal::Class(_))) {
+                let _ = call_val(ctx, &f, JsVal::Node(nid), Vec::new());
+            }
         }
     }
 }
@@ -4588,7 +4860,15 @@ fn extra_doc_get_prop(ctx: &JsCtx, doc: &Rc<RefCell<Document>>, id: NodeId, prop
         "body" => wrap_opt(doc.borrow().body()),
         "title" => JsVal::Str(doc.borrow().title()),
         "textContent" | "innerText" => JsVal::Str(doc.borrow().text_content(id)),
-        "innerHTML" => JsVal::Str(doc.borrow().inner_html(id)),
+        "innerHTML" => {
+            let db = doc.borrow();
+            let target = if db.elem(id).is_some_and(|e| e.tag == "template") {
+                db.template_contents.get(&id).copied().unwrap_or(id)
+            } else {
+                id
+            };
+            JsVal::Str(db.inner_html(target))
+        }
         "outerHTML" => JsVal::Str(doc.borrow().outer_html(id)),
         "tagName" => JsVal::Str(doc.borrow().elem(id).map(|e| e.tag.to_ascii_uppercase()).unwrap_or_default()),
         "nodeName" => {
@@ -7299,6 +7579,111 @@ fn make_array_iterator(ctx: &JsCtx, items: Vec<JsVal>) -> JsVal {
     JsVal::Obj(o)
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut std::ffi::c_void;
+    fn GlobalLock(h: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn GlobalUnlock(h: *mut std::ffi::c_void) -> i32;
+    fn GlobalSize(h: *mut std::ffi::c_void) -> usize;
+}
+
+const CF_UNICODETEXT_FMT: u32 = 13;
+
+fn win32_clipboard_write(text: &str) -> bool {
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut ok = false;
+        let mem = GlobalAlloc(0x0042, wide.len() * 2);
+        if !mem.is_null() {
+            let ptr = GlobalLock(mem) as *mut u16;
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                let _ = GlobalUnlock(mem);
+                ok = SetClipboardData(CF_UNICODETEXT_FMT, Some(HANDLE(mem))).is_ok();
+            }
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+fn win32_clipboard_read() -> Option<String> {
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut out = None;
+        if let Ok(h) = GetClipboardData(CF_UNICODETEXT_FMT) {
+            let g = h.0;
+            let p = GlobalLock(g) as *const u16;
+            if !p.is_null() {
+                let all = std::slice::from_raw_parts(p, GlobalSize(g) / 2);
+                let n = all.iter().position(|c| *c == 0).unwrap_or(all.len());
+                out = Some(String::from_utf16_lossy(&all[..n]));
+                let _ = GlobalUnlock(g);
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+fn make_parent_proxy(c: &mut JsCtx) -> JsVal {
+    let proxy = c.parent_proxy.get_or_insert_with(|| {
+        let o = JsObject::with_proto(c.protos.object_proto.clone());
+        o.borrow_mut().props.insert("postMessage".into(), nf(|c2, _, a| {
+            let msg = a.first().map(JsVal::to_json).unwrap_or(Value::Null);
+            let target_origin = a.get(1)
+                .filter(|v| !matches!(v, JsVal::Undef | JsVal::Null))
+                .map(JsVal::to_str_val)
+                .unwrap_or_else(|| "*".into());
+            c2.out_actions.push(OutAction::PostFrameMessage {
+                target_node: None,
+                msg,
+                target_origin,
+            });
+            Ok(JsVal::Undef)
+        }));
+        o
+    }).clone();
+    JsVal::Obj(proxy)
+}
+
+fn make_iframe_content_window(ctx: &JsCtx, id: NodeId) -> JsVal {
+    let cw = make_obj_ctx(ctx);
+    {
+        let mut g = cw.borrow_mut();
+        g.props.insert("postMessage".into(), nf(move |c, _, a| {
+            let msg = a.first().map(JsVal::to_json).unwrap_or(Value::Null);
+            let target_origin = a.get(1)
+                .filter(|v| !matches!(v, JsVal::Undef | JsVal::Null))
+                .map(JsVal::to_str_val)
+                .unwrap_or_else(|| "*".into());
+            c.out_actions.push(OutAction::PostFrameMessage {
+                target_node: Some(id),
+                msg,
+                target_origin,
+            });
+            Ok(JsVal::Undef)
+        }));
+        g.getters.insert("document".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+            let doc_opt = c.layout_bridge.as_ref().and_then(|b| b.borrow().iframe_docs.get(&id).cloned());
+            Ok(match doc_opt {
+                Some(sub_doc) => {
+                    let root = sub_doc.borrow().root;
+                    make_extra_doc_obj(sub_doc, root, &c.protos)
+                }
+                None => JsVal::Null,
+            })
+        }))));
+    }
+    JsVal::Obj(cw)
+}
+
 fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     let protos = ctx.protos.clone();
     install_core_protos(&protos);
@@ -7310,24 +7695,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     {
         let parent_getter = Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             if c.is_subframe {
-                let proxy = c.parent_proxy.get_or_insert_with(|| {
-                    let o = JsObject::with_proto(c.protos.object_proto.clone());
-                    o.borrow_mut().props.insert("postMessage".into(), nf(|c2, _, a| {
-                        let msg = a.first().map(JsVal::to_json).unwrap_or(Value::Null);
-                        let target_origin = a.get(1)
-                            .filter(|v| !matches!(v, JsVal::Undef | JsVal::Null))
-                            .map(JsVal::to_str_val)
-                            .unwrap_or_else(|| "*".into());
-                        c2.out_actions.push(OutAction::PostFrameMessage {
-                            target_node: None,
-                            msg,
-                            target_origin,
-                        });
-                        Ok(JsVal::Undef)
-                    }));
-                    o
-                }).clone();
-                return Ok(JsVal::Obj(proxy));
+                return Ok(make_parent_proxy(c));
             }
             Ok(c.win_obj.clone().map(JsVal::Obj).unwrap_or(JsVal::Null))
         })));
@@ -7432,7 +7800,9 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             let buf = Rc::new(RefCell::new(String::new()));
             let b1 = buf.clone();
             clip.borrow_mut().props.insert("writeText".into(), nf(move |c, _, a| {
-                *b1.borrow_mut() = a.first().map(JsVal::to_str_val).unwrap_or_default();
+                let s = a.first().map(JsVal::to_str_val).unwrap_or_default();
+                *b1.borrow_mut() = s.clone();
+                let _ = win32_clipboard_write(&s);
                 let p = c.new_promise();
                 c.resolve_promise(&p, JsVal::Undef);
                 Ok(JsVal::Promise(p))
@@ -7440,7 +7810,13 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             let b2 = buf;
             clip.borrow_mut().props.insert("readText".into(), nf(move |c, _, _| {
                 let p = c.new_promise();
-                let s = b2.borrow().clone();
+                let s = match win32_clipboard_read() {
+                    Some(os_text) => {
+                        *b2.borrow_mut() = os_text.clone();
+                        os_text
+                    }
+                    None => b2.borrow().clone(),
+                };
                 c.resolve_promise(&p, JsVal::Str(s));
                 Ok(JsVal::Promise(p))
             }));
@@ -7655,21 +8031,50 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         }
         Ok(JsVal::Undef)
     }));
+    set_non_enum(&ev_proto, "composedPath", nf(|c, this, _| {
+        let JsVal::Obj(o) = this else { return Ok(js_arr_empty()) };
+        let ptr = Rc::as_ptr(&o) as usize;
+        let Some((_, path, cur)) = c.active_event_paths.iter().rev().find(|e| e.0 == ptr) else {
+            return Ok(js_arr_empty());
+        };
+        let doc_root = c.doc.as_ref().map(|d| d.borrow().root);
+        let win_val = c.global.borrow().get("window").unwrap_or(JsVal::Undef);
+        let doc_val = c.global.borrow().get("document").unwrap_or(JsVal::Undef);
+        let db_opt = c.doc.as_ref().map(|d| d.borrow());
+        let mut out = Vec::with_capacity(path.len());
+        for &nid in path {
+            if let Some(ref db) = db_opt {
+                if is_hidden_in_closed_shadow(db, nid, *cur) {
+                    continue;
+                }
+            }
+            let v = if nid == WINDOW_NODE_ID { win_val.clone() }
+                else if doc_root == Some(nid) { doc_val.clone() }
+                else { JsVal::Node(nid) };
+            out.push(v);
+        }
+        Ok(js_arr(out))
+    }));
     let ev_proto_c = ev_proto.clone();
     let event_cls = make_native_class(None, ev_proto.clone(), fn_proto, move |_, this, a| {
         let o = match this { JsVal::Obj(o) => o, _ => JsObject::with_proto(ev_proto_c.clone()) };
         let ev_type = a.first().map(JsVal::to_str_val).unwrap_or_default();
-        let (bubbles, cancelable) = match a.get(1) {
+        let (bubbles, cancelable, composed) = match a.get(1) {
             Some(JsVal::Obj(init)) => {
                 let g = init.borrow();
-                (g.props.get("bubbles").is_some_and(JsVal::is_truthy), g.props.get("cancelable").is_some_and(JsVal::is_truthy))
+                (
+                    g.props.get("bubbles").is_some_and(JsVal::is_truthy),
+                    g.props.get("cancelable").is_some_and(JsVal::is_truthy),
+                    g.props.get("composed").is_some_and(JsVal::is_truthy),
+                )
             }
-            _ => (false, false),
+            _ => (false, false, false),
         };
         let mut g = o.borrow_mut();
         g.props.insert("type".into(), JsVal::Str(ev_type));
         g.props.insert("bubbles".into(), JsVal::Bool(bubbles));
         g.props.insert("cancelable".into(), JsVal::Bool(cancelable));
+        g.props.insert("composed".into(), JsVal::Bool(composed));
         g.props.insert("defaultPrevented".into(), JsVal::Bool(false));
         g.props.entry("target".into()).or_insert(JsVal::Null);
         g.props.entry("currentTarget".into()).or_insert(JsVal::Null);
@@ -7683,21 +8088,23 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     let custom_event_cls = make_native_class(None, ce_proto, fn_proto, move |_, this, a| {
         let o = match this { JsVal::Obj(o) => o, _ => JsObject::with_proto(ce_proto_c.clone()) };
         let ev_type = a.first().map(JsVal::to_str_val).unwrap_or_default();
-        let (bubbles, cancelable, detail) = match a.get(1) {
+        let (bubbles, cancelable, composed, detail) = match a.get(1) {
             Some(JsVal::Obj(init)) => {
                 let g = init.borrow();
                 (
                     g.props.get("bubbles").is_some_and(JsVal::is_truthy),
                     g.props.get("cancelable").is_some_and(JsVal::is_truthy),
+                    g.props.get("composed").is_some_and(JsVal::is_truthy),
                     g.props.get("detail").cloned().unwrap_or(JsVal::Null),
                 )
             }
-            _ => (false, false, JsVal::Null),
+            _ => (false, false, false, JsVal::Null),
         };
         let mut g = o.borrow_mut();
         g.props.insert("type".into(), JsVal::Str(ev_type));
         g.props.insert("bubbles".into(), JsVal::Bool(bubbles));
         g.props.insert("cancelable".into(), JsVal::Bool(cancelable));
+        g.props.insert("composed".into(), JsVal::Bool(composed));
         g.props.insert("defaultPrevented".into(), JsVal::Bool(false));
         g.props.insert("detail".into(), detail);
         g.props.entry("target".into()).or_insert(JsVal::Null);
@@ -7733,6 +8140,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             g.props.insert("type".into(), JsVal::Str(ev_type));
             g.props.insert("bubbles".into(), JsVal::Bool(false));
             g.props.insert("cancelable".into(), JsVal::Bool(false));
+            g.props.insert("composed".into(), JsVal::Bool(false));
             g.props.insert("defaultPrevented".into(), JsVal::Bool(false));
             if let Some(JsVal::Obj(init)) = a.get(1) {
                 for (k, v) in &init.borrow().props {
@@ -8483,22 +8891,38 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                     None => Vec::new(),
                 };
                 let msg = a.get(1).filter(|v| !matches!(v, JsVal::Undef)).map(JsVal::to_str_val).unwrap_or_default();
+                let cause_opt = match a.get(2) {
+                    Some(JsVal::Obj(opts)) => opts.borrow().props.get("cause").cloned(),
+                    _ => None,
+                };
                 let mut g = o.borrow_mut();
                 g.props.insert("__madify_err_kind".into(), JsVal::Str(en.clone()));
                 g.props.entry("name".into()).or_insert_with(|| JsVal::Str(en.clone()));
                 g.props.insert("message".into(), JsVal::Str(msg));
                 g.props.insert("errors".into(), js_arr(errs));
+                if let Some(cv) = cause_opt {
+                    g.props.insert("cause".into(), cv);
+                    g.non_enum.insert("cause".into());
+                }
                 g.non_enum.insert("name".into());
                 g.non_enum.insert("message".into());
                 drop(g);
                 return Ok(JsVal::Obj(o));
             }
             let msg = a.first().filter(|v| !matches!(v, JsVal::Undef)).map(JsVal::to_str_val).unwrap_or_default();
+            let cause_opt = match a.get(1) {
+                Some(JsVal::Obj(opts)) => opts.borrow().props.get("cause").cloned(),
+                _ => None,
+            };
             {
                 let mut g = o.borrow_mut();
                 g.props.insert("__madify_err_kind".into(), JsVal::Str(en.clone()));
                 g.props.entry("name".into()).or_insert_with(|| JsVal::Str(en.clone()));
                 g.props.insert("message".into(), JsVal::Str(msg));
+                if let Some(cv) = cause_opt {
+                    g.props.insert("cause".into(), cv);
+                    g.non_enum.insert("cause".into());
+                }
                 g.non_enum.insert("name".into());
                 g.non_enum.insert("message".into());
             }
@@ -9077,11 +9501,13 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     });
     {
         let mut us = url_cls.statics.borrow_mut();
-        us.props.insert("canParse".into(), nf(|_, _, a| {
-            let raw = a.first().map(JsVal::to_str_val).unwrap_or_default();
-            let ok = if let Some(b) = a.get(1).filter(|v| !matches!(v, JsVal::Undef)).map(JsVal::to_str_val).and_then(|s| ParsedUrl::parse(&s)) {
-                b.resolve(&raw).is_some()
-            } else { ParsedUrl::parse(&raw).is_some() };
+        us.props.insert("canParse".into(), nf(|c, _, a| {
+            let raw = a.first().map(|v| val_to_url_string(c, v)).unwrap_or_default();
+            let ok = if let Some(base_val) = a.get(1).filter(|v| !matches!(v, JsVal::Undef)) {
+                ParsedUrl::parse(&val_to_url_string(c, base_val)).and_then(|b| b.resolve(&raw)).is_some()
+            } else {
+                ParsedUrl::parse(&raw).is_some()
+            };
             Ok(JsVal::Bool(ok))
         }));
         us.props.insert("createObjectURL".into(), nf(|c, _, a| {
@@ -9956,8 +10382,12 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         let mut entries = Vec::new();
         if let Some(JsVal::Node(form_id)) = a.first() {
             if let Some(d) = &c.doc {
-                for (k, v) in d.borrow().collect_form_data(*form_id, None) {
-                    entries.push((k, FormEntry::Str(v)));
+                for (k, v) in d.borrow().collect_form_entries(*form_id, None) {
+                    let entry = match v {
+                        FormFieldValue::Text(s) => FormEntry::Str(s),
+                        FormFieldValue::File(sf) => FormEntry::Blob(sf.bytes, sf.mime, sf.name),
+                    };
+                    entries.push((k, entry));
                 }
             }
         }
@@ -10598,12 +11028,76 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         Ok(JsVal::Undef)
     }), false);
     global.borrow_mut().define("getComputedStyle".into(), nf(|c, _, a| {
-        let st = match (a.first(), &c.layout_bridge) {
-            (Some(JsVal::Node(nid)), Some(b_rc)) => b_rc.borrow().styles.get(nid.0).cloned().unwrap_or_default(),
+        let nid_opt = match a.first() {
+            Some(JsVal::Node(nid)) => Some(*nid),
+            _ => None,
+        };
+        let pseudo = a.get(1)
+            .filter(|v| !matches!(v, JsVal::Undef | JsVal::Null))
+            .map(JsVal::to_str_val)
+            .unwrap_or_default();
+        let pseudo_kind = match pseudo.trim().to_ascii_lowercase().as_str() {
+            "::before" | ":before" => Some(true),
+            "::after" | ":after" => Some(false),
+            _ => None,
+        };
+        let mut st = match (nid_opt, &c.layout_bridge) {
+            (Some(nid), Some(b_rc)) => b_rc.borrow().styles.get(nid.0).cloned().unwrap_or_default(),
             _ => ComputedStyle::default(),
         };
-        let rect = match (a.first(), &c.layout_bridge) {
-            (Some(JsVal::Node(nid)), Some(b_rc)) => b_rc.borrow().node_rects.get(nid).copied(),
+        if let Some(nid) = nid_opt {
+            if let Some(d_rc) = &c.doc {
+                let db = d_rc.borrow();
+                let needs_compute = pseudo_kind.is_some()
+                    || c.layout_bridge.as_ref().is_none_or(|b| b.borrow().styles.get(nid.0).is_none());
+                if needs_compute {
+                    let mut sheets = Vec::new();
+                    for sid in db.get_elements_by_tag_name(db.root, "style") {
+                        let txt = db.text_content(sid);
+                        if !txt.trim().is_empty() {
+                            sheets.push(css::parse_css(&txt));
+                        }
+                    }
+                    let (dark, vw, vh, focused) = c.layout_bridge.as_ref().map(|b| {
+                        let br = b.borrow();
+                        (br.dark, if br.vw > 0.0 { br.vw } else { 1280.0 }, if br.vh > 0.0 { br.vh } else { 720.0 }, br.focused_node)
+                    }).unwrap_or((false, 1280.0, 720.0, None));
+                    let base_styles = match &c.layout_bridge {
+                        Some(b_rc) if b_rc.borrow().styles.len() == db.nodes.len() => b_rc.borrow().styles.clone(),
+                        _ => css::compute_styles_ext(&db, &sheets, dark, vw, vh, None, focused, None),
+                    };
+                    if let Some(is_before) = pseudo_kind {
+                        let pstyles = css::compute_pseudo_styles_ext(&db, &sheets, dark, vw, vh, None, focused, None, &base_styles);
+                        let hit = if is_before { pstyles.before.get(&nid) } else { pstyles.after.get(&nid) };
+                        st = hit.cloned().or_else(|| base_styles.get(nid.0).cloned()).unwrap_or_default();
+                    } else if let Some(comp) = base_styles.get(nid.0) {
+                        st = comp.clone();
+                    }
+                }
+                if pseudo_kind.is_none() {
+                    let mut chain = Vec::new();
+                    let mut cur = Some(nid);
+                    let mut guard = 0usize;
+                    while let Some(id) = cur {
+                        if guard > 256 { break; }
+                        guard += 1;
+                        chain.push(id);
+                        cur = db.parent_of(id);
+                    }
+                    for id in chain.into_iter().rev() {
+                        if let Some(raw_style) = db.get_attr(id, "style") {
+                            for decl in css::parse_decls(raw_style) {
+                                if decl.prop.starts_with("--") {
+                                    st.vars.insert(decl.prop, decl.val);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let rect = match (nid_opt, &c.layout_bridge) {
+            (Some(nid), Some(b_rc)) if pseudo_kind.is_none() => b_rc.borrow().node_rects.get(&nid).copied(),
             _ => None,
         };
         Ok(computed_style_to_obj(&st, &c.protos.object_proto, rect))
@@ -10980,12 +11474,808 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             dp.props.insert("createDocumentFragment".into(), nf(|c, _, _| {
                 Ok(c.doc.as_ref().map(|d| JsVal::Node(d.borrow_mut().create_document_fragment())).unwrap_or(JsVal::Null))
             }));
+            dp.props.insert("createRange".into(), nf(|c, _, _| {
+                Ok(make_range_obj(c, None))
+            }));
             dp.props.insert("getSelection".into(), nf(|c, _, _| {
                 Ok(make_selection_obj(c))
             }));
         }
         global.borrow_mut().define("document".into(), JsVal::Obj(doc_obj), false);
     }
+
+    let range_proto = JsObject::with_proto(protos.object_proto.clone());
+    let range_cls = make_native_class(Some("Range"), range_proto, fn_proto, |c, _, _| {
+        Ok(make_range_obj(c, None))
+    });
+    global.borrow_mut().define("Range".into(), JsVal::Class(range_cls), false);
+
+    let xs_proto = JsObject::with_proto(protos.object_proto.clone());
+    set_non_enum(&xs_proto, "serializeToString", nf(|c, _, a| {
+        let Some(node) = a.first() else {
+            return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Failed to execute 'serializeToString' on 'XMLSerializer': 1 argument required")));
+        };
+        let serialize_in = |db: &Document, id: NodeId| -> String {
+            match db.nodes.get(id.0).map(|n| &n.kind) {
+                Some(NodeKind::Document | NodeKind::Fragment | NodeKind::ShadowRoot { .. }) => db.inner_html(id),
+                _ => db.outer_html(id),
+            }
+        };
+        match node {
+            JsVal::Node(id) => {
+                let s = c.doc.as_ref().map(|d| serialize_in(&d.borrow(), *id)).unwrap_or_default();
+                Ok(JsVal::Str(s))
+            }
+            JsVal::Obj(o) => {
+                let (extra, is_doc) = {
+                    let g = o.borrow();
+                    (g.extra_doc.clone(), g.props.contains_key("__madify_doc"))
+                };
+                if let Some((doc_rc, nid)) = extra {
+                    return Ok(JsVal::Str(serialize_in(&doc_rc.borrow(), nid)));
+                }
+                if is_doc {
+                    let s = c.doc.as_ref().map(|d| {
+                        let db = d.borrow();
+                        db.inner_html(db.root)
+                    }).unwrap_or_default();
+                    return Ok(JsVal::Str(s));
+                }
+                Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'")))
+            }
+            _ => Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'"))),
+        }
+    }));
+    let xs_proto_c = xs_proto.clone();
+    let xs_cls = make_native_class(Some("XMLSerializer"), xs_proto, fn_proto, move |_, _, _| {
+        Ok(JsVal::Obj(JsObject::with_proto(xs_proto_c.clone())))
+    });
+    global.borrow_mut().define("XMLSerializer".into(), JsVal::Class(xs_cls), false);
+
+    let fr_proto = JsObject::with_proto(protos.event_target_proto.clone());
+    for (k, v) in [("EMPTY", 0.0), ("LOADING", 1.0), ("DONE", 2.0)] {
+        fr_proto.borrow_mut().props.insert(k.into(), JsVal::Num(v));
+    }
+    let fr_schedule = |c: &mut JsCtx, this: JsVal, blob_arg: Option<JsVal>, mode: u8, enc: String| -> Result<JsVal, JsErr> {
+        let JsVal::Obj(o) = this else { return Ok(JsVal::Undef) };
+        let Some(bv) = blob_arg.filter(|v| !matches!(v, JsVal::Undef | JsVal::Null)) else {
+            return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Failed to execute FileReader read: parameter 1 is not of type 'Blob'")));
+        };
+        let Some(bytes) = extract_bytes(&bv) else {
+            return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Failed to execute FileReader read: parameter 1 is not of type 'Blob'")));
+        };
+        let mime = match &bv {
+            JsVal::Obj(bo) => bo.borrow().props.get("type").map(JsVal::to_str_val).unwrap_or_default(),
+            _ => String::new(),
+        };
+        let op_id = {
+            let mut g = o.borrow_mut();
+            let next_op = g.props.get("__madify_fr_op").map_or(0.0, JsVal::to_num) as u64 + 1;
+            g.props.insert("__madify_fr_op".into(), JsVal::Num(next_op as f64));
+            g.props.insert("readyState".into(), JsVal::Num(1.0));
+            g.props.insert("result".into(), JsVal::Null);
+            g.props.insert("error".into(), JsVal::Null);
+            next_op
+        };
+        let total = bytes.len() as f64;
+        let o_task = o.clone();
+        c.microtasks.push_back(Microtask::Call {
+            func: nf(move |ctx, _, _| {
+                let cur_op = o_task.borrow().props.get("__madify_fr_op").map_or(0.0, JsVal::to_num) as u64;
+                if cur_op != op_id { return Ok(JsVal::Undef); }
+                let mk_pe = |ctx_p: &JsCtx, ty: &str, loaded: f64| -> JsVal {
+                    let ev = JsObject::with_proto(ctx_p.protos.event_proto.clone());
+                    let mut eg = ev.borrow_mut();
+                    eg.props.insert("type".into(), JsVal::Str(ty.into()));
+                    eg.props.insert("loaded".into(), JsVal::Num(loaded));
+                    eg.props.insert("total".into(), JsVal::Num(total));
+                    eg.props.insert("lengthComputable".into(), JsVal::Bool(true));
+                    eg.props.insert("bubbles".into(), JsVal::Bool(false));
+                    eg.props.insert("cancelable".into(), JsVal::Bool(false));
+                    drop(eg);
+                    JsVal::Obj(ev)
+                };
+                let ls_ev = mk_pe(ctx, "loadstart", 0.0);
+                fire_obj_event(ctx, &o_task, "loadstart", ls_ev);
+                let cur_op2 = o_task.borrow().props.get("__madify_fr_op").map_or(0.0, JsVal::to_num) as u64;
+                if cur_op2 != op_id { return Ok(JsVal::Undef); }
+                let res_val = match mode {
+                    0 => {
+                        let enc_l = enc.to_ascii_lowercase();
+                        let text = if enc_l == "iso-8859-1" || enc_l == "latin1" || enc_l == "windows-1252" {
+                            bytes.iter().map(|&b| b as char).collect()
+                        } else {
+                            String::from_utf8_lossy(&bytes).into_owned()
+                        };
+                        JsVal::Str(text)
+                    }
+                    1 => {
+                        let ct = if mime.is_empty() { "application/octet-stream" } else { mime.as_str() };
+                        JsVal::Str(format!("data:{ct};base64,{}", b64_encode(&bytes)))
+                    }
+                    _ => make_array_buffer_obj(Rc::new(RefCell::new(bytes.clone())), ctx.protos.array_buffer_proto.clone()),
+                };
+                {
+                    let mut g = o_task.borrow_mut();
+                    g.props.insert("readyState".into(), JsVal::Num(2.0));
+                    g.props.insert("result".into(), res_val);
+                }
+                let load_ev = mk_pe(ctx, "load", total);
+                fire_obj_event(ctx, &o_task, "load", load_ev);
+                let end_ev = mk_pe(ctx, "loadend", total);
+                fire_obj_event(ctx, &o_task, "loadend", end_ev);
+                Ok(JsVal::Undef)
+            }),
+            this: JsVal::Undef,
+            args: Vec::new(),
+            next: None,
+        });
+        Ok(JsVal::Undef)
+    };
+    set_non_enum(&fr_proto, "readAsText", nf(move |c, this, a| {
+        let enc = a.get(1).filter(|v| !matches!(v, JsVal::Undef | JsVal::Null)).map(JsVal::to_str_val).unwrap_or_else(|| "utf-8".into());
+        fr_schedule(c, this, a.into_iter().next(), 0, enc)
+    }));
+    set_non_enum(&fr_proto, "readAsDataURL", nf(move |c, this, a| {
+        fr_schedule(c, this, a.into_iter().next(), 1, String::new())
+    }));
+    set_non_enum(&fr_proto, "readAsArrayBuffer", nf(move |c, this, a| {
+        fr_schedule(c, this, a.into_iter().next(), 2, String::new())
+    }));
+    set_non_enum(&fr_proto, "abort", nf(|c, this, _| {
+        let JsVal::Obj(o) = this else { return Ok(JsVal::Undef) };
+        let was_loading = {
+            let mut g = o.borrow_mut();
+            let rs = g.props.get("readyState").map_or(0.0, JsVal::to_num) as u32;
+            if rs == 1 {
+                let next_op = g.props.get("__madify_fr_op").map_or(0.0, JsVal::to_num) as u64 + 1;
+                g.props.insert("__madify_fr_op".into(), JsVal::Num(next_op as f64));
+                g.props.insert("readyState".into(), JsVal::Num(2.0));
+                g.props.insert("result".into(), JsVal::Null);
+                true
+            } else {
+                false
+            }
+        };
+        if was_loading {
+            let ev1 = JsObject::with_proto(c.protos.event_proto.clone());
+            ev1.borrow_mut().props.insert("type".into(), JsVal::Str("abort".into()));
+            fire_obj_event(c, &o, "abort", JsVal::Obj(ev1));
+            let ev2 = JsObject::with_proto(c.protos.event_proto.clone());
+            ev2.borrow_mut().props.insert("type".into(), JsVal::Str("loadend".into()));
+            fire_obj_event(c, &o, "loadend", JsVal::Obj(ev2));
+        }
+        Ok(JsVal::Undef)
+    }));
+    let fr_proto_c = fr_proto.clone();
+    let fr_cls = make_native_class(Some("FileReader"), fr_proto, fn_proto, move |_, _, _| {
+        let o = JsObject::with_proto(fr_proto_c.clone());
+        {
+            let mut g = o.borrow_mut();
+            g.props.insert("readyState".into(), JsVal::Num(0.0));
+            g.props.insert("result".into(), JsVal::Null);
+            g.props.insert("error".into(), JsVal::Null);
+        }
+        Ok(JsVal::Obj(o))
+    });
+    for (k, v) in [("EMPTY", 0.0), ("LOADING", 1.0), ("DONE", 2.0)] {
+        fr_cls.statics.borrow_mut().props.insert(k.into(), JsVal::Num(v));
+    }
+    global.borrow_mut().define("FileReader".into(), JsVal::Class(fr_cls), false);
+}
+
+#[derive(Clone, Copy)]
+struct RangeState {
+    start_node: NodeId,
+    start_offset: usize,
+    end_node: NodeId,
+    end_offset: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RangeOp {
+    Delete,
+    Extract,
+    Clone,
+}
+
+fn range_node_len(db: &Document, id: NodeId) -> usize {
+    match db.nodes.get(id.0).map(|n| &n.kind) {
+        Some(NodeKind::Text(t) | NodeKind::Comment(t)) => t.chars().count(),
+        Some(_) => db.children_of(id).len(),
+        None => 0,
+    }
+}
+
+fn range_node_arg(ctx: &JsCtx, val: Option<&JsVal>) -> Option<NodeId> {
+    match val {
+        Some(JsVal::Node(id)) => Some(*id),
+        Some(JsVal::Obj(o)) if o.borrow().props.contains_key("__madify_doc") => ctx.doc.as_ref().map(|d| d.borrow().root),
+        _ => None,
+    }
+}
+
+fn range_node_to_js(ctx: &JsCtx, id: NodeId) -> JsVal {
+    if ctx.doc.as_ref().is_some_and(|d| d.borrow().root == id) {
+        ctx.global.borrow().get("document").unwrap_or(JsVal::Node(id))
+    } else {
+        JsVal::Node(id)
+    }
+}
+
+fn range_ancestors(db: &Document, id: NodeId) -> Vec<NodeId> {
+    let mut chain = Vec::new();
+    let mut cur = Some(id);
+    let mut guard = 0usize;
+    while let Some(n) = cur {
+        if guard > 512 { break; }
+        guard += 1;
+        chain.push(n);
+        cur = db.parent_of(n);
+    }
+    chain.reverse();
+    chain
+}
+
+fn range_common_ancestor(db: &Document, a: NodeId, b: NodeId) -> NodeId {
+    if a == b { return a; }
+    let ca = range_ancestors(db, a);
+    let cb = range_ancestors(db, b);
+    let mut last = a;
+    for (x, y) in ca.iter().zip(cb.iter()) {
+        if x == y { last = *x; } else { break; }
+    }
+    last
+}
+
+fn range_child_index(db: &Document, parent: NodeId, child: NodeId) -> Option<usize> {
+    db.children_of(parent).iter().position(|&c| c == child)
+}
+
+fn range_compare_points(db: &Document, n1: NodeId, o1: usize, n2: NodeId, o2: usize) -> Option<std::cmp::Ordering> {
+    if n1 == n2 { return Some(o1.cmp(&o2)); }
+    let a1 = range_ancestors(db, n1);
+    let a2 = range_ancestors(db, n2);
+    if a1.first() != a2.first() { return None; }
+    let mut k = 0usize;
+    while k < a1.len() && k < a2.len() && a1[k] == a2[k] {
+        k += 1;
+    }
+    if k == a1.len() {
+        let idx = range_child_index(db, n1, a2[k])?;
+        Some(if o1 <= idx { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater })
+    } else if k == a2.len() {
+        let idx = range_child_index(db, n2, a1[k])?;
+        Some(if idx < o2 { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater })
+    } else {
+        let p = a1[k - 1];
+        let i1 = range_child_index(db, p, a1[k])?;
+        let i2 = range_child_index(db, p, a2[k])?;
+        Some(i1.cmp(&i2))
+    }
+}
+
+fn char_slice(s: &str, start: usize, end: usize) -> String {
+    s.chars().skip(start).take(end.saturating_sub(start)).collect()
+}
+
+fn char_splice_remove(s: &str, start: usize, end: usize) -> String {
+    let mut out: String = s.chars().take(start).collect();
+    out.extend(s.chars().skip(end));
+    out
+}
+
+fn range_partial_start(db: &mut Document, branch: NodeId, start_node: NodeId, start_off: usize, op: RangeOp) -> Option<NodeId> {
+    if branch == start_node {
+        match db.nodes.get(branch.0).map(|n| n.kind.clone()) {
+            Some(NodeKind::Text(t)) => {
+                let tail: String = t.chars().skip(start_off).collect();
+                if op != RangeOp::Clone {
+                    let head: String = t.chars().take(start_off).collect();
+                    db.set_text_data(branch, &head);
+                }
+                if op == RangeOp::Delete { None } else { Some(db.create_text(&tail)) }
+            }
+            Some(NodeKind::Comment(t)) => {
+                let tail: String = t.chars().skip(start_off).collect();
+                if op != RangeOp::Clone {
+                    let head: String = t.chars().take(start_off).collect();
+                    db.set_text_data(branch, &head);
+                }
+                if op == RangeOp::Delete { None } else { Some(db.create_comment(&tail)) }
+            }
+            Some(_) => {
+                let kids = db.children_of(branch);
+                let s = start_off.min(kids.len());
+                let cloned_parent = if op == RangeOp::Delete { None } else { Some(db.clone_node(branch, false)) };
+                for &ch in &kids[s..] {
+                    match op {
+                        RangeOp::Delete => db.remove_node(ch),
+                        RangeOp::Extract => { if let Some(cp) = cloned_parent { db.append_child(cp, ch); } }
+                        RangeOp::Clone => { if let Some(cp) = cloned_parent { let cl = db.clone_node(ch, true); db.append_child(cp, cl); } }
+                    }
+                }
+                cloned_parent
+            }
+            None => None,
+        }
+    } else {
+        let kids = db.children_of(branch);
+        let anc = range_ancestors(db, start_node);
+        let pos = kids.iter().position(|c| anc.contains(c))?;
+        let cloned_parent = if op == RangeOp::Delete { None } else { Some(db.clone_node(branch, false)) };
+        if let Some(sub) = range_partial_start(db, kids[pos], start_node, start_off, op) {
+            if let Some(cp) = cloned_parent { db.append_child(cp, sub); }
+        }
+        for &ch in &kids[pos + 1..] {
+            match op {
+                RangeOp::Delete => db.remove_node(ch),
+                RangeOp::Extract => { if let Some(cp) = cloned_parent { db.append_child(cp, ch); } }
+                RangeOp::Clone => { if let Some(cp) = cloned_parent { let cl = db.clone_node(ch, true); db.append_child(cp, cl); } }
+            }
+        }
+        cloned_parent
+    }
+}
+
+fn range_partial_end(db: &mut Document, branch: NodeId, end_node: NodeId, end_off: usize, op: RangeOp) -> Option<NodeId> {
+    if branch == end_node {
+        match db.nodes.get(branch.0).map(|n| n.kind.clone()) {
+            Some(NodeKind::Text(t)) => {
+                let head: String = t.chars().take(end_off).collect();
+                if op != RangeOp::Clone {
+                    let tail: String = t.chars().skip(end_off).collect();
+                    db.set_text_data(branch, &tail);
+                }
+                if op == RangeOp::Delete { None } else { Some(db.create_text(&head)) }
+            }
+            Some(NodeKind::Comment(t)) => {
+                let head: String = t.chars().take(end_off).collect();
+                if op != RangeOp::Clone {
+                    let tail: String = t.chars().skip(end_off).collect();
+                    db.set_text_data(branch, &tail);
+                }
+                if op == RangeOp::Delete { None } else { Some(db.create_comment(&head)) }
+            }
+            Some(_) => {
+                let kids = db.children_of(branch);
+                let e = end_off.min(kids.len());
+                let cloned_parent = if op == RangeOp::Delete { None } else { Some(db.clone_node(branch, false)) };
+                for &ch in &kids[..e] {
+                    match op {
+                        RangeOp::Delete => db.remove_node(ch),
+                        RangeOp::Extract => { if let Some(cp) = cloned_parent { db.append_child(cp, ch); } }
+                        RangeOp::Clone => { if let Some(cp) = cloned_parent { let cl = db.clone_node(ch, true); db.append_child(cp, cl); } }
+                    }
+                }
+                cloned_parent
+            }
+            None => None,
+        }
+    } else {
+        let kids = db.children_of(branch);
+        let anc = range_ancestors(db, end_node);
+        let pos = kids.iter().position(|c| anc.contains(c))?;
+        let cloned_parent = if op == RangeOp::Delete { None } else { Some(db.clone_node(branch, false)) };
+        for &ch in &kids[..pos] {
+            match op {
+                RangeOp::Delete => db.remove_node(ch),
+                RangeOp::Extract => { if let Some(cp) = cloned_parent { db.append_child(cp, ch); } }
+                RangeOp::Clone => { if let Some(cp) = cloned_parent { let cl = db.clone_node(ch, true); db.append_child(cp, cl); } }
+            }
+        }
+        if let Some(sub) = range_partial_end(db, kids[pos], end_node, end_off, op) {
+            if let Some(cp) = cloned_parent { db.append_child(cp, sub); }
+        }
+        cloned_parent
+    }
+}
+
+fn range_apply_op(db: &mut Document, st: &mut RangeState, op: RangeOp) -> Option<NodeId> {
+    let frag = if op == RangeOp::Delete { None } else { Some(db.create_document_fragment()) };
+    if st.start_node == st.end_node && st.start_offset == st.end_offset {
+        return frag;
+    }
+    if st.start_node == st.end_node {
+        match db.nodes.get(st.start_node.0).map(|n| n.kind.clone()) {
+            Some(NodeKind::Text(t)) => {
+                let piece = char_slice(&t, st.start_offset, st.end_offset);
+                if let Some(fid) = frag {
+                    let tn = db.create_text(&piece);
+                    db.append_child(fid, tn);
+                }
+                if op != RangeOp::Clone {
+                    let rest = char_splice_remove(&t, st.start_offset, st.end_offset);
+                    db.set_text_data(st.start_node, &rest);
+                    st.end_offset = st.start_offset;
+                }
+            }
+            Some(NodeKind::Comment(t)) => {
+                let piece = char_slice(&t, st.start_offset, st.end_offset);
+                if let Some(fid) = frag {
+                    let cn = db.create_comment(&piece);
+                    db.append_child(fid, cn);
+                }
+                if op != RangeOp::Clone {
+                    let rest = char_splice_remove(&t, st.start_offset, st.end_offset);
+                    db.set_text_data(st.start_node, &rest);
+                    st.end_offset = st.start_offset;
+                }
+            }
+            Some(_) => {
+                let kids = db.children_of(st.start_node);
+                let s = st.start_offset.min(kids.len());
+                let e = st.end_offset.min(kids.len()).max(s);
+                for &ch in &kids[s..e] {
+                    match op {
+                        RangeOp::Delete => db.remove_node(ch),
+                        RangeOp::Extract => { if let Some(fid) = frag { db.append_child(fid, ch); } }
+                        RangeOp::Clone => { if let Some(fid) = frag { let cl = db.clone_node(ch, true); db.append_child(fid, cl); } }
+                    }
+                }
+                if op != RangeOp::Clone {
+                    st.end_offset = s;
+                }
+            }
+            None => {}
+        }
+        return frag;
+    }
+    let common = range_common_ancestor(db, st.start_node, st.end_node);
+    let kids = db.children_of(common);
+    let start_anc = range_ancestors(db, st.start_node);
+    let end_anc = range_ancestors(db, st.end_node);
+    let first_idx = if st.start_node == common {
+        None
+    } else {
+        kids.iter().position(|c| start_anc.contains(c))
+    };
+    let last_idx = if st.end_node == common {
+        None
+    } else {
+        kids.iter().position(|c| end_anc.contains(c))
+    };
+    let mid_start = first_idx.map(|i| i + 1).unwrap_or_else(|| st.start_offset.min(kids.len()));
+    let mid_end = last_idx.unwrap_or_else(|| st.end_offset.min(kids.len()));
+    if let Some(fi) = first_idx {
+        if let Some(sub) = range_partial_start(db, kids[fi], st.start_node, st.start_offset, op) {
+            if let Some(fid) = frag { db.append_child(fid, sub); }
+        }
+    }
+    if mid_start < mid_end {
+        for &ch in &kids[mid_start..mid_end] {
+            match op {
+                RangeOp::Delete => db.remove_node(ch),
+                RangeOp::Extract => { if let Some(fid) = frag { db.append_child(fid, ch); } }
+                RangeOp::Clone => { if let Some(fid) = frag { let cl = db.clone_node(ch, true); db.append_child(fid, cl); } }
+            }
+        }
+    }
+    if let Some(li) = last_idx {
+        if let Some(sub) = range_partial_end(db, kids[li], st.end_node, st.end_offset, op) {
+            if let Some(fid) = frag { db.append_child(fid, sub); }
+        }
+    }
+    if op != RangeOp::Clone {
+        let collapse_off = first_idx.map(|i| i + 1).unwrap_or_else(|| st.start_offset.min(db.children_of(common).len()));
+        st.start_node = common;
+        st.start_offset = collapse_off.min(db.children_of(common).len());
+        st.end_node = common;
+        st.end_offset = st.start_offset;
+    }
+    frag
+}
+
+fn range_to_string(db: &Document, st: &RangeState) -> String {
+    if st.start_node == st.end_node && st.start_offset == st.end_offset {
+        return String::new();
+    }
+    if st.start_node == st.end_node {
+        return match db.nodes.get(st.start_node.0).map(|n| &n.kind) {
+            Some(NodeKind::Text(t)) => char_slice(t, st.start_offset, st.end_offset),
+            Some(_) => {
+                let kids = db.children_of(st.start_node);
+                let s = st.start_offset.min(kids.len());
+                let e = st.end_offset.min(kids.len()).max(s);
+                let mut out = String::new();
+                for &ch in &kids[s..e] { out.push_str(&db.text_content(ch)); }
+                out
+            }
+            None => String::new(),
+        };
+    }
+    let common = range_common_ancestor(db, st.start_node, st.end_node);
+    let mut out = String::new();
+    let mut stack = vec![common];
+    while let Some(nid) = stack.pop() {
+        if let Some(NodeKind::Text(t)) = db.nodes.get(nid.0).map(|n| &n.kind) {
+            if nid == st.start_node {
+                out.extend(t.chars().skip(st.start_offset));
+            } else if nid == st.end_node {
+                out.extend(t.chars().take(st.end_offset));
+            } else {
+                let after_start = range_compare_points(db, nid, 0, st.start_node, st.start_offset)
+                    .is_some_and(|o| o != std::cmp::Ordering::Less);
+                let before_end = range_compare_points(db, nid, 0, st.end_node, st.end_offset)
+                    .is_some_and(|o| o == std::cmp::Ordering::Less);
+                if after_start && before_end {
+                    out.push_str(t);
+                }
+            }
+        }
+        for ch in db.children_of(nid).into_iter().rev() {
+            stack.push(ch);
+        }
+    }
+    out
+}
+
+fn range_bounding_rect(ctx: &JsCtx, st: &RangeState) -> (f64, f64, f64, f64) {
+    let Some(b_rc) = &ctx.layout_bridge else { return (0.0, 0.0, 0.0, 0.0) };
+    let b = b_rc.borrow();
+    let mut target_ids = Vec::new();
+    if let Some(d_rc) = &ctx.doc {
+        let db = d_rc.borrow();
+        if st.start_node == st.end_node {
+            if db.elem(st.start_node).is_some() {
+                let kids = db.children_of(st.start_node);
+                let s = st.start_offset.min(kids.len());
+                let e = st.end_offset.min(kids.len()).max(s);
+                for &ch in &kids[s..e] { target_ids.push(ch); }
+            }
+            if target_ids.is_empty() {
+                target_ids.push(st.start_node);
+            }
+        } else {
+            let common = range_common_ancestor(&db, st.start_node, st.end_node);
+            target_ids.push(st.start_node);
+            target_ids.push(st.end_node);
+            target_ids.push(common);
+        }
+        for id in target_ids.clone() {
+            if db.elem(id).is_none() {
+                if let Some(p) = db.parent_of(id) { target_ids.push(p); }
+            }
+        }
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for nid in target_ids {
+        let rect_opt = if let Some(&(sx, sy, sw, sh)) = b.screen_rects.get(&nid) {
+            Some((sx as f64, sy as f64, sw as f64, sh as f64))
+        } else {
+            b.node_rects.get(&nid).map(|r| ((r.x - b.scroll_x) as f64, (r.y - b.scroll_y) as f64, r.w as f64, r.h as f64))
+        };
+        if let Some((x, y, w, h)) = rect_opt {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x + w);
+            max_y = max_y.max(y + h);
+        }
+    }
+    if min_x.is_finite() {
+        (min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0))
+    } else {
+        (0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+fn make_range_obj(ctx: &JsCtx, init: Option<RangeState>) -> JsVal {
+    let root = ctx.doc.as_ref().map(|d| d.borrow().root).unwrap_or(NodeId(0));
+    let state = Rc::new(RefCell::new(init.unwrap_or(RangeState {
+        start_node: root,
+        start_offset: 0,
+        end_node: root,
+        end_offset: 0,
+    })));
+    let proto = match ctx.global.borrow().get("Range") {
+        Some(JsVal::Class(cls)) => cls.prototype.clone(),
+        _ => ctx.protos.object_proto.clone(),
+    };
+    let o = JsObject::with_proto(proto);
+    {
+        let mut g = o.borrow_mut();
+        let s = state.clone();
+        g.getters.insert("startContainer".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+            Ok(range_node_to_js(c, s.borrow().start_node))
+        }))));
+        let s = state.clone();
+        g.getters.insert("startOffset".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            Ok(JsVal::Num(s.borrow().start_offset as f64))
+        }))));
+        let s = state.clone();
+        g.getters.insert("endContainer".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+            Ok(range_node_to_js(c, s.borrow().end_node))
+        }))));
+        let s = state.clone();
+        g.getters.insert("endOffset".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            Ok(JsVal::Num(s.borrow().end_offset as f64))
+        }))));
+        let s = state.clone();
+        g.getters.insert("collapsed".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            let r = s.borrow();
+            Ok(JsVal::Bool(r.start_node == r.end_node && r.start_offset == r.end_offset))
+        }))));
+        let s = state.clone();
+        g.getters.insert("commonAncestorContainer".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+            let r = *s.borrow();
+            let anc = c.doc.as_ref().map(|d| range_common_ancestor(&d.borrow(), r.start_node, r.end_node)).unwrap_or(r.start_node);
+            Ok(range_node_to_js(c, anc))
+        }))));
+
+        let s = state.clone();
+        g.props.insert("setStart".into(), nf(move |c, _, a| {
+            let Some(nid) = range_node_arg(c, a.first()) else { return Ok(JsVal::Undef) };
+            let raw_off = a.get(1).map_or(0.0, JsVal::to_num).max(0.0) as usize;
+            let Some(d) = &c.doc else { return Ok(JsVal::Undef) };
+            let db = d.borrow();
+            let off = raw_off.min(range_node_len(&db, nid));
+            let mut r = s.borrow_mut();
+            r.start_node = nid;
+            r.start_offset = off;
+            if range_compare_points(&db, r.start_node, r.start_offset, r.end_node, r.end_offset)
+                .is_none_or(|ord| ord == std::cmp::Ordering::Greater)
+            {
+                r.end_node = nid;
+                r.end_offset = off;
+            }
+            Ok(JsVal::Undef)
+        }));
+        let s = state.clone();
+        g.props.insert("setEnd".into(), nf(move |c, _, a| {
+            let Some(nid) = range_node_arg(c, a.first()) else { return Ok(JsVal::Undef) };
+            let raw_off = a.get(1).map_or(0.0, JsVal::to_num).max(0.0) as usize;
+            let Some(d) = &c.doc else { return Ok(JsVal::Undef) };
+            let db = d.borrow();
+            let off = raw_off.min(range_node_len(&db, nid));
+            let mut r = s.borrow_mut();
+            r.end_node = nid;
+            r.end_offset = off;
+            if range_compare_points(&db, r.start_node, r.start_offset, r.end_node, r.end_offset)
+                .is_none_or(|ord| ord == std::cmp::Ordering::Greater)
+            {
+                r.start_node = nid;
+                r.start_offset = off;
+            }
+            Ok(JsVal::Undef)
+        }));
+        let s = state.clone();
+        g.props.insert("selectNode".into(), nf(move |c, _, a| {
+            let Some(nid) = range_node_arg(c, a.first()) else { return Ok(JsVal::Undef) };
+            let Some(d) = &c.doc else { return Ok(JsVal::Undef) };
+            let db = d.borrow();
+            if let Some(parent) = db.parent_of(nid) {
+                if let Some(idx) = range_child_index(&db, parent, nid) {
+                    let mut r = s.borrow_mut();
+                    r.start_node = parent;
+                    r.start_offset = idx;
+                    r.end_node = parent;
+                    r.end_offset = idx + 1;
+                }
+            }
+            Ok(JsVal::Undef)
+        }));
+        let s = state.clone();
+        g.props.insert("selectNodeContents".into(), nf(move |c, _, a| {
+            let Some(nid) = range_node_arg(c, a.first()) else { return Ok(JsVal::Undef) };
+            let len = c.doc.as_ref().map(|d| range_node_len(&d.borrow(), nid)).unwrap_or(0);
+            let mut r = s.borrow_mut();
+            r.start_node = nid;
+            r.start_offset = 0;
+            r.end_node = nid;
+            r.end_offset = len;
+            Ok(JsVal::Undef)
+        }));
+        let s = state.clone();
+        g.props.insert("collapse".into(), nf(move |_, _, a| {
+            let to_start = a.first().is_some_and(JsVal::is_truthy);
+            let mut r = s.borrow_mut();
+            if to_start {
+                r.end_node = r.start_node;
+                r.end_offset = r.start_offset;
+            } else {
+                r.start_node = r.end_node;
+                r.start_offset = r.end_offset;
+            }
+            Ok(JsVal::Undef)
+        }));
+        let s = state.clone();
+        g.props.insert("deleteContents".into(), nf(move |c, _, _| {
+            if let Some(d) = &c.doc {
+                let mut r = s.borrow_mut();
+                let _ = range_apply_op(&mut d.borrow_mut(), &mut r, RangeOp::Delete);
+            }
+            Ok(JsVal::Undef)
+        }));
+        let s = state.clone();
+        g.props.insert("extractContents".into(), nf(move |c, _, _| {
+            let Some(d) = &c.doc else { return Ok(JsVal::Null) };
+            let mut r = s.borrow_mut();
+            let frag = range_apply_op(&mut d.borrow_mut(), &mut r, RangeOp::Extract);
+            Ok(frag.map(JsVal::Node).unwrap_or(JsVal::Null))
+        }));
+        let s = state.clone();
+        g.props.insert("cloneContents".into(), nf(move |c, _, _| {
+            let Some(d) = &c.doc else { return Ok(JsVal::Null) };
+            let mut r = *s.borrow();
+            let frag = range_apply_op(&mut d.borrow_mut(), &mut r, RangeOp::Clone);
+            Ok(frag.map(JsVal::Node).unwrap_or(JsVal::Null))
+        }));
+        let s = state.clone();
+        g.props.insert("insertNode".into(), nf(move |c, _, a| {
+            let Some(JsVal::Node(new_node)) = a.first().cloned() else { return Ok(JsVal::Undef) };
+            let Some(d) = c.doc.clone() else { return Ok(JsVal::Undef) };
+            let inserted = collect_nodes_to_notify(&d.borrow(), new_node);
+            let r = *s.borrow();
+            let is_text = d.borrow().nodes.get(r.start_node.0).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
+            if is_text {
+                let (parent_opt, text_s) = {
+                    let db = d.borrow();
+                    let t = match db.nodes.get(r.start_node.0).map(|n| &n.kind) {
+                        Some(NodeKind::Text(s)) => s.clone(),
+                        _ => String::new(),
+                    };
+                    (db.parent_of(r.start_node), t)
+                };
+                if let Some(parent) = parent_opt {
+                    let head: String = text_s.chars().take(r.start_offset).collect();
+                    let tail: String = text_s.chars().skip(r.start_offset).collect();
+                    let mut db = d.borrow_mut();
+                    db.set_text_data(r.start_node, &head);
+                    let next_sib = db.next_sibling(r.start_node);
+                    let ref_after = if !tail.is_empty() {
+                        let tail_node = db.create_text(&tail);
+                        db.insert_before(parent, tail_node, next_sib);
+                        Some(tail_node)
+                    } else {
+                        next_sib
+                    };
+                    db.insert_before(parent, new_node, ref_after);
+                }
+            } else {
+                let ref_child = d.borrow().children_of(r.start_node).get(r.start_offset).copied();
+                d.borrow_mut().insert_before(r.start_node, new_node, ref_child);
+            }
+            for nid in inserted {
+                notify_custom_elem_connected(c, nid);
+            }
+            Ok(JsVal::Undef)
+        }));
+        g.props.insert("createContextualFragment".into(), nf(|c, _, a| {
+            let html_s = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            let Some(d) = &c.doc else { return Ok(JsVal::Null) };
+            let mut db = d.borrow_mut();
+            let frag = db.create_document_fragment();
+            db.set_inner_html(frag, &html_s);
+            Ok(JsVal::Node(frag))
+        }));
+        let s = state.clone();
+        g.props.insert("getBoundingClientRect".into(), nf(move |c, _, _| {
+            let (x, y, w, h) = range_bounding_rect(c, &s.borrow());
+            Ok(make_dom_rect(&c.protos.object_proto, x, y, w, h))
+        }));
+        let s = state.clone();
+        g.props.insert("getClientRects".into(), nf(move |c, _, _| {
+            let (x, y, w, h) = range_bounding_rect(c, &s.borrow());
+            if w == 0.0 && h == 0.0 && x == 0.0 && y == 0.0 {
+                Ok(js_arr_empty())
+            } else {
+                Ok(js_arr(vec![make_dom_rect(&c.protos.object_proto, x, y, w, h)]))
+            }
+        }));
+        let s = state.clone();
+        g.props.insert("cloneRange".into(), nf(move |c, _, _| {
+            Ok(make_range_obj(c, Some(*s.borrow())))
+        }));
+        let s = state;
+        g.props.insert("toString".into(), nf(move |c, _, _| {
+            let text = c.doc.as_ref().map(|d| range_to_string(&d.borrow(), &s.borrow())).unwrap_or_default();
+            Ok(JsVal::Str(text))
+        }));
+    }
+    JsVal::Obj(o)
 }
 
 fn make_selection_obj(ctx: &JsCtx) -> JsVal {
@@ -11132,6 +12422,57 @@ fn structured_clone_val(
             let ptr = Rc::as_ptr(o) as usize;
             if let Some(existing) = seen.get(&ptr) {
                 return Ok(existing.clone());
+            }
+            let err_meta = {
+                let g = o.borrow();
+                g.props.get("__madify_err_kind").and_then(|v| match v {
+                    JsVal::Str(kind_s) => {
+                        let name = g.props.get("name").map(JsVal::to_str_val).unwrap_or_else(|| kind_s.clone());
+                        let message = g.props.get("message").map(JsVal::to_str_val).unwrap_or_default();
+                        let stack = g.props.get("stack").cloned();
+                        let cause = g.props.get("cause").cloned();
+                        let errors = g.props.get("errors").cloned();
+                        let proto = g.proto.clone().unwrap_or_else(|| ctx.protos.error_proto.clone());
+                        let extra: Vec<(String, JsVal)> = g.props.iter()
+                            .filter(|(k, _)| {
+                                !k.starts_with("__madify_")
+                                    && !g.non_enum.contains(*k)
+                                    && !matches!(k.as_str(), "name" | "message" | "stack" | "cause" | "errors")
+                            })
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        Some((kind_s.clone(), name, message, stack, cause, errors, proto, extra))
+                    }
+                    _ => None,
+                })
+            };
+            if let Some((err_kind, name, message, stack, cause, errors, proto, extra)) = err_meta {
+                let cloned = make_error_obj_with_proto(proto, &err_kind, &message);
+                seen.insert(ptr, cloned.clone());
+                if let JsVal::Obj(ref co) = cloned {
+                    co.borrow_mut().props.insert("name".into(), JsVal::Str(name));
+                    if let Some(sv) = stack {
+                        let cs = structured_clone_val(ctx, &sv, seen, bufs, depth + 1)?;
+                        let mut cg = co.borrow_mut();
+                        cg.props.insert("stack".into(), cs);
+                        cg.non_enum.insert("stack".into());
+                    }
+                    if let Some(cv) = cause {
+                        let cc = structured_clone_val(ctx, &cv, seen, bufs, depth + 1)?;
+                        let mut cg = co.borrow_mut();
+                        cg.props.insert("cause".into(), cc);
+                        cg.non_enum.insert("cause".into());
+                    }
+                    if let Some(ev) = errors {
+                        let ce = structured_clone_val(ctx, &ev, seen, bufs, depth + 1)?;
+                        co.borrow_mut().props.insert("errors".into(), ce);
+                    }
+                    for (k, v) in extra {
+                        let cv = structured_clone_val(ctx, &v, seen, bufs, depth + 1)?;
+                        co.borrow_mut().props.insert(k, cv);
+                    }
+                }
+                return Ok(cloned);
             }
             let (date_ms, kind, is_dv, buf_opt, byte_view, proto_opt, is_blob, blob_meta) = {
                 let g = o.borrow();
@@ -12155,9 +13496,9 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
             let p = c.new_promise();
             match res {
                 Ok(Some(v)) => {
-                    c.last_error = None;
                     let jv = JsVal::from_json_with_protos(&v, &c.protos);
                     if let Some(f) = cb {
+                        c.last_error = None;
                         let _ = call_val(c, &f, JsVal::Undef, vec![jv.clone()]);
                         c.last_error = None;
                     }
@@ -12170,8 +13511,8 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
                     }
                 }
                 Err(e) => {
-                    c.last_error = Some(e.clone());
                     if let Some(f) = cb {
+                        c.last_error = Some(e.clone());
                         let _ = call_val(c, &f, JsVal::Undef, vec![JsVal::Undef]);
                         c.last_error = None;
                     }
@@ -12239,17 +13580,17 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
                 let p = c.new_promise();
                 match res {
                     Ok(v) => {
-                        c.last_error = None;
                         let jv = JsVal::from_json_with_protos(&v, &c.protos);
                         if let Some(f) = cb {
+                            c.last_error = None;
                             let _ = call_val(c, &f, JsVal::Undef, vec![jv.clone()]);
                             c.last_error = None;
                         }
                         c.resolve_promise(&p, jv);
                     }
                     Err(e) => {
-                        c.last_error = Some(e.clone());
                         if let Some(f) = cb {
+                            c.last_error = Some(e.clone());
                             let _ = call_val(c, &f, JsVal::Undef, vec![JsVal::Undef]);
                             c.last_error = None;
                         }
@@ -12583,15 +13924,15 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
             c.host_cmds.extend(emitted);
             match res {
                 Ok(_) => {
-                    c.last_error = None;
                     if let Some(f) = cb {
+                        c.last_error = None;
                         let _ = call_val(c, &f, JsVal::Undef, Vec::new());
                         c.last_error = None;
                     }
                 }
                 Err(e) => {
-                    c.last_error = Some(e);
                     if let Some(f) = cb {
+                        c.last_error = Some(e);
                         let _ = call_val(c, &f, JsVal::Undef, Vec::new());
                         c.last_error = None;
                     }
@@ -12617,7 +13958,10 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
     notif.borrow_mut().props.insert("getAll".into(), mk_rpc(rt.clone(), eid_s.clone(), "notifications.getAll", empty_o));
     chrome.borrow_mut().props.insert("notifications".into(), JsVal::Obj(notif));
 
+    let int_obj0 = |a: Vec<JsVal>| a.first().map(js_val_to_int_json).unwrap_or(json!({}));
     let wn = make_obj();
+    wn.borrow_mut().props.insert("getFrame".into(), mk_rpc(rt.clone(), eid_s.clone(), "webNavigation.getFrame", int_obj0));
+    wn.borrow_mut().props.insert("getAllFrames".into(), mk_rpc(rt.clone(), eid_s.clone(), "webNavigation.getAllFrames", int_obj0));
     for ev in [
         "onBeforeNavigate", "onCommitted", "onDOMContentLoaded", "onCompleted",
         "onHistoryStateUpdated", "onReferenceFragmentUpdated", "onErrorOccurred",
@@ -12625,6 +13969,24 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
         wn.borrow_mut().props.insert(ev.into(), make_event_obj(&format!("webNavigation.{ev}")));
     }
     chrome.borrow_mut().props.insert("webNavigation".into(), JsVal::Obj(wn));
+
+    let mgmt = make_obj();
+    mgmt.borrow_mut().props.insert("getSelf".into(), mk_rpc(rt.clone(), eid_s.clone(), "management.getSelf", empty_o));
+    mgmt.borrow_mut().props.insert("getAll".into(), mk_rpc(rt.clone(), eid_s.clone(), "management.getAll", empty_o));
+    chrome.borrow_mut().props.insert("management".into(), JsVal::Obj(mgmt));
+
+    let sp = make_obj();
+    sp.borrow_mut().props.insert("setOptions".into(), mk_rpc(rt.clone(), eid_s.clone(), "sidePanel.setOptions", int_obj0));
+    sp.borrow_mut().props.insert("getOptions".into(), mk_rpc(rt.clone(), eid_s.clone(), "sidePanel.getOptions", int_obj0));
+    sp.borrow_mut().props.insert("setPanelBehavior".into(), mk_rpc(rt.clone(), eid_s.clone(), "sidePanel.setPanelBehavior", obj0));
+    sp.borrow_mut().props.insert("getPanelBehavior".into(), mk_rpc(rt.clone(), eid_s.clone(), "sidePanel.getPanelBehavior", empty_o));
+    chrome.borrow_mut().props.insert("sidePanel".into(), JsVal::Obj(sp));
+
+    let offscr = make_obj();
+    offscr.borrow_mut().props.insert("createDocument".into(), mk_rpc(rt.clone(), eid_s.clone(), "offscreen.createDocument", obj0));
+    offscr.borrow_mut().props.insert("closeDocument".into(), mk_rpc(rt.clone(), eid_s.clone(), "offscreen.closeDocument", empty_o));
+    offscr.borrow_mut().props.insert("hasDocument".into(), mk_rpc(rt.clone(), eid_s.clone(), "offscreen.hasDocument", empty_o));
+    chrome.borrow_mut().props.insert("offscreen".into(), JsVal::Obj(offscr));
 
     let wr = make_obj();
     for ev in [
@@ -14502,7 +15864,7 @@ pub enum Stmt {
     AsyncWhile { cond: Expr, update: Vec<Stmt>, body: Vec<Stmt>, label: Option<String> },
     DoWhile(Box<Stmt>, Expr),
     For { init: Option<Box<Stmt>>, cond: Option<Expr>, update: Option<Expr>, body: Box<Stmt> },
-    ForOf { pat: Pattern, assign_lhs: Option<Expr>, expr: Expr, body: Box<Stmt>, is_in: bool, is_var: bool },
+    ForOf { pat: Pattern, assign_lhs: Option<Expr>, expr: Expr, body: Box<Stmt>, is_in: bool, is_var: bool, is_await: bool },
     Switch(Expr, Vec<(Option<Expr>, Vec<Stmt>)>),
     Labeled(String, Box<Stmt>),
     FnDecl { name: String, params: Vec<Param>, body: Vec<Stmt>, is_async: bool, is_gen: bool, source: String },
@@ -14783,17 +16145,18 @@ impl<'a> Parser<'a> {
 
     fn parse_for(&mut self) -> Result<Stmt, String> {
         self.pos += 1;
+        let is_await = self.eat_ident("await");
         self.eat_punct('(');
         if matches!(self.peek(), Tok::Ident(w) if matches!(w.as_str(), "let" | "const" | "var")) {
             let kw = match self.next() { Tok::Ident(s) => s, _ => unreachable!() };
             let pat = self.parse_pattern()?;
             if self.eat_ident("of") {
                 let expr = self.parse_expr()?; self.eat_punct(')');
-                return Ok(Stmt::ForOf { pat, assign_lhs: None, expr, body: Box::new(self.parse_stmt()?), is_in: false, is_var: kw == "var" });
+                return Ok(Stmt::ForOf { pat, assign_lhs: None, expr, body: Box::new(self.parse_stmt()?), is_in: false, is_var: kw == "var", is_await });
             }
             if self.eat_ident("in") {
                 let expr = self.parse_expr()?; self.eat_punct(')');
-                return Ok(Stmt::ForOf { pat, assign_lhs: None, expr, body: Box::new(self.parse_stmt()?), is_in: true, is_var: kw == "var" });
+                return Ok(Stmt::ForOf { pat, assign_lhs: None, expr, body: Box::new(self.parse_stmt()?), is_in: true, is_var: kw == "var", is_await: false });
             }
             let first_init = if self.eat_op("=") { Some(self.parse_assign()?) } else { None };
             let mut decls = vec![Stmt::Decl { pat, init: first_init, is_const: kw == "const", is_var: kw == "var" }];
@@ -14827,6 +16190,7 @@ impl<'a> Parser<'a> {
                     body: Box::new(self.parse_stmt()?),
                     is_in: false,
                     is_var: false,
+                    is_await,
                 });
             }
             if !matches!(self.peek(), Tok::Punct(';')) {
@@ -14839,6 +16203,7 @@ impl<'a> Parser<'a> {
                             body: Box::new(self.parse_stmt()?),
                             is_in: true,
                             is_var: false,
+                            is_await: false,
                         });
                     }
                 }
@@ -15655,10 +17020,10 @@ fn lower_stmt(s: Stmt, out: &mut Vec<Stmt>, seq: &mut usize, for_gen: bool) {
                 out.push(Stmt::AsyncWhile { cond: Expr::Bool(true), update: u_stmts, body: lb, label: None });
             }
         }
-        Stmt::ForOf { pat, assign_lhs, expr, body, is_in, is_var } => {
+        Stmt::ForOf { pat, assign_lhs, expr, body, is_in, is_var, is_await } => {
             let le = lower_expr(expr, out, seq, for_gen);
             let mut lb = Vec::new(); lower_stmt(*body, &mut lb, seq, for_gen);
-            out.push(Stmt::ForOf { pat, assign_lhs, expr: le, body: Box::new(Stmt::Block(lb)), is_in, is_var });
+            out.push(Stmt::ForOf { pat, assign_lhs, expr: le, body: Box::new(Stmt::Block(lb)), is_in, is_var, is_await });
         }
         Stmt::Switch(disc, cases) => {
             let ld = lower_expr(disc, out, seq, for_gen);
@@ -15697,15 +17062,38 @@ enum TryState { InTry, InCatch, InFinally(PendingUnwind) }
 #[derive(Clone)]
 enum PendingUnwind { None, Return(JsVal), Throw(JsVal), Break(Option<String>), Continue(Option<String>) }
 
+enum AsyncForOfStage { NeedNext, AwaitingStep, AwaitingSyncVal }
+
 enum AsyncFrame {
     Block { stmts: Vec<Stmt>, idx: usize, env: EnvRef },
     While { cond: Expr, update: Vec<Stmt>, body: Vec<Stmt>, env: EnvRef, ran_body: bool, label: Option<String> },
     DoWhile { cond: Expr, body: Vec<Stmt>, env: EnvRef, ran_body: bool, label: Option<String> },
     ForOf { pat: Pattern, assign_lhs: Option<Expr>, items: Vec<JsVal>, idx: usize, body: Vec<Stmt>, env: EnvRef, is_var: bool, label: Option<String> },
+    AsyncForOf { pat: Pattern, assign_lhs: Option<Expr>, iter_obj: JsVal, next_fn: JsVal, from_sync: bool, stage: AsyncForOfStage, body: Vec<Stmt>, env: EnvRef, is_var: bool, label: Option<String> },
     Switch { disc: JsVal, cases: Vec<(Option<Expr>, Vec<Stmt>)>, idx: usize, matched: bool, def_idx: Option<usize>, env: EnvRef, label: Option<String> },
     Labeled { label: String },
-    YieldStar { iter_obj: JsVal, next_fn: JsVal, target: String, env: EnvRef },
+    YieldStar { iter_obj: JsVal, next_fn: JsVal, target: String, env: EnvRef, awaiting: bool },
     Try { catch_pat: Option<Pattern>, catch_body: Option<Vec<Stmt>>, finally_body: Option<Vec<Stmt>>, env: EnvRef, state: TryState },
+}
+
+enum AsyncGenReqKind {
+    Next(JsVal),
+    Return(JsVal),
+    Throw(JsVal),
+}
+
+struct AsyncGenReq {
+    kind: AsyncGenReqKind,
+    promise: PromiseHandle,
+}
+
+struct AsyncGenState {
+    task: Option<AsyncTask>,
+    started: bool,
+    done: bool,
+    executing: bool,
+    queue: VecDeque<AsyncGenReq>,
+    active_promise: Option<PromiseHandle>,
 }
 
 struct AsyncTask {
@@ -15713,6 +17101,7 @@ struct AsyncTask {
     promise: PromiseHandle,
     this_val: JsVal,
     bound_super: Option<Rc<JsClass>>,
+    async_gen: Option<Rc<RefCell<AsyncGenState>>>,
 }
 
 struct GenState {
@@ -15767,6 +17156,7 @@ fn start_async_fn(
         promise: p.clone(),
         this_val,
         bound_super,
+        async_gen: None,
     };
     step_async(ctx, task, None);
     JsVal::Promise(p)
@@ -15777,6 +17167,290 @@ fn make_gen_result(ctx: &JsCtx, value: JsVal, done: bool) -> JsVal {
     o.borrow_mut().props.insert("value".into(), value);
     o.borrow_mut().props.insert("done".into(), JsVal::Bool(done));
     JsVal::Obj(o)
+}
+
+fn get_async_iterator(ctx: &mut JsCtx, v: &JsVal) -> Result<(JsVal, JsVal, bool), JsErr> {
+    if let JsVal::Obj(o) = v {
+        let a_fn = get_obj_prop_sym(ctx, o, SYM_ASYNC_ITERATOR, v.clone())?;
+        if is_callable(&a_fn) {
+            let iter_obj = call_val(ctx, &a_fn, v.clone(), Vec::new())?;
+            let next_fn = get_prop(ctx, &iter_obj, "next")?;
+            if !is_callable(&next_fn) {
+                return Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "TypeError", "Async iterator next is not a function")));
+            }
+            return Ok((iter_obj, next_fn, false));
+        }
+        let s_fn = get_obj_prop_sym(ctx, o, SYM_ITERATOR, v.clone())?;
+        if is_callable(&s_fn) {
+            let iter_obj = call_val(ctx, &s_fn, v.clone(), Vec::new())?;
+            let next_fn = get_prop(ctx, &iter_obj, "next")?;
+            if !is_callable(&next_fn) {
+                return Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "TypeError", "Iterator next is not a function")));
+            }
+            return Ok((iter_obj, next_fn, true));
+        }
+    }
+    let items = iter_to_vec_ctx(ctx, v)?;
+    let iter_obj = make_array_iterator(ctx, items);
+    let next_fn = get_prop(ctx, &iter_obj, "next")?;
+    Ok((iter_obj, next_fn, true))
+}
+
+fn suspend_async_task(ctx: &mut JsCtx, task: &mut AsyncTask, val: JsVal) -> StepOutcome {
+    let pr = match val {
+        JsVal::Promise(p) => p,
+        other => { let p = ctx.new_promise(); ctx.resolve_promise(&p, other); p }
+    };
+    let next = ctx.new_promise();
+    let moved = std::mem::replace(task, AsyncTask {
+        frames: Vec::new(),
+        promise: next.clone(),
+        this_val: JsVal::Undef,
+        bound_super: None,
+        async_gen: None,
+    });
+    let slot = Rc::new(RefCell::new(Some(moved)));
+    ctx.promise_then_raw(
+        &pr,
+        Some(ReactionTarget::ResumeAsync(slot.clone())),
+        Some(ReactionTarget::ResumeAsync(slot)),
+        next,
+    );
+    StepOutcome::SuspendedAsync
+}
+
+fn pump_async_gen(ctx: &mut JsCtx, state: &Rc<RefCell<AsyncGenState>>) {
+    loop {
+        if state.borrow().executing { return; }
+        let Some(req) = state.borrow_mut().queue.pop_front() else { return };
+        if state.borrow().done {
+            match req.kind {
+                AsyncGenReqKind::Next(_) => {
+                    let res = make_gen_result(ctx, JsVal::Undef, true);
+                    ctx.resolve_promise(&req.promise, res);
+                }
+                AsyncGenReqKind::Return(rv) => {
+                    let res = make_gen_result(ctx, rv, true);
+                    ctx.resolve_promise(&req.promise, res);
+                }
+                AsyncGenReqKind::Throw(ev) => {
+                    ctx.reject_promise(&req.promise, ev);
+                }
+            }
+            continue;
+        }
+        let (task_opt, first) = {
+            let mut st = state.borrow_mut();
+            let first = !st.started;
+            (st.task.take(), first)
+        };
+        let Some(mut task) = task_opt else {
+            state.borrow_mut().done = true;
+            match req.kind {
+                AsyncGenReqKind::Throw(ev) => ctx.reject_promise(&req.promise, ev),
+                AsyncGenReqKind::Return(rv) => {
+                    let res = make_gen_result(ctx, rv, true);
+                    ctx.resolve_promise(&req.promise, res);
+                }
+                AsyncGenReqKind::Next(_) => {
+                    let res = make_gen_result(ctx, JsVal::Undef, true);
+                    ctx.resolve_promise(&req.promise, res);
+                }
+            }
+            continue;
+        };
+        match req.kind {
+            AsyncGenReqKind::Next(send_val) => {
+                {
+                    let mut st = state.borrow_mut();
+                    st.started = true;
+                    st.executing = true;
+                    st.active_promise = Some(req.promise);
+                }
+                let resume = if first { None } else { Some((send_val, false)) };
+                run_async_gen_step(ctx, state, task, resume);
+            }
+            AsyncGenReqKind::Throw(ev) => {
+                if first {
+                    state.borrow_mut().done = true;
+                    ctx.reject_promise(&req.promise, ev);
+                    continue;
+                }
+                {
+                    let mut st = state.borrow_mut();
+                    st.executing = true;
+                    st.active_promise = Some(req.promise);
+                }
+                run_async_gen_step(ctx, state, task, Some((ev, true)));
+            }
+            AsyncGenReqKind::Return(rv) => {
+                if first {
+                    state.borrow_mut().done = true;
+                    let res = make_gen_result(ctx, rv, true);
+                    ctx.resolve_promise(&req.promise, res);
+                    continue;
+                }
+                if matches!(unwind_async(ctx, &mut task, PendingUnwind::Return(rv.clone())), Ok(true)) {
+                    {
+                        let mut st = state.borrow_mut();
+                        st.executing = true;
+                        st.active_promise = Some(req.promise);
+                    }
+                    run_async_gen_step(ctx, state, task, None);
+                } else {
+                    state.borrow_mut().done = true;
+                    let res = make_gen_result(ctx, rv, true);
+                    ctx.resolve_promise(&req.promise, res);
+                }
+            }
+        }
+    }
+}
+
+fn run_async_gen_step(ctx: &mut JsCtx, state: &Rc<RefCell<AsyncGenState>>, mut task: AsyncTask, resume: Option<(JsVal, bool)>) {
+    match step_async_inner(ctx, &mut task, resume) {
+        StepOutcome::SuspendedAsync => {}
+        StepOutcome::Yielded(v) => {
+            if let JsVal::Promise(vp) = v {
+                state.borrow_mut().task = Some(task);
+                let st_ok = state.clone();
+                let on_ok = nf(move |c, _, a| {
+                    let rv = a.into_iter().next().unwrap_or(JsVal::Undef);
+                    let ap = {
+                        let mut g = st_ok.borrow_mut();
+                        g.executing = false;
+                        g.active_promise.take()
+                    };
+                    if let Some(p) = ap {
+                        let res = make_gen_result(c, rv, false);
+                        c.resolve_promise(&p, res);
+                    }
+                    pump_async_gen(c, &st_ok);
+                    Ok(JsVal::Undef)
+                });
+                let st_err = state.clone();
+                let on_err = nf(move |c, _, a| {
+                    let ev = a.into_iter().next().unwrap_or(JsVal::Undef);
+                    let ap = {
+                        let mut g = st_err.borrow_mut();
+                        g.done = true;
+                        g.executing = false;
+                        g.task = None;
+                        g.active_promise.take()
+                    };
+                    if let Some(p) = ap {
+                        c.reject_promise(&p, ev);
+                    }
+                    pump_async_gen(c, &st_err);
+                    Ok(JsVal::Undef)
+                });
+                ctx.promise_then(&vp, Some(on_ok), Some(on_err));
+            } else {
+                let ap = {
+                    let mut g = state.borrow_mut();
+                    g.task = Some(task);
+                    g.executing = false;
+                    g.active_promise.take()
+                };
+                if let Some(p) = ap {
+                    let res = make_gen_result(ctx, v, false);
+                    ctx.resolve_promise(&p, res);
+                }
+                pump_async_gen(ctx, state);
+            }
+        }
+        StepOutcome::Returned(v) => {
+            let ap = {
+                let mut g = state.borrow_mut();
+                g.done = true;
+                g.executing = false;
+                g.task = None;
+                g.active_promise.take()
+            };
+            if let Some(p) = ap {
+                let res = make_gen_result(ctx, v, true);
+                ctx.resolve_promise(&p, res);
+            }
+            pump_async_gen(ctx, state);
+        }
+        StepOutcome::Threw(e) => {
+            let ap = {
+                let mut g = state.borrow_mut();
+                g.done = true;
+                g.executing = false;
+                g.task = None;
+                g.active_promise.take()
+            };
+            if let Some(p) = ap {
+                ctx.reject_promise(&p, e);
+            }
+            pump_async_gen(ctx, state);
+        }
+    }
+}
+
+fn start_async_gen_fn(
+    ctx: &mut JsCtx,
+    params: &[Param],
+    body: &[Stmt],
+    env: &EnvRef,
+    this_val: JsVal,
+    bound_super: Option<Rc<JsClass>>,
+    args: Vec<JsVal>,
+) -> Result<JsVal, JsErr> {
+    let fn_env = Scope::new_fn(env.clone());
+    fn_env.borrow_mut().define("this".into(), this_val.clone(), false);
+    let arg_obj = make_arguments_obj(ctx, &args);
+    fn_env.borrow_mut().define("arguments".into(), arg_obj, false);
+    bind_params(ctx, &fn_env, params, &args, bound_super.clone())?;
+    let mut seq = 0usize;
+    let lowered = lower_stmts(body.to_vec(), &mut seq, true);
+    hoist_decls(&fn_env, &lowered, bound_super.clone());
+    let dummy_p = ctx.new_promise();
+    let state = Rc::new(RefCell::new(AsyncGenState {
+        task: None,
+        started: false,
+        done: false,
+        executing: false,
+        queue: VecDeque::new(),
+        active_promise: None,
+    }));
+    let task = AsyncTask {
+        frames: vec![AsyncFrame::Block { stmts: lowered, idx: 0, env: fn_env }],
+        promise: dummy_p,
+        this_val,
+        bound_super,
+        async_gen: Some(state.clone()),
+    };
+    state.borrow_mut().task = Some(task);
+    let gen_obj = make_obj_ctx(ctx);
+
+    let s1 = state.clone();
+    set_non_enum(&gen_obj, "next", nf(move |c, _, a| {
+        let v = a.into_iter().next().unwrap_or(JsVal::Undef);
+        let p = c.new_promise();
+        s1.borrow_mut().queue.push_back(AsyncGenReq { kind: AsyncGenReqKind::Next(v), promise: p.clone() });
+        pump_async_gen(c, &s1);
+        Ok(JsVal::Promise(p))
+    }));
+    let s2 = state.clone();
+    set_non_enum(&gen_obj, "return", nf(move |c, _, a| {
+        let v = a.into_iter().next().unwrap_or(JsVal::Undef);
+        let p = c.new_promise();
+        s2.borrow_mut().queue.push_back(AsyncGenReq { kind: AsyncGenReqKind::Return(v), promise: p.clone() });
+        pump_async_gen(c, &s2);
+        Ok(JsVal::Promise(p))
+    }));
+    let s3 = state;
+    set_non_enum(&gen_obj, "throw", nf(move |c, _, a| {
+        let e = a.into_iter().next().unwrap_or(JsVal::Undef);
+        let p = c.new_promise();
+        s3.borrow_mut().queue.push_back(AsyncGenReq { kind: AsyncGenReqKind::Throw(e), promise: p.clone() });
+        pump_async_gen(c, &s3);
+        Ok(JsVal::Promise(p))
+    }));
+    set_non_enum_sym(&gen_obj, SYM_ASYNC_ITERATOR, nf(|_, this, _| Ok(this)));
+    Ok(JsVal::Obj(gen_obj))
 }
 
 fn start_gen_fn(
@@ -15802,6 +17476,7 @@ fn start_gen_fn(
         promise: dummy_p,
         this_val,
         bound_super,
+        async_gen: None,
     };
     let state = Rc::new(RefCell::new(GenState { task: Some(task), started: false, done: false }));
     let gen_obj = make_obj_ctx(ctx);
@@ -15897,6 +17572,10 @@ enum StepOutcome {
 }
 
 fn step_async(ctx: &mut JsCtx, mut task: AsyncTask, resume: Option<(JsVal, bool)>) {
+    if let Some(ag) = task.async_gen.clone() {
+        run_async_gen_step(ctx, &ag, task, resume);
+        return;
+    }
     match step_async_inner(ctx, &mut task, resume) {
         StepOutcome::Returned(v) => ctx.resolve_promise(&task.promise, v),
         StepOutcome::Threw(e) => ctx.reject_promise(&task.promise, e),
@@ -15918,20 +17597,91 @@ fn step_async_inner(ctx: &mut JsCtx, task: &mut AsyncTask, resume: Option<(JsVal
                     _ => {}
                 }
             }
-        } else if let Some(AsyncFrame::YieldStar { iter_obj, next_fn, target, env }) = task.frames.last() {
-            let (it, nf_v, tgt, e_ref) = (iter_obj.clone(), next_fn.clone(), target.clone(), env.clone());
-            match call_val(ctx, &nf_v, it, vec![val]) {
-                Ok(step_obj) => {
-                    let is_done = get_prop(ctx, &step_obj, "done").map(|v| v.is_truthy()).unwrap_or(true);
-                    let sv = get_prop(ctx, &step_obj, "value").unwrap_or(JsVal::Undef);
+        } else if let Some(AsyncFrame::AsyncForOf { pat, assign_lhs, from_sync, stage, body, env, is_var, .. }) = task.frames.last_mut() {
+            match stage {
+                AsyncForOfStage::AwaitingStep => {
+                    let is_done = get_prop(ctx, &val, "done").map(|v| v.is_truthy()).unwrap_or(true);
                     if is_done {
                         task.frames.pop();
-                        e_ref.borrow_mut().define(tgt, sv, false);
                     } else {
-                        return StepOutcome::Yielded(sv);
+                        let item = get_prop(ctx, &val, "value").unwrap_or(JsVal::Undef);
+                        if *from_sync && matches!(item, JsVal::Promise(_)) {
+                            *stage = AsyncForOfStage::AwaitingSyncVal;
+                            return suspend_async_task(ctx, task, item);
+                        }
+                        *stage = AsyncForOfStage::NeedNext;
+                        let p = pat.clone();
+                        let lhs_opt = assign_lhs.clone();
+                        let b = body.clone();
+                        let cur_env = env.clone();
+                        let iv = *is_var;
+                        let scope = Scope::new(Some(cur_env.clone()));
+                        let bind_res = if let Some(lhs) = lhs_opt {
+                            assign_target(ctx, &cur_env, &lhs, item, task.this_val.clone(), task.bound_super.clone())
+                        } else {
+                            let bind_env = if iv { find_var_scope(&cur_env) } else { scope.clone() };
+                            bind_pattern(ctx, &bind_env, &p, item, false, iv, task.bound_super.clone())
+                        };
+                        if let Err(e) = bind_res {
+                            pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto));
+                        } else {
+                            task.frames.push(AsyncFrame::Block { stmts: b, idx: 0, env: scope });
+                        }
                     }
                 }
-                Err(e) => pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto)),
+                AsyncForOfStage::AwaitingSyncVal => {
+                    *stage = AsyncForOfStage::NeedNext;
+                    let p = pat.clone();
+                    let lhs_opt = assign_lhs.clone();
+                    let b = body.clone();
+                    let cur_env = env.clone();
+                    let iv = *is_var;
+                    let scope = Scope::new(Some(cur_env.clone()));
+                    let bind_res = if let Some(lhs) = lhs_opt {
+                        assign_target(ctx, &cur_env, &lhs, val, task.this_val.clone(), task.bound_super.clone())
+                    } else {
+                        let bind_env = if iv { find_var_scope(&cur_env) } else { scope.clone() };
+                        bind_pattern(ctx, &bind_env, &p, val, false, iv, task.bound_super.clone())
+                    };
+                    if let Err(e) = bind_res {
+                        pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto));
+                    } else {
+                        task.frames.push(AsyncFrame::Block { stmts: b, idx: 0, env: scope });
+                    }
+                }
+                AsyncForOfStage::NeedNext => {}
+            }
+        } else if let Some(AsyncFrame::YieldStar { iter_obj, next_fn, target, env, awaiting }) = task.frames.last_mut() {
+            if *awaiting {
+                *awaiting = false;
+                let (tgt, e_ref) = (target.clone(), env.clone());
+                let is_done = get_prop(ctx, &val, "done").map(|v| v.is_truthy()).unwrap_or(true);
+                let sv = get_prop(ctx, &val, "value").unwrap_or(JsVal::Undef);
+                if is_done {
+                    task.frames.pop();
+                    e_ref.borrow_mut().define(tgt, sv, false);
+                } else {
+                    return StepOutcome::Yielded(sv);
+                }
+            } else {
+                let (it, nf_v, tgt, e_ref) = (iter_obj.clone(), next_fn.clone(), target.clone(), env.clone());
+                match call_val(ctx, &nf_v, it, vec![val]) {
+                    Ok(JsVal::Promise(p)) if task.async_gen.is_some() => {
+                        *awaiting = true;
+                        return suspend_async_task(ctx, task, JsVal::Promise(p));
+                    }
+                    Ok(step_obj) => {
+                        let is_done = get_prop(ctx, &step_obj, "done").map(|v| v.is_truthy()).unwrap_or(true);
+                        let sv = get_prop(ctx, &step_obj, "value").unwrap_or(JsVal::Undef);
+                        if is_done {
+                            task.frames.pop();
+                            e_ref.borrow_mut().define(tgt, sv, false);
+                        } else {
+                            return StepOutcome::Yielded(sv);
+                        }
+                    }
+                    Err(e) => pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto)),
+                }
             }
         }
     }
@@ -15952,9 +17702,13 @@ fn step_async_inner(ctx: &mut JsCtx, task: &mut AsyncTask, resume: Option<(JsVal
         };
         match frame {
             AsyncFrame::Labeled { .. } => { task.frames.pop(); }
-            AsyncFrame::YieldStar { iter_obj, next_fn, target, env } => {
+            AsyncFrame::YieldStar { iter_obj, next_fn, target, env, awaiting } => {
                 let (it, nf_v, tgt, e_ref) = (iter_obj.clone(), next_fn.clone(), target.clone(), env.clone());
                 match call_val(ctx, &nf_v, it, Vec::new()) {
+                    Ok(JsVal::Promise(p)) if task.async_gen.is_some() => {
+                        *awaiting = true;
+                        return suspend_async_task(ctx, task, JsVal::Promise(p));
+                    }
                     Ok(step_obj) => {
                         let is_done = get_prop(ctx, &step_obj, "done").map(|v| v.is_truthy()).unwrap_or(true);
                         let sv = get_prop(ctx, &step_obj, "value").unwrap_or(JsVal::Undef);
@@ -15964,6 +17718,16 @@ fn step_async_inner(ctx: &mut JsCtx, task: &mut AsyncTask, resume: Option<(JsVal
                         } else {
                             return StepOutcome::Yielded(sv);
                         }
+                    }
+                    Err(e) => pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto)),
+                }
+            }
+            AsyncFrame::AsyncForOf { iter_obj, next_fn, stage, .. } => {
+                let (it, nf_v) = (iter_obj.clone(), next_fn.clone());
+                match call_val(ctx, &nf_v, it, Vec::new()) {
+                    Ok(step_val) => {
+                        *stage = AsyncForOfStage::AwaitingStep;
+                        return suspend_async_task(ctx, task, step_val);
                     }
                     Err(e) => pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto)),
                 }
@@ -15995,12 +17759,24 @@ fn step_async_inner(ctx: &mut JsCtx, task: &mut AsyncTask, resume: Option<(JsVal
                                 let bs = match *b { Stmt::Block(v) => v, o => vec![o] };
                                 task.frames.push(AsyncFrame::DoWhile { cond: c, body: bs, env: cur_env, ran_body: false, label: Some(lbl) });
                             }
-                            Stmt::ForOf { pat, assign_lhs, expr, body, is_in, is_var } => {
+                            Stmt::ForOf { pat, assign_lhs, expr, body, is_in, is_var, is_await } => {
                                 match eval_expr(ctx, &cur_env, &expr, task.this_val.clone(), task.bound_super.clone()) {
                                     Ok(v) => {
-                                        let items = if is_in { for_in_keys_ctx(ctx, &v) } else { match iter_to_vec_ctx(ctx, &v) { Ok(xs) => xs, Err(e) => { pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto)); continue; } } };
                                         let bs = match *body { Stmt::Block(v) => v, o => vec![o] };
-                                        task.frames.push(AsyncFrame::ForOf { pat, assign_lhs, items, idx: 0, body: bs, env: cur_env, is_var, label: Some(lbl) });
+                                        if is_await {
+                                            match get_async_iterator(ctx, &v) {
+                                                Ok((iter_obj, next_fn, from_sync)) => {
+                                                    task.frames.push(AsyncFrame::AsyncForOf {
+                                                        pat, assign_lhs, iter_obj, next_fn, from_sync,
+                                                        stage: AsyncForOfStage::NeedNext, body: bs, env: cur_env, is_var, label: Some(lbl),
+                                                    });
+                                                }
+                                                Err(e) => pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto)),
+                                            }
+                                        } else {
+                                            let items = if is_in { for_in_keys_ctx(ctx, &v) } else { match iter_to_vec_ctx(ctx, &v) { Ok(xs) => xs, Err(e) => { pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto)); continue; } } };
+                                            task.frames.push(AsyncFrame::ForOf { pat, assign_lhs, items, idx: 0, body: bs, env: cur_env, is_var, label: Some(lbl) });
+                                        }
                                     }
                                     Err(e) => pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto)),
                                 }
@@ -16016,28 +17792,37 @@ fn step_async_inner(ctx: &mut JsCtx, task: &mut AsyncTask, resume: Option<(JsVal
                         match eval_expr(ctx, &cur_env, &expr, task.this_val.clone(), task.bound_super.clone()) {
                             Ok(v) => {
                                 if delegate {
-                                    let iter_obj = match &v {
-                                        JsVal::Obj(o) => {
-                                            match get_obj_prop_sym(ctx, o, SYM_ITERATOR, v.clone()) {
-                                                Ok(it_fn) if matches!(it_fn, JsVal::Func(_) | JsVal::Class(_)) => call_val(ctx, &it_fn, v.clone(), Vec::new()),
-                                                _ => Ok(make_array_iterator(ctx, iter_to_vec(&v))),
+                                    if task.async_gen.is_some() {
+                                        match get_async_iterator(ctx, &v) {
+                                            Ok((io, next_fn, _)) => {
+                                                task.frames.push(AsyncFrame::YieldStar { iter_obj: io, next_fn, target, env: cur_env, awaiting: false });
                                             }
+                                            Err(e) => pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto)),
                                         }
-                                        _ => match iter_to_vec_ctx(ctx, &v) {
-                                            Ok(xs) => Ok(make_array_iterator(ctx, xs)),
-                                            Err(e) => Err(e),
-                                        },
-                                    };
-                                    match iter_obj {
-                                        Ok(io) => {
-                                            let next_fn = get_prop(ctx, &io, "next").unwrap_or(JsVal::Undef);
-                                            if matches!(next_fn, JsVal::Func(_) | JsVal::Class(_)) {
-                                                task.frames.push(AsyncFrame::YieldStar { iter_obj: io, next_fn, target, env: cur_env });
-                                            } else {
-                                                cur_env.borrow_mut().define(target, JsVal::Undef, false);
+                                    } else {
+                                        let iter_obj = match &v {
+                                            JsVal::Obj(o) => {
+                                                match get_obj_prop_sym(ctx, o, SYM_ITERATOR, v.clone()) {
+                                                    Ok(it_fn) if matches!(it_fn, JsVal::Func(_) | JsVal::Class(_)) => call_val(ctx, &it_fn, v.clone(), Vec::new()),
+                                                    _ => Ok(make_array_iterator(ctx, iter_to_vec(&v))),
+                                                }
                                             }
+                                            _ => match iter_to_vec_ctx(ctx, &v) {
+                                                Ok(xs) => Ok(make_array_iterator(ctx, xs)),
+                                                Err(e) => Err(e),
+                                            },
+                                        };
+                                        match iter_obj {
+                                            Ok(io) => {
+                                                let next_fn = get_prop(ctx, &io, "next").unwrap_or(JsVal::Undef);
+                                                if matches!(next_fn, JsVal::Func(_) | JsVal::Class(_)) {
+                                                    task.frames.push(AsyncFrame::YieldStar { iter_obj: io, next_fn, target, env: cur_env, awaiting: false });
+                                                } else {
+                                                    cur_env.borrow_mut().define(target, JsVal::Undef, false);
+                                                }
+                                            }
+                                            Err(e) => pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto)),
                                         }
-                                        Err(e) => pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto)),
                                     }
                                 } else {
                                     return StepOutcome::Yielded(v);
@@ -16048,27 +17833,7 @@ fn step_async_inner(ctx: &mut JsCtx, task: &mut AsyncTask, resume: Option<(JsVal
                     }
                     Stmt::AwaitAssign { expr, .. } => {
                         match eval_expr(ctx, &cur_env, &expr, task.this_val.clone(), task.bound_super.clone()) {
-                            Ok(v) => {
-                                let pr = match v {
-                                    JsVal::Promise(p) => p,
-                                    other => { let p = ctx.new_promise(); ctx.resolve_promise(&p, other); p }
-                                };
-                                let next = ctx.new_promise();
-                                let moved = std::mem::replace(task, AsyncTask {
-                                    frames: Vec::new(),
-                                    promise: next.clone(),
-                                    this_val: JsVal::Undef,
-                                    bound_super: None,
-                                });
-                                let slot = Rc::new(RefCell::new(Some(moved)));
-                                ctx.promise_then_raw(
-                                    &pr,
-                                    Some(ReactionTarget::ResumeAsync(slot.clone())),
-                                    Some(ReactionTarget::ResumeAsync(slot)),
-                                    next,
-                                );
-                                return StepOutcome::SuspendedAsync;
-                            }
+                            Ok(v) => return suspend_async_task(ctx, task, v),
                             Err(e) => pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto)),
                         }
                     }
@@ -16128,12 +17893,24 @@ fn step_async_inner(ctx: &mut JsCtx, task: &mut AsyncTask, resume: Option<(JsVal
                             Err(e) => pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto)),
                         }
                     }
-                    Stmt::ForOf { pat, assign_lhs, expr, body, is_in, is_var } => {
+                    Stmt::ForOf { pat, assign_lhs, expr, body, is_in, is_var, is_await } => {
                         match eval_expr(ctx, &cur_env, &expr, task.this_val.clone(), task.bound_super.clone()) {
                             Ok(v) => {
-                                let items = if is_in { for_in_keys_ctx(ctx, &v) } else { match iter_to_vec_ctx(ctx, &v) { Ok(xs) => xs, Err(e) => { pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto)); continue; } } };
                                 let bs = match *body { Stmt::Block(v) => v, o => vec![o] };
-                                task.frames.push(AsyncFrame::ForOf { pat, assign_lhs, items, idx: 0, body: bs, env: cur_env, is_var, label: None });
+                                if is_await {
+                                    match get_async_iterator(ctx, &v) {
+                                        Ok((iter_obj, next_fn, from_sync)) => {
+                                            task.frames.push(AsyncFrame::AsyncForOf {
+                                                pat, assign_lhs, iter_obj, next_fn, from_sync,
+                                                stage: AsyncForOfStage::NeedNext, body: bs, env: cur_env, is_var, label: None,
+                                            });
+                                        }
+                                        Err(e) => pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto)),
+                                    }
+                                } else {
+                                    let items = if is_in { for_in_keys_ctx(ctx, &v) } else { match iter_to_vec_ctx(ctx, &v) { Ok(xs) => xs, Err(e) => { pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto)); continue; } } };
+                                    task.frames.push(AsyncFrame::ForOf { pat, assign_lhs, items, idx: 0, body: bs, env: cur_env, is_var, label: None });
+                                }
                             }
                             Err(e) => pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto)),
                         }
@@ -16230,7 +18007,7 @@ fn step_async_inner(ctx: &mut JsCtx, task: &mut AsyncTask, resume: Option<(JsVal
                     assign_target(ctx, &cur_env, &lhs, item, task.this_val.clone(), task.bound_super.clone())
                 } else {
                     let bind_env = if iv { find_var_scope(&cur_env) } else { scope.clone() };
-                    bind_pattern(ctx, &bind_env, &p, item, false, task.bound_super.clone())
+                    bind_pattern(ctx, &bind_env, &p, item, false, iv, task.bound_super.clone())
                 };
                 if let Err(e) = bind_res {
                     pending_throw = Some(e.to_js_with_proto(&ctx.protos.error_proto));
@@ -16272,7 +18049,7 @@ fn step_async_inner(ctx: &mut JsCtx, task: &mut AsyncTask, resume: Option<(JsVal
 fn unwind_async(ctx: &mut JsCtx, task: &mut AsyncTask, why: PendingUnwind) -> Result<bool, JsVal> {
     while let Some(frame) = task.frames.pop() {
         match &frame {
-            AsyncFrame::While { label, .. } | AsyncFrame::DoWhile { label, .. } | AsyncFrame::ForOf { label, .. } => match &why {
+            AsyncFrame::While { label, .. } | AsyncFrame::DoWhile { label, .. } | AsyncFrame::ForOf { label, .. } | AsyncFrame::AsyncForOf { label, .. } => match &why {
                 PendingUnwind::Break(target) if target.is_none() || target.as_ref() == label.as_ref() => return Ok(true),
                 PendingUnwind::Continue(target) if target.is_none() || target.as_ref() == label.as_ref() => { task.frames.push(frame); return Ok(true); }
                 _ => {}
@@ -16295,7 +18072,7 @@ fn unwind_async(ctx: &mut JsCtx, task: &mut AsyncTask, why: PendingUnwind) -> Re
                                 if let Some(cb) = catch_body.take() {
                                     let cenv = Scope::new(Some(env.clone()));
                                     if let Some(pat) = &catch_pat {
-                                        let _ = bind_pattern(ctx, &cenv, pat, err.clone(), false, task.bound_super.clone());
+                                        let _ = bind_pattern(ctx, &cenv, pat, err.clone(), false, false, task.bound_super.clone());
                                     }
                                     task.frames.push(AsyncFrame::Try { catch_pat, catch_body: None, finally_body, env, state: TryState::InCatch });
                                     task.frames.push(AsyncFrame::Block { stmts: cb, idx: 0, env: cenv });
@@ -16449,17 +18226,59 @@ fn exec_loop(
             }
             Ok(Flow::None(JsVal::Undef))
         }
-        Stmt::ForOf { pat, assign_lhs, expr, body, is_in, is_var } => {
+        Stmt::ForOf { pat, assign_lhs, expr, body, is_in, is_var, is_await } => {
             let target = eval_expr(ctx, env, expr, this_val.clone(), bound_super.clone())?;
-            let items = if *is_in { for_in_keys_ctx(ctx, &target) } else { iter_to_vec_ctx(ctx, &target)? };
             let var_env = if *is_var { Some(find_var_scope(env)) } else { None };
+            if *is_await {
+                let (iter_obj, next_fn, from_sync) = get_async_iterator(ctx, &target)?;
+                loop {
+                    check_budget(ctx)?;
+                    let step_raw = call_val(ctx, &next_fn, iter_obj.clone(), Vec::new())?;
+                    let step_obj = match step_raw {
+                        JsVal::Promise(p) => match &p.0.borrow().state {
+                            PromiseState::Fulfilled(x) => x.clone(),
+                            PromiseState::Rejected(e) => return Err(JsErr::Throw(e.clone())),
+                            PromiseState::Pending(_) => break,
+                        },
+                        other => other,
+                    };
+                    if get_prop(ctx, &step_obj, "done")?.is_truthy() { break; }
+                    let mut it = get_prop(ctx, &step_obj, "value")?;
+                    if from_sync {
+                        if let JsVal::Promise(p) = it {
+                            it = match &p.0.borrow().state {
+                                PromiseState::Fulfilled(x) => x.clone(),
+                                PromiseState::Rejected(e) => return Err(JsErr::Throw(e.clone())),
+                                PromiseState::Pending(_) => JsVal::Undef,
+                            };
+                        }
+                    }
+                    let senv = Scope::new(Some(env.clone()));
+                    if let Some(lhs) = assign_lhs {
+                        assign_target(ctx, env, lhs, it, this_val.clone(), bound_super.clone())?;
+                    } else {
+                        let bind_env = var_env.as_ref().unwrap_or(&senv);
+                        bind_pattern(ctx, bind_env, pat, it, false, *is_var, bound_super.clone())?;
+                    }
+                    match exec_stmt(ctx, &senv, body, this_val.clone(), bound_super.clone())? {
+                        Flow::Break(t) if matches_lbl(&t) => break,
+                        Flow::Continue(t) if matches_lbl(&t) => continue,
+                        Flow::Break(t) => return Ok(Flow::Break(t)),
+                        Flow::Continue(t) => return Ok(Flow::Continue(t)),
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        Flow::None(_) => {}
+                    }
+                }
+                return Ok(Flow::None(JsVal::Undef));
+            }
+            let items = if *is_in { for_in_keys_ctx(ctx, &target) } else { iter_to_vec_ctx(ctx, &target)? };
             for it in items {
                 let senv = Scope::new(Some(env.clone()));
                 if let Some(lhs) = assign_lhs {
                     assign_target(ctx, env, lhs, it, this_val.clone(), bound_super.clone())?;
                 } else {
                     let bind_env = var_env.as_ref().unwrap_or(&senv);
-                    bind_pattern(ctx, bind_env, pat, it, false, bound_super.clone())?;
+                    bind_pattern(ctx, bind_env, pat, it, false, *is_var, bound_super.clone())?;
                 }
                 match exec_stmt(ctx, &senv, body, this_val.clone(), bound_super.clone())? {
                     Flow::Break(t) if matches_lbl(&t) => break,
@@ -16501,7 +18320,7 @@ fn exec_stmt(ctx: &mut JsCtx, env: &EnvRef, stmt: &Stmt, this_val: JsVal, bound_
                 return Ok(Flow::None(JsVal::Undef));
             }
             let v = match init { Some(e) => eval_expr(ctx, env, e, this_val, bound_super.clone())?, None => JsVal::Undef };
-            bind_pattern(ctx, &target_env, pat, v, *is_const, bound_super)?;
+            bind_pattern(ctx, &target_env, pat, v, *is_const, *is_var, bound_super)?;
             Ok(Flow::None(JsVal::Undef))
         }
         Stmt::AwaitAssign { target, expr } => {
@@ -16598,7 +18417,13 @@ fn exec_stmt(ctx: &mut JsCtx, env: &EnvRef, stmt: &Stmt, this_val: JsVal, bound_
         }
         Stmt::ClassDecl { name, super_expr, members } => {
             let cls = build_class(ctx, env, name, super_expr.as_ref(), members)?;
-            env.borrow_mut().define(name.clone(), JsVal::Class(cls), false);
+            {
+                let mut eg = env.borrow_mut();
+                if Rc::ptr_eq(env, &ctx.global) {
+                    eg.lexical_vars.insert(name.clone());
+                }
+                eg.define(name.clone(), JsVal::Class(cls), false);
+            }
             Ok(Flow::None(JsVal::Undef))
         }
         Stmt::Try { body, catch_pat, catch_body, finally_body } => {
@@ -16609,7 +18434,7 @@ fn exec_stmt(ctx: &mut JsCtx, env: &EnvRef, stmt: &Stmt, this_val: JsVal, bound_
                         let cenv = Scope::new(Some(env.clone()));
                         if let Some(pat) = catch_pat {
                             let ev = e.to_js_with_proto(&ctx.protos.error_proto);
-                            bind_pattern(ctx, &cenv, pat, ev, false, bound_super.clone())?;
+                            bind_pattern(ctx, &cenv, pat, ev, false, false, bound_super.clone())?;
                         }
                         exec_block_with_this(ctx, &cenv, cb, this_val.clone(), bound_super.clone())
                     } else { Err(e) }
@@ -16762,10 +18587,10 @@ fn collect_pat_names(pat: &Pattern, out: &mut Vec<String>) {
     }
 }
 
-fn bind_pattern(ctx: &mut JsCtx, env: &EnvRef, pat: &Pattern, val: JsVal, is_const: bool, bs: Option<Rc<JsClass>>) -> Result<(), JsErr> {
+fn bind_pattern(ctx: &mut JsCtx, env: &EnvRef, pat: &Pattern, val: JsVal, is_const: bool, is_var: bool, bs: Option<Rc<JsClass>>) -> Result<(), JsErr> {
     match pat {
         Pattern::Ident(name) => {
-            if !is_const && Rc::ptr_eq(env, &ctx.global) {
+            if is_var && Rc::ptr_eq(env, &ctx.global) {
                 if let Some(win) = ctx.win_obj.clone() {
                     let (setter, has_getter) = {
                         let wg = win.borrow();
@@ -16780,7 +18605,11 @@ fn bind_pattern(ctx: &mut JsCtx, env: &EnvRef, pat: &Pattern, val: JsVal, is_con
                     }
                 }
             }
-            env.borrow_mut().define(name.clone(), val, is_const);
+            let mut eg = env.borrow_mut();
+            if !is_var && Rc::ptr_eq(env, &ctx.global) {
+                eg.lexical_vars.insert(name.clone());
+            }
+            eg.define(name.clone(), val, is_const);
             Ok(())
         }
         Pattern::Arr(elems) => {
@@ -16790,14 +18619,14 @@ fn bind_pattern(ctx: &mut JsCtx, env: &EnvRef, pat: &Pattern, val: JsVal, is_con
                     PatElem::Hole => {}
                     PatElem::Rest(name) => {
                         let rest = if i < items.len() { items[i..].to_vec() } else { Vec::new() };
-                        env.borrow_mut().define(name.clone(), js_arr(rest), is_const);
+                        bind_pattern(ctx, env, &Pattern::Ident(name.clone()), js_arr(rest), is_const, is_var, bs.clone())?;
                     }
                     PatElem::Item(sub, def) => {
                         let mut v = items.get(i).cloned().unwrap_or(JsVal::Undef);
                         if matches!(v, JsVal::Undef) {
                             if let Some(d) = def { v = eval_expr(ctx, env, d, JsVal::Undef, bs.clone())?; }
                         }
-                        bind_pattern(ctx, env, sub, v, is_const, bs.clone())?;
+                        bind_pattern(ctx, env, sub, v, is_const, is_var, bs.clone())?;
                     }
                 }
             }
@@ -16815,7 +18644,7 @@ fn bind_pattern(ctx: &mut JsCtx, env: &EnvRef, pat: &Pattern, val: JsVal, is_con
                 if matches!(v, JsVal::Undef) {
                     if let Some(d) = def { v = eval_expr(ctx, env, d, JsVal::Undef, bs.clone())?; }
                 }
-                bind_pattern(ctx, env, sub, v, is_const, bs.clone())?;
+                bind_pattern(ctx, env, sub, v, is_const, is_var, bs.clone())?;
             }
             if let Some(rname) = rest {
                 let ro = make_obj_ctx(ctx);
@@ -16827,7 +18656,7 @@ fn bind_pattern(ctx: &mut JsCtx, env: &EnvRef, pat: &Pattern, val: JsVal, is_con
                         }
                     }
                 }
-                env.borrow_mut().define(rname.clone(), JsVal::Obj(ro), is_const);
+                bind_pattern(ctx, env, &Pattern::Ident(rname.clone()), JsVal::Obj(ro), is_const, is_var, bs)?;
             }
             Ok(())
         }
@@ -16838,13 +18667,13 @@ fn bind_params(ctx: &mut JsCtx, env: &EnvRef, params: &[Param], args: &[JsVal], 
     for (i, p) in params.iter().enumerate() {
         if p.rest {
             let rest = if i < args.len() { args[i..].to_vec() } else { Vec::new() };
-            bind_pattern(ctx, env, &p.pat, js_arr(rest), false, bs.clone())?;
+            bind_pattern(ctx, env, &p.pat, js_arr(rest), false, false, bs.clone())?;
         } else {
             let mut v = args.get(i).cloned().unwrap_or(JsVal::Undef);
             if matches!(v, JsVal::Undef) {
                 if let Some(d) = &p.default { v = eval_expr(ctx, env, d, JsVal::Undef, bs.clone())?; }
             }
-            bind_pattern(ctx, env, &p.pat, v, false, bs.clone())?;
+            bind_pattern(ctx, env, &p.pat, v, false, false, bs.clone())?;
         }
     }
     Ok(())
@@ -17066,7 +18895,9 @@ fn call_val_with_target(ctx: &mut JsCtx, callee: &JsVal, this_val: JsVal, args: 
                 call_val_with_target(ctx, target, this_arg.clone(), all, new_target)
             }
             JsFunc::User { name, is_named_expr, params, body, env, is_async, is_arrow, is_gen, bound_super, .. } => {
-                if *is_gen {
+                if *is_async && *is_gen {
+                    start_async_gen_fn(ctx, params, body, env, this_val, bound_super.clone(), args)
+                } else if *is_gen {
                     start_gen_fn(ctx, params, body, env, this_val, bound_super.clone(), args)
                 } else if *is_async {
                     Ok(start_async_fn(ctx, params, body, env, this_val, bound_super.clone(), args, *is_arrow))
@@ -17782,12 +19613,24 @@ fn delete_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<bool,
     match target {
         JsVal::Obj(o) => {
             if o.borrow().frozen { return Ok(false); }
-            let ds_node = o.borrow().props.get("__madify_dataset_node").map(|v| v.to_num() as usize);
+            let (is_global, ds_node) = {
+                let g = o.borrow();
+                (
+                    g.props.contains_key("__madify_global"),
+                    g.props.get("__madify_dataset_node").map(|v| v.to_num() as usize),
+                )
+            };
             {
                 let mut g = o.borrow_mut();
                 g.props.remove(&prop);
                 g.getters.remove(&prop);
                 g.setters.remove(&prop);
+            }
+            if is_global {
+                let mut glob = ctx.global.borrow_mut();
+                if !glob.lexical_vars.contains(&prop) && !glob.consts.contains_key(&prop) {
+                    glob.vars.remove(&prop);
+                }
             }
             if let (Some(nid), Some(d)) = (ds_node, &ctx.doc) {
                 d.borrow_mut().remove_attr(NodeId(nid), &format!("data-{}", camel_to_kebab(&prop)));
@@ -17996,6 +19839,7 @@ fn check_instanceof(ctx: &mut JsCtx, inst: &JsVal, cls: &JsVal) -> Result<bool, 
                 let Some(p) = prototype.borrow().clone() else { return Ok(false) };
                 p
             }
+            JsFunc::Bound { target, .. } => return check_instanceof(ctx, inst, target),
             _ => return Ok(false),
         },
         _ => return Ok(false),
@@ -18084,6 +19928,9 @@ fn read_ident(ctx: &mut JsCtx, env: &EnvRef, name: &str) -> Result<JsVal, JsErr>
         let next_parent = {
             let g = cur.borrow();
             if g.parent.is_none() {
+                if g.lexical_vars.contains(name) {
+                    return Ok(g.vars.get(name).cloned().unwrap_or(JsVal::Undef));
+                }
                 break;
             }
             if let Some(v) = g.vars.get(name) {
@@ -18125,6 +19972,13 @@ fn write_ident(ctx: &mut JsCtx, env: &EnvRef, name: &str, val: JsVal) -> Result<
         let next_parent = {
             let mut g = cur.borrow_mut();
             if g.parent.is_none() {
+                if g.lexical_vars.contains(name) {
+                    if g.consts.contains_key(name) {
+                        return Err(JsErr::Throw(make_error_obj("TypeError", "Assignment to constant variable")));
+                    }
+                    g.vars.insert(name.to_string(), val);
+                    return Ok(());
+                }
                 break;
             }
             if g.vars.contains_key(name) {
@@ -18545,6 +20399,10 @@ fn media_can_play_type(mime: &str) -> &'static str {
 fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
     let doc = ctx.doc.as_ref().ok_or("no document")?;
     let tag_lower = doc.borrow().elem(id).map(|e| e.tag.clone());
+    if tag_lower.as_deref() == Some("template") && prop == "content" {
+        let frag_id = doc.borrow_mut().template_content_id(id);
+        return Ok(JsVal::Node(frag_id));
+    }
     if tag_lower.as_deref() == Some("canvas") {
         match prop {
             "width" => {
@@ -18755,34 +20613,7 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
                 });
             }
             "contentWindow" => {
-                let cw = make_obj_ctx(ctx);
-                {
-                    let mut g = cw.borrow_mut();
-                    g.props.insert("postMessage".into(), nf(move |c, _, a| {
-                        let msg = a.first().map(JsVal::to_json).unwrap_or(Value::Null);
-                        let target_origin = a.get(1)
-                            .filter(|v| !matches!(v, JsVal::Undef | JsVal::Null))
-                            .map(JsVal::to_str_val)
-                            .unwrap_or_else(|| "*".into());
-                        c.out_actions.push(OutAction::PostFrameMessage {
-                            target_node: Some(id),
-                            msg,
-                            target_origin,
-                        });
-                        Ok(JsVal::Undef)
-                    }));
-                    g.getters.insert("document".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
-                        let doc_opt = c.layout_bridge.as_ref().and_then(|b| b.borrow().iframe_docs.get(&id).cloned());
-                        Ok(match doc_opt {
-                            Some(sub_doc) => {
-                                let root = sub_doc.borrow().root;
-                                make_extra_doc_obj(sub_doc, root, &c.protos)
-                            }
-                            None => JsVal::Null,
-                        })
-                    }))));
-                }
-                return Ok(JsVal::Obj(cw));
+                return Ok(make_iframe_content_window(ctx, id));
             }
             _ => {}
         }
@@ -18994,7 +20825,15 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
             });
             JsVal::Num(v)
         }
-        "innerHTML" => JsVal::Str(doc.borrow().inner_html(id)),
+        "innerHTML" => {
+            let db = doc.borrow();
+            let target = if tag_lower.as_deref() == Some("template") {
+                db.template_contents.get(&id).copied().unwrap_or(id)
+            } else {
+                id
+            };
+            JsVal::Str(db.inner_html(target))
+        }
         "outerHTML" => JsVal::Str(doc.borrow().outer_html(id)),
         "value" => JsVal::Str(doc.borrow().elem(id).map(|e| e.value.clone()).unwrap_or_default()),
         "checked" => JsVal::Bool(doc.borrow().elem(id).is_some_and(|e| e.checked)),
@@ -19107,8 +20946,9 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
                     JsVal::Node(nid) => nid,
                     other => d.borrow_mut().create_text(&other.to_str_val()),
                 };
+                let inserted = collect_nodes_to_notify(&d.borrow(), child);
                 d.borrow_mut().append_child(id, child);
-                notify_custom_elem_connected(c, child);
+                for nid in inserted { notify_custom_elem_connected(c, nid); }
             }
             Ok(JsVal::Undef)
         }),
@@ -19120,8 +20960,9 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
                     JsVal::Node(nid) => nid,
                     other => d.borrow_mut().create_text(&other.to_str_val()),
                 };
+                let inserted = collect_nodes_to_notify(&d.borrow(), child);
                 d.borrow_mut().insert_before(id, child, first);
-                notify_custom_elem_connected(c, child);
+                for nid in inserted { notify_custom_elem_connected(c, nid); }
             }
             Ok(JsVal::Undef)
         }),
@@ -19135,8 +20976,9 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
                     JsVal::Node(nid) => nid,
                     other => d.borrow_mut().create_text(&other.to_str_val()),
                 };
+                let inserted = collect_nodes_to_notify(&d.borrow(), child);
                 d.borrow_mut().append_child(id, child);
-                notify_custom_elem_connected(c, child);
+                for nid in inserted { notify_custom_elem_connected(c, nid); }
             }
             Ok(JsVal::Undef)
         }),
@@ -19148,8 +20990,9 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
                     JsVal::Node(nid) => nid,
                     other => d.borrow_mut().create_text(&other.to_str_val()),
                 };
+                let inserted = collect_nodes_to_notify(&d.borrow(), child);
                 d.borrow_mut().insert_before(parent, child, Some(id));
-                notify_custom_elem_connected(c, child);
+                for nid in inserted { notify_custom_elem_connected(c, nid); }
             }
             Ok(JsVal::Undef)
         }),
@@ -19161,8 +21004,9 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
                     JsVal::Node(nid) => nid,
                     other => d.borrow_mut().create_text(&other.to_str_val()),
                 };
+                let inserted = collect_nodes_to_notify(&d.borrow(), child);
                 d.borrow_mut().insert_before(parent, child, next);
-                notify_custom_elem_connected(c, child);
+                for nid in inserted { notify_custom_elem_connected(c, nid); }
             }
             Ok(JsVal::Undef)
         }),
@@ -19174,11 +21018,77 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
                     JsVal::Node(nid) => nid,
                     other => d.borrow_mut().create_text(&other.to_str_val()),
                 };
+                let inserted = collect_nodes_to_notify(&d.borrow(), child);
                 d.borrow_mut().insert_before(parent, child, Some(id));
-                notify_custom_elem_connected(c, child);
+                for nid in inserted { notify_custom_elem_connected(c, nid); }
             }
             notify_custom_elem_disconnected(c, id);
             d.borrow_mut().remove_node(id);
+            Ok(JsVal::Undef)
+        }),
+        "insertAdjacentElement" => nf(move |c, _, a| {
+            let pos = a.first().map(JsVal::to_str_val).unwrap_or_default().to_ascii_lowercase();
+            let Some(JsVal::Node(el_id)) = a.get(1).cloned() else {
+                return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Failed to execute 'insertAdjacentElement': parameter 2 is not of type 'Element'")));
+            };
+            let Some(d) = c.doc.clone() else { return Ok(JsVal::Null) };
+            let inserted = collect_nodes_to_notify(&d.borrow(), el_id);
+            match pos.as_str() {
+                "beforebegin" => {
+                    let Some(parent) = d.borrow().parent_of(id) else { return Ok(JsVal::Null) };
+                    d.borrow_mut().insert_before(parent, el_id, Some(id));
+                }
+                "afterbegin" => {
+                    let first = d.borrow().children_of(id).first().copied();
+                    d.borrow_mut().insert_before(id, el_id, first);
+                }
+                "beforeend" => {
+                    d.borrow_mut().append_child(id, el_id);
+                }
+                "afterend" => {
+                    let Some(parent) = d.borrow().parent_of(id) else { return Ok(JsVal::Null) };
+                    let next = d.borrow().next_sibling(id);
+                    d.borrow_mut().insert_before(parent, el_id, next);
+                }
+                _ => {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "SyntaxError", "Invalid position in insertAdjacentElement")));
+                }
+            }
+            for nid in inserted { notify_custom_elem_connected(c, nid); }
+            Ok(JsVal::Node(el_id))
+        }),
+        "insertAdjacentText" => nf(move |c, _, a| {
+            let pos = a.first().map(JsVal::to_str_val).unwrap_or_default().to_ascii_lowercase();
+            let text = a.get(1).map(JsVal::to_str_val).unwrap_or_default();
+            let Some(d) = c.doc.clone() else { return Ok(JsVal::Undef) };
+            let tn = d.borrow_mut().create_text(&text);
+            match pos.as_str() {
+                "beforebegin" => {
+                    let parent = d.borrow().parent_of(id);
+                    if let Some(parent) = parent {
+                        d.borrow_mut().insert_before(parent, tn, Some(id));
+                    }
+                }
+                "afterbegin" => {
+                    let first = d.borrow().children_of(id).first().copied();
+                    d.borrow_mut().insert_before(id, tn, first);
+                }
+                "beforeend" => {
+                    d.borrow_mut().append_child(id, tn);
+                }
+                "afterend" => {
+                    let parent_next = {
+                        let db = d.borrow();
+                        db.parent_of(id).map(|p| (p, db.next_sibling(id)))
+                    };
+                    if let Some((parent, next)) = parent_next {
+                        d.borrow_mut().insert_before(parent, tn, next);
+                    }
+                }
+                _ => {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "SyntaxError", "Invalid position in insertAdjacentText")));
+                }
+            }
             Ok(JsVal::Undef)
         }),
         "insertAdjacentHTML" => nf(move |c, _, a| {
@@ -19194,7 +21104,8 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
             let nodes = d.borrow().children_of(temp);
             match pos.as_str() {
                 "beforebegin" => {
-                    if let Some(parent) = d.borrow().parent_of(id) {
+                    let parent = d.borrow().parent_of(id);
+                    if let Some(parent) = parent {
                         for n in nodes { d.borrow_mut().insert_before(parent, n, Some(id)); notify_custom_elem_connected(c, n); }
                     }
                 }
@@ -19206,8 +21117,11 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
                     for n in nodes { d.borrow_mut().append_child(id, n); notify_custom_elem_connected(c, n); }
                 }
                 "afterend" => {
-                    if let Some(parent) = d.borrow().parent_of(id) {
-                        let next = d.borrow().next_sibling(id);
+                    let parent_next = {
+                        let db = d.borrow();
+                        db.parent_of(id).map(|p| (p, db.next_sibling(id)))
+                    };
+                    if let Some((parent, next)) = parent_next {
                         for n in nodes { d.borrow_mut().insert_before(parent, n, next); notify_custom_elem_connected(c, n); }
                     }
                 }
@@ -19274,8 +21188,11 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
         }),
         "appendChild" => nf(move |c, _, a| {
             if let Some(JsVal::Node(ch)) = a.first() {
-                if let Some(d) = &c.doc { d.borrow_mut().append_child(id, *ch); }
-                notify_custom_elem_connected(c, *ch);
+                if let Some(d) = c.doc.clone() {
+                    let inserted = collect_nodes_to_notify(&d.borrow(), *ch);
+                    d.borrow_mut().append_child(id, *ch);
+                    for nid in inserted { notify_custom_elem_connected(c, nid); }
+                }
                 return Ok(JsVal::Node(*ch));
             }
             Ok(JsVal::Undef)
@@ -19283,17 +21200,23 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
         "insertBefore" => nf(move |c, _, a| {
             if let Some(JsVal::Node(nc)) = a.first() {
                 let ref_n = match a.get(1) { Some(JsVal::Node(r)) => Some(*r), _ => None };
-                if let Some(d) = &c.doc { d.borrow_mut().insert_before(id, *nc, ref_n); }
-                notify_custom_elem_connected(c, *nc);
+                if let Some(d) = c.doc.clone() {
+                    let inserted = collect_nodes_to_notify(&d.borrow(), *nc);
+                    d.borrow_mut().insert_before(id, *nc, ref_n);
+                    for nid in inserted { notify_custom_elem_connected(c, nid); }
+                }
                 return Ok(JsVal::Node(*nc));
             }
             Ok(JsVal::Undef)
         }),
         "replaceChild" => nf(move |c, _, a| {
             if let (Some(JsVal::Node(nc)), Some(JsVal::Node(oc))) = (a.first(), a.get(1)) {
-                if let Some(d) = &c.doc { d.borrow_mut().replace_child(id, *nc, *oc); }
-                notify_custom_elem_disconnected(c, *oc);
-                notify_custom_elem_connected(c, *nc);
+                if let Some(d) = c.doc.clone() {
+                    let inserted = collect_nodes_to_notify(&d.borrow(), *nc);
+                    d.borrow_mut().replace_child(id, *nc, *oc);
+                    notify_custom_elem_disconnected(c, *oc);
+                    for nid in inserted { notify_custom_elem_connected(c, nid); }
+                }
                 return Ok(JsVal::Node(*oc));
             }
             Ok(JsVal::Undef)
@@ -19349,6 +21272,7 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
                 ep.props.insert("type".into(), JsVal::Str("click".into()));
                 ep.props.insert("bubbles".into(), JsVal::Bool(true));
                 ep.props.insert("cancelable".into(), JsVal::Bool(true));
+                ep.props.insert("composed".into(), JsVal::Bool(true));
                 ep.props.insert("isTrusted".into(), JsVal::Bool(false));
                 ep.props.insert("timeStamp".into(), JsVal::Num(ts));
             }
@@ -19753,7 +21677,18 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                         }
                     }
                 }
-                "innerHTML" => { if let Some(d) = &ctx.doc { d.borrow_mut().set_inner_html(*id, &val.to_str_val()); } }
+                "innerHTML" => {
+                    if let Some(d) = ctx.doc.clone() {
+                        let target = if tag_lower.as_deref() == Some("template") {
+                            d.borrow_mut().template_content_id(*id)
+                        } else {
+                            *id
+                        };
+                        d.borrow_mut().set_inner_html(target, &val.to_str_val());
+                        let kids = d.borrow().children_of(target);
+                        for ch in kids { notify_custom_elem_connected(ctx, ch); }
+                    }
+                }
                 "value" => {
                     let new_val = val.to_str_val();
                     let char_len = new_val.chars().count();
@@ -20376,7 +22311,7 @@ mod tests {
         assert!(matches!(d, RuntimeMsgResult::Deferred));
         ext_js.tick_timers(Instant::now() + Duration::from_millis(5));
         let async_replies: Vec<(u64, Value)> = ext_js.ctx.out_ext_msgs.iter().filter_map(|m| match m {
-            OutExtMsg::AsyncReply { reply_id, value } => Some((*reply_id, value.clone())),
+            OutExtMsg::AsyncReply { reply_id, value: Ok(v) } => Some((*reply_id, v.clone())),
             _ => None,
         }).collect();
         assert_eq!(async_replies.len(), 1);
@@ -21265,7 +23200,7 @@ mod tests {
             sr.appendChild(inner);
             let srBub = false;
             host.addEventListener("custom", () => { srBub = true; });
-            inner.dispatchEvent(new Event("custom", { bubbles: true }));
+            inner.dispatchEvent(new Event("custom", { bubbles: true, composed: true }));
             let moCount = 0;
             const mo = new MutationObserver(recs => { moCount += recs.length; });
             mo.observe(document, { childList: true, subtree: true });
@@ -22195,10 +24130,9 @@ mod tests {
         assert!(matches!(sync_res, RuntimeMsgResult::Immediate(v) if v["from"] == "L1"));
         assert_eq!(bg.eval("allRan").unwrap().to_str_val(), "3");
 
-        // Promise listener: returns Deferred and emits AsyncReply { reply_id: 202, value: { ans: 77 } }
+        // Already-resolved async Promise listener resolves synchronously as Immediate
         let prom_res = bg.dispatch_runtime_message(&json!({ "mode": "prom" }), &json!({}), 202);
-        assert!(matches!(prom_res, RuntimeMsgResult::Deferred));
-        assert!(bg.ctx.out_ext_msgs.iter().any(|m| matches!(m, OutExtMsg::AsyncReply { reply_id: 202, value } if value["ans"].as_u64() == Some(77))));
+        assert!(matches!(prom_res, RuntimeMsgResult::Immediate(v) if v["ans"].as_u64() == Some(77)));
 
         // Per-listener webRequest isolation across contexts
         bg2.eval("const wrB = () => ({ redirectUrl: 'https://clean.example/' }); chrome.webRequest.onBeforeRequest.addListener(wrB, { urls: ['*://example.com/*'] }, ['blocking']);").unwrap();
@@ -22220,6 +24154,366 @@ mod tests {
         assert_eq!(us_world.eval("window.open('/nope') === null").unwrap().to_str_val(), "true");
         us_world.eval("window.close()").unwrap();
         assert!(us_world.ctx.out_actions.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pass4_wave2_async_msg_lexical_global_for_await_shadow_range_filereader_and_ext() {
+        let tmp = std::env::temp_dir().join(format!("madify_p4w2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ext_dir = tmp.join("ext");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"P4W2","version":"1.0","permissions":["storage","webNavigation","management","sidePanel","offscreen"]}"#,
+        ).unwrap();
+        let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        rt.sync(&[("cccccccccccccccccccccccccccccccc".into(), ext_dir, true, false)]);
+        rt.update_tabs(vec![crate::web::ext_runtime::TabSnap {
+            id: 10,
+            index: 0,
+            window_id: 1,
+            active: true,
+            url: "https://site.example/page".into(),
+            title: "Page".into(),
+            ..Default::default()
+        }]);
+
+        // 1. P0-1: async already-resolved, rejected, and delayed-reject Promise onMessage
+        let mut bg = JsEngine::new(None, "chrome-extension://cccccccccccccccccccccccccccccccc/bg.js", Some(rt.clone()), Some("cccccccccccccccccccccccccccccccc"));
+        bg.eval(
+            r##"
+            chrome.runtime.onMessage.addListener(async (m) => {
+                if (m.k === 'ok') return { doubled: m.n * 2 };
+                if (m.k === 'fail') throw new Error('bad request');
+                if (m.k === 'lateFail') {
+                    return await new Promise((_, rej) => setTimeout(() => rej(new Error('late boom')), 5));
+                }
+            });
+            "##,
+        ).unwrap();
+        let r_ok = bg.dispatch_runtime_message(&json!({"k":"ok","n":21}), &json!({}), 301);
+        assert!(matches!(r_ok, RuntimeMsgResult::Immediate(v) if v["doubled"].as_f64() == Some(42.0)));
+        let r_err = bg.dispatch_runtime_message(&json!({"k":"fail"}), &json!({}), 302);
+        assert!(matches!(r_err, RuntimeMsgResult::Rejected(ref s) if s == "bad request"));
+        let r_late = bg.dispatch_runtime_message(&json!({"k":"lateFail"}), &json!({}), 303);
+        assert!(matches!(r_late, RuntimeMsgResult::Deferred));
+        bg.tick_timers(Instant::now() + Duration::from_millis(20));
+        assert!(bg.ctx.out_ext_msgs.iter().any(|m| matches!(m, OutExtMsg::AsyncReply { reply_id: 303, value: Err(s) } if s == "late boom")));
+
+        // 2. P1-1: chrome.runtime.lastError clean after Promise-only rejection, set during callback
+        let le_out = bg.eval(
+            r##"
+            let promCaught = '';
+            let leAfterProm = 'unset';
+            chrome.storage.local.set('not-an-object').catch(e => {
+                promCaught = e.message;
+                leAfterProm = String(chrome.runtime.lastError);
+            });
+            let cbErr = '';
+            let leAfterCb = '';
+            chrome.storage.local.set('not-an-object', () => {
+                cbErr = chrome.runtime.lastError ? chrome.runtime.lastError.message : 'none';
+            });
+            leAfterCb = String(chrome.runtime.lastError);
+            "##,
+        );
+        assert!(le_out.is_ok());
+        assert_eq!(
+            bg.eval("promCaught + '|' + leAfterProm + '|' + (cbErr.length > 0) + '|' + leAfterCb").unwrap().to_str_val(),
+            "items must be object|null|true|null"
+        );
+
+        // 3. Wave 2 Extension APIs: webNavigation, management, sidePanel, offscreen
+        bg.eval(
+            r##"
+            let extApiOut = '';
+            (async () => {
+                const fr = await chrome.webNavigation.getFrame({ tabId: 10, frameId: 0 });
+                const allFr = await chrome.webNavigation.getAllFrames({ tabId: 10 });
+                const me = await chrome.management.getSelf();
+                const allExts = await chrome.management.getAll();
+                await chrome.sidePanel.setOptions({ tabId: 10, path: 'sp.html', enabled: true });
+                const spOpt = await chrome.sidePanel.getOptions({ tabId: 10 });
+                await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+                const spBeh = await chrome.sidePanel.getPanelBehavior();
+                const hadBefore = await chrome.offscreen.hasDocument();
+                await chrome.offscreen.createDocument({ url: 'off.html', reasons: ['CLIPBOARD'], justification: 'test' });
+                const hadDuring = await chrome.offscreen.hasDocument();
+                await chrome.offscreen.closeDocument();
+                const hadAfter = await chrome.offscreen.hasDocument();
+                extApiOut = [
+                    fr.url, allFr.length, me.name, allExts.length,
+                    spOpt.path, spBeh.openPanelOnActionClick,
+                    hadBefore, hadDuring, hadAfter
+                ].join('|');
+            })();
+            "##,
+        ).unwrap();
+        assert_eq!(
+            bg.eval("extApiOut").unwrap().to_str_val(),
+            "https://site.example/page|1|P4W2|1|sp.html|true|false|true|false"
+        );
+
+        // 4. P0-2, P1-2, P1-3, P1-4, P1-5, for-await + async function*
+        let mut js = JsEngine::new(None, "https://page.example/app", None, None);
+        let lang_res = js.eval(
+            r##"
+            const origin = 'https://api.test';
+            let top = 10;
+            top += 5;
+            class parent { static tag() { return 'cls'; } }
+            let ytVal = null;
+            let ytSets = 0;
+            Object.defineProperty(window, 'ytInitialPlayerResponse', {
+                get() { return ytVal; },
+                set(v) { ytSets++; ytVal = v; },
+                configurable: true,
+            });
+            var ytInitialPlayerResponse = { ok: 1 };
+
+            window.foo = 123;
+            const beforeDel = window.foo + ':' + ('foo' in window);
+            const delOk = delete window.foo;
+            const afterDel = String(window.foo) + ':' + ('foo' in window);
+
+            const canUrl = URL.canParse(new URL('https://a.test/x'));
+            const canRel = URL.canParse('/p', new URL('https://a.test/x'));
+            const badBase = URL.canParse('https://a.test/', 'not a base');
+
+            const origErr = new TypeError('boom', { cause: new RangeError('inner') });
+            origErr.code = 42;
+            const clonedErr = structuredClone(origErr);
+            const errOk = (clonedErr instanceof TypeError)
+                && (clonedErr instanceof Error)
+                && clonedErr !== origErr
+                && clonedErr.name === 'TypeError'
+                && clonedErr.message === 'boom'
+                && (clonedErr.cause instanceof RangeError)
+                && clonedErr.cause.message === 'inner'
+                && clonedErr.code === 42;
+
+            function Foo(x) { this.x = x; }
+            const BoundFoo = Foo.bind(null, 1);
+            const instBound = (new Foo(2)) instanceof BoundFoo;
+
+            [
+                origin, window.origin, top, window.top === window, parent.tag(),
+                ytSets, ytVal.ok,
+                beforeDel, delOk, afterDel,
+                canUrl, canRel, badBase,
+                errOk, instBound
+            ].join('|');
+            "##,
+        ).unwrap();
+        assert_eq!(
+            lang_res.to_str_val(),
+            "https://api.test|https://page.example|15|true|cls|1|1|123:true|true|undefined:false|true|true|false|true|true"
+        );
+
+        js.eval(
+            r##"
+            let asyncGenOut = '';
+            async function* makeNums(start) {
+                const a = await Promise.resolve(start);
+                yield a;
+                const b = await Promise.resolve(a + 10);
+                yield b;
+                yield Promise.resolve(b + 10);
+            }
+            (async () => {
+                const collected = [];
+                for await (const n of makeNums(5)) {
+                    collected.push(n);
+                }
+                const syncProms = [];
+                for await (const s of [Promise.resolve('a'), Promise.resolve('b')]) {
+                    syncProms.push(s);
+                }
+                asyncGenOut = collected.join(',') + '|' + syncProms.join(',');
+            })();
+            "##,
+        ).unwrap();
+        assert_eq!(js.eval("asyncGenOut").unwrap().to_str_val(), "5,15,25|a,b");
+
+        // 5. DOM & Web APIs: { signal }, Shadow DOM composed/retargeting/composedPath, <template>.content,
+        //    FormData with file input, Range, XMLSerializer, FileReader, insertAdjacentElement/Text,
+        //    getComputedStyle --var & ::before, customElements inside DocumentFragment, dispatch_window_message_with_source
+        let doc = Rc::new(RefCell::new(crate::web::html::parse_html(
+            r##"<!doctype html><html><head><style>
+                :root { --brand: #ff5500; }
+                #styled::before { content: "hi"; color: rgb(255, 0, 0); }
+            </style></head><body>
+                <div id="host"></div>
+                <div id="closed-host"></div>
+                <template id="tmpl"><span class="t">from-tmpl</span></template>
+                <form id="frm"><input name="title" value="doc1"><input id="fi" type="file" name="upload"></form>
+                <div id="rng"><p id="rp">Hello World!</p></div>
+                <div id="adj"><span id="mid">M</span></div>
+                <div id="styled" style="--local-var: 42px;">txt</div>
+                <iframe id="subf"></iframe>
+            </body></html>"##,
+        )));
+        let file_input_id = doc.borrow().get_element_by_id("fi").unwrap();
+        doc.borrow_mut().set_file_input(file_input_id, vec![crate::web::dom::SelectedFile {
+            name: "hello.txt".into(),
+            mime: "text/plain".into(),
+            bytes: b"file-bytes".to_vec(),
+        }]);
+        let iframe_id = doc.borrow().get_element_by_id("subf").unwrap();
+        let mut dom_js = JsEngine::new(Some(doc), "https://dom.example/index.html", None, None);
+        let dom_res = dom_js.eval(
+            r##"
+            // addEventListener { signal }
+            const ac = new AbortController();
+            let sigHits = 0;
+            const adj = document.getElementById('adj');
+            adj.addEventListener('ping', () => { sigHits++; }, { signal: ac.signal });
+            adj.dispatchEvent(new Event('ping'));
+            ac.abort();
+            adj.dispatchEvent(new Event('ping'));
+            adj.addEventListener('ping', () => { sigHits += 10; }, { signal: ac.signal });
+            adj.dispatchEvent(new Event('ping'));
+
+            // Shadow DOM: composed: false contained, composed: true retargeted + composedPath
+            const host = document.getElementById('host');
+            const sr = host.attachShadow({ mode: 'open' });
+            const inner = document.createElement('button');
+            inner.id = 'inner-btn';
+            sr.appendChild(inner);
+            let hostGotUncomposed = false;
+            let hostTargetId = '';
+            let hostSawInnerInPath = false;
+            host.addEventListener('uncomp', () => { hostGotUncomposed = true; });
+            host.addEventListener('comp', e => {
+                hostTargetId = e.target.id;
+                hostSawInnerInPath = e.composedPath().includes(inner);
+            });
+            let innerTargetId = '';
+            inner.addEventListener('comp', e => { innerTargetId = e.target.id; });
+            inner.dispatchEvent(new CustomEvent('uncomp', { bubbles: true, composed: false }));
+            inner.dispatchEvent(new CustomEvent('comp', { bubbles: true, composed: true }));
+
+            // Closed shadow root hides internals in host composedPath()
+            const chost = document.getElementById('closed-host');
+            const csr = chost.attachShadow({ mode: 'closed' });
+            const cinner = document.createElement('span');
+            csr.appendChild(cinner);
+            let closedHidden = false;
+            chost.addEventListener('ccomp', e => {
+                const cp = e.composedPath();
+                closedHidden = !cp.includes(cinner) && !cp.includes(csr) && cp.includes(chost);
+            });
+            cinner.dispatchEvent(new CustomEvent('ccomp', { bubbles: true, composed: true }));
+
+            // <template>.content
+            const tmpl = document.getElementById('tmpl');
+            const tmplTxt = tmpl.content.querySelector('.t').textContent;
+
+            // FormData with <input type="file">
+            const fd = new FormData(document.getElementById('frm'));
+            const fdFile = fd.get('upload');
+            const fdInfo = fd.get('title') + ':' + fdFile.name + ':' + fdFile.type + ':' + fdFile.size;
+
+            // Range
+            const rp = document.getElementById('rp');
+            const range = document.createRange();
+            range.setStart(rp.firstChild, 6);
+            range.setEnd(rp.firstChild, 11);
+            const rStr = range.toString();
+            const clonedFrag = range.cloneContents();
+            const clonedStr = clonedFrag.textContent;
+            const extractedFrag = range.extractContents();
+            const afterExtract = rp.textContent + ':' + extractedFrag.textContent + ':' + range.collapsed;
+            const ctxFrag = range.createContextualFragment('<b>OK</b>');
+            range.insertNode(ctxFrag);
+            const afterInsert = rp.innerHTML;
+
+            // XMLSerializer
+            const ser = new XMLSerializer().serializeToString(document.getElementById('mid'));
+
+            // insertAdjacentElement & insertAdjacentText
+            const mid = document.getElementById('mid');
+            const pre = document.createElement('i');
+            pre.textContent = 'P';
+            mid.insertAdjacentElement('beforebegin', pre);
+            mid.insertAdjacentText('afterend', '!');
+            const adjHtml = adj.innerHTML;
+
+            // getComputedStyle --var & ::before
+            const styled = document.getElementById('styled');
+            const cs = getComputedStyle(styled);
+            const csBefore = getComputedStyle(styled, '::before');
+            const styleInfo = cs.getPropertyValue('--brand') + '|' + cs.getPropertyValue('--local-var') + '|' + csBefore.content;
+
+            // Custom elements inside DocumentFragment
+            let ceConnected = 0;
+            class MyWidget extends HTMLElement {
+                connectedCallback() { ceConnected++; }
+            }
+            customElements.define('my-widget', MyWidget);
+            const frag = document.createDocumentFragment();
+            const wrap = document.createElement('div');
+            wrap.appendChild(document.createElement('my-widget'));
+            frag.appendChild(wrap);
+            document.body.appendChild(frag);
+
+            [
+                sigHits, hostGotUncomposed, innerTargetId, hostTargetId, hostSawInnerInPath, closedHidden,
+                tmplTxt, fdInfo, rStr, clonedStr, afterExtract, afterInsert, ser, adjHtml, styleInfo, ceConnected
+            ].join(' || ');
+            "##,
+        ).unwrap();
+        assert_eq!(
+            dom_res.to_str_val(),
+            "1 || false || inner-btn || host || true || true || from-tmpl || doc1:hello.txt:text/plain:10 || World || World || Hello !:World:true || Hello <b>OK</b>! || <span id=\"mid\">M</span> || <i>P</i><span id=\"mid\">M</span>! || #ff5500|42px|hi || 1"
+        );
+
+        // FileReader (readAsText, readAsDataURL, readAsArrayBuffer + events via microtask)
+        dom_js.eval(
+            r##"
+            let frOut = '';
+            const fr1 = new FileReader();
+            const evOrder = [];
+            fr1.addEventListener('loadstart', () => evOrder.push('start'));
+            fr1.onload = e => { evOrder.push('load:' + e.target.result); };
+            fr1.onloadend = () => { evOrder.push('end:' + fr1.readyState); };
+            fr1.readAsText(new Blob(['hello-fr'], { type: 'text/plain' }));
+
+            const fr2 = new FileReader();
+            let dataUrl = '';
+            fr2.onload = () => { dataUrl = fr2.result; };
+            fr2.readAsDataURL(new Blob(['Hi'], { type: 'text/plain' }));
+
+            const fr3 = new FileReader();
+            let abLen = -1;
+            fr3.onload = () => { abLen = new Uint8Array(fr3.result).length; };
+            fr3.readAsArrayBuffer(new Blob(['ABCD']));
+            "##,
+        ).unwrap();
+        assert_eq!(
+            dom_js.eval("evOrder.join(',') + '|' + dataUrl + '|' + abLen + '|' + FileReader.DONE").unwrap().to_str_val(),
+            "start,load:hello-fr,end:2|data:text/plain;base64,SGk=|4|2"
+        );
+
+        // dispatch_window_message_with_source: replies to iframe source via event.source.postMessage
+        dom_js.eval(
+            r##"
+            let gotMsg = '';
+            window.addEventListener('message', e => {
+                gotMsg = e.origin + ':' + e.data.hello;
+                e.source.postMessage({ ack: true }, e.origin);
+            });
+            "##,
+        ).unwrap();
+        dom_js.dispatch_window_message_with_source(&json!({"hello": "iframe"}), "https://frame.example", Some(iframe_id));
+        assert_eq!(dom_js.eval("gotMsg").unwrap().to_str_val(), "https://frame.example:iframe");
+        assert!(dom_js.ctx.out_actions.iter().any(|a| matches!(
+            a,
+            OutAction::PostFrameMessage { target_node: Some(nid), msg, target_origin }
+            if *nid == iframe_id && msg["ack"] == true && target_origin == "https://frame.example"
+        )));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

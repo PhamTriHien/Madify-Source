@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::web::html;
 use crate::web::url::ParsedUrl;
@@ -124,6 +124,12 @@ pub struct SelectedFile {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FormFieldValue {
+    Text(String),
+    File(SelectedFile),
+}
+
 #[derive(Clone, Debug)]
 pub struct Document {
     pub nodes: Vec<Node>,
@@ -133,6 +139,7 @@ pub struct Document {
     pub mutation_logging: bool,
     pub canvases: HashMap<NodeId, CanvasBuffer>,
     pub file_inputs: HashMap<NodeId, Vec<SelectedFile>>,
+    pub template_contents: HashMap<NodeId, NodeId>,
 }
 
 impl Default for Document {
@@ -157,7 +164,26 @@ impl Document {
             mutation_logging: false,
             canvases: HashMap::new(),
             file_inputs: HashMap::new(),
+            template_contents: HashMap::new(),
         }
+    }
+
+    pub fn template_content_id(&mut self, tmpl_id: NodeId) -> NodeId {
+        if let Some(&frag) = self.template_contents.get(&tmpl_id) {
+            return frag;
+        }
+        let frag = self.create_document_fragment();
+        if tmpl_id.0 < self.nodes.len() {
+            let existing = std::mem::take(&mut self.nodes[tmpl_id.0].children);
+            for cid in existing {
+                if cid.0 < self.nodes.len() {
+                    self.nodes[cid.0].parent = Some(frag);
+                    self.nodes[frag.0].children.push(cid);
+                }
+            }
+        }
+        self.template_contents.insert(tmpl_id, frag);
+        frag
     }
 
     fn record_mutation(&mut self, rec: DomMutation) {
@@ -757,6 +783,7 @@ impl Document {
         out
     }
 
+    #[cfg(test)]
     pub fn serialize_svg_xml_with_color(&self, id: NodeId, current_color_hex: &str) -> String {
         let mut out = String::new();
         let cc = (!current_color_hex.is_empty()).then_some(current_color_hex);
@@ -764,6 +791,253 @@ impl Document {
         out
     }
 
+    pub fn serialize_svg_xml_styled(&self, id: NodeId, styles: &[crate::web::css::ComputedStyle]) -> String {
+        let root_hex = styles
+            .get(id.0)
+            .map(|s| s.color.to_hex())
+            .unwrap_or_else(|| "#000000".to_string());
+        let mut local_ids: HashSet<String> = HashSet::new();
+        let mut has_use = false;
+        let mut use_refs: Vec<(String, String)> = Vec::new();
+        let mut scan_stack = vec![id];
+        while let Some(nid) = scan_stack.pop() {
+            let Some(node) = self.nodes.get(nid.0) else { continue };
+            if let NodeKind::Element(e) = &node.kind {
+                if let Some(el_id) = e.id() {
+                    if !el_id.is_empty() {
+                        local_ids.insert(el_id.to_string());
+                    }
+                }
+                if e.tag == "use" {
+                    has_use = true;
+                    let href = e.get_attr("href").or_else(|| e.get_attr("xlink:href"));
+                    if let Some(ref_id) = href.and_then(|h| h.trim().strip_prefix('#')) {
+                        if !ref_id.is_empty() {
+                            let use_hex = styles
+                                .get(nid.0)
+                                .map(|s| s.color.to_hex())
+                                .unwrap_or_else(|| root_hex.clone());
+                            use_refs.push((ref_id.to_string(), use_hex));
+                        }
+                    }
+                }
+            }
+            for &c in node.children.iter().rev() {
+                scan_stack.push(c);
+            }
+        }
+
+        let mut external_defs: Vec<(NodeId, String)> = Vec::new();
+        let mut seen_refs: HashSet<String> = local_ids;
+        let mut ref_queue: VecDeque<(String, String)> = use_refs.into_iter().collect();
+        while let Some((ref_id, use_hex)) = ref_queue.pop_front() {
+            if external_defs.len() >= 64 || !seen_refs.insert(ref_id.clone()) {
+                continue;
+            }
+            let Some(target) = self.get_element_by_id(&ref_id) else { continue };
+            if self.elem(target).is_some_and(|e| matches!(e.tag.as_str(), "script" | "style")) {
+                continue;
+            }
+            external_defs.push((target, use_hex.clone()));
+            let mut sub_stack = vec![target];
+            while let Some(sub) = sub_stack.pop() {
+                let Some(sn) = self.nodes.get(sub.0) else { continue };
+                if let NodeKind::Element(se) = &sn.kind {
+                    if se.tag == "use" {
+                        has_use = true;
+                        let href = se.get_attr("href").or_else(|| se.get_attr("xlink:href"));
+                        if let Some(nested) = href.and_then(|h| h.trim().strip_prefix('#')) {
+                            if !nested.is_empty() && !seen_refs.contains(nested) {
+                                ref_queue.push_back((nested.to_string(), use_hex.clone()));
+                            }
+                        }
+                    }
+                }
+                for &c in sn.children.iter().rev() {
+                    sub_stack.push(c);
+                }
+            }
+        }
+
+        let mut out = String::new();
+        self.serialize_svg_node_styled(
+            id,
+            true,
+            styles,
+            &root_hex,
+            None,
+            has_use,
+            &external_defs,
+            &mut out,
+        );
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn serialize_svg_node_styled(
+        &self,
+        id: NodeId,
+        is_root: bool,
+        styles: &[crate::web::css::ComputedStyle],
+        root_hex: &str,
+        override_color: Option<&str>,
+        need_xlink_ns: bool,
+        external_defs: &[(NodeId, String)],
+        out: &mut String,
+    ) {
+        let Some(node) = self.nodes.get(id.0) else { return };
+        match &node.kind {
+            NodeKind::Document | NodeKind::Fragment | NodeKind::ShadowRoot { .. } => {
+                for &c in &node.children {
+                    self.serialize_svg_node_styled(c, false, styles, root_hex, override_color, false, &[], out);
+                }
+            }
+            NodeKind::Text(t) => escape_attr(t, out),
+            NodeKind::Comment(c) => {
+                out.push_str("<!--");
+                out.push_str(c);
+                out.push_str("-->");
+            }
+            NodeKind::Element(e) => {
+                let tag = if e.tag == "symbol" { "svg" } else { svg_tag_name(&e.tag) };
+                let cur_hex = match override_color {
+                    Some(hex) => hex.to_string(),
+                    None => styles
+                        .get(id.0)
+                        .map(|s| s.color.to_hex())
+                        .unwrap_or_else(|| root_hex.to_string()),
+                };
+                out.push('<');
+                out.push_str(tag);
+                if is_root && tag == "svg" {
+                    if e.get_attr("xmlns").is_none() {
+                        out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+                    }
+                    if need_xlink_ns && e.get_attr("xmlns:xlink").is_none() {
+                        out.push_str(" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
+                    }
+                    if e.get_attr("color").is_none() {
+                        out.push_str(" color=\"");
+                        escape_attr(&cur_hex, out);
+                        out.push('"');
+                    }
+                } else if e.tag == "symbol" {
+                    if e.get_attr("width").is_none() {
+                        out.push_str(" width=\"100%\"");
+                    }
+                    if e.get_attr("height").is_none() {
+                        out.push_str(" height=\"100%\"");
+                    }
+                }
+
+                let mut has_fill_attr = false;
+                let mut has_stroke_attr = false;
+                let mut has_href = false;
+                let mut has_xlink_href = false;
+                let mut use_href_val: Option<&str> = None;
+                for (k, v) in &e.attrs {
+                    if k.eq_ignore_ascii_case("fill") {
+                        has_fill_attr = true;
+                    } else if k.eq_ignore_ascii_case("stroke") {
+                        has_stroke_attr = true;
+                    } else if k.eq_ignore_ascii_case("href") {
+                        has_href = true;
+                        use_href_val = Some(v.as_str());
+                    } else if k.eq_ignore_ascii_case("xlink:href") {
+                        has_xlink_href = true;
+                        if use_href_val.is_none() {
+                            use_href_val = Some(v.as_str());
+                        }
+                    }
+                    out.push(' ');
+                    out.push_str(svg_attr_name(k));
+                    out.push_str("=\"");
+                    if k.eq_ignore_ascii_case("fill")
+                        || k.eq_ignore_ascii_case("stroke")
+                        || k.eq_ignore_ascii_case("style")
+                        || (is_root && tag == "svg" && k.eq_ignore_ascii_case("color"))
+                    {
+                        let replaced = replace_current_color(v, &cur_hex);
+                        escape_attr(&replaced, out);
+                    } else {
+                        escape_attr(v, out);
+                    }
+                    out.push('"');
+                }
+
+                if e.tag == "use" {
+                    if let Some(hv) = use_href_val {
+                        if !has_xlink_href {
+                            out.push_str(" xlink:href=\"");
+                            escape_attr(hv, out);
+                            out.push('"');
+                        }
+                        if !has_href {
+                            out.push_str(" href=\"");
+                            escape_attr(hv, out);
+                            out.push('"');
+                        }
+                    }
+                }
+
+                let is_paintable = matches!(
+                    e.tag.as_str(),
+                    "svg" | "path" | "circle" | "rect" | "polygon" | "polyline" | "line" | "ellipse" | "g" | "text"
+                );
+                if is_paintable && override_color.is_none() {
+                    if let Some(st) = styles.get(id.0) {
+                        if !has_fill_attr {
+                            if let Some(ref css_fill) = st.svg_fill {
+                                let resolved = replace_current_color(css_fill, &cur_hex);
+                                out.push_str(" fill=\"");
+                                escape_attr(&resolved, out);
+                                out.push('"');
+                            }
+                        }
+                        if !has_stroke_attr {
+                            if let Some(ref css_stroke) = st.svg_stroke {
+                                let resolved = replace_current_color(css_stroke, &cur_hex);
+                                out.push_str(" stroke=\"");
+                                escape_attr(&resolved, out);
+                                out.push('"');
+                            }
+                        }
+                    }
+                }
+
+                let emit_defs = is_root && tag == "svg" && !external_defs.is_empty();
+                if node.children.is_empty() && !emit_defs {
+                    out.push_str("/>");
+                } else {
+                    out.push('>');
+                    if emit_defs {
+                        out.push_str("<defs>");
+                        for (target_id, use_hex) in external_defs {
+                            self.serialize_svg_node_styled(
+                                *target_id,
+                                false,
+                                styles,
+                                root_hex,
+                                Some(use_hex.as_str()),
+                                false,
+                                &[],
+                                out,
+                            );
+                        }
+                        out.push_str("</defs>");
+                    }
+                    for &c in &node.children {
+                        self.serialize_svg_node_styled(c, false, styles, root_hex, override_color, false, &[], out);
+                    }
+                    out.push_str("</");
+                    out.push_str(tag);
+                    out.push('>');
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn serialize_svg_node(&self, id: NodeId, is_root: bool, current_color: Option<&str>, out: &mut String) {
         let Some(node) = self.nodes.get(id.0) else { return };
         match &node.kind {
@@ -1982,6 +2256,59 @@ impl Document {
             return Some(opts[pos]);
         }
         opts.into_iter().find(|&oid| !self.is_control_disabled(oid))
+    }
+
+    pub fn collect_form_entries(&self, form: NodeId, submit_btn: Option<NodeId>) -> Vec<(String, FormFieldValue)> {
+        let mut out = Vec::new();
+        for id in self.iter_elements(self.root) {
+            let Some(e) = self.elem(id) else { continue };
+            if !matches!(e.tag.as_str(), "input" | "textarea" | "select" | "button") {
+                continue;
+            }
+            if self.form_owner(id) != Some(form) || self.is_control_disabled(id) {
+                continue;
+            }
+            let Some(name) = e.get_attr("name").filter(|n| !n.is_empty()) else { continue };
+            match e.tag.as_str() {
+                "input" => {
+                    let kind = e.get_attr("type").unwrap_or("text").to_ascii_lowercase();
+                    match kind.as_str() {
+                        "file" => {
+                            for sf in self.get_file_input(id) {
+                                out.push((name.to_string(), FormFieldValue::File(sf.clone())));
+                            }
+                        }
+                        "checkbox" | "radio" => {
+                            if e.checked {
+                                let v = if e.value.is_empty() { "on" } else { &e.value };
+                                out.push((name.to_string(), FormFieldValue::Text(v.to_string())));
+                            }
+                        }
+                        "submit" | "button" | "reset" | "image" => {
+                            if submit_btn == Some(id) {
+                                out.push((name.to_string(), FormFieldValue::Text(e.value.clone())));
+                            }
+                        }
+                        _ => out.push((name.to_string(), FormFieldValue::Text(e.value.clone()))),
+                    }
+                }
+                "textarea" => out.push((name.to_string(), FormFieldValue::Text(e.value.clone()))),
+                "button" => {
+                    if submit_btn == Some(id) {
+                        out.push((name.to_string(), FormFieldValue::Text(e.value.clone())));
+                    }
+                }
+                "select" => {
+                    if let Some(oid) = self.selected_option_node(id) {
+                        if !self.is_control_disabled(oid) {
+                            out.push((name.to_string(), FormFieldValue::Text(self.option_value(oid))));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     pub fn collect_form_data(&self, form: NodeId, submit_btn: Option<NodeId>) -> Vec<(String, String)> {
@@ -3279,5 +3606,69 @@ mod tests {
             doc.effective_img_src_with_density(img_plain, 2.0),
             Some(("plain.png".into(), 1.0))
         );
+    }
+
+    #[test]
+    fn pass4_wave1b_template_content_form_entries_and_styled_svg() {
+        let mut doc = html::parse_html(
+            r##"<html><body>
+                <template id="tmpl"><div class="card"><span>Hello</span></div></template>
+                <form id="f">
+                    <input name="title" value="doc">
+                    <input id="up" type="file" name="attachments">
+                    <input id="empty-up" type="file" name="optional">
+                    <button id="sub" name="act" value="send">Send</button>
+                </form>
+                <svg style="display:none">
+                    <symbol id="icon-star" viewBox="0 0 24 24">
+                        <path fill="currentColor" d="M12 2l3 7h7l-5 4 2 7-7-4-7 4 2-7-5-4h7z"/>
+                    </symbol>
+                </svg>
+                <div id="dark-wrap" style="color:#f8fafc; fill:currentColor;">
+                    <svg id="svg-css" viewBox="0 0 16 16"><path d="M0 0h16v16z" style="stroke: currentColor"/></svg>
+                    <svg id="svg-use" viewBox="0 0 24 24"><use href="#icon-star"/></svg>
+                </div>
+            </body></html>"##,
+        );
+
+        let tmpl = doc.get_element_by_id("tmpl").unwrap();
+        assert!(!doc.children_of(tmpl).is_empty());
+        let frag = doc.template_content_id(tmpl);
+        assert!(matches!(doc.nodes[frag.0].kind, NodeKind::Fragment));
+        assert!(doc.children_of(tmpl).is_empty());
+        assert_eq!(doc.children_of(frag).len(), 1);
+        assert_eq!(doc.template_content_id(tmpl), frag);
+        assert_eq!(doc.text_content(frag), "Hello");
+
+        let form = doc.get_element_by_id("f").unwrap();
+        let up = doc.get_element_by_id("up").unwrap();
+        let sub = doc.get_element_by_id("sub").unwrap();
+        let sf1 = SelectedFile { name: "a.txt".into(), mime: "text/plain".into(), bytes: b"abc".to_vec() };
+        let sf2 = SelectedFile { name: "b.png".into(), mime: "image/png".into(), bytes: vec![1, 2] };
+        doc.set_file_input(up, vec![sf1.clone(), sf2.clone()]);
+        let entries = doc.collect_form_entries(form, Some(sub));
+        assert_eq!(
+            entries,
+            vec![
+                ("title".into(), FormFieldValue::Text("doc".into())),
+                ("attachments".into(), FormFieldValue::File(sf1)),
+                ("attachments".into(), FormFieldValue::File(sf2)),
+                ("act".into(), FormFieldValue::Text("send".into())),
+            ]
+        );
+
+        let styles = crate::web::css::compute_styles(&doc, &[], true, 800.0, 600.0, None, None);
+        let svg_css = doc.get_element_by_id("svg-css").unwrap();
+        let xml_css = doc.serialize_svg_xml_styled(svg_css, &styles);
+        assert!(xml_css.contains("fill=\"#f8fafc\""), "got: {xml_css}");
+        assert!(xml_css.contains("style=\"stroke: #f8fafc\""), "got: {xml_css}");
+
+        let svg_use = doc.get_element_by_id("svg-use").unwrap();
+        let xml_use = doc.serialize_svg_xml_styled(svg_use, &styles);
+        assert!(xml_use.contains("xmlns:xlink=\"http://www.w3.org/1999/xlink\""), "got: {xml_use}");
+        assert!(xml_use.contains("<defs>") && xml_use.contains("id=\"icon-star\"") && xml_use.contains("viewBox=\"0 0 24 24\""), "got: {xml_use}");
+        assert!(xml_use.contains("fill=\"#f8fafc\""), "got: {xml_use}");
+        assert!(xml_use.contains("href=\"#icon-star\""), "got: {xml_use}");
+        assert!(xml_use.contains("xlink:href=\"#icon-star\""), "got: {xml_use}");
     }
 }

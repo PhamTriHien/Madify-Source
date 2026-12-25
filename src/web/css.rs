@@ -116,11 +116,18 @@ pub enum ObjectFit {
     ScaleDown,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BgSize {
     Auto,
     Cover,
     Contain,
+    Dims(SizeVal, SizeVal),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BgPos {
+    Pct(f32),
+    Px(f32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,12 +337,17 @@ pub struct ComputedStyle {
     pub border_color: Color,
     pub border_colors: [Color; 4],
     pub border_radius: f32,
+    pub border_radius_pct: Option<f32>,
     pub visibility: Visibility,
     pub object_fit: ObjectFit,
     pub text_overflow_ellipsis: bool,
     pub aspect_ratio: Option<f32>,
     pub background_size: BgSize,
     pub background_repeat: BgRepeat,
+    pub bg_pos_x: BgPos,
+    pub bg_pos_y: BgPos,
+    pub svg_fill: Option<String>,
+    pub svg_stroke: Option<String>,
     pub width: SizeVal,
     pub max_width: SizeVal,
     pub min_width: SizeVal,
@@ -417,12 +429,17 @@ impl Default for ComputedStyle {
             border_color: Color { r: 200, g: 200, b: 200, a: 255 },
             border_colors: [Color::TRANSPARENT; 4],
             border_radius: 0.0,
+            border_radius_pct: None,
             visibility: Visibility::Visible,
             object_fit: ObjectFit::Fill,
             text_overflow_ellipsis: false,
             aspect_ratio: None,
             background_size: BgSize::Auto,
             background_repeat: BgRepeat::Repeat,
+            bg_pos_x: BgPos::Pct(0.0),
+            bg_pos_y: BgPos::Pct(0.0),
+            svg_fill: None,
+            svg_stroke: None,
             width: SizeVal::Auto,
             max_width: SizeVal::Auto,
             min_width: SizeVal::Auto,
@@ -493,6 +510,8 @@ impl ComputedStyle {
             white_space: parent.white_space,
             visibility: parent.visibility,
             cursor: parent.cursor,
+            svg_fill: parent.svg_fill.clone(),
+            svg_stroke: parent.svg_stroke.clone(),
             vars: parent.vars.clone(),
             ..Self::default()
         }
@@ -970,11 +989,17 @@ fn split_top_level(src: &str, sep: char) -> Vec<&str> {
     let mut quote: Option<u8> = None;
     let b = src.as_bytes();
     let sep_b = sep as u8;
-    for i in 0..b.len() {
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i = (i + 2).min(b.len());
+            continue;
+        }
         if let Some(q) = quote {
-            if b[i] == q && (i == 0 || b[i - 1] != b'\\') {
+            if b[i] == q {
                 quote = None;
             }
+            i += 1;
             continue;
         }
         match b[i] {
@@ -989,6 +1014,7 @@ fn split_top_level(src: &str, sep: char) -> Vec<&str> {
             }
             _ => {}
         }
+        i += 1;
     }
     if start < src.len() {
         out.push(&src[start..]);
@@ -1036,11 +1062,17 @@ fn find_matching_paren(s: &str) -> Option<usize> {
     let b = s.as_bytes();
     let mut depth = 1i32;
     let mut quote: Option<u8> = None;
-    for i in 0..b.len() {
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i = (i + 2).min(b.len());
+            continue;
+        }
         if let Some(q) = quote {
-            if b[i] == q && (i == 0 || b[i - 1] != b'\\') {
+            if b[i] == q {
                 quote = None;
             }
+            i += 1;
             continue;
         }
         match b[i] {
@@ -1054,6 +1086,7 @@ fn find_matching_paren(s: &str) -> Option<usize> {
             }
             _ => {}
         }
+        i += 1;
     }
     None
 }
@@ -1719,59 +1752,243 @@ fn selector_matches_pseudo(
     doc.matches_selector_with_state(id, sel, hovered, focused, active)
 }
 
-pub fn specificity(sel: &str) -> (u16, u16, u16) {
+fn skip_css_escape(sel: &str, i: &mut usize) {
+    let b = sel.as_bytes();
+    if *i >= b.len() || b[*i] != b'\\' {
+        return;
+    }
+    *i += 1;
+    if *i >= b.len() {
+        return;
+    }
+    if b[*i].is_ascii_hexdigit() {
+        let mut count = 0usize;
+        while *i < b.len() && count < 6 && b[*i].is_ascii_hexdigit() {
+            *i += 1;
+            count += 1;
+        }
+        if *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+            if b[*i] == b'\r' && *i + 1 < b.len() && b[*i + 1] == b'\n' {
+                *i += 2;
+            } else {
+                *i += 1;
+            }
+        }
+    } else {
+        *i += sel[*i..].chars().next().map_or(1, char::len_utf8);
+    }
+}
+
+fn skip_css_ident(sel: &str, i: &mut usize) {
+    let b = sel.as_bytes();
+    while *i < b.len() {
+        if b[*i] == b'\\' {
+            skip_css_escape(sel, i);
+        } else if b[*i].is_ascii_alphanumeric() || matches!(b[*i], b'-' | b'_') || b[*i] >= 0x80 {
+            *i += 1;
+        } else {
+            break;
+        }
+    }
+}
+
+fn max_selector_list_specificity(list: &str) -> (u16, u16, u16) {
+    let mut best = (0u16, 0u16, 0u16);
+    for part in split_top_level(list, ',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            let sp = specificity_single(trimmed);
+            if sp > best {
+                best = sp;
+            }
+        }
+    }
+    best
+}
+
+fn split_nth_of_selector(inner: &str) -> Option<&str> {
+    let b = inner.as_bytes();
+    let mut parens = 0i32;
+    let mut brackets = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            skip_css_escape(inner, &mut i);
+            continue;
+        }
+        if let Some(q) = quote {
+            if b[i] == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b[i] {
+            b'"' | b'\'' => quote = Some(b[i]),
+            b'(' => parens += 1,
+            b')' => parens = (parens - 1).max(0),
+            b'[' => brackets += 1,
+            b']' => brackets = (brackets - 1).max(0),
+            _ if parens == 0 && brackets == 0 => {
+                if i + 2 <= b.len()
+                    && b[i..i + 2].eq_ignore_ascii_case(b"of")
+                    && (i == 0 || b[i - 1].is_ascii_whitespace())
+                    && i + 2 < b.len()
+                    && b[i + 2].is_ascii_whitespace()
+                {
+                    let rest = inner[i + 2..].trim();
+                    if !rest.is_empty() {
+                        return Some(rest);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn specificity_single(sel: &str) -> (u16, u16, u16) {
     let mut ids = 0u16;
     let mut classes = 0u16;
     let mut tags = 0u16;
     let b = sel.as_bytes();
-    let mut i = 0;
+    let mut i = 0usize;
     while i < b.len() {
         match b[i] {
             b'#' => {
-                ids += 1;
+                ids = ids.saturating_add(1);
                 i += 1;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'-' | b'_')) {
-                    i += 1;
-                }
+                skip_css_ident(sel, &mut i);
             }
             b'.' => {
-                classes += 1;
+                classes = classes.saturating_add(1);
                 i += 1;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'-' | b'_')) {
-                    i += 1;
-                }
+                skip_css_ident(sel, &mut i);
             }
             b':' => {
                 let double = i + 1 < b.len() && b[i + 1] == b':';
                 i += if double { 2 } else { 1 };
                 let start = i;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'-' | b'_')) {
-                    i += 1;
-                }
+                skip_css_ident(sel, &mut i);
                 let name = &sel[start..i];
-                if double || name.eq_ignore_ascii_case("before") || name.eq_ignore_ascii_case("after") {
-                    tags += 1;
+                let fn_inner = if i < b.len() && b[i] == b'(' {
+                    let after = &sel[i + 1..];
+                    if let Some(close) = find_matching_paren(after) {
+                        let inner = &after[..close];
+                        i = i + 1 + close + 1;
+                        Some(inner)
+                    } else {
+                        let inner = after;
+                        i = b.len();
+                        Some(inner)
+                    }
                 } else {
-                    classes += 1;
+                    None
+                };
+                if double {
+                    tags = tags.saturating_add(1);
+                    if let Some(inner) = fn_inner {
+                        if name.eq_ignore_ascii_case("slotted") {
+                            let (a, c, t) = max_selector_list_specificity(inner);
+                            ids = ids.saturating_add(a);
+                            classes = classes.saturating_add(c);
+                            tags = tags.saturating_add(t);
+                        }
+                    }
+                } else if let Some(inner) = fn_inner {
+                    if name.eq_ignore_ascii_case("where") {
+                        // :where() always contributes (0, 0, 0)
+                    } else if name.eq_ignore_ascii_case("is")
+                        || name.eq_ignore_ascii_case("not")
+                        || name.eq_ignore_ascii_case("has")
+                        || name.eq_ignore_ascii_case("matches")
+                        || name.eq_ignore_ascii_case("-webkit-any")
+                        || name.eq_ignore_ascii_case("-moz-any")
+                    {
+                        let (a, c, t) = max_selector_list_specificity(inner);
+                        ids = ids.saturating_add(a);
+                        classes = classes.saturating_add(c);
+                        tags = tags.saturating_add(t);
+                    } else if name.eq_ignore_ascii_case("nth-child")
+                        || name.eq_ignore_ascii_case("nth-last-child")
+                        || name.eq_ignore_ascii_case("nth-of-type")
+                        || name.eq_ignore_ascii_case("nth-last-of-type")
+                    {
+                        classes = classes.saturating_add(1);
+                        if let Some(of_sel) = split_nth_of_selector(inner) {
+                            let (a, c, t) = max_selector_list_specificity(of_sel);
+                            ids = ids.saturating_add(a);
+                            classes = classes.saturating_add(c);
+                            tags = tags.saturating_add(t);
+                        }
+                    } else if name.eq_ignore_ascii_case("host")
+                        || name.eq_ignore_ascii_case("host-context")
+                    {
+                        classes = classes.saturating_add(1);
+                        let (a, c, t) = max_selector_list_specificity(inner);
+                        ids = ids.saturating_add(a);
+                        classes = classes.saturating_add(c);
+                        tags = tags.saturating_add(t);
+                    } else {
+                        classes = classes.saturating_add(1);
+                    }
+                } else if name.eq_ignore_ascii_case("before")
+                    || name.eq_ignore_ascii_case("after")
+                    || name.eq_ignore_ascii_case("first-line")
+                    || name.eq_ignore_ascii_case("first-letter")
+                {
+                    tags = tags.saturating_add(1);
+                } else {
+                    classes = classes.saturating_add(1);
                 }
             }
             b'[' => {
-                classes += 1;
-                while i < b.len() && b[i] != b']' {
-                    i += 1;
-                }
+                classes = classes.saturating_add(1);
                 i += 1;
-            }
-            c if c.is_ascii_alphabetic() => {
-                tags += 1;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'-' | b'_')) {
+                let mut quote: Option<u8> = None;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        skip_css_escape(sel, &mut i);
+                        continue;
+                    }
+                    if let Some(q) = quote {
+                        if b[i] == q {
+                            quote = None;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if b[i] == b'"' || b[i] == b'\'' {
+                        quote = Some(b[i]);
+                        i += 1;
+                        continue;
+                    }
+                    if b[i] == b']' {
+                        i += 1;
+                        break;
+                    }
                     i += 1;
                 }
+            }
+            b'\\' => {
+                tags = tags.saturating_add(1);
+                skip_css_ident(sel, &mut i);
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 => {
+                tags = tags.saturating_add(1);
+                skip_css_ident(sel, &mut i);
             }
             _ => i += 1,
         }
     }
     (ids, classes, tags)
+}
+
+pub fn specificity(sel: &str) -> (u16, u16, u16) {
+    max_selector_list_specificity(sel)
 }
 
 fn is_inherited_prop(prop: &str) -> bool {
@@ -1790,6 +2007,8 @@ fn is_inherited_prop(prop: &str) -> bool {
             | "white-space"
             | "visibility"
             | "cursor"
+            | "fill"
+            | "stroke"
     )
 }
 
@@ -1836,11 +2055,23 @@ fn copy_prop(st: &mut ComputedStyle, prop: &str, src: &ComputedStyle) {
         "background" => {
             st.background = src.background;
             st.background_image = src.background_image.clone();
+            st.background_size = src.background_size;
+            st.background_repeat = src.background_repeat;
+            st.bg_pos_x = src.bg_pos_x;
+            st.bg_pos_y = src.bg_pos_y;
         }
         "background-color" => st.background = src.background,
         "background-image" => st.background_image = src.background_image.clone(),
         "background-size" => st.background_size = src.background_size,
         "background-repeat" => st.background_repeat = src.background_repeat,
+        "background-position" => {
+            st.bg_pos_x = src.bg_pos_x;
+            st.bg_pos_y = src.bg_pos_y;
+        }
+        "background-position-x" => st.bg_pos_x = src.bg_pos_x,
+        "background-position-y" => st.bg_pos_y = src.bg_pos_y,
+        "fill" => st.svg_fill = src.svg_fill.clone(),
+        "stroke" => st.svg_stroke = src.svg_stroke.clone(),
         "visibility" => st.visibility = src.visibility,
         "object-fit" => st.object_fit = src.object_fit,
         "text-overflow" => st.text_overflow_ellipsis = src.text_overflow_ellipsis,
@@ -1935,7 +2166,14 @@ fn copy_prop(st: &mut ComputedStyle, prop: &str, src: &ComputedStyle) {
             st.border_colors[3] = src.border_colors[3];
             st.border_color = src.border_colors[3];
         }
-        "border-radius" => st.border_radius = src.border_radius,
+        "border-radius"
+        | "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-left-radius"
+        | "border-bottom-right-radius" => {
+            st.border_radius = src.border_radius;
+            st.border_radius_pct = src.border_radius_pct;
+        }
         "width" => {
             st.width = src.width;
             st.width_calc = src.width_calc.clone();
@@ -2163,15 +2401,39 @@ fn apply_decl(
             }
         }
         "background-size" => {
-            st.background_size = match vl.as_str() {
-                "cover" => BgSize::Cover,
-                "contain" => BgSize::Contain,
-                _ => BgSize::Auto,
-            };
+            if let Some(sz) = parse_bg_size(v, em, rem, vw, vh) {
+                st.background_size = sz;
+            }
         }
         "background-repeat" => {
             if let Some(rep) = parse_bg_repeat(&vl) {
                 st.background_repeat = rep;
+            }
+        }
+        "background-position" => {
+            if let Some((px, py)) = parse_bg_position(v, em, rem, vw, vh) {
+                st.bg_pos_x = px;
+                st.bg_pos_y = py;
+            }
+        }
+        "background-position-x" => {
+            if let Some(px) = parse_bg_pos_axis(v, false, em, rem, vw, vh) {
+                st.bg_pos_x = px;
+            }
+        }
+        "background-position-y" => {
+            if let Some(py) = parse_bg_pos_axis(v, true, em, rem, vw, vh) {
+                st.bg_pos_y = py;
+            }
+        }
+        "fill" => {
+            if let Some(paint) = parse_svg_paint(v) {
+                st.svg_fill = Some(paint);
+            }
+        }
+        "stroke" => {
+            if let Some(paint) = parse_svg_paint(v) {
+                st.svg_stroke = Some(paint);
             }
         }
         "visibility" => {
@@ -2200,29 +2462,74 @@ fn apply_decl(
             if vl == "none" || vl == "transparent" {
                 st.background = Color::TRANSPARENT;
                 st.background_image = BackgroundImage::None;
+                st.background_size = BgSize::Auto;
+                st.bg_pos_x = BgPos::Pct(0.0);
+                st.bg_pos_y = BgPos::Pct(0.0);
             } else {
                 let mut found_color = None;
                 let mut found_image = None;
                 let mut found_repeat = None;
+                let mut found_pos: Option<(BgPos, BgPos)> = None;
+                let mut found_size: Option<BgSize> = None;
                 for layer in split_top_level(v, ',') {
-                    for tok in split_ws_top_level(layer) {
+                    let toks = split_bg_tokens(layer);
+                    let mut pos_toks: Vec<&str> = Vec::new();
+                    let mut idx = 0usize;
+                    while idx < toks.len() {
+                        let tok = toks[idx];
+                        if tok == "/" {
+                            idx += 1;
+                            let mut sz_toks: Vec<&str> = Vec::new();
+                            while idx < toks.len() && sz_toks.len() < 2 {
+                                let cand = toks[idx];
+                                if is_bg_size_token(cand, em, rem, vw, vh) {
+                                    sz_toks.push(cand);
+                                    idx += 1;
+                                    if cand.eq_ignore_ascii_case("cover") || cand.eq_ignore_ascii_case("contain") {
+                                        break;
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                            if found_size.is_none() && !sz_toks.is_empty() {
+                                found_size = parse_bg_size_tokens(&sz_toks, em, rem, vw, vh);
+                            }
+                            continue;
+                        }
+                        let tl = tok.to_ascii_lowercase();
+                        if matches!(tl.as_str(), "scroll" | "fixed" | "local" | "border-box" | "padding-box" | "content-box") {
+                            idx += 1;
+                            continue;
+                        }
                         if found_image.is_none() {
                             if let Some(img) = parse_background_image_token(tok, st.color) {
                                 found_image = Some(img);
+                                idx += 1;
                                 continue;
                             }
                         }
                         if found_repeat.is_none() {
-                            if let Some(rep) = parse_bg_repeat(&tok.to_ascii_lowercase()) {
+                            if let Some(rep) = parse_bg_repeat(&tl) {
                                 found_repeat = Some(rep);
+                                idx += 1;
                                 continue;
                             }
                         }
                         if found_color.is_none() {
                             if let Some(c) = parse_color_with_current(tok, st.color) {
                                 found_color = Some(c);
+                                idx += 1;
+                                continue;
                             }
                         }
+                        if found_pos.is_none() && is_bg_pos_token(tok, em, rem, vw, vh) {
+                            pos_toks.push(tok);
+                        }
+                        idx += 1;
+                    }
+                    if found_pos.is_none() && !pos_toks.is_empty() {
+                        found_pos = parse_bg_position_tokens(&pos_toks, em, rem, vw, vh);
                     }
                 }
                 if found_color.is_some() || found_image.is_some() {
@@ -2231,6 +2538,13 @@ fn apply_decl(
                 }
                 if let Some(rep) = found_repeat {
                     st.background_repeat = rep;
+                }
+                if let Some((px, py)) = found_pos {
+                    st.bg_pos_x = px;
+                    st.bg_pos_y = py;
+                }
+                if let Some(sz) = found_size {
+                    st.background_size = sz;
                 }
             }
         }
@@ -2463,9 +2777,25 @@ fn apply_decl(
                 st.border_color = c;
             }
         }
-        "border-radius" => {
-            if let Some(px) = parse_len(split_ws_top_level(v).first().copied().unwrap_or(v), em, rem, vw, vh) {
+        "border-radius"
+        | "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-left-radius"
+        | "border-bottom-right-radius" => {
+            let before_slash = v.split('/').next().unwrap_or(v);
+            let first = split_ws_top_level(before_slash)
+                .first()
+                .copied()
+                .unwrap_or(before_slash)
+                .trim();
+            if let Some(pct) = first.strip_suffix('%').and_then(|s| s.trim().parse::<f32>().ok()) {
+                if pct.is_finite() {
+                    st.border_radius_pct = Some(pct.max(0.0));
+                    st.border_radius = 0.0;
+                }
+            } else if let Some(px) = parse_len(first, em, rem, vw, vh) {
                 st.border_radius = px.max(0.0);
+                st.border_radius_pct = None;
             }
         }
         "width" => set_size_and_calc(&mut st.width, &mut st.width_calc, v, em, rem, vw, vh),
@@ -2606,6 +2936,250 @@ fn parse_bg_repeat(vl: &str) -> Option<BgRepeat> {
         "repeat" => Some(BgRepeat::Repeat),
         _ => None,
     }
+}
+
+fn parse_svg_paint(v: &str) -> Option<String> {
+    let t = v.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let tl = t.to_ascii_lowercase();
+    if tl == "none" {
+        return Some("none".to_string());
+    }
+    if tl == "currentcolor" {
+        return Some("currentColor".to_string());
+    }
+    if tl.starts_with("url(") {
+        return Some(t.to_string());
+    }
+    if let Some(c) = parse_color(t) {
+        if c.a == 0 {
+            return Some("none".to_string());
+        }
+        if c.a == 255 {
+            return Some(c.to_hex());
+        }
+        return Some(format!("rgba({},{},{},{:.3})", c.r, c.g, c.b, c.a as f32 / 255.0));
+    }
+    None
+}
+
+fn parse_bg_size_dim(tok: &str, em: f32, rem: f32, vw: f32, vh: f32) -> Option<SizeVal> {
+    let tl = tok.trim().to_ascii_lowercase();
+    if tl == "auto" {
+        return Some(SizeVal::Auto);
+    }
+    if let Some(p) = tl.strip_suffix('%').and_then(|s| s.trim().parse::<f32>().ok()) {
+        if p.is_finite() {
+            return Some(SizeVal::Pct(p.max(0.0)));
+        }
+    }
+    parse_len(&tl, em, rem, vw, vh).map(|px| SizeVal::Px(px.max(0.0)))
+}
+
+fn is_bg_size_token(tok: &str, em: f32, rem: f32, vw: f32, vh: f32) -> bool {
+    let tl = tok.trim().to_ascii_lowercase();
+    matches!(tl.as_str(), "cover" | "contain" | "auto")
+        || parse_bg_size_dim(tok, em, rem, vw, vh).is_some()
+}
+
+fn parse_bg_size_tokens(toks: &[&str], em: f32, rem: f32, vw: f32, vh: f32) -> Option<BgSize> {
+    match toks {
+        [] => None,
+        [a] => {
+            let tl = a.trim().to_ascii_lowercase();
+            match tl.as_str() {
+                "cover" => Some(BgSize::Cover),
+                "contain" => Some(BgSize::Contain),
+                "auto" => Some(BgSize::Auto),
+                _ => parse_bg_size_dim(a, em, rem, vw, vh).map(|w| BgSize::Dims(w, SizeVal::Auto)),
+            }
+        }
+        [a, b, ..] => {
+            let sw = parse_bg_size_dim(a, em, rem, vw, vh)?;
+            let sh = parse_bg_size_dim(b, em, rem, vw, vh)?;
+            if matches!(sw, SizeVal::Auto) && matches!(sh, SizeVal::Auto) {
+                Some(BgSize::Auto)
+            } else {
+                Some(BgSize::Dims(sw, sh))
+            }
+        }
+    }
+}
+
+fn parse_bg_size(v: &str, em: f32, rem: f32, vw: f32, vh: f32) -> Option<BgSize> {
+    let layer = split_top_level(v, ',').into_iter().next().unwrap_or(v);
+    let toks = split_ws_top_level(layer);
+    parse_bg_size_tokens(&toks, em, rem, vw, vh)
+}
+
+fn parse_bg_pos_axis(tok: &str, vertical: bool, em: f32, rem: f32, vw: f32, vh: f32) -> Option<BgPos> {
+    let tl = tok.trim().to_ascii_lowercase();
+    if !vertical {
+        match tl.as_str() {
+            "left" => return Some(BgPos::Pct(0.0)),
+            "center" => return Some(BgPos::Pct(50.0)),
+            "right" => return Some(BgPos::Pct(100.0)),
+            _ => {}
+        }
+    } else {
+        match tl.as_str() {
+            "top" => return Some(BgPos::Pct(0.0)),
+            "center" => return Some(BgPos::Pct(50.0)),
+            "bottom" => return Some(BgPos::Pct(100.0)),
+            _ => {}
+        }
+    }
+    if let Some(p) = tl.strip_suffix('%').and_then(|s| s.trim().parse::<f32>().ok()) {
+        if p.is_finite() {
+            return Some(BgPos::Pct(p));
+        }
+    }
+    parse_len(&tl, em, rem, vw, vh).map(BgPos::Px)
+}
+
+fn is_bg_pos_token(tok: &str, em: f32, rem: f32, vw: f32, vh: f32) -> bool {
+    let tl = tok.trim().to_ascii_lowercase();
+    matches!(tl.as_str(), "left" | "right" | "top" | "bottom" | "center")
+        || tl.strip_suffix('%').and_then(|s| s.trim().parse::<f32>().ok()).is_some()
+        || parse_len(&tl, em, rem, vw, vh).is_some()
+}
+
+fn parse_bg_position_tokens(toks: &[&str], em: f32, rem: f32, vw: f32, vh: f32) -> Option<(BgPos, BgPos)> {
+    match toks {
+        [] => None,
+        [a] => {
+            let al = a.trim().to_ascii_lowercase();
+            match al.as_str() {
+                "top" => Some((BgPos::Pct(50.0), BgPos::Pct(0.0))),
+                "bottom" => Some((BgPos::Pct(50.0), BgPos::Pct(100.0))),
+                "left" => Some((BgPos::Pct(0.0), BgPos::Pct(50.0))),
+                "right" => Some((BgPos::Pct(100.0), BgPos::Pct(50.0))),
+                "center" => Some((BgPos::Pct(50.0), BgPos::Pct(50.0))),
+                _ => parse_bg_pos_axis(a, false, em, rem, vw, vh).map(|x| (x, BgPos::Pct(50.0))),
+            }
+        }
+        [a, b] => {
+            let al = a.trim().to_ascii_lowercase();
+            let bl = b.trim().to_ascii_lowercase();
+            let a_vert = matches!(al.as_str(), "top" | "bottom");
+            let b_horiz = matches!(bl.as_str(), "left" | "right");
+            if (a_vert && (b_horiz || bl == "center")) || (al == "center" && b_horiz) {
+                let x = parse_bg_pos_axis(b, false, em, rem, vw, vh)?;
+                let y = parse_bg_pos_axis(a, true, em, rem, vw, vh)?;
+                Some((x, y))
+            } else {
+                let x = parse_bg_pos_axis(a, false, em, rem, vw, vh)?;
+                let y = parse_bg_pos_axis(b, true, em, rem, vw, vh)?;
+                Some((x, y))
+            }
+        }
+        _ => {
+            let mut ox: Option<BgPos> = None;
+            let mut oy: Option<BgPos> = None;
+            let mut i = 0usize;
+            while i < toks.len() {
+                let kw = toks[i].trim().to_ascii_lowercase();
+                let next_off = toks.get(i + 1).and_then(|t| {
+                    let tl = t.trim().to_ascii_lowercase();
+                    if matches!(tl.as_str(), "left" | "right" | "top" | "bottom" | "center") {
+                        None
+                    } else {
+                        parse_bg_pos_axis(t, false, em, rem, vw, vh)
+                    }
+                });
+                match kw.as_str() {
+                    "left" => {
+                        ox = Some(next_off.unwrap_or(BgPos::Pct(0.0)));
+                        i += if next_off.is_some() { 2 } else { 1 };
+                    }
+                    "right" => {
+                        ox = Some(match next_off {
+                            Some(BgPos::Pct(p)) => BgPos::Pct(100.0 - p),
+                            _ => BgPos::Pct(100.0),
+                        });
+                        i += if next_off.is_some() { 2 } else { 1 };
+                    }
+                    "top" => {
+                        oy = Some(next_off.unwrap_or(BgPos::Pct(0.0)));
+                        i += if next_off.is_some() { 2 } else { 1 };
+                    }
+                    "bottom" => {
+                        oy = Some(match next_off {
+                            Some(BgPos::Pct(p)) => BgPos::Pct(100.0 - p),
+                            _ => BgPos::Pct(100.0),
+                        });
+                        i += if next_off.is_some() { 2 } else { 1 };
+                    }
+                    "center" => {
+                        if ox.is_none() {
+                            ox = Some(BgPos::Pct(50.0));
+                        } else if oy.is_none() {
+                            oy = Some(BgPos::Pct(50.0));
+                        }
+                        i += 1;
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
+            if ox.is_some() || oy.is_some() {
+                Some((ox.unwrap_or(BgPos::Pct(50.0)), oy.unwrap_or(BgPos::Pct(50.0))))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn parse_bg_position(v: &str, em: f32, rem: f32, vw: f32, vh: f32) -> Option<(BgPos, BgPos)> {
+    let layer = split_top_level(v, ',').into_iter().next().unwrap_or(v);
+    let toks = split_ws_top_level(layer);
+    parse_bg_position_tokens(&toks, em, rem, vw, vh)
+}
+
+fn split_bg_tokens(layer: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for raw in split_ws_top_level(layer) {
+        let b = raw.as_bytes();
+        let mut start = 0usize;
+        let mut parens = 0i32;
+        let mut quote: Option<u8> = None;
+        let mut i = 0usize;
+        while i < b.len() {
+            if b[i] == b'\\' {
+                i = (i + 2).min(b.len());
+                continue;
+            }
+            if let Some(q) = quote {
+                if b[i] == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b[i] {
+                b'"' | b'\'' => quote = Some(b[i]),
+                b'(' => parens += 1,
+                b')' => parens = (parens - 1).max(0),
+                b'/' if parens == 0 => {
+                    if i > start {
+                        out.push(&raw[start..i]);
+                    }
+                    out.push("/");
+                    start = i + 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if start < raw.len() {
+            out.push(&raw[start..]);
+        }
+    }
+    out
 }
 
 fn parse_aspect_ratio(vl: &str) -> Option<f32> {
@@ -4305,5 +4879,86 @@ mod tests {
         let light = &styles[doc.get_element_by_id("light").unwrap().0];
         assert_eq!(light.font_weight, 300);
         assert!(!light.font_bold);
+    }
+
+    #[test]
+    fn pass4_wave1b_specificity_radius_pct_svg_paint_and_bg_pos_size() {
+        assert_eq!(specificity(".hover\\:bg-blue-500"), (0, 1, 0));
+        assert_eq!(specificity(".bg-\\[\\#fff\\]"), (0, 1, 0));
+        assert_eq!(specificity(".\\31 23"), (0, 1, 0));
+        assert_eq!(specificity(":where(#a, .b, div)"), (0, 0, 0));
+        assert_eq!(specificity("div:where(#a, .b)"), (0, 0, 1));
+        assert_eq!(specificity(":is(#a, .b, div)"), (1, 0, 0));
+        assert_eq!(specificity(":not(.foo, #bar)"), (1, 0, 0));
+        assert_eq!(specificity("article:has(> h1, .hero#main)"), (1, 1, 1));
+        assert_eq!(specificity("li:nth-child(2n+1)"), (0, 1, 1));
+        assert_eq!(specificity("li:nth-child(odd)"), (0, 1, 1));
+        assert_eq!(specificity("li:nth-last-child(even)"), (0, 1, 1));
+        assert_eq!(specificity("li:nth-of-type(3n - 1)"), (0, 1, 1));
+        assert_eq!(specificity("li:nth-last-of-type(2n+1)"), (0, 1, 1));
+        assert_eq!(specificity("li:nth-child(2n+1 of .active, #first)"), (1, 1, 1));
+        assert_eq!(specificity("div:nth-child(even of .card.featured)"), (0, 3, 1));
+
+        let doc = html::parse_html(
+            r#"<html><body>
+                <div id="avatar"></div>
+                <div id="px-override"></div>
+                <div id="corner"></div>
+                <div id="svg-parent" style="--accent: #22c55e;">
+                    <svg id="icon"><path id="p1"/></svg>
+                    <svg id="icon2"><path id="p2"/></svg>
+                </div>
+                <div id="bg1"></div>
+                <div id="bg2"></div>
+                <div id="bg3"></div>
+            </body></html>"#,
+        );
+        let sheet = parse_css(
+            r#"
+            #avatar { border-radius: 50%; }
+            #px-override { border-radius: 50%; border-radius: 12px; }
+            #corner { border-top-left-radius: 25%; }
+            #svg-parent { color: #e2e8f0; fill: currentColor; stroke: var(--accent); }
+            #icon2 { fill: none; stroke: rgb(255, 0, 0); }
+            #bg1 { background-position: right 20px; background-size: 20px 40px; }
+            #bg2 { background-position-x: center; background-position-y: bottom; background-size: 50% auto; }
+            #bg3 { background: #111 url("hero.png") no-repeat center top / 100% 100%; }
+            "#,
+        );
+        let styles = compute_styles(&doc, &[sheet], false, 800.0, 600.0, None, None);
+
+        let avatar = &styles[doc.get_element_by_id("avatar").unwrap().0];
+        assert_eq!(avatar.border_radius_pct, Some(50.0));
+
+        let px_ov = &styles[doc.get_element_by_id("px-override").unwrap().0];
+        assert_eq!(px_ov.border_radius_pct, None);
+        assert_eq!(px_ov.border_radius, 12.0);
+
+        let corner = &styles[doc.get_element_by_id("corner").unwrap().0];
+        assert_eq!(corner.border_radius_pct, Some(25.0));
+
+        let p1 = &styles[doc.get_element_by_id("p1").unwrap().0];
+        assert_eq!(p1.svg_fill.as_deref(), Some("currentColor"));
+        assert_eq!(p1.svg_stroke.as_deref(), Some("#22c55e"));
+
+        let p2 = &styles[doc.get_element_by_id("p2").unwrap().0];
+        assert_eq!(p2.svg_fill.as_deref(), Some("none"));
+        assert_eq!(p2.svg_stroke.as_deref(), Some("#ff0000"));
+
+        let bg1 = &styles[doc.get_element_by_id("bg1").unwrap().0];
+        assert_eq!(bg1.bg_pos_x, BgPos::Pct(100.0));
+        assert_eq!(bg1.bg_pos_y, BgPos::Px(20.0));
+        assert_eq!(bg1.background_size, BgSize::Dims(SizeVal::Px(20.0), SizeVal::Px(40.0)));
+
+        let bg2 = &styles[doc.get_element_by_id("bg2").unwrap().0];
+        assert_eq!(bg2.bg_pos_x, BgPos::Pct(50.0));
+        assert_eq!(bg2.bg_pos_y, BgPos::Pct(100.0));
+        assert_eq!(bg2.background_size, BgSize::Dims(SizeVal::Pct(50.0), SizeVal::Auto));
+
+        let bg3 = &styles[doc.get_element_by_id("bg3").unwrap().0];
+        assert_eq!(bg3.bg_pos_x, BgPos::Pct(50.0));
+        assert_eq!(bg3.bg_pos_y, BgPos::Pct(0.0));
+        assert_eq!(bg3.background_size, BgSize::Dims(SizeVal::Pct(100.0), SizeVal::Pct(100.0)));
+        assert_eq!(bg3.background_repeat, BgRepeat::NoRepeat);
     }
 }
