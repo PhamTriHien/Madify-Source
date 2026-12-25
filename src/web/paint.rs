@@ -6,8 +6,8 @@ use crate::web::css::{
 use crate::web::dom::{CanvasBuffer, NodeId};
 use crate::web::font::WebFontRegistry;
 use crate::web::layout::{
-    collect_stacking_layers, is_promoted_child, sticky_delta, BoxKind, LayoutBox, Mat2D, RectF,
-    TextMetrics,
+    collect_stacking_layers, is_promoted_child, sticky_delta, text_run_sel_span, BoxKind,
+    FindMatch, LayoutBox, Mat2D, RectF, TextMetrics, TextSel,
 };
 use crate::web::os_d2d::{
     draw_linear_gradient_bgra, draw_radial_gradient_bgra, draw_rounded_shadow_bgra, rasterize_svg,
@@ -22,11 +22,12 @@ use std::sync::OnceLock;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, DrawTextW, EnumFontFamiliesExW,
-    SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOCLIP, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, HDC, HFONT,
-    LOGFONTW, OUT_DEFAULT_PRECIS, TEXTMETRICW, TRANSPARENT,
+    BitBlt, CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, DrawTextW, EnumFontFamiliesExW,
+    SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER,
+    DT_WORDBREAK, HALFTONE, HDC, HFONT, LOGFONTW, OUT_DEFAULT_PRECIS, SRCCOPY, TEXTMETRICW,
+    TRANSPARENT,
 };
 
 const MAX_D2D_DIM: u32 = 2048;
@@ -360,17 +361,31 @@ pub struct InputCaret {
     pub sel_anchor: Option<usize>,
 }
 
+pub struct PaintOverlay<'a> {
+    pub selection_2d: Option<TextSel>,
+    pub find_matches: &'a [FindMatch],
+    pub find_cur: usize,
+    pub caret: Option<InputCaret>,
+    pub ime_preedit: Option<&'a str>,
+    pub iframes: &'a HashMap<NodeId, (&'a Surface, i32, i32)>,
+}
+
 struct PaintEnv<'a> {
     images: &'a HashMap<String, Rc<Image>>,
     vw: f32,
     vh: f32,
+    scroll_x: f32,
+    scroll_y: f32,
     canvases: Option<&'a HashMap<NodeId, CanvasBuffer>>,
     media_states: Option<&'a HashMap<NodeId, (bool, f64, f64, bool)>>,
     caret: Option<&'a InputCaret>,
+    selection_2d: Option<TextSel>,
+    ime_preedit: Option<&'a str>,
+    iframes: Option<&'a HashMap<NodeId, (&'a Surface, i32, i32)>>,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn render_page_ext(
+pub fn render_page_v2(
     c: &Canvas,
     root: &LayoutBox,
     images: &HashMap<String, Rc<Image>>,
@@ -380,57 +395,13 @@ pub fn render_page_ext(
     scroll_y: f32,
     total_w: f32,
     total_h: f32,
-    selection: Option<(f32, f32)>,
-    find_matches: &[(RectF, bool)],
+    overlay: &PaintOverlay<'_>,
     find_bar: Option<&FindOverlay<'_>>,
     quick_tip: Option<&QuickTip<'_>>,
     paper_rgb: u32,
     fonts: &mut FontCache,
     canvases: Option<&HashMap<NodeId, CanvasBuffer>>,
     media_states: Option<&HashMap<NodeId, (bool, f64, f64, bool)>>,
-) {
-    render_page_ext_caret(
-        c,
-        root,
-        images,
-        vw,
-        vh,
-        scroll_x,
-        scroll_y,
-        total_w,
-        total_h,
-        selection,
-        find_matches,
-        find_bar,
-        quick_tip,
-        paper_rgb,
-        fonts,
-        canvases,
-        media_states,
-        None,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn render_page_ext_caret(
-    c: &Canvas,
-    root: &LayoutBox,
-    images: &HashMap<String, Rc<Image>>,
-    vw: i32,
-    vh: i32,
-    scroll_x: f32,
-    scroll_y: f32,
-    total_w: f32,
-    total_h: f32,
-    selection: Option<(f32, f32)>,
-    find_matches: &[(RectF, bool)],
-    find_bar: Option<&FindOverlay<'_>>,
-    quick_tip: Option<&QuickTip<'_>>,
-    paper_rgb: u32,
-    fonts: &mut FontCache,
-    canvases: Option<&HashMap<NodeId, CanvasBuffer>>,
-    media_states: Option<&HashMap<NodeId, (bool, f64, f64, bool)>>,
-    caret: Option<&InputCaret>,
 ) {
     let bg = if root.style.background.is_visible() {
         root.style.background.rgb()
@@ -440,41 +411,60 @@ pub fn render_page_ext_caret(
     let full = RECT { left: 0, top: 0, right: vw, bottom: vh };
     c.fill(&full, bg);
 
-    if let Some((y1, y2)) = selection {
-        let (lo, hi) = ((y1.min(y2) - scroll_y) as i32, (y1.max(y2) - scroll_y) as i32);
-        let sr = RECT {
-            left: 0,
-            top: lo.max(0),
-            right: vw,
-            bottom: hi.min(vh),
-        };
-        if sr.bottom > sr.top {
-            c.shade(&sr, 0x3333_99ff);
-        }
-    }
-
     let env = PaintEnv {
         images,
         vw: vw as f32,
         vh: vh as f32,
+        scroll_x,
+        scroll_y,
         canvases,
         media_states,
-        caret,
+        caret: overlay.caret.as_ref(),
+        selection_2d: overlay.selection_2d,
+        ime_preedit: overlay.ime_preedit,
+        iframes: Some(overlay.iframes),
     };
     paint_box(c, &env, root, scroll_x, scroll_y, 0.0, true, false, None, fonts);
 
-    for &(m, active) in find_matches {
+    for (idx, m) in overlay.find_matches.iter().enumerate() {
+        let active = idx == overlay.find_cur;
+        let mx = if m.is_fixed {
+            m.rect.x - m.scroll_dx
+        } else {
+            m.rect.x - scroll_x - m.scroll_dx
+        };
+        let my = if m.is_fixed {
+            m.rect.y - m.scroll_dy
+        } else {
+            m.rect.y - scroll_y - m.scroll_dy
+        };
         let mr = RECT {
-            left: (m.x - scroll_x).round() as i32,
-            top: (m.y - scroll_y).round() as i32,
-            right: (m.x + m.w - scroll_x).round() as i32,
-            bottom: (m.y + m.h - scroll_y).round() as i32,
+            left: mx.round() as i32,
+            top: my.round() as i32,
+            right: (mx + m.rect.w).round() as i32,
+            bottom: (my + m.rect.h).round() as i32,
         };
         if mr.right > 0 && mr.left < vw && mr.bottom > 0 && mr.top < vh && mr.right > mr.left && mr.bottom > mr.top {
             c.round(&mr, 2, if active { 0xccff_9800 } else { 0x88ff_e066 });
         }
     }
 
+    paint_chrome_overlays(c, vw, vh, scroll_x, scroll_y, total_w, total_h, find_bar, quick_tip, fonts);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_chrome_overlays(
+    c: &Canvas,
+    vw: i32,
+    vh: i32,
+    scroll_x: f32,
+    scroll_y: f32,
+    total_w: f32,
+    total_h: f32,
+    find_bar: Option<&FindOverlay<'_>>,
+    quick_tip: Option<&QuickTip<'_>>,
+    fonts: &mut FontCache,
+) {
     let has_v = total_h > vh as f32;
     let has_h = total_w > vw as f32 + 1.0;
     if has_v {
@@ -1329,6 +1319,24 @@ fn paint_box_contents(
                 if b.style.background.is_visible() {
                     c.shade(&r, b.style.background.argb());
                 }
+                if let Some(sel_doc) = env.selection_2d {
+                    let sel_screen = TextSel {
+                        x0: sel_doc.x0 - env.scroll_x,
+                        y0: sel_doc.y0 - env.scroll_y,
+                        x1: sel_doc.x1 - env.scroll_x,
+                        y1: sel_doc.y1 - env.scroll_y,
+                    };
+                    if let Some((lx, rx)) = text_run_sel_span(sr, sel_screen) {
+                        let sl = lx.round() as i32;
+                        let sr_x = rx.round() as i32;
+                        if sr_x > sl && r.bottom > r.top {
+                            c.shade(
+                                &RECT { left: sl, top: r.top, right: sr_x, bottom: r.bottom },
+                                0x5533_99ff,
+                            );
+                        }
+                    }
+                }
                 let font = fonts.get_for_text(
                     &b.style.font_family,
                     b.style.font_size,
@@ -1396,6 +1404,61 @@ fn paint_box_contents(
                         cb.height,
                         &cb.pixels,
                     );
+                }
+            }
+            BoxKind::Iframe { node } => {
+                let bw = &b.style.border_width;
+                let pad = &b.style.padding;
+                let cr = RECT {
+                    left: r.left + (bw.left + pad.left).round() as i32,
+                    top: r.top + (bw.top + pad.top).round() as i32,
+                    right: r.right - (bw.right + pad.right).round() as i32,
+                    bottom: r.bottom - (bw.bottom + pad.bottom).round() as i32,
+                };
+                let cw = cr.right - cr.left;
+                let ch = cr.bottom - cr.top;
+                let has_border = bw.top > 0.0 || bw.right > 0.0 || bw.bottom > 0.0 || bw.left > 0.0;
+                if let Some(&(surf, sw, sh)) = env.iframes.and_then(|m| m.get(node)) {
+                    if cw > 0 && ch > 0 {
+                        let eff_sw = if sw > 0 { sw.min(surf.w) } else { surf.w };
+                        let eff_sh = if sh > 0 { sh.min(surf.h) } else { surf.h };
+                        if eff_sw > 0 && eff_sh > 0 {
+                            let st = c.save_state();
+                            if rad > 0 {
+                                c.clip_round(&cr, rad);
+                            } else {
+                                c.clip_rect(cr.left, cr.top, cw, ch);
+                            }
+                            unsafe {
+                                if eff_sw == cw && eff_sh == ch {
+                                    let _ = BitBlt(c.dc, cr.left, cr.top, cw, ch, Some(surf.dc), 0, 0, SRCCOPY);
+                                } else {
+                                    SetStretchBltMode(c.dc, HALFTONE);
+                                    let _ = StretchBlt(
+                                        c.dc,
+                                        cr.left,
+                                        cr.top,
+                                        cw,
+                                        ch,
+                                        Some(surf.dc),
+                                        0,
+                                        0,
+                                        eff_sw,
+                                        eff_sh,
+                                        SRCCOPY,
+                                    );
+                                }
+                            }
+                            c.restore_state(st);
+                        }
+                    }
+                } else {
+                    if !b.style.background.is_visible() && cw > 0 && ch > 0 {
+                        c.round(&cr, rad.max(2), 0xfff6_f7f9);
+                    }
+                    if !has_border {
+                        c.ring(&r, rad.max(2), 1, 0xffc8_cdd5, 0xffc8_cdd5);
+                    }
                 }
             }
             BoxKind::Video { node, poster, controls, .. } => {
@@ -1943,6 +2006,105 @@ fn draw_caret_bar(c: &Canvas, x: i32, top: i32, bottom: i32) {
     c.shade(&RECT { left: x + 1, top, right: x + 2, bottom }, 0x8011_1111);
 }
 
+struct VisualLine {
+    text: String,
+    char_start: usize,
+    char_end: usize,
+    hard_break_end: usize,
+    is_soft_wrap: bool,
+}
+
+fn wrap_textarea_lines(c: &Canvas, text: &str, font: HFONT, max_w: i32) -> Vec<VisualLine> {
+    let mut out = Vec::new();
+    let mut char_off = 0usize;
+    for raw_line in text.split('\n') {
+        let vis = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let raw_chars = raw_line.chars().count();
+        let vis_chars = vis.chars().count();
+        let para_hard_end = char_off + raw_chars;
+        if vis.is_empty() || max_w <= 8 || measure_text_wh(c, vis, font).0 <= max_w {
+            out.push(VisualLine {
+                text: vis.to_string(),
+                char_start: char_off,
+                char_end: char_off + vis_chars,
+                hard_break_end: para_hard_end,
+                is_soft_wrap: false,
+            });
+        } else {
+            let mut rem = vis;
+            let mut rem_char_off = char_off;
+            while !rem.is_empty() {
+                if measure_text_wh(c, rem, font).0 <= max_w {
+                    let rc = rem.chars().count();
+                    out.push(VisualLine {
+                        text: rem.to_string(),
+                        char_start: rem_char_off,
+                        char_end: rem_char_off + rc,
+                        hard_break_end: para_hard_end,
+                        is_soft_wrap: false,
+                    });
+                    break;
+                }
+                let mut offsets: Vec<usize> = rem.char_indices().map(|(i, _)| i).collect();
+                offsets.push(rem.len());
+                let n = offsets.len() - 1;
+                let mut lo = 1usize;
+                let mut hi = n;
+                let mut fit = 1usize;
+                while lo <= hi {
+                    let mid = (lo + hi) / 2;
+                    if measure_text_wh(c, &rem[..offsets[mid]], font).0 <= max_w {
+                        fit = mid;
+                        lo = mid + 1;
+                    } else if mid == 1 {
+                        break;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                let mut take = fit.min(n);
+                if take < n {
+                    let prefix = &rem[..offsets[take]];
+                    if let Some((ws_byte, ws_ch)) = prefix
+                        .char_indices()
+                        .rev()
+                        .find(|&(_, ch)| ch == ' ' || ch == '\t')
+                    {
+                        let after_ws = ws_byte + ws_ch.len_utf8();
+                        if let Ok(idx) = offsets.binary_search(&after_ws) {
+                            if idx >= 1 && idx < n {
+                                take = idx;
+                            }
+                        }
+                    }
+                }
+                let take_bytes = offsets[take];
+                let is_last = take >= n;
+                out.push(VisualLine {
+                    text: rem[..take_bytes].to_string(),
+                    char_start: rem_char_off,
+                    char_end: rem_char_off + take,
+                    hard_break_end: if is_last { para_hard_end } else { rem_char_off + take },
+                    is_soft_wrap: !is_last,
+                });
+                rem = &rem[take_bytes..];
+                rem_char_off += take;
+            }
+        }
+        char_off = para_hard_end + 1;
+    }
+    if out.is_empty() {
+        out.push(VisualLine {
+            text: String::new(),
+            char_start: 0,
+            char_end: 0,
+            hard_break_end: 0,
+            is_soft_wrap: false,
+        });
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_input_box(
     c: &Canvas,
@@ -2020,6 +2182,75 @@ fn draw_input_box(
         c.ring(&swatch, sr, 1, 0x2200_0000, 0x2200_0000);
         return;
     }
+    if input_kind == 3 {
+        let border = if focused { 0xff0b_57d0 } else { 0xff88_8892 };
+        let cr = rad.max(4);
+        c.round(r, cr, 0xffff_ffff);
+        c.ring(r, cr, if focused { 2 } else { 1 }, border, border);
+        let clip_st = c.save_state();
+        c.clip_rect(r.left + 1, r.top + 1, (r.right - r.left - 2).max(0), (r.bottom - r.top - 2).max(0));
+        let btn_label = "Choose File";
+        let font_size = (b.style.font_size * 0.92).clamp(10.0, 18.0);
+        let btn_font = fonts.get_for_text(
+            &b.style.font_family,
+            font_size,
+            500,
+            false,
+            false,
+            false,
+            false,
+            btn_label,
+        );
+        let (btw, _) = measure_text_wh(c, btn_label, btn_font);
+        let pad_v = 3;
+        let btn_w = (btw + 16).min(((r.right - r.left) - 10).max(40));
+        let btn_r = RECT {
+            left: r.left + 3,
+            top: r.top + pad_v,
+            right: (r.left + 3 + btn_w).min(r.right - 3),
+            bottom: (r.bottom - pad_v).max(r.top + pad_v + 4),
+        };
+        let pill_rad = ((btn_r.bottom - btn_r.top) / 2).clamp(3, 12);
+        c.round(&btn_r, pill_rad, 0xffef_f1f5);
+        c.ring(&btn_r, pill_rad, 1, 0xffb8_bec8, 0xffb8_bec8);
+        draw_text_raw_center(c, btn_label, &btn_r, btn_font, Color { r: 30, g: 34, b: 42, a: 255 });
+
+        let fname = value
+            .strip_prefix("Choose File · ")
+            .filter(|s| !s.is_empty());
+        let (name_text, name_col) = match fname {
+            Some(f) => (f, Color { r: 24, g: 28, b: 36, a: 255 }),
+            None => ("No file chosen", Color { r: 120, g: 124, b: 134, a: 255 }),
+        };
+        let name_r = RECT {
+            left: btn_r.right + 8,
+            top: r.top + 2,
+            right: (r.right - 6).max(btn_r.right + 8),
+            bottom: r.bottom - 2,
+        };
+        if name_r.right > name_r.left {
+            let name_font = fonts.get_for_text(
+                &b.style.font_family,
+                font_size,
+                400,
+                false,
+                false,
+                false,
+                false,
+                name_text,
+            );
+            draw_text_flags(
+                c,
+                name_text,
+                &name_r,
+                name_font,
+                name_col,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+        c.restore_state(clip_st);
+        return;
+    }
 
     let border = if focused { 0xff0b_57d0 } else { 0xff88_8892 };
     c.round(r, 4, 0xffff_ffff);
@@ -2030,11 +2261,26 @@ fn draw_input_box(
         None
     };
     let disp = masked.as_deref().unwrap_or(value);
-    let shown = if value.is_empty() { placeholder } else { disp };
-    let fg = if value.is_empty() {
+    let active_caret = if focused {
+        env.caret.filter(|ic| ic.node == b.node)
+    } else {
+        None
+    };
+    let ime_pre = active_caret
+        .and(env.ime_preedit)
+        .filter(|s| !s.is_empty());
+    let showing_placeholder = value.is_empty() && ime_pre.is_none();
+    let fg = if showing_placeholder {
         Color { r: 130, g: 130, b: 140, a: 255 }
     } else {
         Color::BLACK
+    };
+    let font_sample = if let Some(pre) = ime_pre {
+        if disp.is_empty() { pre } else { disp }
+    } else if value.is_empty() {
+        placeholder
+    } else {
+        disp
     };
     let font = fonts.get_for_text(
         &b.style.font_family,
@@ -2044,95 +2290,233 @@ fn draw_input_box(
         b.style.font_mono,
         false,
         false,
-        shown,
+        font_sample,
     );
     let inner = if multiline {
         RECT { left: r.left + 8, top: r.top + 6, right: r.right - 8, bottom: r.bottom - 6 }
     } else {
         RECT { left: r.left + 8, top: r.top + 2, right: r.right - 8, bottom: r.bottom - 2 }
     };
-    if inner.right <= inner.left || inner.bottom <= inner.top {
+    let inner_w = inner.right - inner.left;
+    let inner_h = inner.bottom - inner.top;
+    if inner_w <= 0 || inner_h <= 0 {
         return;
     }
-    let active_caret = if focused {
-        env.caret.filter(|ic| ic.node == b.node)
-    } else {
-        None
-    };
     let line_h = measure_text_wh(c, "Ag", font).1.max((b.style.font_size * 1.2).round() as i32);
     let clip_st = c.save_state();
-    c.clip_rect(inner.left, inner.top, inner.right - inner.left, inner.bottom - inner.top);
+    c.clip_rect(inner.left, inner.top, inner_w, inner_h);
     let mut caret_pos: Option<(i32, i32, i32)> = None;
 
     if multiline {
-        if let Some(ic) = active_caret {
+        let (composed_buf, pre_range, eff_cpos, sel) = if let Some(ic) = active_caret {
             let total_chars = disp.chars().count();
             let cpos = ic.caret.min(total_chars);
-            let sel = ic.sel_anchor.and_then(|a| {
-                let a = a.min(total_chars);
-                (a != cpos).then_some((a.min(cpos), a.max(cpos)))
-            });
-            let mut char_off = 0usize;
-            for (line_idx, raw_line) in disp.split('\n').enumerate() {
-                let vis_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-                let raw_len = raw_line.chars().count();
-                let vis_len = vis_line.chars().count();
-                let line_end = char_off + raw_len;
-                let ly = inner.top + line_idx as i32 * line_h;
-                let lb = (ly + line_h).min(inner.bottom);
-                if ly < inner.bottom && lb > inner.top {
-                    if let Some((lo, hi)) = sel {
-                        if lo <= line_end && hi >= char_off {
-                            let s_lo = lo.saturating_sub(char_off).min(vis_len);
-                            let s_hi = hi.saturating_sub(char_off).min(vis_len);
-                            let sx1 = (inner.left + measure_text_wh(c, char_prefix(vis_line, s_lo), font).0)
-                                .clamp(inner.left, inner.right);
-                            let mut sx2 = (inner.left + measure_text_wh(c, char_prefix(vis_line, s_hi), font).0)
-                                .clamp(inner.left, inner.right);
-                            if hi > line_end && sx2 == sx1 {
-                                sx2 = (sx1 + 6).min(inner.right);
-                            }
-                            if sx2 > sx1 {
-                                c.shade(&RECT { left: sx1, top: ly, right: sx2, bottom: lb }, 0x4d33_99ff);
-                            }
+            if let Some(pre) = ime_pre {
+                let split_byte = disp.char_indices().nth(cpos).map_or(disp.len(), |(i, _)| i);
+                let mut buf = String::with_capacity(disp.len() + pre.len());
+                buf.push_str(&disp[..split_byte]);
+                buf.push_str(pre);
+                buf.push_str(&disp[split_byte..]);
+                let pre_chars = pre.chars().count();
+                (Some(buf), Some((cpos, cpos + pre_chars)), cpos + pre_chars, None)
+            } else {
+                let s = ic.sel_anchor.and_then(|a| {
+                    let a = a.min(total_chars);
+                    (a != cpos).then_some((a.min(cpos), a.max(cpos)))
+                });
+                (None, None, cpos, s)
+            }
+        } else {
+            (None, None, 0, None)
+        };
+
+        let render_text = if showing_placeholder {
+            placeholder
+        } else {
+            composed_buf.as_deref().unwrap_or(disp)
+        };
+        let render_font = if ime_pre.is_some() {
+            fonts.get_for_text(
+                &b.style.font_family,
+                b.style.font_size,
+                b.style.font_weight,
+                b.style.font_italic,
+                b.style.font_mono,
+                false,
+                false,
+                render_text,
+            )
+        } else {
+            font
+        };
+        let vis_lines = wrap_textarea_lines(c, render_text, render_font, inner_w);
+
+        let caret_line_idx = if active_caret.is_some() {
+            if showing_placeholder {
+                Some(0usize)
+            } else {
+                vis_lines
+                    .iter()
+                    .position(|vl| {
+                        if vl.is_soft_wrap {
+                            eff_cpos >= vl.char_start && eff_cpos < vl.char_end
+                        } else {
+                            eff_cpos >= vl.char_start && eff_cpos <= vl.hard_break_end
+                        }
+                    })
+                    .or_else(|| Some(vis_lines.len().saturating_sub(1)))
+            }
+        } else {
+            None
+        };
+
+        let scroll_y = caret_line_idx
+            .map(|li| ((li as i32 + 1) * line_h - inner_h).max(0))
+            .unwrap_or(0);
+
+        for (li, vl) in vis_lines.iter().enumerate() {
+            let ly = inner.top + li as i32 * line_h - scroll_y;
+            let lb = ly + line_h;
+            if lb <= inner.top || ly >= inner.bottom {
+                continue;
+            }
+            let vis_len = vl.text.chars().count();
+            let clip_top = ly.max(inner.top);
+            let clip_bot = lb.min(inner.bottom);
+            if !showing_placeholder {
+                if let Some((lo, hi)) = sel {
+                    if lo <= vl.hard_break_end && hi >= vl.char_start {
+                        let s_lo = lo.saturating_sub(vl.char_start).min(vis_len);
+                        let s_hi = hi.saturating_sub(vl.char_start).min(vis_len);
+                        let sx1 = (inner.left + measure_text_wh(c, char_prefix(&vl.text, s_lo), render_font).0)
+                            .clamp(inner.left, inner.right);
+                        let mut sx2 = (inner.left + measure_text_wh(c, char_prefix(&vl.text, s_hi), render_font).0)
+                            .clamp(inner.left, inner.right);
+                        if !vl.is_soft_wrap && hi > vl.hard_break_end && sx2 == sx1 {
+                            sx2 = (sx1 + 6).min(inner.right);
+                        }
+                        if sx2 > sx1 {
+                            c.shade(&RECT { left: sx1, top: clip_top, right: sx2, bottom: clip_bot }, 0x4d33_99ff);
                         }
                     }
-                    if caret_pos.is_none() && cpos >= char_off && cpos <= line_end {
-                        let col = (cpos - char_off).min(vis_len);
-                        let cx = (inner.left + measure_text_wh(c, char_prefix(vis_line, col), font).0)
-                            .clamp(inner.left, (inner.right - 2).max(inner.left));
-                        caret_pos = Some((cx, ly, lb));
+                }
+            }
+            if !vl.text.is_empty() {
+                let line_rc = RECT { left: inner.left, top: ly, right: inner.right, bottom: lb };
+                draw_text_flags(
+                    c,
+                    &vl.text,
+                    &line_rc,
+                    render_font,
+                    fg,
+                    DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+            if let Some((p_lo, p_hi)) = pre_range {
+                let u_lo = p_lo.saturating_sub(vl.char_start).min(vis_len);
+                let u_hi = p_hi.saturating_sub(vl.char_start).min(vis_len);
+                if u_hi > u_lo {
+                    let ux1 = inner.left + measure_text_wh(c, char_prefix(&vl.text, u_lo), render_font).0;
+                    let ux2 = inner.left + measure_text_wh(c, char_prefix(&vl.text, u_hi), render_font).0;
+                    let ul_y = (lb - 2).clamp(inner.top, inner.bottom - 1);
+                    if ux2 > ux1 {
+                        c.shade(&RECT { left: ux1, top: ul_y, right: ux2, bottom: ul_y + 1 }, 0xff0b_57d0);
                     }
                 }
-                char_off = line_end + 1;
+            }
+            if caret_line_idx == Some(li) {
+                let col = if showing_placeholder {
+                    0
+                } else {
+                    eff_cpos.saturating_sub(vl.char_start).min(vis_len)
+                };
+                let cx = (inner.left + measure_text_wh(c, char_prefix(&vl.text, col), render_font).0)
+                    .clamp(inner.left, (inner.right - 2).max(inner.left));
+                caret_pos = Some((cx, clip_top, clip_bot));
             }
         }
-        draw_text_flags(c, shown, &inner, font, fg, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
     } else {
+        let ch_h = line_h.min(inner_h.max(4));
+        let cy_top = inner.top + ((inner_h - ch_h) / 2).max(0);
+        let cy_bot = (cy_top + ch_h).min(inner.bottom);
+        let mut scroll_off = 0i32;
+
         if let Some(ic) = active_caret {
             let total_chars = disp.chars().count();
             let cpos = ic.caret.min(total_chars);
-            let ch_h = line_h.min((inner.bottom - inner.top).max(4));
-            let cy_top = inner.top + ((inner.bottom - inner.top - ch_h) / 2).max(0);
-            let cy_bot = (cy_top + ch_h).min(inner.bottom);
-            if let Some(anchor) = ic.sel_anchor {
-                let a = anchor.min(total_chars);
-                if a != cpos {
-                    let (lo, hi) = (a.min(cpos), a.max(cpos));
-                    let x1 = (inner.left + measure_text_wh(c, char_prefix(disp, lo), font).0)
-                        .clamp(inner.left, inner.right);
-                    let x2 = (inner.left + measure_text_wh(c, char_prefix(disp, hi), font).0)
-                        .clamp(inner.left, inner.right);
-                    if x2 > x1 {
-                        c.shade(&RECT { left: x1, top: cy_top, right: x2, bottom: cy_bot }, 0x4d33_99ff);
+            if let Some(pre) = ime_pre {
+                let split_byte = disp.char_indices().nth(cpos).map_or(disp.len(), |(i, _)| i);
+                let before = &disp[..split_byte];
+                let after = &disp[split_byte..];
+                let pre_font = fonts.get_for_text(
+                    &b.style.font_family,
+                    b.style.font_size,
+                    b.style.font_weight,
+                    b.style.font_italic,
+                    b.style.font_mono,
+                    false,
+                    false,
+                    pre,
+                );
+                let before_w = measure_text_wh(c, before, font).0;
+                let pre_w = measure_text_wh(c, pre, pre_font).0;
+                let caret_x = before_w + pre_w;
+                if caret_x > inner_w - 6 {
+                    scroll_off = (caret_x - (inner_w - 10).max(0)).max(0);
+                }
+                let base_x = inner.left - scroll_off;
+                if !before.is_empty() {
+                    let brc = RECT { left: base_x, top: inner.top, right: inner.right, bottom: inner.bottom };
+                    draw_text_raw(c, before, &brc, font, Color::BLACK);
+                }
+                let pre_x = base_x + before_w;
+                let prc = RECT { left: pre_x, top: inner.top, right: inner.right, bottom: inner.bottom };
+                draw_text_raw(c, pre, &prc, pre_font, Color::BLACK);
+                if pre_w > 0 {
+                    let ul_y = (cy_bot - 1).clamp(inner.top, inner.bottom - 1);
+                    c.shade(&RECT { left: pre_x, top: ul_y, right: pre_x + pre_w, bottom: ul_y + 1 }, 0xff0b_57d0);
+                }
+                if !after.is_empty() {
+                    let arc = RECT { left: pre_x + pre_w, top: inner.top, right: inner.right, bottom: inner.bottom };
+                    draw_text_raw(c, after, &arc, font, Color::BLACK);
+                }
+                let cx = (inner.left + caret_x - scroll_off)
+                    .clamp(inner.left, (inner.right - 2).max(inner.left));
+                caret_pos = Some((cx, cy_top, cy_bot));
+            } else {
+                let caret_x = measure_text_wh(c, char_prefix(disp, cpos), font).0;
+                if caret_x > inner_w - 6 {
+                    scroll_off = (caret_x - (inner_w - 10).max(0)).max(0);
+                }
+                if let Some(anchor) = ic.sel_anchor {
+                    let a = anchor.min(total_chars);
+                    if a != cpos {
+                        let (lo, hi) = (a.min(cpos), a.max(cpos));
+                        let x1 = (inner.left + measure_text_wh(c, char_prefix(disp, lo), font).0 - scroll_off)
+                            .clamp(inner.left, inner.right);
+                        let x2 = (inner.left + measure_text_wh(c, char_prefix(disp, hi), font).0 - scroll_off)
+                            .clamp(inner.left, inner.right);
+                        if x2 > x1 {
+                            c.shade(&RECT { left: x1, top: cy_top, right: x2, bottom: cy_bot }, 0x4d33_99ff);
+                        }
                     }
                 }
+                let shown = if value.is_empty() { placeholder } else { disp };
+                let text_rc = RECT {
+                    left: inner.left - scroll_off,
+                    top: inner.top,
+                    right: inner.right,
+                    bottom: inner.bottom,
+                };
+                draw_text_raw(c, shown, &text_rc, font, fg);
+                let cx = (inner.left + caret_x - scroll_off)
+                    .clamp(inner.left, (inner.right - 2).max(inner.left));
+                caret_pos = Some((cx, cy_top, cy_bot));
             }
-            let cx = (inner.left + measure_text_wh(c, char_prefix(disp, cpos), font).0)
-                .clamp(inner.left, (inner.right - 2).max(inner.left));
-            caret_pos = Some((cx, cy_top, cy_bot));
+        } else {
+            let shown = if value.is_empty() { placeholder } else { disp };
+            draw_text_raw(c, shown, &inner, font, fg);
         }
-        draw_text_raw(c, shown, &inner, font, fg);
     }
     if let Some((cx, ct, cb)) = caret_pos {
         draw_caret_bar(c, cx, ct, cb);

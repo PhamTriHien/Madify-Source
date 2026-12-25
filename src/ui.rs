@@ -1333,12 +1333,12 @@ impl App {
                 y += rh + gap;
             }
             5 => {
-                const KEYS: [(&str, &str); 17] = [
+                const KEYS: [(&str, &str); 18] = [
                     ("Tab baru", "Ctrl+T"), ("Tab Bara", "Ctrl+Shift+E"), ("Tutup tab", "Ctrl+W"),
                     ("Buka lagi tab tertutup", "Ctrl+Shift+T"), ("Pindah tab", "Ctrl+Tab"), ("Kotak alamat", "Ctrl+L"),
                     ("Bookmark halaman", "Ctrl+D"), ("Riwayat", "Ctrl+H"), ("Unduhan", "Ctrl+J"), ("Cari di halaman", "Ctrl+F"),
                     ("Jendela privat", "Ctrl+Shift+N"), ("Muat ulang", "F5"), ("Layar penuh", "F11"), ("Inspeksi", "F12"),
-                    ("Home page", "Alt+Home"), ("Video di jendela kecil", "Alt+P"), ("Tab vertikal", "Ctrl+Shift+,"),
+                    ("Home page", "Alt+Home"), ("Video di jendela kecil", "Alt+P"), ("Tab vertikal", "Ctrl+Shift+,"), ("Simpan halaman", "Ctrl+S"),
                 ];
                 let cols = if w >= s(620) { 2 } else { 1 };
                 let cw = (w - (cols - 1) * gap) / cols;
@@ -1945,6 +1945,7 @@ impl App {
                         cmd("\u{F2B7}", if t.translated { "Tampilkan halaman asli" } else { "Terjemahkan halaman" }, "Alt+T", Cmd::Translate),
                         cmd("\u{E714}", "Unduh media", "", Cmd::Media),
                         cmd("\u{E749}", "Cetak", "Ctrl+P", Cmd::Print),
+                        cmd("\u{E74E}", "Simpan halaman", "Ctrl+S", Cmd::SavePage),
                         cmd("\u{E943}", "Inspeksi", "F12", Cmd::Inspect),
                         sep(),
                         cmd("\u{E950}", "Pemakaian memori", "", Cmd::Memory),

@@ -147,6 +147,14 @@ pub enum CredentialsMode {
     Include,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CacheMode {
+    #[default]
+    Default,
+    Revalidate,
+    Bypass,
+}
+
 #[derive(Clone, Debug)]
 pub struct HttpRequest {
     pub method: String,
@@ -155,6 +163,10 @@ pub struct HttpRequest {
     pub headers: Vec<(String, String)>,
     pub redirect: RedirectMode,
     pub credentials: CredentialsMode,
+    pub tab_id: Option<u64>,
+    pub cache_mode: CacheMode,
+    pub caller_ext_id: Option<String>,
+    pub stop_if_attachment: bool,
 }
 
 impl HttpRequest {
@@ -166,6 +178,10 @@ impl HttpRequest {
             headers: Vec::new(),
             redirect: RedirectMode::Follow,
             credentials: CredentialsMode::Include,
+            tab_id: None,
+            cache_mode: CacheMode::Default,
+            caller_ext_id: None,
+            stop_if_attachment: false,
         }
     }
 }
@@ -184,10 +200,284 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn MultiByteToWideChar(
+        code_page: u32,
+        dw_flags: u32,
+        lp_multi_byte_str: *const u8,
+        cb_multi_byte: i32,
+        lp_wide_char_str: *mut u16,
+        cch_wide_char: i32,
+    ) -> i32;
+}
+
+fn decode_utf16_le(bytes: &[u8]) -> String {
+    let mut u16s = Vec::with_capacity(bytes.len().div_ceil(2));
+    let mut chunks = bytes.chunks_exact(2);
+    for c in &mut chunks {
+        u16s.push(u16::from_le_bytes([c[0], c[1]]));
+    }
+    if !chunks.remainder().is_empty() {
+        u16s.push(0xFFFD);
+    }
+    String::from_utf16_lossy(&u16s)
+}
+
+fn decode_utf16_be(bytes: &[u8]) -> String {
+    let mut u16s = Vec::with_capacity(bytes.len().div_ceil(2));
+    let mut chunks = bytes.chunks_exact(2);
+    for c in &mut chunks {
+        u16s.push(u16::from_be_bytes([c[0], c[1]]));
+    }
+    if !chunks.remainder().is_empty() {
+        u16s.push(0xFFFD);
+    }
+    String::from_utf16_lossy(&u16s)
+}
+
+fn extract_charset_param(s: &str) -> Option<String> {
+    for part in s.split(';') {
+        if let Some((k, v)) = part.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("charset") {
+                let cleaned = v
+                    .trim()
+                    .trim_matches(|c| c == '"' || c == '\'')
+                    .trim()
+                    .trim_end_matches('/');
+                if !cleaned.is_empty() {
+                    return Some(cleaned.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn prescan_meta_charset(bytes: &[u8]) -> Option<String> {
+    let head = &bytes[..bytes.len().min(1024)];
+    let len = head.len();
+    let mut i = 0;
+    while i < len {
+        if head[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if head[i..].starts_with(b"<!--") {
+            i += 4;
+            let mut closed = false;
+            while i + 2 < len {
+                if &head[i..i + 3] == b"-->" {
+                    i += 3;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return None;
+            }
+            continue;
+        }
+        if i + 5 < len
+            && head[i + 1..i + 5].eq_ignore_ascii_case(b"meta")
+            && matches!(head[i + 5], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'\x0C')
+        {
+            i += 5;
+            let mut charset_attr: Option<String> = None;
+            let mut http_equiv_ct = false;
+            let mut content_attr: Option<String> = None;
+            while i < len {
+                while i < len && matches!(head[i], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'\x0C') {
+                    i += 1;
+                }
+                if i >= len || head[i] == b'>' {
+                    i = (i + 1).min(len);
+                    break;
+                }
+                let name_start = i;
+                while i < len
+                    && !matches!(head[i], b'=' | b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'\x0C')
+                {
+                    i += 1;
+                }
+                let attr_name = &head[name_start..i];
+                while i < len && matches!(head[i], b' ' | b'\t' | b'\r' | b'\n' | b'\x0C') {
+                    i += 1;
+                }
+                let mut attr_val: &[u8] = &[];
+                if i < len && head[i] == b'=' {
+                    i += 1;
+                    while i < len && matches!(head[i], b' ' | b'\t' | b'\r' | b'\n' | b'\x0C') {
+                        i += 1;
+                    }
+                    if i < len && (head[i] == b'"' || head[i] == b'\'') {
+                        let q = head[i];
+                        i += 1;
+                        let val_start = i;
+                        while i < len && head[i] != q {
+                            i += 1;
+                        }
+                        attr_val = &head[val_start..i];
+                        if i < len && head[i] == q {
+                            i += 1;
+                        }
+                    } else {
+                        let val_start = i;
+                        while i < len
+                            && !matches!(head[i], b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'\x0C')
+                        {
+                            i += 1;
+                        }
+                        attr_val = &head[val_start..i];
+                    }
+                }
+                if attr_name.eq_ignore_ascii_case(b"charset") {
+                    if let Ok(s) = std::str::from_utf8(attr_val) {
+                        let trimmed = s.trim().trim_end_matches('/');
+                        if !trimmed.is_empty() {
+                            charset_attr = Some(trimmed.to_ascii_lowercase());
+                        }
+                    }
+                } else if attr_name.eq_ignore_ascii_case(b"http-equiv") {
+                    if std::str::from_utf8(attr_val)
+                        .is_ok_and(|s| s.trim().eq_ignore_ascii_case("content-type"))
+                    {
+                        http_equiv_ct = true;
+                    }
+                } else if attr_name.eq_ignore_ascii_case(b"content") {
+                    if let Ok(s) = std::str::from_utf8(attr_val) {
+                        content_attr = Some(s.to_string());
+                    }
+                }
+            }
+            if let Some(cs) = charset_attr {
+                return Some(cs);
+            }
+            if http_equiv_ct {
+                if let Some(content) = content_attr {
+                    if let Some(cs) = extract_charset_param(&content) {
+                        return Some(cs);
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn charset_to_code_page(charset: &str) -> Option<u32> {
+    match charset.trim().to_ascii_lowercase().as_str() {
+        "windows-1252" | "cp1252" | "iso-8859-1" | "iso_8859-1" | "latin1" | "l1"
+        | "iso8859-1" | "iso88591" => Some(1252),
+        "windows-1258" | "cp1258" => Some(1258),
+        "shift_jis" | "shift-jis" | "sjis" | "x-sjis" | "ms_kanji" | "csshiftjis" => Some(932),
+        "euc-jp" | "x-euc-jp" | "cseucpkdfmtjapanese" => Some(20932),
+        "gbk" | "gb2312" | "gb_2312" | "gb_2312-80" | "x-gbk" | "csgb2312" => Some(936),
+        "gb18030" => Some(54936),
+        "big5" | "big5-hkscs" | "cn-big5" | "csbig5" | "x-x-big5" => Some(950),
+        "euc-kr" | "cseuckr" | "ks_c_5601-1987" | "korean" | "windows-949" => Some(949),
+        "windows-1251" | "cp1251" | "x-cp1251" => Some(1251),
+        "koi8-r" | "koi8" | "koi" | "cskoi8r" => Some(20866),
+        "windows-1250" | "cp1250" | "x-cp1250" => Some(1250),
+        "windows-1254" | "cp1254" | "iso-8859-9" | "latin5" => Some(1254),
+        "windows-1256" | "cp1256" => Some(1256),
+        "windows-874" | "tis-620" | "iso-8859-11" | "dos-874" => Some(874),
+        "iso-8859-2" | "iso8859-2" | "latin2" => Some(28592),
+        "iso-8859-15" | "iso8859-15" | "latin9" => Some(28605),
+        _ => None,
+    }
+}
+
+fn decode_multibyte_cp(cp: u32, bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    let needed = unsafe { MultiByteToWideChar(cp, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written = unsafe { MultiByteToWideChar(cp, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), needed) };
+    if written <= 0 {
+        return None;
+    }
+    wide.truncate(written as usize);
+    Some(String::from_utf16_lossy(&wide))
+}
+
 impl HttpResponse {
     pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
+        let bytes = self.body.as_slice();
+        if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            return String::from_utf8_lossy(rest).into_owned();
+        }
+        if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+            return decode_utf16_le(rest);
+        }
+        if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+            return decode_utf16_be(rest);
+        }
+        let charset = extract_charset_param(&self.content_type)
+            .or_else(|| prescan_meta_charset(bytes));
+        if let Some(cs) = charset {
+            match cs.as_str() {
+                "utf-8" | "utf8" | "us-ascii" | "ascii" | "csascii" => {}
+                "utf-16le" | "utf-16" => return decode_utf16_le(bytes),
+                "utf-16be" => return decode_utf16_be(bytes),
+                _ => {
+                    if let Some(cp) = charset_to_code_page(&cs) {
+                        if let Some(decoded) = decode_multibyte_cp(cp, bytes) {
+                            return decoded;
+                        }
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(bytes).into_owned()
     }
+}
+
+pub fn is_likely_download_response(status: u16, ct: &str, cd: &str, url: &str) -> bool {
+    if !(200..300).contains(&status) {
+        return false;
+    }
+    if cd.to_ascii_lowercase().contains("attachment") {
+        return true;
+    }
+    let base = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if base.is_empty() {
+        let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+        const DL_EXTS: &[&str] = &[
+            ".zip", ".exe", ".msi", ".7z", ".rar", ".crx", ".tar", ".gz", ".tgz", ".xz", ".bz2",
+            ".iso", ".dmg", ".apk", ".cab", ".deb", ".rpm", ".pdf", ".doc", ".docx", ".xls",
+            ".xlsx", ".ppt", ".pptx", ".bin",
+        ];
+        return DL_EXTS.iter().any(|ext| path.ends_with(ext));
+    }
+    if base.starts_with("text/")
+        || base.starts_with("image/")
+        || base.starts_with("video/")
+        || base.starts_with("audio/")
+        || base == "application/xhtml+xml"
+        || base == "application/xml"
+        || base == "application/json"
+        || base == "application/javascript"
+        || base == "application/x-javascript"
+        || base.ends_with("+xml")
+        || base.ends_with("+json")
+    {
+        return false;
+    }
+    true
 }
 
 #[derive(Clone, Debug)]
@@ -910,6 +1200,7 @@ fn build_fetch_metadata_headers(
 }
 
 type WebRequestSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
+pub type WebRequestBlockingHook = Arc<dyn Fn(&str, Value) -> Option<Value> + Send + Sync>;
 
 fn web_request_sink() -> &'static Mutex<Option<WebRequestSink>> {
     static SINK: OnceLock<Mutex<Option<WebRequestSink>>> = OnceLock::new();
@@ -921,6 +1212,22 @@ pub fn set_web_request_sink(sink: Option<Arc<dyn Fn(&str, Value) + Send + Sync>>
     if let Ok(mut g) = web_request_sink().lock() {
         *g = sink;
     }
+}
+
+fn web_request_blocking_hook() -> &'static Mutex<Option<WebRequestBlockingHook>> {
+    static HOOK: OnceLock<Mutex<Option<WebRequestBlockingHook>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+#[allow(dead_code)]
+pub fn set_web_request_blocking_hook(hook: Option<WebRequestBlockingHook>) {
+    if let Ok(mut g) = web_request_blocking_hook().lock() {
+        *g = hook;
+    }
+}
+
+fn wr_tab_id(tab_id: Option<u64>) -> i64 {
+    tab_id.map(|t| t as i64).unwrap_or(-1)
 }
 
 fn next_web_request_id() -> String {
@@ -944,6 +1251,38 @@ fn headers_to_wr_json(headers: &[(String, String)]) -> Value {
     )
 }
 
+fn parse_wr_headers_json(val: &Value) -> Option<Vec<(String, String)>> {
+    let arr = val.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(name) = item.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let value = item
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        out.push((name.to_string(), value));
+    }
+    Some(out)
+}
+
+fn apply_wr_response_headers(resp: &mut HttpResponse, headers: Vec<(String, String)>) {
+    resp.headers = headers
+        .into_iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v))
+        .collect();
+    resp.content_type = header_value(&resp.headers, "content-type").unwrap_or_default();
+    resp.content_disposition = header_value(&resp.headers, "content-disposition").unwrap_or_default();
+    resp.content_length = header_value(&resp.headers, "content-length").and_then(|s| s.parse::<u64>().ok());
+    resp.content_range = header_value(&resp.headers, "content-range").unwrap_or_default();
+}
+
 fn net_err_name(code: i32) -> &'static str {
     match code {
         ERR_DNS => "net::ERR_NAME_NOT_RESOLVED",
@@ -954,14 +1293,92 @@ fn net_err_name(code: i32) -> &'static str {
     }
 }
 
-fn emit_web_request(ext: Option<&ExtRuntime>, event: &str, build_details: impl FnOnce() -> Value) {
+fn emit_web_request(
+    ext: Option<&ExtRuntime>,
+    event: &str,
+    tab_id: Option<u64>,
+    build_details: impl FnOnce() -> Value,
+) {
     let Some(ext_rt) = ext else { return };
     if !ext_rt.has_web_request_listeners(event) {
         return;
     }
     let sink = web_request_sink().lock().ok().and_then(|g| g.clone());
     if let Some(cb) = sink {
-        cb(event, build_details());
+        let mut details = build_details();
+        if let Some(obj) = details.as_object_mut() {
+            obj.entry("tabId").or_insert_with(|| json!(wr_tab_id(tab_id)));
+            obj.entry("frameId").or_insert_with(|| json!(0));
+        }
+        cb(event, details);
+    }
+}
+
+fn call_web_request_blocking(
+    ext: Option<&ExtRuntime>,
+    event: &str,
+    tab_id: Option<u64>,
+    build_details: impl FnOnce() -> Value,
+) -> Option<Value> {
+    let ext_rt = ext?;
+    if !ext_rt.has_blocking_web_request_listeners(event) {
+        return None;
+    }
+    let hook = web_request_blocking_hook().lock().ok().and_then(|g| g.clone())?;
+    let mut details = build_details();
+    if let Some(obj) = details.as_object_mut() {
+        obj.entry("tabId").or_insert_with(|| json!(wr_tab_id(tab_id)));
+        obj.entry("frameId").or_insert_with(|| json!(0));
+    }
+    hook(event, details)
+}
+
+fn preserve_redirect_fragment(from: &ParsedUrl, next: &mut ParsedUrl) {
+    if next.fragment.is_none() {
+        if let Some(ref frag) = from.fragment {
+            next.fragment = Some(frag.clone());
+            next.raw.push('#');
+            next.raw.push_str(frag);
+        }
+    }
+}
+
+fn strip_cross_origin_redirect_headers(
+    from: &ParsedUrl,
+    to: &ParsedUrl,
+    headers: &mut Vec<(String, String)>,
+) {
+    if !is_same_origin(from, to) {
+        headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("cookie")
+        });
+    }
+}
+
+fn apply_http_redirect_transition(
+    status: u16,
+    from: &ParsedUrl,
+    next: &mut ParsedUrl,
+    method: &mut String,
+    body: &mut Option<Vec<u8>>,
+    headers: &mut Vec<(String, String)>,
+) {
+    preserve_redirect_fragment(from, next);
+    strip_cross_origin_redirect_headers(from, next, headers);
+    let drop_body = match status {
+        301 | 302 => method.eq_ignore_ascii_case("POST"),
+        303 => !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD"),
+        _ => false,
+    };
+    if drop_body {
+        *method = "GET".into();
+        *body = None;
+        headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("content-type")
+                && !k.eq_ignore_ascii_case("content-length")
+                && !k.eq_ignore_ascii_case("content-encoding")
+                && !k.eq_ignore_ascii_case("content-language")
+        });
     }
 }
 
@@ -1301,7 +1718,7 @@ fn resolve_doh_wire(doh_url: &str, host: &str, jar: &CookieJar) -> Result<DohAns
     let empty_removed = HashSet::new();
     let query_qtype = |qtype: u16| -> Result<DohAnswer, NetErr> {
         let wire = build_dns_query(host, qtype).ok_or(NetErr { code: ERR_DNS })?;
-        let (resp, _) = winhttp_once(&parsed, "POST", Some(&wire), &hdrs, &empty_removed, &[], jar, false, false, None, Some(6_000), None, "other")?;
+        let (resp, _, _) = winhttp_once(&parsed, "POST", Some(&wire), &hdrs, &empty_removed, &[], jar, false, false, None, Some(6_000), None, "other", false)?;
         if resp.status != 200 {
             return Err(NetErr { code: ERR_DNS });
         }
@@ -1402,6 +1819,7 @@ struct CachedEntry {
     last_modified: Option<String>,
     expires_at: Option<Instant>,
     no_cache: bool,
+    vary: Vec<(String, String)>,
     last_used: u64,
     size: usize,
 }
@@ -1411,6 +1829,98 @@ struct HttpCache {
     total_bytes: usize,
     seq: u64,
     max_bytes: usize,
+}
+
+fn parse_vary_headers(headers: &[(String, String)]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("vary") {
+            continue;
+        }
+        for token in v.split(',') {
+            let name = token.trim().to_ascii_lowercase();
+            if name.is_empty() {
+                continue;
+            }
+            if name == "*" {
+                return None;
+            }
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn request_header_normalized(req_headers: &[(String, String)], name_lower: &str) -> String {
+    let vals: Vec<&str> = req_headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(name_lower))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+        .collect();
+    vals.join(", ")
+}
+
+fn parse_expires_duration(headers: &[(String, String)], now_epoch: u64) -> Option<Duration> {
+    let raw = header_value(headers, "expires")?;
+    let exp_ts = parse_http_date(&raw)?;
+    let base_ts = header_value(headers, "date")
+        .and_then(|d| parse_http_date(&d))
+        .unwrap_or(now_epoch);
+    Some(Duration::from_secs(exp_ts.saturating_sub(base_ts)))
+}
+
+fn default_accept_language() -> String {
+    let code = crate::lang::code();
+    if code.is_empty() {
+        "en-US,en;q=0.9".to_string()
+    } else {
+        format!("{code},en;q=0.9")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_effective_cache_headers(
+    parsed: &ParsedUrl,
+    method: &str,
+    req_headers: &[(String, String)],
+    removed_req: &HashSet<String>,
+    jar: &CookieJar,
+    send_creds: bool,
+    initiator: Option<&str>,
+    resource_type: &str,
+) -> Vec<(String, String)> {
+    let mut out = req_headers.to_vec();
+    let init_parsed = initiator.and_then(ParsedUrl::parse);
+    let is_top_nav = resource_type.eq_ignore_ascii_case("main_frame");
+    let is_safe_method = matches!(
+        method.to_ascii_uppercase().as_str(),
+        "GET" | "HEAD" | "OPTIONS" | "TRACE"
+    );
+    if send_creds && should_inject_default("cookie", req_headers, removed_req) {
+        let cookie_hdr = jar.header_for_inner(parsed, true, init_parsed.as_ref(), is_top_nav, is_safe_method);
+        if !cookie_hdr.is_empty() {
+            out.push(("cookie".into(), cookie_hdr));
+        }
+    }
+    if should_inject_default("accept", req_headers, removed_req) {
+        out.push(("accept".into(), "text/html,application/xhtml+xml,*/*;q=0.8".into()));
+    }
+    if should_inject_default("accept-language", req_headers, removed_req) {
+        out.push(("accept-language".into(), default_accept_language()));
+    }
+    if should_inject_default("accept-encoding", req_headers, removed_req) {
+        out.push(("accept-encoding".into(), "gzip, deflate".into()));
+    }
+    if should_inject_default("user-agent", req_headers, removed_req) {
+        out.push(("user-agent".into(), DEFAULT_UA.to_string()));
+    }
+    for (k, v) in build_fetch_metadata_headers(parsed, method, initiator, resource_type, req_headers, removed_req) {
+        out.push((k.to_ascii_lowercase(), v));
+    }
+    out
 }
 
 impl HttpCache {
@@ -1448,13 +1958,34 @@ impl HttpCache {
         }
     }
 
+    #[cfg(test)]
     fn lookup(&mut self, url: &str, now: Instant) -> CacheLookup {
+        self.lookup_with_mode(url, &[], CacheMode::Default, now)
+    }
+
+    fn lookup_with_mode(
+        &mut self,
+        url: &str,
+        req_headers: &[(String, String)],
+        mode: CacheMode,
+        now: Instant,
+    ) -> CacheLookup {
+        if mode == CacheMode::Bypass {
+            return CacheLookup::Miss;
+        }
         let Some(entry) = self.entries.get(url) else {
             return CacheLookup::Miss;
         };
-        let is_fresh = !entry.no_cache && entry.expires_at.is_some_and(|exp| exp > now);
+        let vary_ok = entry
+            .vary
+            .iter()
+            .all(|(hdr, cached_val)| request_header_normalized(req_headers, hdr) == *cached_val);
+        if !vary_ok {
+            return CacheLookup::Miss;
+        }
+        let entry_fresh = !entry.no_cache && entry.expires_at.is_some_and(|exp| exp > now);
         let has_validator = entry.etag.is_some() || entry.last_modified.is_some();
-        if !is_fresh && !has_validator {
+        if !entry_fresh && !has_validator {
             self.remove(url);
             return CacheLookup::Miss;
         }
@@ -1463,7 +1994,7 @@ impl HttpCache {
             return CacheLookup::Miss;
         };
         entry.last_used = seq;
-        if is_fresh {
+        if entry_fresh && mode != CacheMode::Revalidate {
             CacheLookup::Fresh(entry.resp.clone())
         } else {
             CacheLookup::Stale {
@@ -1473,8 +2004,20 @@ impl HttpCache {
         }
     }
 
+    #[cfg(test)]
     fn store(&mut self, url: &str, resp: &HttpResponse, now: Instant) {
-        if resp.status != 200 {
+        self.store_with_req(url, &[], resp, CacheMode::Default, now);
+    }
+
+    fn store_with_req(
+        &mut self,
+        url: &str,
+        req_headers: &[(String, String)],
+        resp: &HttpResponse,
+        mode: CacheMode,
+        now: Instant,
+    ) {
+        if mode == CacheMode::Bypass || resp.status != 200 {
             return;
         }
         let cc = parse_cache_control(&resp.headers);
@@ -1482,9 +2025,17 @@ impl HttpCache {
             self.remove(url);
             return;
         }
+        let Some(vary_names) = parse_vary_headers(&resp.headers) else {
+            self.remove(url);
+            return;
+        };
         let etag = header_value(&resp.headers, "etag");
         let last_modified = header_value(&resp.headers, "last-modified");
-        if cc.max_age.is_none() && etag.is_none() && last_modified.is_none() {
+        let fresh_dur = cc
+            .max_age
+            .or_else(|| parse_expires_duration(&resp.headers, now_epoch_secs()));
+        let has_fresh_lifetime = fresh_dur.is_some_and(|d| !d.is_zero());
+        if !has_fresh_lifetime && etag.is_none() && last_modified.is_none() {
             self.remove(url);
             return;
         }
@@ -1493,6 +2044,13 @@ impl HttpCache {
             self.remove(url);
             return;
         }
+        let vary: Vec<(String, String)> = vary_names
+            .into_iter()
+            .map(|h| {
+                let val = request_header_normalized(req_headers, &h);
+                (h, val)
+            })
+            .collect();
         self.remove(url);
         let seq = self.next_seq();
         self.entries.insert(
@@ -1501,8 +2059,9 @@ impl HttpCache {
                 resp: resp.clone(),
                 etag,
                 last_modified,
-                expires_at: cc.max_age.map(|d| now + d),
+                expires_at: fresh_dur.map(|d| now + d),
                 no_cache: cc.no_cache,
+                vary,
                 last_used: seq,
                 size,
             },
@@ -1519,7 +2078,7 @@ impl HttpCache {
     ) -> Option<HttpResponse> {
         let has_cc = headers_304.iter().any(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
         let cc = parse_cache_control(headers_304);
-        if cc.no_store {
+        if cc.no_store || parse_vary_headers(headers_304).is_none() {
             self.remove(url);
             return None;
         }
@@ -1530,6 +2089,8 @@ impl HttpCache {
         let entry = self.entries.get_mut(url)?;
         if let Some(max_age) = cc.max_age {
             entry.expires_at = Some(now + max_age);
+        } else if let Some(exp_dur) = parse_expires_duration(headers_304, now_epoch_secs()) {
+            entry.expires_at = Some(now + exp_dur);
         }
         if has_cc {
             entry.no_cache = cc.no_cache;
@@ -1628,9 +2189,11 @@ pub fn fetch(
     let mut cur_url = req.url.clone();
     let mut method = req.method.clone();
     let mut body = req.body.clone();
+    let mut cur_headers = req.headers.clone();
     let mut redirected = false;
     let init_parsed = initiator.and_then(ParsedUrl::parse);
     let req_id = next_web_request_id();
+    let tab_id = req.tab_id;
 
     for _ in 0..=MAX_REDIRECTS {
         let parsed = ParsedUrl::parse(&cur_url).ok_or(NetErr { code: ERR_CONNECT })?;
@@ -1690,7 +2253,12 @@ pub fn fetch(
                 let ext_rt = ext.ok_or(NetErr { code: 404 })?;
                 let ext_id = &parsed.host;
                 let rel = percent_decode(parsed.path.trim_start_matches('/'));
-                if !ext_rt.can_access_resource(ext_id, &rel, initiator) {
+                let self_ext = req
+                    .caller_ext_id
+                    .as_deref()
+                    .is_some_and(|cid| cid.eq_ignore_ascii_case(ext_id));
+                let eff_init = if self_ext { None } else { initiator };
+                if !ext_rt.can_access_resource(ext_id, &rel, eff_init) {
                     return Err(NetErr { code: 403 });
                 }
                 let (raw_bytes, mime) = ext_rt.read_file(ext_id, &rel).ok_or(NetErr { code: 404 })?;
@@ -1716,7 +2284,7 @@ pub fn fetch(
             _ => return Err(NetErr { code: ERR_CONNECT }),
         }
 
-        emit_web_request(ext, "onBeforeRequest", || {
+        emit_web_request(ext, "onBeforeRequest", tab_id, || {
             let mut obj = json!({
                 "requestId": req_id,
                 "url": cur_url,
@@ -1730,15 +2298,67 @@ pub fn fetch(
             obj
         });
 
-        let mut req_headers = req.headers.clone();
+        if let Some(action) = call_web_request_blocking(ext, "onBeforeRequest", tab_id, || {
+            let mut obj = json!({
+                "requestId": req_id,
+                "url": cur_url,
+                "method": method,
+                "type": resource_type,
+                "timeStamp": now_epoch_ms(),
+            });
+            if let Some(init) = initiator {
+                obj["initiator"] = json!(init);
+            }
+            obj
+        }) {
+            if action.get("cancel").and_then(Value::as_bool) == Some(true) {
+                on_blocked();
+                emit_web_request(ext, "onErrorOccurred", tab_id, || {
+                    json!({
+                        "requestId": req_id,
+                        "url": cur_url,
+                        "method": method,
+                        "type": resource_type,
+                        "timeStamp": now_epoch_ms(),
+                        "error": net_err_name(ERR_BLOCKED),
+                    })
+                });
+                return Err(NetErr { code: ERR_BLOCKED });
+            }
+            if let Some(redir) = action.get("redirectUrl").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let next_url = if let Some(next_p) = parsed.resolve(redir) {
+                    strip_cross_origin_redirect_headers(&parsed, &next_p, &mut cur_headers);
+                    next_p.raw
+                } else {
+                    redir.to_string()
+                };
+                emit_web_request(ext, "onBeforeRedirect", tab_id, || {
+                    json!({
+                        "requestId": req_id,
+                        "url": cur_url,
+                        "method": method,
+                        "type": resource_type,
+                        "timeStamp": now_epoch_ms(),
+                        "statusCode": 307,
+                        "redirectUrl": next_url,
+                        "responseHeaders": [],
+                    })
+                });
+                cur_url = next_url;
+                redirected = true;
+                continue;
+            }
+        }
+
+        let mut req_headers = cur_headers.clone();
         let mut removed_req: HashSet<String> = HashSet::new();
         let mut resp_header_ops: Vec<DnrHeaderOp> = Vec::new();
         if let Some(ext_rt) = ext {
-            let decision = ext_rt.evaluate_dnr_ext(&cur_url, initiator, resource_type, None, &method);
+            let decision = ext_rt.evaluate_dnr_ext(&cur_url, initiator, resource_type, tab_id, &method);
             match decision.verdict {
                 DnrVerdict::Block => {
                     on_blocked();
-                    emit_web_request(ext, "onErrorOccurred", || {
+                    emit_web_request(ext, "onErrorOccurred", tab_id, || {
                         json!({
                             "requestId": req_id,
                             "url": cur_url,
@@ -1751,7 +2371,10 @@ pub fn fetch(
                     return Err(NetErr { code: ERR_BLOCKED });
                 }
                 DnrVerdict::Redirect(next) => {
-                    emit_web_request(ext, "onBeforeRedirect", || {
+                    if let Some(next_p) = parsed.resolve(&next) {
+                        strip_cross_origin_redirect_headers(&parsed, &next_p, &mut cur_headers);
+                    }
+                    emit_web_request(ext, "onBeforeRedirect", tab_id, || {
                         json!({
                             "requestId": req_id,
                             "url": cur_url,
@@ -1771,7 +2394,7 @@ pub fn fetch(
                 DnrVerdict::None => {
                     if adblock && resource_type != "main_frame" && is_blocked(&cur_url) {
                         on_blocked();
-                        emit_web_request(ext, "onErrorOccurred", || {
+                        emit_web_request(ext, "onErrorOccurred", tab_id, || {
                             json!({
                                 "requestId": req_id,
                                 "url": cur_url,
@@ -1801,20 +2424,97 @@ pub fn fetch(
         };
 
         let use_cache = ext.is_some()
+            && req.cache_mode != CacheMode::Bypass
             && method.eq_ignore_ascii_case("GET")
             && !has_non_empty_auth(&req_headers);
+        let cache_req_headers = if use_cache {
+            build_effective_cache_headers(
+                &parsed,
+                &method,
+                &req_headers,
+                &removed_req,
+                jar,
+                send_creds,
+                initiator,
+                resource_type,
+            )
+        } else {
+            Vec::new()
+        };
         let mut sent_conditional = false;
         if use_cache {
-            let lookup = http_cache()
-                .lock()
-                .ok()
-                .map(|mut c| c.lookup(&parsed.raw, Instant::now()));
+            let lookup = http_cache().lock().ok().map(|mut c| {
+                c.lookup_with_mode(&parsed.raw, &cache_req_headers, req.cache_mode, Instant::now())
+            });
             match lookup {
                 Some(CacheLookup::Fresh(mut cached)) => {
-                    cached.final_url = parsed.raw;
+                    cached.final_url = parsed.raw.clone();
                     cached.redirected = redirected;
                     apply_resp_header_ops(&mut cached, &resp_header_ops);
-                    emit_web_request(ext, "onHeadersReceived", || {
+                    if let Some(action) = call_web_request_blocking(ext, "onHeadersReceived", tab_id, || {
+                        json!({
+                            "requestId": req_id,
+                            "url": cached.final_url,
+                            "method": method,
+                            "type": resource_type,
+                            "timeStamp": now_epoch_ms(),
+                            "statusCode": cached.status,
+                            "responseHeaders": headers_to_wr_json(&cached.headers),
+                        })
+                    }) {
+                        if action.get("cancel").and_then(Value::as_bool) == Some(true) {
+                            on_blocked();
+                            emit_web_request(ext, "onErrorOccurred", tab_id, || {
+                                json!({
+                                    "requestId": req_id,
+                                    "url": cached.final_url,
+                                    "method": method,
+                                    "type": resource_type,
+                                    "timeStamp": now_epoch_ms(),
+                                    "error": net_err_name(ERR_BLOCKED),
+                                })
+                            });
+                            return Err(NetErr { code: ERR_BLOCKED });
+                        }
+                        if let Some(new_hdrs) = action.get("responseHeaders").and_then(parse_wr_headers_json) {
+                            apply_wr_response_headers(&mut cached, new_hdrs);
+                        }
+                        if let Some(redir) = action.get("redirectUrl").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            let next_url = if let Some(next_p) = parsed.resolve(redir) {
+                                strip_cross_origin_redirect_headers(&parsed, &next_p, &mut cur_headers);
+                                next_p.raw
+                            } else {
+                                redir.to_string()
+                            };
+                            emit_web_request(ext, "onHeadersReceived", tab_id, || {
+                                json!({
+                                    "requestId": req_id,
+                                    "url": cached.final_url,
+                                    "method": method,
+                                    "type": resource_type,
+                                    "timeStamp": now_epoch_ms(),
+                                    "statusCode": cached.status,
+                                    "responseHeaders": headers_to_wr_json(&cached.headers),
+                                })
+                            });
+                            emit_web_request(ext, "onBeforeRedirect", tab_id, || {
+                                json!({
+                                    "requestId": req_id,
+                                    "url": cur_url,
+                                    "method": method,
+                                    "type": resource_type,
+                                    "timeStamp": now_epoch_ms(),
+                                    "statusCode": 307,
+                                    "redirectUrl": next_url,
+                                    "responseHeaders": headers_to_wr_json(&cached.headers),
+                                })
+                            });
+                            cur_url = next_url;
+                            redirected = true;
+                            continue;
+                        }
+                    }
+                    emit_web_request(ext, "onHeadersReceived", tab_id, || {
                         json!({
                             "requestId": req_id,
                             "url": cached.final_url,
@@ -1825,7 +2525,7 @@ pub fn fetch(
                             "responseHeaders": headers_to_wr_json(&cached.headers),
                         })
                     });
-                    emit_web_request(ext, "onCompleted", || {
+                    emit_web_request(ext, "onCompleted", tab_id, || {
                         json!({
                             "requestId": req_id,
                             "url": cached.final_url,
@@ -1859,18 +2559,77 @@ pub fn fetch(
             }
         }
 
-        emit_web_request(ext, "onBeforeSendHeaders", || {
-            let mut sent_hdrs = req_headers.clone();
+        let build_sent_hdrs = |hdrs: &[(String, String)], rem: &HashSet<String>| {
+            let mut sent_hdrs = hdrs.to_vec();
+            let is_top_nav = resource_type.eq_ignore_ascii_case("main_frame");
+            let is_safe_method = matches!(
+                method.to_ascii_uppercase().as_str(),
+                "GET" | "HEAD" | "OPTIONS" | "TRACE"
+            );
+            if send_creds && should_inject_default("cookie", hdrs, rem) {
+                let cookie_hdr = jar.header_for_inner(&parsed, true, init_parsed.as_ref(), is_top_nav, is_safe_method);
+                if !cookie_hdr.is_empty() {
+                    sent_hdrs.push(("Cookie".into(), cookie_hdr));
+                }
+            }
             for (k, v) in build_fetch_metadata_headers(
                 &parsed,
                 &method,
                 initiator,
                 resource_type,
-                &req_headers,
-                &removed_req,
+                hdrs,
+                rem,
             ) {
                 sent_hdrs.push((k.to_string(), v));
             }
+            sent_hdrs
+        };
+
+        let mut sent_hdrs_before = None;
+        if let Some(action) = call_web_request_blocking(ext, "onBeforeSendHeaders", tab_id, || {
+            let sent = build_sent_hdrs(&req_headers, &removed_req);
+            let details = json!({
+                "requestId": req_id,
+                "url": cur_url,
+                "method": method,
+                "type": resource_type,
+                "timeStamp": now_epoch_ms(),
+                "requestHeaders": headers_to_wr_json(&sent),
+            });
+            sent_hdrs_before = Some(sent);
+            details
+        }) {
+            if action.get("cancel").and_then(Value::as_bool) == Some(true) {
+                on_blocked();
+                emit_web_request(ext, "onErrorOccurred", tab_id, || {
+                    json!({
+                        "requestId": req_id,
+                        "url": cur_url,
+                        "method": method,
+                        "type": resource_type,
+                        "timeStamp": now_epoch_ms(),
+                        "error": net_err_name(ERR_BLOCKED),
+                    })
+                });
+                return Err(NetErr { code: ERR_BLOCKED });
+            }
+            if let Some(new_hdrs) = action.get("requestHeaders").and_then(parse_wr_headers_json) {
+                if let Some(prev_hdrs) = sent_hdrs_before.as_ref() {
+                    for (k, _) in prev_hdrs {
+                        if !new_hdrs.iter().any(|(nk, _)| nk.eq_ignore_ascii_case(k)) {
+                            removed_req.insert(k.to_ascii_lowercase());
+                        }
+                    }
+                }
+                for (nk, _) in &new_hdrs {
+                    removed_req.remove(&nk.to_ascii_lowercase());
+                }
+                req_headers = new_hdrs;
+            }
+        }
+
+        emit_web_request(ext, "onBeforeSendHeaders", tab_id, || {
+            let sent_hdrs = build_sent_hdrs(&req_headers, &removed_req);
             json!({
                 "requestId": req_id,
                 "url": cur_url,
@@ -1884,7 +2643,7 @@ pub fn fetch(
         let connect_ip = match doh_fallback_target(&parsed, jar) {
             Ok(ip) => ip,
             Err(e) => {
-                emit_web_request(ext, "onErrorOccurred", || {
+                emit_web_request(ext, "onErrorOccurred", tab_id, || {
                     json!({
                         "requestId": req_id,
                         "url": cur_url,
@@ -1912,10 +2671,47 @@ pub fn fetch(
             None,
             initiator,
             resource_type,
+            req.stop_if_attachment,
         ) {
-            Ok((mut resp, Some(loc))) => {
+            Ok((mut resp, Some(mut loc), _)) => {
                 apply_resp_header_ops(&mut resp, &resp_header_ops);
-                emit_web_request(ext, "onHeadersReceived", || {
+                let mut forced_redirect_url: Option<String> = None;
+                if let Some(action) = call_web_request_blocking(ext, "onHeadersReceived", tab_id, || {
+                    json!({
+                        "requestId": req_id,
+                        "url": cur_url,
+                        "method": method,
+                        "type": resource_type,
+                        "timeStamp": now_epoch_ms(),
+                        "statusCode": resp.status,
+                        "responseHeaders": headers_to_wr_json(&resp.headers),
+                    })
+                }) {
+                    if action.get("cancel").and_then(Value::as_bool) == Some(true) {
+                        on_blocked();
+                        emit_web_request(ext, "onErrorOccurred", tab_id, || {
+                            json!({
+                                "requestId": req_id,
+                                "url": cur_url,
+                                "method": method,
+                                "type": resource_type,
+                                "timeStamp": now_epoch_ms(),
+                                "error": net_err_name(ERR_BLOCKED),
+                            })
+                        });
+                        return Err(NetErr { code: ERR_BLOCKED });
+                    }
+                    if let Some(new_hdrs) = action.get("responseHeaders").and_then(parse_wr_headers_json) {
+                        apply_wr_response_headers(&mut resp, new_hdrs);
+                        if let Some(new_loc) = header_value(&resp.headers, "location") {
+                            loc = new_loc;
+                        }
+                    }
+                    if let Some(redir) = action.get("redirectUrl").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        forced_redirect_url = Some(redir.to_string());
+                    }
+                }
+                emit_web_request(ext, "onHeadersReceived", tab_id, || {
                     json!({
                         "requestId": req_id,
                         "url": cur_url,
@@ -1926,9 +2722,32 @@ pub fn fetch(
                         "responseHeaders": headers_to_wr_json(&resp.headers),
                     })
                 });
+                if let Some(redir) = forced_redirect_url {
+                    let next_url = if let Some(next_p) = parsed.resolve(&redir) {
+                        strip_cross_origin_redirect_headers(&parsed, &next_p, &mut cur_headers);
+                        next_p.raw
+                    } else {
+                        redir
+                    };
+                    emit_web_request(ext, "onBeforeRedirect", tab_id, || {
+                        json!({
+                            "requestId": req_id,
+                            "url": cur_url,
+                            "method": method,
+                            "type": resource_type,
+                            "timeStamp": now_epoch_ms(),
+                            "statusCode": resp.status,
+                            "redirectUrl": next_url,
+                            "responseHeaders": headers_to_wr_json(&resp.headers),
+                        })
+                    });
+                    cur_url = next_url;
+                    redirected = true;
+                    continue;
+                }
                 match req.redirect {
                     RedirectMode::Manual => {
-                        emit_web_request(ext, "onCompleted", || {
+                        emit_web_request(ext, "onCompleted", tab_id, || {
                             json!({
                                 "requestId": req_id,
                                 "url": resp.final_url,
@@ -1943,7 +2762,7 @@ pub fn fetch(
                         return Ok(resp);
                     }
                     RedirectMode::Error => {
-                        emit_web_request(ext, "onErrorOccurred", || {
+                        emit_web_request(ext, "onErrorOccurred", tab_id, || {
                             json!({
                                 "requestId": req_id,
                                 "url": cur_url,
@@ -1956,8 +2775,8 @@ pub fn fetch(
                         return Err(NetErr { code: ERR_CONNECT });
                     }
                     RedirectMode::Follow => {
-                        let Some(next) = parsed.resolve(&loc) else {
-                            emit_web_request(ext, "onErrorOccurred", || {
+                        let Some(mut next) = parsed.resolve(&loc) else {
+                            emit_web_request(ext, "onErrorOccurred", tab_id, || {
                                 json!({
                                     "requestId": req_id,
                                     "url": cur_url,
@@ -1969,11 +2788,20 @@ pub fn fetch(
                             });
                             return Err(NetErr { code: ERR_CONNECT });
                         };
-                        emit_web_request(ext, "onBeforeRedirect", || {
+                        let orig_method = method.clone();
+                        apply_http_redirect_transition(
+                            resp.status,
+                            &parsed,
+                            &mut next,
+                            &mut method,
+                            &mut body,
+                            &mut cur_headers,
+                        );
+                        emit_web_request(ext, "onBeforeRedirect", tab_id, || {
                             json!({
                                 "requestId": req_id,
                                 "url": cur_url,
-                                "method": method,
+                                "method": orig_method,
                                 "type": resource_type,
                                 "timeStamp": now_epoch_ms(),
                                 "statusCode": resp.status,
@@ -1983,14 +2811,10 @@ pub fn fetch(
                         });
                         cur_url = next.raw;
                         redirected = true;
-                        if matches!(resp.status, 301 | 302 | 303) && !matches!(method.as_str(), "GET" | "HEAD") {
-                            method = "GET".into();
-                            body = None;
-                        }
                     }
                 }
             }
-            Ok((mut resp, None)) => {
+            Ok((mut resp, None, body_skipped)) => {
                 let mut from_cache = false;
                 if use_cache {
                     if sent_conditional && resp.status == 304 {
@@ -1999,19 +2823,82 @@ pub fn fetch(
                             .ok()
                             .and_then(|mut c| c.revalidate_304(&parsed.raw, &resp.headers, Instant::now()))
                         {
-                            cached.final_url = parsed.raw;
+                            cached.final_url = parsed.raw.clone();
                             cached.redirected = redirected;
                             resp = cached;
                             from_cache = true;
                         }
-                    } else if resp.status == 200 {
+                    } else if resp.status == 200 && !body_skipped {
                         if let Ok(mut c) = http_cache().lock() {
-                            c.store(&parsed.raw, &resp, Instant::now());
+                            c.store_with_req(&parsed.raw, &cache_req_headers, &resp, req.cache_mode, Instant::now());
                         }
                     }
                 }
                 apply_resp_header_ops(&mut resp, &resp_header_ops);
-                emit_web_request(ext, "onHeadersReceived", || {
+                if let Some(action) = call_web_request_blocking(ext, "onHeadersReceived", tab_id, || {
+                    json!({
+                        "requestId": req_id,
+                        "url": resp.final_url,
+                        "method": method,
+                        "type": resource_type,
+                        "timeStamp": now_epoch_ms(),
+                        "statusCode": resp.status,
+                        "responseHeaders": headers_to_wr_json(&resp.headers),
+                    })
+                }) {
+                    if action.get("cancel").and_then(Value::as_bool) == Some(true) {
+                        on_blocked();
+                        emit_web_request(ext, "onErrorOccurred", tab_id, || {
+                            json!({
+                                "requestId": req_id,
+                                "url": resp.final_url,
+                                "method": method,
+                                "type": resource_type,
+                                "timeStamp": now_epoch_ms(),
+                                "error": net_err_name(ERR_BLOCKED),
+                            })
+                        });
+                        return Err(NetErr { code: ERR_BLOCKED });
+                    }
+                    if let Some(new_hdrs) = action.get("responseHeaders").and_then(parse_wr_headers_json) {
+                        apply_wr_response_headers(&mut resp, new_hdrs);
+                    }
+                    if let Some(redir) = action.get("redirectUrl").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        let next_url = if let Some(next_p) = parsed.resolve(redir) {
+                            strip_cross_origin_redirect_headers(&parsed, &next_p, &mut cur_headers);
+                            next_p.raw
+                        } else {
+                            redir.to_string()
+                        };
+                        emit_web_request(ext, "onHeadersReceived", tab_id, || {
+                            json!({
+                                "requestId": req_id,
+                                "url": resp.final_url,
+                                "method": method,
+                                "type": resource_type,
+                                "timeStamp": now_epoch_ms(),
+                                "statusCode": resp.status,
+                                "responseHeaders": headers_to_wr_json(&resp.headers),
+                            })
+                        });
+                        emit_web_request(ext, "onBeforeRedirect", tab_id, || {
+                            json!({
+                                "requestId": req_id,
+                                "url": cur_url,
+                                "method": method,
+                                "type": resource_type,
+                                "timeStamp": now_epoch_ms(),
+                                "statusCode": 307,
+                                "redirectUrl": next_url,
+                                "responseHeaders": headers_to_wr_json(&resp.headers),
+                            })
+                        });
+                        cur_url = next_url;
+                        redirected = true;
+                        continue;
+                    }
+                }
+                emit_web_request(ext, "onHeadersReceived", tab_id, || {
                     json!({
                         "requestId": req_id,
                         "url": resp.final_url,
@@ -2022,7 +2909,7 @@ pub fn fetch(
                         "responseHeaders": headers_to_wr_json(&resp.headers),
                     })
                 });
-                emit_web_request(ext, "onCompleted", || {
+                emit_web_request(ext, "onCompleted", tab_id, || {
                     json!({
                         "requestId": req_id,
                         "url": resp.final_url,
@@ -2037,7 +2924,7 @@ pub fn fetch(
                 return Ok(resp);
             }
             Err(e) => {
-                emit_web_request(ext, "onErrorOccurred", || {
+                emit_web_request(ext, "onErrorOccurred", tab_id, || {
                     json!({
                         "requestId": req_id,
                         "url": cur_url,
@@ -2051,7 +2938,7 @@ pub fn fetch(
             }
         }
     }
-    emit_web_request(ext, "onErrorOccurred", || {
+    emit_web_request(ext, "onErrorOccurred", tab_id, || {
         json!({
             "requestId": req_id,
             "url": cur_url,
@@ -2079,7 +2966,8 @@ fn winhttp_once(
     timeout_ms: Option<i32>,
     initiator: Option<&str>,
     resource_type: &str,
-) -> Result<(HttpResponse, Option<String>), NetErr> {
+    stop_if_attachment: bool,
+) -> Result<(HttpResponse, Option<String>, bool), NetErr> {
     unsafe {
         let session = shared_session()?;
         let target_host = connect_host_override.unwrap_or(url.host.as_str());
@@ -2138,12 +3026,7 @@ fn winhttp_once(
             hdr_block.push_str("Accept: text/html,application/xhtml+xml,*/*;q=0.8\r\n");
         }
         if should_inject_default("accept-language", extra_headers, removed_req) {
-            let code = crate::lang::code();
-            if code.is_empty() {
-                hdr_block.push_str("Accept-Language: en-US,en;q=0.9\r\n");
-            } else {
-                hdr_block.push_str(&format!("Accept-Language: {code},en;q=0.9\r\n"));
-            }
+            hdr_block.push_str(&format!("Accept-Language: {}\r\n", default_accept_language()));
         }
         if should_inject_default("sec-ch-ua", extra_headers, removed_req) {
             hdr_block.push_str("Sec-CH-UA: \"Chromium\";v=\"134\", \"Google Chrome\";v=\"134\", \"Madify\";v=\"1\"\r\n");
@@ -2261,6 +3144,7 @@ fn winhttp_once(
                     body: Vec::new(),
                 },
                 loc,
+                false,
             ));
         }
 
@@ -2279,6 +3163,37 @@ fn winhttp_once(
                     body: Vec::new(),
                 },
                 None,
+                false,
+            ));
+        }
+
+        let eff_ct = eff_headers
+            .as_deref()
+            .and_then(|h| header_value(h, "content-type"))
+            .unwrap_or_else(|| content_type.clone());
+        let eff_cd = eff_headers
+            .as_deref()
+            .and_then(|h| header_value(h, "content-disposition"))
+            .unwrap_or_else(|| content_disposition.clone());
+        if stop_if_attachment
+            && method.eq_ignore_ascii_case("GET")
+            && is_likely_download_response(status, &eff_ct, &eff_cd, &url.raw)
+        {
+            return Ok((
+                HttpResponse {
+                    final_url: url.raw.clone(),
+                    status,
+                    status_text,
+                    headers,
+                    content_type,
+                    content_disposition,
+                    content_length,
+                    content_range,
+                    redirected,
+                    body: Vec::new(),
+                },
+                None,
+                true,
             ));
         }
 
@@ -2321,6 +3236,7 @@ fn winhttp_once(
                 body: out,
             },
             None,
+            false,
         ))
     }
 }
@@ -2433,6 +3349,20 @@ pub fn spawn_websocket_with_ext(
             return tx;
         }
     };
+    let req_id = next_web_request_id();
+    emit_web_request(ext.as_deref(), "onBeforeRequest", tab_id, || {
+        let mut obj = json!({
+            "requestId": req_id,
+            "url": parsed.raw,
+            "method": "GET",
+            "type": "websocket",
+            "timeStamp": now_epoch_ms(),
+        });
+        if let Some(init) = origin {
+            obj["initiator"] = json!(init);
+        }
+        obj
+    });
     let mut dnr_allowed = false;
     let mut dnr_req_ops: Vec<DnrHeaderOp> = Vec::new();
     if let Some(ref ext_rt) = ext {
@@ -2443,17 +3373,49 @@ pub fn spawn_websocket_with_ext(
             match decision.verdict {
                 DnrVerdict::Block => {
                     record_blocked();
+                    emit_web_request(Some(ext_rt.as_ref()), "onErrorOccurred", tab_id, || {
+                        json!({
+                            "requestId": req_id,
+                            "url": cur_url,
+                            "method": "GET",
+                            "type": "websocket",
+                            "timeStamp": now_epoch_ms(),
+                            "error": net_err_name(ERR_BLOCKED),
+                        })
+                    });
                     on_event(WsEvent::Error("WebSocket blocked".into()));
                     let (tx, _rx) = mpsc::channel();
                     return tx;
                 }
                 DnrVerdict::Redirect(next) => match ParsedUrl::parse(&next) {
                     Some(p) if !p.host.is_empty() && matches!(p.scheme.as_str(), "ws" | "wss") => {
+                        emit_web_request(Some(ext_rt.as_ref()), "onBeforeRedirect", tab_id, || {
+                            json!({
+                                "requestId": req_id,
+                                "url": cur_url,
+                                "method": "GET",
+                                "type": "websocket",
+                                "timeStamp": now_epoch_ms(),
+                                "statusCode": 307,
+                                "redirectUrl": p.raw,
+                                "responseHeaders": [],
+                            })
+                        });
                         cur_url = p.raw.clone();
                         parsed = p;
                         continue;
                     }
                     _ => {
+                        emit_web_request(Some(ext_rt.as_ref()), "onErrorOccurred", tab_id, || {
+                            json!({
+                                "requestId": req_id,
+                                "url": cur_url,
+                                "method": "GET",
+                                "type": "websocket",
+                                "timeStamp": now_epoch_ms(),
+                                "error": net_err_name(ERR_CONNECT),
+                            })
+                        });
                         on_event(WsEvent::Error("Invalid WebSocket redirect URL".into()));
                         let (tx, _rx) = mpsc::channel();
                         return tx;
@@ -2473,6 +3435,16 @@ pub fn spawn_websocket_with_ext(
             }
         }
         if !redirected_ok {
+            emit_web_request(Some(ext_rt.as_ref()), "onErrorOccurred", tab_id, || {
+                json!({
+                    "requestId": req_id,
+                    "url": cur_url,
+                    "method": "GET",
+                    "type": "websocket",
+                    "timeStamp": now_epoch_ms(),
+                    "error": "net::ERR_TOO_MANY_REDIRECTS",
+                })
+            });
             on_event(WsEvent::Error("Too many WebSocket redirects".into()));
             let (tx, _rx) = mpsc::channel();
             return tx;
@@ -2480,6 +3452,16 @@ pub fn spawn_websocket_with_ext(
     }
     if !dnr_allowed && NET_ADBLOCK.load(Ordering::Relaxed) && is_blocked(&parsed.raw) {
         record_blocked();
+        emit_web_request(ext.as_deref(), "onErrorOccurred", tab_id, || {
+            json!({
+                "requestId": req_id,
+                "url": parsed.raw,
+                "method": "GET",
+                "type": "websocket",
+                "timeStamp": now_epoch_ms(),
+                "error": net_err_name(ERR_BLOCKED),
+            })
+        });
         on_event(WsEvent::Error("WebSocket blocked".into()));
         let (tx, _rx) = mpsc::channel();
         return tx;
@@ -2498,9 +3480,22 @@ pub fn spawn_websocket_with_ext(
     let cb: Arc<Mutex<Box<dyn Fn(WsEvent) + Send>>> = Arc::new(Mutex::new(on_event));
 
     std::thread::spawn(move || {
+        let emit_ws_err = |err_name: &str| {
+            emit_web_request(ext.as_deref(), "onErrorOccurred", tab_id, || {
+                json!({
+                    "requestId": req_id,
+                    "url": parsed.raw,
+                    "method": "GET",
+                    "type": "websocket",
+                    "timeStamp": now_epoch_ms(),
+                    "error": err_name,
+                })
+            });
+        };
         let session = match shared_session() {
             Ok(s) => s,
             Err(e) => {
+                emit_ws_err(net_err_name(e.code));
                 emit_ws(&cb, WsEvent::Error(format!("WebSocket session failed: {}", e.code)));
                 return;
             }
@@ -2509,6 +3504,7 @@ pub fn spawn_websocket_with_ext(
         let connect_ip = match doh_fallback_target(&parsed, &empty_jar) {
             Ok(ip) => ip,
             Err(e) => {
+                emit_ws_err(net_err_name(e.code));
                 emit_ws(&cb, WsEvent::Error(format!("WebSocket DNS failed: {}", e.code)));
                 return;
             }
@@ -2518,6 +3514,7 @@ pub fn spawn_websocket_with_ext(
             let conn = WinHttpConnect(session, &HSTRING::from(target_host), port, 0);
             if conn.is_null() {
                 let code = windows::Win32::Foundation::GetLastError().0;
+                emit_ws_err(net_err_name(ERR_CONNECT));
                 emit_ws(&cb, WsEvent::Error(format!("WebSocket connect failed: {code}")));
                 return;
             }
@@ -2538,6 +3535,7 @@ pub fn spawn_websocket_with_ext(
             );
             if req.is_null() {
                 let code = windows::Win32::Foundation::GetLastError().0;
+                emit_ws_err(net_err_name(ERR_CONNECT));
                 emit_ws(&cb, WsEvent::Error(format!("WebSocket open request failed: {code}")));
                 return;
             }
@@ -2545,6 +3543,7 @@ pub fn spawn_websocket_with_ext(
             let _ = WinHttpSetTimeouts(req_guard.0, 15_000, 15_000, 15_000, 30_000);
             if WinHttpSetOption(Some(req_guard.0 as _), WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, None).is_err() {
                 let code = windows::Win32::Foundation::GetLastError().0;
+                emit_ws_err(net_err_name(ERR_CONNECT));
                 emit_ws(&cb, WsEvent::Error(format!("WebSocket upgrade option failed: {code}")));
                 return;
             }
@@ -2589,6 +3588,7 @@ pub fn spawn_websocket_with_ext(
                 .is_err()
             {
                 let code = windows::Win32::Foundation::GetLastError().0;
+                emit_ws_err(net_err_name(map_winhttp_err().code));
                 emit_ws(&cb, WsEvent::Error(format!("WebSocket handshake failed: {code}")));
                 return;
             }
@@ -2596,6 +3596,7 @@ pub fn spawn_websocket_with_ext(
                 .and_then(|s| s.parse::<u16>().ok())
                 .unwrap_or(0);
             if status != 101 {
+                emit_ws_err(net_err_name(ERR_CONNECT));
                 emit_ws(&cb, WsEvent::Error(format!("WebSocket upgrade rejected: HTTP {status}")));
                 return;
             }
@@ -2604,6 +3605,7 @@ pub fn spawn_websocket_with_ext(
             drop(req_guard);
             if ws.is_null() {
                 let code = windows::Win32::Foundation::GetLastError().0;
+                emit_ws_err(net_err_name(ERR_CONNECT));
                 emit_ws(&cb, WsEvent::Error(format!("WebSocket complete upgrade failed: {code}")));
                 return;
             }
@@ -2611,6 +3613,18 @@ pub fn spawn_websocket_with_ext(
             std::mem::forget(conn_guard);
             (Arc::new(WsHandle { ws, conn: raw_conn }), negotiated)
         };
+
+        emit_web_request(ext.as_deref(), "onCompleted", tab_id, || {
+            json!({
+                "requestId": req_id,
+                "url": parsed.raw,
+                "method": "GET",
+                "type": "websocket",
+                "timeStamp": now_epoch_ms(),
+                "statusCode": 101,
+                "fromCache": false,
+            })
+        });
 
         let closed_by_us = Arc::new(AtomicBool::new(false));
         let close_emitted = Arc::new(AtomicBool::new(false));
@@ -3147,7 +4161,7 @@ fn write_bytes_dl(dl: &NativeDl, bytes: &[u8], source_host: &str) -> Result<(), 
 }
 
 fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
-    let mut parsed = ParsedUrl::parse(&dl.url).ok_or("Alamat tidak valid")?;
+    let parsed = ParsedUrl::parse(&dl.url).ok_or("Alamat tidak valid")?;
     match parsed.scheme.as_str() {
         "data" => {
             dl.can_resume.store(false, Ordering::Relaxed);
@@ -3171,203 +4185,353 @@ fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
             return Err("Alamat tidak valid");
         }
     }
-    let mut dnr_req_ops: Vec<DnrHeaderOp> = Vec::new();
-    if let Some(ref ext_rt) = dl.ext {
-        let mut cur_url = parsed.raw.clone();
-        let mut resolved_ok = false;
-        for _ in 0..=MAX_REDIRECTS {
-            let decision = ext_rt.evaluate_dnr_ext(&cur_url, dl.referer.as_deref(), "other", dl.tab_id, "GET");
+
+    let req_id = next_web_request_id();
+    let mut cur_url = parsed.raw;
+    let mut final_status: u16 = 200;
+    emit_web_request(dl.ext.as_deref(), "onBeforeRequest", dl.tab_id, || {
+        let mut obj = json!({
+            "requestId": req_id,
+            "url": cur_url,
+            "method": "GET",
+            "type": "other",
+            "timeStamp": now_epoch_ms(),
+        });
+        if let Some(ref init) = dl.referer {
+            if !init.is_empty() {
+                obj["initiator"] = json!(init);
+            }
+        }
+        obj
+    });
+
+    let res = run_dl_http(dl, resume, &req_id, &mut cur_url, &mut final_status);
+    match &res {
+        Ok(()) => {
+            emit_web_request(dl.ext.as_deref(), "onCompleted", dl.tab_id, || {
+                json!({
+                    "requestId": req_id,
+                    "url": cur_url,
+                    "method": "GET",
+                    "type": "other",
+                    "timeStamp": now_epoch_ms(),
+                    "statusCode": final_status,
+                    "fromCache": false,
+                })
+            });
+        }
+        Err(why) => {
+            let err_name = match *why {
+                "Unduhan diblokir" => net_err_name(ERR_BLOCKED),
+                "Alamat ini tidak ditemukan" => net_err_name(ERR_DNS),
+                "Dibatalkan" => "net::ERR_ABORTED",
+                _ => "net::ERR_FAILED",
+            };
+            emit_web_request(dl.ext.as_deref(), "onErrorOccurred", dl.tab_id, || {
+                json!({
+                    "requestId": req_id,
+                    "url": cur_url,
+                    "method": "GET",
+                    "type": "other",
+                    "timeStamp": now_epoch_ms(),
+                    "error": err_name,
+                })
+            });
+        }
+    }
+    res
+}
+
+fn run_dl_http(
+    dl: &NativeDl,
+    resume: bool,
+    req_id: &str,
+    cur_url: &mut String,
+    final_status: &mut u16,
+) -> Result<(), &'static str> {
+    let initial_dst = dl.path.lock().map_err(|_| "Berkas gagal ditulis")?.clone();
+    let initial_part = crdownload_path(&initial_dst);
+    let offset = if resume {
+        let part_meta = std::fs::metadata(&initial_part).ok();
+        let dst_meta = std::fs::metadata(&initial_dst).ok();
+        let off = resolve_resume_offset(
+            part_meta.is_some(),
+            dst_meta.is_some(),
+            part_meta.as_ref().map_or(0, |m| m.len()),
+            dst_meta.as_ref().map_or(0, |m| m.len()),
+            dl.got.load(Ordering::Relaxed),
+        );
+        if off == 0 {
+            dl.got.store(0, Ordering::Relaxed);
+        }
+        off
+    } else {
+        0
+    };
+    let empty_jar = CookieJar::default();
+    let jar_ref = dl.jar.as_deref().unwrap_or(&empty_jar);
+    let mut cur_referer = dl.referer.clone();
+    let session = shared_session().map_err(|_| "Koneksi terputus")?;
+
+    for _ in 0..=MAX_REDIRECTS {
+        let parsed = ParsedUrl::parse(cur_url)
+            .filter(|p| matches!(p.scheme.as_str(), "http" | "https"))
+            .ok_or_else(|| {
+                dl.can_resume.store(false, Ordering::Relaxed);
+                "Alamat tidak valid"
+            })?;
+
+        let mut dnr_req_ops: Vec<DnrHeaderOp> = Vec::new();
+        if let Some(ref ext_rt) = dl.ext {
+            let decision = ext_rt.evaluate_dnr_ext(&parsed.raw, cur_referer.as_deref(), "other", dl.tab_id, "GET");
             match decision.verdict {
                 DnrVerdict::Block => {
                     record_blocked();
                     dl.can_resume.store(false, Ordering::Relaxed);
                     return Err("Unduhan diblokir");
                 }
-                DnrVerdict::Redirect(next) => match ParsedUrl::parse(&next) {
-                    Some(p) if matches!(p.scheme.as_str(), "http" | "https") => {
-                        cur_url = p.raw.clone();
-                        parsed = p;
-                        continue;
+                DnrVerdict::Redirect(next) => {
+                    let next_p = ParsedUrl::parse(&next)
+                        .filter(|p| matches!(p.scheme.as_str(), "http" | "https"))
+                        .ok_or_else(|| {
+                            dl.can_resume.store(false, Ordering::Relaxed);
+                            "Alamat tidak valid"
+                        })?;
+                    if !is_same_origin(&parsed, &next_p) {
+                        cur_referer = None;
                     }
-                    _ => {
-                        dl.can_resume.store(false, Ordering::Relaxed);
-                        return Err("Alamat tidak valid");
-                    }
-                },
+                    emit_web_request(Some(ext_rt.as_ref()), "onBeforeRedirect", dl.tab_id, || {
+                        json!({
+                            "requestId": req_id,
+                            "url": parsed.raw,
+                            "method": "GET",
+                            "type": "other",
+                            "timeStamp": now_epoch_ms(),
+                            "statusCode": 307,
+                            "redirectUrl": next_p.raw,
+                            "responseHeaders": [],
+                        })
+                    });
+                    *cur_url = next_p.raw;
+                    continue;
+                }
                 DnrVerdict::Allow | DnrVerdict::None => {
                     dnr_req_ops = decision.req_headers;
-                    resolved_ok = true;
-                    break;
                 }
             }
         }
-        if !resolved_ok {
-            dl.can_resume.store(false, Ordering::Relaxed);
-            return Err("Koneksi terputus");
-        }
-    }
-    let empty_jar = CookieJar::default();
-    let jar_ref = dl.jar.as_deref().unwrap_or(&empty_jar);
-    let connect_ip = doh_fallback_target(&parsed, jar_ref).map_err(|_| "Alamat ini tidak ditemukan")?;
-    let target_host = connect_ip.as_deref().unwrap_or(parsed.host.as_str());
-    unsafe {
-        let session = shared_session().map_err(|_| "Koneksi terputus")?;
-        let conn = WinHttpConnect(session, &HSTRING::from(target_host), parsed.effective_port(), 0);
-        if conn.is_null() {
-            return Err("Koneksi terputus");
-        }
-        let _conn = HttpHandle(conn);
-        let flags = if parsed.scheme == "https" { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
-        let req = WinHttpOpenRequest(conn, &HSTRING::from("GET"), &HSTRING::from(parsed.path_and_query()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags);
-        if req.is_null() {
-            return Err("Koneksi terputus");
-        }
-        let _req = HttpHandle(req);
-        let _ = WinHttpSetTimeouts(req, 15_000, 15_000, 15_000, 30_000);
-        let mut hdrs = String::new();
-        if connect_ip.is_some() {
-            let port = parsed.effective_port();
-            let default_port = if parsed.scheme == "https" { 443 } else { 80 };
-            if port == default_port {
-                hdrs.push_str(&format!("Host: {}\r\n", parsed.host));
+
+        let connect_ip = doh_fallback_target(&parsed, jar_ref).map_err(|_| "Alamat ini tidak ditemukan")?;
+        let target_host = connect_ip.as_deref().unwrap_or(parsed.host.as_str());
+        unsafe {
+            let conn = WinHttpConnect(session, &HSTRING::from(target_host), parsed.effective_port(), 0);
+            if conn.is_null() {
+                return Err("Koneksi terputus");
+            }
+            let _conn = HttpHandle(conn);
+            let flags = if parsed.scheme == "https" {
+                WINHTTP_FLAG_SECURE
             } else {
-                hdrs.push_str(&format!("Host: {}:{port}\r\n", parsed.host));
-            }
-        }
-        let initial_dst = dl.path.lock().map_err(|_| "Berkas gagal ditulis")?.clone();
-        let initial_part = crdownload_path(&initial_dst);
-        let offset = if resume {
-            let part_meta = std::fs::metadata(&initial_part).ok();
-            let dst_meta = std::fs::metadata(&initial_dst).ok();
-            let off = resolve_resume_offset(
-                part_meta.is_some(),
-                dst_meta.is_some(),
-                part_meta.as_ref().map_or(0, |m| m.len()),
-                dst_meta.as_ref().map_or(0, |m| m.len()),
-                dl.got.load(Ordering::Relaxed),
+                WINHTTP_OPEN_REQUEST_FLAGS(0)
+            };
+            let req = WinHttpOpenRequest(
+                conn,
+                &HSTRING::from("GET"),
+                &HSTRING::from(parsed.path_and_query()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                flags,
             );
-            if off == 0 {
-                dl.got.store(0, Ordering::Relaxed);
+            if req.is_null() {
+                return Err("Koneksi terputus");
             }
-            off
-        } else {
-            0
-        };
-        if offset > 0 {
-            hdrs.push_str(&format!("Range: bytes={offset}-\r\n"));
-        }
-        let mut dl_hdrs: Vec<(String, String)> = Vec::new();
-        if let Some(jar) = &dl.jar {
-            let init_parsed = dl.referer.as_deref().and_then(ParsedUrl::parse);
-            let cookie_hdr = jar.header_for_inner(&parsed, true, init_parsed.as_ref(), true, true);
-            if !cookie_hdr.is_empty() {
-                dl_hdrs.push(("Cookie".into(), cookie_hdr));
+            let _req = HttpHandle(req);
+            let _ = WinHttpSetTimeouts(req, 15_000, 15_000, 15_000, 30_000);
+            let redir_never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_le_bytes();
+            let _ = WinHttpSetOption(Some(req as _), WINHTTP_OPTION_REDIRECT_POLICY, Some(&redir_never));
+
+            let mut hdrs = String::new();
+            if connect_ip.is_some() {
+                let port = parsed.effective_port();
+                let default_port = if parsed.scheme == "https" { 443 } else { 80 };
+                if port == default_port {
+                    hdrs.push_str(&format!("Host: {}\r\n", parsed.host));
+                } else {
+                    hdrs.push_str(&format!("Host: {}:{port}\r\n", parsed.host));
+                }
             }
-        }
-        if let Some(ref_url) = &dl.referer {
-            if !ref_url.is_empty() {
-                dl_hdrs.push(("Referer".into(), ref_url.clone()));
+            if offset > 0 {
+                hdrs.push_str(&format!("Range: bytes={offset}-\r\n"));
             }
-        }
-        if !dnr_req_ops.is_empty() {
-            apply_header_ops(&mut dl_hdrs, &dnr_req_ops);
-        }
-        for (k, v) in &dl_hdrs {
-            let sk = sanitize_hdr_val(k);
-            let sv = sanitize_hdr_val(v);
-            if !sk.is_empty() {
-                hdrs.push_str(&format!("{sk}: {sv}\r\n"));
+            let mut dl_hdrs: Vec<(String, String)> = Vec::new();
+            let init_parsed = cur_referer.as_deref().and_then(ParsedUrl::parse);
+            if let Some(jar) = &dl.jar {
+                let cookie_hdr = jar.header_for_inner(&parsed, true, init_parsed.as_ref(), true, true);
+                if !cookie_hdr.is_empty() {
+                    dl_hdrs.push(("Cookie".into(), cookie_hdr));
+                }
             }
-        }
-        if !hdrs.is_empty() {
-            let _ = WinHttpAddRequestHeaders(req, &HSTRING::from(hdrs), WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
-        }
-        if WinHttpSendRequest(req, None, None, 0, 0, 0).and_then(|_| WinHttpReceiveResponse(req, std::ptr::null_mut())).is_err() {
-            return Err("Koneksi terputus");
-        }
-        let status = query_header(req, WINHTTP_QUERY_STATUS_CODE).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
-        if status >= 400 {
-            dl.can_resume.store(false, Ordering::Relaxed);
-            return Err("Server menolak unduhan ini");
-        }
-        if status == 200 && offset > 0 {
-            let ar = query_custom_header(req, "Accept-Ranges");
-            if !accepts_byte_ranges(ar.as_deref()) {
+            if let Some(ref ref_url) = cur_referer {
+                let downgrade = init_parsed
+                    .as_ref()
+                    .is_some_and(|rp| rp.scheme == "https" && parsed.scheme == "http");
+                if !ref_url.is_empty() && !downgrade {
+                    dl_hdrs.push(("Referer".into(), ref_url.clone()));
+                }
+            }
+            if !dnr_req_ops.is_empty() {
+                apply_header_ops(&mut dl_hdrs, &dnr_req_ops);
+            }
+            for (k, v) in &dl_hdrs {
+                let sk = sanitize_hdr_val(k);
+                let sv = sanitize_hdr_val(v);
+                if !sk.is_empty() {
+                    hdrs.push_str(&format!("{sk}: {sv}\r\n"));
+                }
+            }
+            if !hdrs.is_empty() {
+                let _ = WinHttpAddRequestHeaders(
+                    req,
+                    &HSTRING::from(hdrs),
+                    WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+                );
+            }
+            if WinHttpSendRequest(req, None, None, 0, 0, 0)
+                .and_then(|_| WinHttpReceiveResponse(req, std::ptr::null_mut()))
+                .is_err()
+            {
+                return Err("Koneksi terputus");
+            }
+            if let Some(jar) = &dl.jar {
+                for sc in query_all_set_cookies(req) {
+                    jar.ingest_set_cookie(&parsed, &sc);
+                }
+            }
+            let status = query_header(req, WINHTTP_QUERY_STATUS_CODE)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if let Some(loc) = query_header(req, WINHTTP_QUERY_LOCATION) {
+                    let mut next_p = parsed
+                        .resolve(&loc)
+                        .filter(|p| matches!(p.scheme.as_str(), "http" | "https"))
+                        .ok_or_else(|| {
+                            dl.can_resume.store(false, Ordering::Relaxed);
+                            "Alamat tidak valid"
+                        })?;
+                    preserve_redirect_fragment(&parsed, &mut next_p);
+                    if !is_same_origin(&parsed, &next_p) {
+                        cur_referer = None;
+                    }
+                    emit_web_request(dl.ext.as_deref(), "onBeforeRedirect", dl.tab_id, || {
+                        json!({
+                            "requestId": req_id,
+                            "url": parsed.raw,
+                            "method": "GET",
+                            "type": "other",
+                            "timeStamp": now_epoch_ms(),
+                            "statusCode": status,
+                            "redirectUrl": next_p.raw,
+                            "responseHeaders": [],
+                        })
+                    });
+                    *cur_url = next_p.raw;
+                    continue;
+                }
+            }
+            if status >= 400 {
                 dl.can_resume.store(false, Ordering::Relaxed);
+                return Err("Server menolak unduhan ini");
             }
-        }
-        let cl = query_header(req, WINHTTP_QUERY_CONTENT_LENGTH).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
-        if status == 206 && cl > 0 {
-            dl.total.store(offset + cl, Ordering::Relaxed);
-        } else if cl > 0 {
-            dl.total.store(cl, Ordering::Relaxed);
-        }
-        if offset == 0 || status == 200 {
-            if let Some(cd) = query_header(req, WINHTTP_QUERY_CONTENT_DISPOSITION) {
-                if let Some(name) = parse_cd_name(&cd) {
-                    let safe = sanitize_name(&name);
-                    if let Ok(mut p) = dl.path.lock() {
-                        let same = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == safe);
-                        if offset == 0 || !same {
-                            *p = unique_path(&downloads_dir(), &safe);
+            *final_status = status;
+            if status == 200 && offset > 0 {
+                let ar = query_custom_header(req, "Accept-Ranges");
+                if !accepts_byte_ranges(ar.as_deref()) {
+                    dl.can_resume.store(false, Ordering::Relaxed);
+                }
+            }
+            let cl = query_header(req, WINHTTP_QUERY_CONTENT_LENGTH)
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            if status == 206 && cl > 0 {
+                dl.total.store(offset + cl, Ordering::Relaxed);
+            } else if cl > 0 {
+                dl.total.store(cl, Ordering::Relaxed);
+            }
+            if offset == 0 || status == 200 {
+                if let Some(cd) = query_header(req, WINHTTP_QUERY_CONTENT_DISPOSITION) {
+                    if let Some(name) = parse_cd_name(&cd) {
+                        let safe = sanitize_name(&name);
+                        if let Ok(mut p) = dl.path.lock() {
+                            let same = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == safe);
+                            if offset == 0 || !same {
+                                *p = unique_path(&downloads_dir(), &safe);
+                            }
                         }
                     }
                 }
             }
-        }
-        let dst = dl.path.lock().map_err(|_| "Berkas gagal ditulis")?.clone();
-        let part_path = crdownload_path(&dst);
-        let mut file = if offset > 0 && status == 206 {
-            if !part_path.exists() && dst.exists() {
-                let _ = std::fs::rename(&dst, &part_path);
-            }
-            let mut f = std::fs::OpenOptions::new().create(true).write(true).open(&part_path).map_err(|_| "Berkas gagal ditulis")?;
-            f.seek(SeekFrom::Start(offset as u64)).map_err(|_| "Berkas gagal ditulis")?;
-            dl.got.store(offset, Ordering::Relaxed);
-            f
-        } else {
-            dl.got.store(0, Ordering::Relaxed);
-            std::fs::File::create(&part_path).map_err(|_| "Berkas gagal ditulis")?
-        };
-        let mut buf = [0u8; 32 * 1024];
-        loop {
-            if dl.canceled.load(Ordering::Relaxed) {
-                dl.can_resume.store(false, Ordering::Relaxed);
-                drop(file);
-                let _ = std::fs::remove_file(&part_path);
-                return Err("Dibatalkan");
-            }
-            while dl.paused.load(Ordering::Relaxed) {
+            let dst = dl.path.lock().map_err(|_| "Berkas gagal ditulis")?.clone();
+            let part_path = crdownload_path(&dst);
+            let mut file = if offset > 0 && status == 206 {
+                if !part_path.exists() && dst.exists() {
+                    let _ = std::fs::rename(&dst, &part_path);
+                }
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .open(&part_path)
+                    .map_err(|_| "Berkas gagal ditulis")?;
+                f.seek(SeekFrom::Start(offset as u64)).map_err(|_| "Berkas gagal ditulis")?;
+                dl.got.store(offset, Ordering::Relaxed);
+                f
+            } else {
+                dl.got.store(0, Ordering::Relaxed);
+                std::fs::File::create(&part_path).map_err(|_| "Berkas gagal ditulis")?
+            };
+            let mut buf = [0u8; 32 * 1024];
+            loop {
                 if dl.canceled.load(Ordering::Relaxed) {
                     dl.can_resume.store(false, Ordering::Relaxed);
                     drop(file);
                     let _ = std::fs::remove_file(&part_path);
                     return Err("Dibatalkan");
                 }
-                std::thread::sleep(std::time::Duration::from_millis(80));
+                while dl.paused.load(Ordering::Relaxed) {
+                    if dl.canceled.load(Ordering::Relaxed) {
+                        dl.can_resume.store(false, Ordering::Relaxed);
+                        drop(file);
+                        let _ = std::fs::remove_file(&part_path);
+                        return Err("Dibatalkan");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+                let mut avail = 0u32;
+                if WinHttpQueryDataAvailable(req, &mut avail).is_err() {
+                    return Err("Koneksi terputus");
+                }
+                if avail == 0 {
+                    break;
+                }
+                let want = (avail as usize).min(buf.len()) as u32;
+                let mut got = 0u32;
+                if WinHttpReadData(req, buf.as_mut_ptr() as *mut _, want, &mut got).is_err() {
+                    return Err("Koneksi terputus");
+                }
+                if got == 0 {
+                    break;
+                }
+                file.write_all(&buf[..got as usize]).map_err(|_| "Berkas gagal ditulis")?;
+                dl.got.fetch_add(got as i64, Ordering::Relaxed);
             }
-            let mut avail = 0u32;
-            if WinHttpQueryDataAvailable(req, &mut avail).is_err() {
-                return Err("Koneksi terputus");
-            }
-            if avail == 0 {
-                break;
-            }
-            let want = (avail as usize).min(buf.len()) as u32;
-            let mut got = 0u32;
-            if WinHttpReadData(req, buf.as_mut_ptr() as *mut _, want, &mut got).is_err() {
-                return Err("Koneksi terputus");
-            }
-            if got == 0 {
-                break;
-            }
-            file.write_all(&buf[..got as usize]).map_err(|_| "Berkas gagal ditulis")?;
-            dl.got.fetch_add(got as i64, Ordering::Relaxed);
+            file.flush().map_err(|_| "Berkas gagal ditulis")?;
+            drop(file);
+            return finalize_dl_file(dl, &part_path, dst, &parsed.host);
         }
-        file.flush().map_err(|_| "Berkas gagal ditulis")?;
-        drop(file);
-        finalize_dl_file(dl, &part_path, dst, &parsed.host)
     }
+    dl.can_resume.store(false, Ordering::Relaxed);
+    Err("Koneksi terputus")
 }
 
 fn write_zone_identifier(path: &Path, host: &str) {
@@ -4159,5 +5323,267 @@ mod tests {
             .collect();
         assert_eq!(cookies, vec!["a=1; Path=/", "b=2; Path=/", "c=3; Path=/"]);
         assert_eq!(header_value(&hdrs, "vary").as_deref(), Some("Accept-Encoding, Origin"));
+    }
+
+    #[test]
+    fn is_likely_download_response_cases() {
+        assert!(!is_likely_download_response(404, "application/octet-stream", "attachment; filename=a.zip", "https://ex.com/a.zip"));
+        assert!(!is_likely_download_response(302, "application/octet-stream", "attachment", "https://ex.com/a.zip"));
+        assert!(is_likely_download_response(200, "text/plain", "Attachment; filename=\"note.txt\"", "https://ex.com/note.txt"));
+        assert!(is_likely_download_response(200, "application/octet-stream", "", "https://ex.com/dl"));
+        assert!(is_likely_download_response(200, "application/zip; charset=binary", "", "https://ex.com/dl"));
+        assert!(is_likely_download_response(200, "", "", "https://ex.com/release/app.zip?v=1#top"));
+        assert!(!is_likely_download_response(200, "", "", "https://ex.com/home"));
+        assert!(!is_likely_download_response(200, "image/png", "", "https://ex.com/pic.png"));
+        assert!(!is_likely_download_response(200, "video/mp4", "", "https://ex.com/clip.mp4"));
+        assert!(!is_likely_download_response(200, "audio/mpeg", "", "https://ex.com/song.mp3"));
+        assert!(!is_likely_download_response(200, "text/plain; charset=utf-8", "", "https://ex.com/readme.txt"));
+        assert!(!is_likely_download_response(200, "application/ld+json", "", "https://ex.com/data"));
+        assert!(!is_likely_download_response(200, "image/svg+xml", "", "https://ex.com/icon.svg"));
+    }
+
+    #[test]
+    fn http_response_text_bom_and_non_utf8_decoding() {
+        let mut resp = make_resp("https://example.com/", 200, vec![], &[0xEF, 0xBB, 0xBF, b'H', b'i']);
+        assert_eq!(resp.text(), "Hi");
+
+        resp.body = vec![0xFF, 0xFE, b'O', 0x00, b'K', 0x00, 0xE9, 0x00];
+        assert_eq!(resp.text(), "OKé");
+
+        resp.body = vec![0xFE, 0xFF, 0x00, b'O', 0x00, b'K', 0x00, 0xE9];
+        assert_eq!(resp.text(), "OKé");
+
+        resp.content_type = "text/html; charset=windows-1252".into();
+        resp.body = b"caf\xe9 \x80".to_vec();
+        assert_eq!(resp.text(), "café €");
+
+        resp.content_type = "text/html".into();
+        let mut sjis_html = b"<html><head><meta charset=\"shift_jis\"></head><body>".to_vec();
+        sjis_html.extend_from_slice(&[0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA]);
+        sjis_html.extend_from_slice(b"</body></html>");
+        resp.body = sjis_html;
+        assert!(resp.text().contains("日本語"));
+
+        let mut sjis_equiv = b"<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=Shift_JIS\"></head><body>".to_vec();
+        sjis_equiv.extend_from_slice(&[0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA]);
+        sjis_equiv.extend_from_slice(b"</body></html>");
+        resp.body = sjis_equiv;
+        assert!(resp.text().contains("日本語"));
+    }
+
+    #[test]
+    fn http_cache_vary_expires_and_cache_modes() {
+        let now = Instant::now();
+        let mut cache = HttpCache::new(8192);
+
+        let url_v = "https://example.com/api";
+        let resp_v = make_resp(
+            url_v,
+            200,
+            vec![("cache-control", "max-age=60"), ("etag", "\"e1\""), ("vary", "Origin, Cookie")],
+            b"user-a",
+        );
+        let req_a = vec![
+            ("Origin".into(), "https://app.example".into()),
+            ("Cookie".into(), "sid=aaa".into()),
+        ];
+        let req_b = vec![
+            ("Origin".into(), "https://app.example".into()),
+            ("Cookie".into(), "sid=bbb".into()),
+        ];
+        cache.store_with_req(url_v, &req_a, &resp_v, CacheMode::Default, now);
+        assert!(matches!(
+            cache.lookup_with_mode(url_v, &req_a, CacheMode::Default, now + Duration::from_secs(5)),
+            CacheLookup::Fresh(ref r) if r.body == b"user-a"
+        ));
+        assert!(matches!(
+            cache.lookup_with_mode(url_v, &req_b, CacheMode::Default, now + Duration::from_secs(5)),
+            CacheLookup::Miss
+        ));
+
+        assert!(matches!(
+            cache.lookup_with_mode(url_v, &req_a, CacheMode::Revalidate, now + Duration::from_secs(5)),
+            CacheLookup::Stale { etag: Some(ref t), .. } if t == "\"e1\""
+        ));
+        assert!(matches!(
+            cache.lookup_with_mode(url_v, &req_a, CacheMode::Bypass, now + Duration::from_secs(5)),
+            CacheLookup::Miss
+        ));
+
+        let url_star = "https://example.com/vary-star";
+        let resp_star = make_resp(
+            url_star,
+            200,
+            vec![("cache-control", "max-age=60"), ("vary", "*")],
+            b"secret",
+        );
+        cache.store_with_req(url_star, &[], &resp_star, CacheMode::Default, now);
+        assert!(matches!(
+            cache.lookup_with_mode(url_star, &[], CacheMode::Default, now),
+            CacheLookup::Miss
+        ));
+
+        let url_bypass = "https://example.com/bypass-store";
+        let resp_bypass = make_resp(url_bypass, 200, vec![("cache-control", "max-age=60")], b"data");
+        cache.store_with_req(url_bypass, &[], &resp_bypass, CacheMode::Bypass, now);
+        assert!(matches!(
+            cache.lookup_with_mode(url_bypass, &[], CacheMode::Default, now),
+            CacheLookup::Miss
+        ));
+
+        let url_exp = "https://example.com/expires";
+        let resp_exp = make_resp(
+            url_exp,
+            200,
+            vec![("expires", "Wed, 21 Oct 2099 07:28:00 GMT")],
+            b"future",
+        );
+        cache.store_with_req(url_exp, &[], &resp_exp, CacheMode::Default, now);
+        assert!(matches!(
+            cache.lookup_with_mode(url_exp, &[], CacheMode::Default, now + Duration::from_secs(10)),
+            CacheLookup::Fresh(ref r) if r.body == b"future"
+        ));
+
+        let url_past = "https://example.com/expired";
+        let resp_past = make_resp(
+            url_past,
+            200,
+            vec![("expires", "Thu, 01 Jan 1970 00:00:00 GMT")],
+            b"old",
+        );
+        cache.store_with_req(url_past, &[], &resp_past, CacheMode::Default, now);
+        assert!(matches!(
+            cache.lookup_with_mode(url_past, &[], CacheMode::Default, now),
+            CacheLookup::Miss
+        ));
+    }
+
+    #[test]
+    fn redirect_transition_rfc9110_and_header_stripping() {
+        let from = ParsedUrl::parse("https://a.example/start#sec1").unwrap();
+        let mut to_cross = ParsedUrl::parse("https://b.example/next").unwrap();
+        let mut method = "POST".to_string();
+        let mut body = Some(b"payload".to_vec());
+        let mut headers = vec![
+            ("Authorization".into(), "Bearer tok".into()),
+            ("Cookie".into(), "sid=1".into()),
+            ("Content-Type".into(), "application/json".into()),
+            ("Content-Length".into(), "7".into()),
+            ("Content-Encoding".into(), "gzip".into()),
+            ("Content-Language".into(), "en".into()),
+            ("X-Keep".into(), "yes".into()),
+        ];
+
+        apply_http_redirect_transition(302, &from, &mut to_cross, &mut method, &mut body, &mut headers);
+        assert_eq!(method, "GET");
+        assert!(body.is_none());
+        assert_eq!(to_cross.fragment.as_deref(), Some("sec1"));
+        assert_eq!(to_cross.raw, "https://b.example/next#sec1");
+        assert_eq!(headers, vec![("X-Keep".into(), "yes".into())]);
+
+        let mut to_same = ParsedUrl::parse("https://a.example/put-target#override").unwrap();
+        let mut put_method = "PUT".to_string();
+        let mut put_body = Some(b"data".to_vec());
+        let mut put_headers = vec![
+            ("Authorization".into(), "Bearer tok".into()),
+            ("Content-Type".into(), "text/plain".into()),
+        ];
+        apply_http_redirect_transition(301, &from, &mut to_same, &mut put_method, &mut put_body, &mut put_headers);
+        assert_eq!(put_method, "PUT");
+        assert_eq!(put_body.as_deref(), Some(b"data".as_slice()));
+        assert_eq!(to_same.fragment.as_deref(), Some("override"));
+        assert_eq!(to_same.raw, "https://a.example/put-target#override");
+        assert_eq!(put_headers.len(), 2);
+
+        let mut to_303 = ParsedUrl::parse("https://a.example/after").unwrap();
+        apply_http_redirect_transition(303, &from, &mut to_303, &mut put_method, &mut put_body, &mut put_headers);
+        assert_eq!(put_method, "GET");
+        assert!(put_body.is_none());
+        assert_eq!(put_headers, vec![("Authorization".into(), "Bearer tok".into())]);
+
+        let mut to_307 = ParsedUrl::parse("https://a.example/keep").unwrap();
+        let mut post_method = "POST".to_string();
+        let mut post_body = Some(b"abc".to_vec());
+        let mut post_headers = vec![("Content-Type".into(), "text/plain".into())];
+        apply_http_redirect_transition(307, &from, &mut to_307, &mut post_method, &mut post_body, &mut post_headers);
+        assert_eq!(post_method, "POST");
+        assert_eq!(post_body.as_deref(), Some(b"abc".as_slice()));
+        assert_eq!(post_headers.len(), 1);
+    }
+
+    #[test]
+    fn caller_ext_id_and_web_request_blocking_hook_with_tab_id() {
+        struct ResetHooks;
+        impl Drop for ResetHooks {
+            fn drop(&mut self) {
+                set_web_request_blocking_hook(None);
+                set_web_request_sink(None);
+            }
+        }
+        let _guard = ResetHooks;
+
+        let dir = std::env::temp_dir().join(format!("madify-net-ext-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ext_dir = dir.join("ext_self");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"SelfTest","version":"1.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(ext_dir.join("secret.txt"), b"top-secret").unwrap();
+
+        let jar = CookieJar::new(None);
+        let rt = ExtRuntime::new(dir.clone(), "en", Arc::clone(&jar));
+        rt.reload_one("ext_self", &ext_dir, true).unwrap();
+
+        let mut ext_req = HttpRequest::get("chrome-extension://ext_self/secret.txt");
+        assert_eq!(
+            fetch(&ext_req, &jar, Some(&rt), false, Some("https://site.example/"), "xmlhttprequest", &|| {})
+                .unwrap_err()
+                .code,
+            403
+        );
+        ext_req.caller_ext_id = Some("ext_self".into());
+        let ok_resp = fetch(&ext_req, &jar, Some(&rt), false, Some("https://site.example/"), "xmlhttprequest", &|| {})
+            .unwrap();
+        assert_eq!(ok_resp.body, b"top-secret");
+
+        rt.add_web_request_listener_id("ext_self", "onBeforeRequest", vec!["<all_urls>".into()], vec![], None, true);
+        rt.add_web_request_listener_id("ext_self", "onErrorOccurred", vec!["<all_urls>".into()], vec![], None, false);
+
+        let seen_events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let seen_c = Arc::clone(&seen_events);
+        set_web_request_sink(Some(Arc::new(move |ev, details| {
+            seen_c.lock().unwrap().push((ev.to_string(), details));
+        })));
+
+        set_web_request_blocking_hook(Some(Arc::new(|ev, details| {
+            if ev == "onBeforeRequest" && details["url"].as_str() == Some("https://blocked.example/x") {
+                return Some(json!({ "cancel": true }));
+            }
+            if ev == "onBeforeRequest" && details["url"].as_str() == Some("https://redir.example/x") {
+                return Some(json!({ "redirectUrl": "data:text/plain,intercepted" }));
+            }
+            None
+        })));
+
+        let mut cancel_req = HttpRequest::get("https://blocked.example/x");
+        cancel_req.tab_id = Some(42);
+        let err = fetch(&cancel_req, &jar, Some(&rt), false, None, "xmlhttprequest", &|| {}).unwrap_err();
+        assert_eq!(err.code, ERR_BLOCKED);
+
+        let mut redir_req = HttpRequest::get("https://redir.example/x");
+        redir_req.tab_id = Some(77);
+        let redir_resp = fetch(&redir_req, &jar, Some(&rt), false, None, "xmlhttprequest", &|| {}).unwrap();
+        assert_eq!(redir_resp.text(), "intercepted");
+        assert!(redir_resp.redirected);
+
+        let events = seen_events.lock().unwrap();
+        assert!(events.iter().any(|(ev, d)| ev == "onBeforeRequest" && d["tabId"] == 42 && d["frameId"] == 0));
+        assert!(events.iter().any(|(ev, d)| ev == "onErrorOccurred" && d["tabId"] == 42 && d["frameId"] == 0));
+        assert!(events.iter().any(|(ev, d)| ev == "onBeforeRequest" && d["tabId"] == 77 && d["frameId"] == 0));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

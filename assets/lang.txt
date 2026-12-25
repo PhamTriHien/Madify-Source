@@ -465,3 +465,8 @@ Simpan tautan sebagai...|Save link as...|Guardar enlace como...|链接另存为.
 Simpan gambar sebagai...|Save image as...|Guardar imagen como...|图片另存为...|حفظ الصورة باسم...|Lưu hình ảnh dưới dạng...
 Lihat sumber halaman|View page source|Ver código fuente de la página|查看网页源代码|عرض مصدر الصفحة|Xem nguồn trang
 Inspeksi|Inspect|Inspeccionar|检查|فحص|Kiểm tra
+Unduhan diblokir|Download blocked|Descarga bloqueada|下载已被拦截|تم حظر التنزيل|Tải xuống bị chặn
+Popup Ekstensi|Extension popup|Ventana emergente de extensión|扩展程序弹窗|نافذة الإضافة المنبثقة|Cửa sổ bật lên của tiện ích
+Salin alamat tautan|Copy link address|Copiar dirección del enlace|复制链接地址|نسخ عنوان الرابط|Sao chép địa chỉ liên kết
+Salin alamat gambar|Copy image address|Copiar dirección de la imagen|复制图片地址|نسخ عنوان الصورة|Sao chép địa chỉ hình ảnh
+Simpan halaman|Save page|Guardar página|保存页面|حفظ الصفحة|Lưu trang

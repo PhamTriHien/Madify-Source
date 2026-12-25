@@ -1,28 +1,31 @@
 use crate::app::{key_to_cmd, main_hwnd_raw, post, post_cross, CrossEv, Ev, ExtEv, WM_ENGINE};
 use crate::gfx::{Canvas, Image, Surface};
 use crate::web::css::{self, BackgroundImage, CssSheet, CursorKind, FontFaceRule};
-use crate::web::dom::{Document, NodeId};
-use crate::web::ext_runtime::{ExtRuntime, HostCmd};
+use crate::web::dom::{Document, NodeId, SelectedFile};
+use crate::web::ext_runtime::{format_context_menu_title, BgLoadSpec, ExtRuntime, HostCmd};
 use crate::web::html;
 use crate::web::js::{
     extract_module_imports, JsEngine, JsVal, LayoutBridge, MediaStateSnapshot, MouseEvInit,
     OriginStorage, OutAction, OutExtMsg, OutMediaCmd, OutWsCmd, PromiseHandle, RuntimeMsgResult,
 };
 use crate::web::layout::{
-    self, collect_media_boxes, extract_selected_text, find_scrollable_at, find_text_matches,
-    hit_test, max_content_width, sticky_delta, BoxKind, LayoutBox, RectF, TextMetrics,
+    self, extract_selected_text_2d, find_scrollable_at, find_text_matches_ext, hit_test,
+    max_content_width, sticky_delta, BoxKind, FindMatch, LayoutBox, RectF, TextMetrics, TextSel,
 };
 use crate::web::net::{
-    self, CookieJar, HttpRequest, HttpResponse, WsEvent, WsOut, DEFAULT_UA, ERR_BLOCKED, ERR_DNS,
-    ERR_TIMEOUT, ERR_TLS,
+    self, CacheMode, CookieJar, HttpRequest, HttpResponse, WsEvent, WsOut, DEFAULT_UA, ERR_BLOCKED,
+    ERR_DNS, ERR_TIMEOUT, ERR_TLS,
 };
 use crate::web::os_d2d;
 use crate::web::os_media;
 use crate::web::paint::{
-    render_inspector_overlay, render_page_ext, render_page_ext_caret, FindOverlay, FontCache,
-    InputCaret, InspectorOverlay, QuickTip,
+    render_inspector_overlay, render_page_v2, FindOverlay, FontCache, InputCaret, InspectorOverlay,
+    PaintOverlay, QuickTip,
 };
-use crate::web::url::{b64_decode, b64_encode, encode_form_component, percent_decode, percent_decode_bytes, ParsedUrl};
+use crate::web::url::{
+    b64_decode, b64_encode, encode_form_component, encode_uri_component, percent_decode,
+    percent_decode_bytes, ParsedUrl,
+};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -31,8 +34,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, COLORREF, E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, DeleteDC, EndPaint, GetCurrentObject, GetDC, GetDIBits,
     GetDeviceCaps, InvalidateRect, ReleaseDC, ScreenToClient, StretchBlt, BITMAPINFO,
@@ -54,8 +59,10 @@ use windows::Win32::System::Threading::{
     OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::Controls::Dialogs::{
-    PrintDlgW, PD_NOSELECTION, PD_NOPAGENUMS, PD_RETURNDC, PD_USEDEVMODECOPIESANDCOLLATE,
-    PRINTDLGW,
+    ChooseColorW, GetOpenFileNameW, GetSaveFileNameW, PrintDlgW, CC_FULLOPEN, CC_RGBINIT,
+    CHOOSECOLORW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW, PD_NOSELECTION, PD_NOPAGENUMS,
+    PD_RETURNDC, PD_USEDEVMODECOPIESANDCOLLATE, PRINTDLGW,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -144,15 +151,55 @@ extern "system" {
     fn EndDoc(hdc: HDC) -> i32;
 }
 
+const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
+const WM_IME_ENDCOMPOSITION: u32 = 0x010E;
+const WM_IME_COMPOSITION: u32 = 0x010F;
+const GCS_COMPSTR: u32 = 0x0008;
+const GCS_RESULTSTR: u32 = 0x0800;
+const CFS_POINT: u32 = 0x0002;
+const VK_PROCESSKEY: u16 = 0x00E5;
+
+#[repr(C)]
+struct CompositionForm {
+    dw_style: u32,
+    pt_current_pos: POINT,
+    rc_area: RECT,
+}
+
+#[link(name = "imm32")]
+extern "system" {
+    fn ImmGetContext(hwnd: HWND) -> isize;
+    fn ImmReleaseContext(hwnd: HWND, himc: isize) -> i32;
+    fn ImmGetCompositionStringW(himc: isize, dw_index: u32, lp_buf: *mut u16, dw_buf_len: u32) -> i32;
+    fn ImmSetCompositionWindow(himc: isize, lp_comp_form: *const CompositionForm) -> i32;
+}
+
+unsafe fn read_imm_string(himc: isize, index: u32) -> String {
+    let byte_len = ImmGetCompositionStringW(himc, index, std::ptr::null_mut(), 0);
+    if byte_len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (byte_len as usize) / 2];
+    let got = ImmGetCompositionStringW(himc, index, buf.as_mut_ptr(), byte_len as u32);
+    if got <= 0 {
+        return String::new();
+    }
+    buf.truncate((got as usize) / 2);
+    String::from_utf16_lossy(&buf)
+}
+
 pub struct EngineEnv {
     pub ext: Arc<ExtRuntime>,
     pub jar: Arc<CookieJar>,
     pub local_storage: Arc<OriginStorage>,
+    private: bool,
+    ext_initialized: Cell<bool>,
+    known_ext_ids: RefCell<HashSet<String>>,
     bg_engines: RefCell<HashMap<String, JsEngine>>,
     bg_modules: RefCell<HashMap<String, ModuleGraph>>,
     bg_ws_txs: RefCell<HashMap<(String, u64), mpsc::Sender<WsOut>>>,
     pending_async_replies: RefCell<HashMap<u64, (Option<u64>, bool, (String, String), PromiseHandle)>>,
-    deferred_ext_msgs: RefCell<VecDeque<(Option<u64>, Option<String>, Vec<OutExtMsg>)>>,
+    deferred_ext_msgs: RefCell<VecDeque<(Option<u64>, Option<String>, bool, String, Vec<OutExtMsg>)>>,
     host_rpc_waiters: RefCell<HashMap<u64, JsTarget>>,
     next_reply_id: Cell<u64>,
     port_owners: RefCell<HashMap<u64, ((String, String), Option<u64>, bool)>>,
@@ -185,6 +232,7 @@ enum NetEvent {
     ImgLoaded { tab_id: u64, seq: u64, src: String, ct: String, bytes: Vec<u8>, ok: bool },
     ScriptLoaded { tab_id: u64, seq: u64, url: String, code: String, is_module: bool, ok: bool },
     ModuleDepLoaded { tab_id: u64, seq: u64, url: String, code: Result<String, String> },
+    IframeLoaded { tab_id: u64, seq: u64, node: NodeId, url: String, html: String, ok: bool },
     JsFetchDone { target: JsTarget, seq: u64, fetch_id: u64, result: Result<HttpResponse, net::NetErr> },
     SubresourceMedia { tab_id: u64, seq: u64, resp: HttpResponse },
     MediaFetched {
@@ -196,10 +244,11 @@ enum NetEvent {
         ext_hint: String,
         bytes: Vec<u8>,
     },
-    FaviconLoaded { tab_id: u64, bytes: Vec<u8>, ct: String },
+    FaviconLoaded { tab_id: u64, seq: u64, bytes: Vec<u8>, ct: String },
     WsEvent { target: JsTarget, seq: u64, ws_id: u64, ev: WsEvent },
     CookieChanged(Value),
     WebRequest { event: String, details: Value },
+    WebRequestBlocking { event: String, details: Value, reply_tx: mpsc::SyncSender<Option<Value>> },
 }
 
 #[derive(Default)]
@@ -328,6 +377,213 @@ pub fn sync_adblock() {
     });
 }
 
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn base_mime(ct: &str) -> String {
+    ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+}
+
+fn infer_mime_from_path(p: &Path) -> &'static str {
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "txt" | "log" | "md" => "text/plain",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "csv" => "text/csv",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        _ => "application/octet-stream",
+    }
+}
+
+fn caller_ext_from_url(url: &str) -> Option<String> {
+    ParsedUrl::parse(url)
+        .filter(|u| u.scheme == "chrome-extension" && !u.host.is_empty())
+        .map(|u| u.host)
+}
+
+fn is_node_attached(doc: &Document, mut id: NodeId) -> bool {
+    if id == doc.root {
+        return true;
+    }
+    while let Some(p) = doc.parent_of(id) {
+        if p == doc.root {
+            return true;
+        }
+        id = p;
+    }
+    false
+}
+
+fn ancestor_chain(doc: &Document, mut id: NodeId) -> Vec<NodeId> {
+    let mut chain = Vec::new();
+    loop {
+        chain.push(id);
+        match doc.parent_of(id) {
+            Some(p) => id = p,
+            None => break,
+        }
+    }
+    chain
+}
+
+fn origin_matches(target_origin: &str, dest_url: &str) -> bool {
+    if target_origin == "*" {
+        return true;
+    }
+    let Some(want) = ParsedUrl::parse(target_origin).map(|u| u.origin()) else {
+        return false;
+    };
+    ParsedUrl::parse(dest_url).map(|u| u.origin()).as_deref() == Some(want.as_str())
+}
+
+fn dispatch_window_message(js: &mut JsEngine, data: &Value, origin: &str) {
+    let data_json = serde_json::to_string(data)
+        .unwrap_or_else(|_| "null".into())
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    let origin_json = serde_json::to_string(origin)
+        .unwrap_or_else(|_| "\"null\"".into())
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    let code = format!(
+        "window.dispatchEvent(new MessageEvent(\"message\",{{data:{data_json},origin:{origin_json},lastEventId:\"\"}}));"
+    );
+    let _ = js.eval(&code);
+}
+
+fn pick_open_files_dialog(owner: HWND, multiple: bool) -> Vec<PathBuf> {
+    let filter: Vec<u16> = "All Files (*.*)\0*.*\0\0".encode_utf16().collect();
+    let mut buf = vec![0u16; 32_768];
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        Flags: OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_EXPLORER
+            | if multiple { OFN_ALLOWMULTISELECT } else { Default::default() },
+        ..Default::default()
+    };
+    if !unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    while start < buf.len() {
+        let end = buf[start..].iter().position(|&c| c == 0).unwrap_or(0);
+        if end == 0 {
+            break;
+        }
+        parts.push(String::from_utf16_lossy(&buf[start..start + end]));
+        start += end + 1;
+    }
+    match parts.len() {
+        0 => Vec::new(),
+        1 => vec![PathBuf::from(&parts[0])],
+        _ => {
+            let dir = PathBuf::from(&parts[0]);
+            parts[1..].iter().map(|f| dir.join(f)).collect()
+        }
+    }
+}
+
+fn pick_save_html_dialog(owner: HWND, suggested_name: &str) -> Option<PathBuf> {
+    let filter: Vec<u16> = "HTML (*.html)\0*.html\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let def_ext: Vec<u16> = "html\0".encode_utf16().collect();
+    let mut buf = vec![0u16; 4096];
+    let init: Vec<u16> = suggested_name.encode_utf16().collect();
+    let copy_len = init.len().min(buf.len() - 1);
+    buf[..copy_len].copy_from_slice(&init[..copy_len]);
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrDefExt: PCWSTR(def_ext.as_ptr()),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    if !unsafe { GetSaveFileNameW(&mut ofn) }.as_bool() {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let path_str = String::from_utf16_lossy(&buf[..end]);
+    (!path_str.is_empty()).then(|| PathBuf::from(path_str))
+}
+
+fn parse_hex_color_ref(s: &str) -> COLORREF {
+    let hex = s.trim().trim_start_matches('#');
+    if hex.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&hex[0..2], 16),
+            u8::from_str_radix(&hex[2..4], 16),
+            u8::from_str_radix(&hex[4..6], 16),
+        ) {
+            return COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16));
+        }
+    }
+    COLORREF(0)
+}
+
+fn pick_color_dialog(owner: HWND, current: &str) -> Option<String> {
+    let mut cust = [COLORREF(0x00ff_ffff); 16];
+    let mut cc = CHOOSECOLORW {
+        lStructSize: size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: owner,
+        rgbResult: parse_hex_color_ref(current),
+        lpCustColors: cust.as_mut_ptr(),
+        Flags: CC_FULLOPEN | CC_RGBINIT,
+        ..Default::default()
+    };
+    if !unsafe { ChooseColorW(&mut cc) }.as_bool() {
+        return None;
+    }
+    let v = cc.rgbResult.0;
+    let r = v & 0xff;
+    let g = (v >> 8) & 0xff;
+    let b = (v >> 16) & 0xff;
+    Some(format!("#{r:02x}{g:02x}{b:02x}"))
+}
+
 fn fnv1a_bytes(parts: &[&[u8]]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for part in parts {
@@ -335,19 +591,6 @@ fn fnv1a_bytes(parts: &[&[u8]]) -> u64 {
             h ^= b as u64;
             h = h.wrapping_mul(0x0100_0000_01b3);
         }
-    }
-    h
-}
-
-fn inline_styles_hash(styles: &[String]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for s in styles {
-        for &b in s.as_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-        h ^= 0xff;
-        h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h
 }
@@ -630,6 +873,7 @@ fn adclean_js(host: &str) -> Option<&'static str> {
 const scrub=o=>{if(!o||typeof o!=="object")return o;delete o.adPlacements;delete o.adSlots;delete o.playerAds;delete o.adBreakHeartbeatParams;if(o.playerResponse)scrub(o.playerResponse);return o;};
 const jp=JSON.parse;
 JSON.parse=(t,r)=>{const v=jp(t,r);if(v&&typeof v==="object"&&(v.adPlacements||v.adSlots||v.playerAds||v.playerResponse))scrub(v);return v;};
+if(typeof Response!=="undefined"&&Response.prototype&&Response.prototype.json){const rj=Response.prototype.json;Response.prototype.json=function(){return rj.call(this).then(v=>{if(v&&typeof v==="object"&&(v.adPlacements||v.adSlots||v.playerAds||v.playerResponse))scrub(v);return v;});};}
 let _ytpr=window.ytInitialPlayerResponse;
 if(_ytpr)scrub(_ytpr);
 try{Object.defineProperty(window,"ytInitialPlayerResponse",{configurable:true,get(){return _ytpr;},set(v){_ytpr=scrub(v);}});}catch(_){}
@@ -691,6 +935,7 @@ const STORE_BANNER_PREFIXES: &[&str] = &[
 fn is_chrome_web_store(url: &str) -> bool {
     url.starts_with("https://chromewebstore.google.com/")
         || url.starts_with("https://chrome.google.com/webstore/")
+        || url.starts_with("https://microsoftedge.microsoft.com/addons/")
 }
 
 fn is_store_bad(text: &str) -> bool {
@@ -811,11 +1056,34 @@ pub fn create_env(dir: &Path, dns: &str, _grab: &str, _lean: bool, private: bool
             let _ = tx_wr.send(NetEvent::WebRequest { event: ev.to_string(), details });
             wake_engine();
         })));
+        let ui_tid = std::thread::current().id();
+        let tx_block = net_tx.clone();
+        net::set_web_request_blocking_hook(Some(Arc::new(move |ev, details| {
+            if std::thread::current().id() == ui_tid {
+                return None;
+            }
+            let (rtx, rrx) = mpsc::sync_channel::<Option<Value>>(1);
+            if tx_block
+                .send(NetEvent::WebRequestBlocking {
+                    event: ev.to_string(),
+                    details,
+                    reply_tx: rtx,
+                })
+                .is_err()
+            {
+                return None;
+            }
+            wake_engine();
+            rrx.recv_timeout(Duration::from_millis(500)).ok().flatten()
+        })));
     }
     let env = Rc::new(EngineEnv {
         ext,
         jar,
         local_storage,
+        private,
+        ext_initialized: Cell::new(false),
+        known_ext_ids: RefCell::new(HashSet::new()),
         bg_engines: RefCell::new(HashMap::new()),
         bg_modules: RefCell::new(HashMap::new()),
         bg_ws_txs: RefCell::new(HashMap::new()),
@@ -840,23 +1108,36 @@ pub struct ViewHandle {
 impl ViewHandle {
     pub fn close(&self) {
         PAGES.with(|p| { p.borrow_mut().remove(&(self.hwnd.0 as isize)); });
-        let (env, tab_id, is_private, jar, ls, had_audio, had_fs) = {
+        let (env, tab_id, burn, jar, ls, ss, had_audio, had_fs) = {
             let mut st = self.state.borrow_mut();
             st.shutdown_media();
             st.ws_txs.clear();
+            st.subframes.clear();
+            st.requested_iframes.clear();
             let ha = st.last_audio_playing;
             st.last_audio_playing = false;
             let hf = st.fullscreen_node.take().is_some();
-            (st.env.clone(), st.tab_id, st.private, st.jar.clone(), st.local_storage.clone(), ha, hf)
+            (
+                st.env.clone(),
+                st.tab_id,
+                st.burn,
+                st.jar.clone(),
+                st.local_storage.clone(),
+                st.session_storage.clone(),
+                ha,
+                hf,
+            )
         };
         cleanup_tab_ext_state(&env, tab_id);
         if had_audio { post(Ev::Audio(tab_id, false)); }
         if had_fs { post(Ev::PageFullscreen(tab_id, false)); }
-        if is_private {
+        ss.clear();
+        if burn {
             jar.clear();
             ls.clear();
         }
         env.ext.clear_tab_action_state(tab_id);
+        env.ext.clear_tab_dnr_state(tab_id);
         unsafe { let _ = DestroyWindow(self.hwnd); }
         rearm_loop_timer(&env);
     }
@@ -865,6 +1146,23 @@ impl ViewHandle {
 enum PendingScript {
     Inline(String),
     External(String),
+}
+
+struct SubFrame {
+    url: String,
+    doc: Rc<RefCell<Document>>,
+    sheets: Vec<CssSheet>,
+    layout: Option<LayoutBox>,
+    js: JsEngine,
+    scroll_x: f32,
+    scroll_y: f32,
+    total_w: f32,
+    total_h: f32,
+    surface: Option<Surface>,
+    last_w: i32,
+    last_h: i32,
+    loaded: bool,
+    dirty: bool,
 }
 
 struct ReaderOverlay {
@@ -890,16 +1188,19 @@ struct QuickTipData {
 
 const TR_BATCH_MAX: usize = 32;
 const MAX_DOC_IMAGES: usize = 96;
+const MAX_SUBFRAMES: usize = 16;
 
 struct PageState {
     tab_id: u64,
     hwnd: HWND,
     env: Env,
+    burn: bool,
     private: bool,
     tab_visible: bool,
     paper_rgb: u32,
     jar: Arc<CookieJar>,
     local_storage: Arc<OriginStorage>,
+    session_storage: Arc<OriginStorage>,
     layout_bridge: Rc<RefCell<LayoutBridge>>,
     media_states: Rc<RefCell<HashMap<NodeId, MediaStateSnapshot>>>,
     media_players: HashMap<NodeId, os_media::MediaPlayer>,
@@ -913,19 +1214,26 @@ struct PageState {
     box_scrolls: HashMap<NodeId, (f32, f32)>,
     ws_txs: HashMap<u64, mpsc::Sender<WsOut>>,
     doc: Rc<RefCell<Document>>,
+    raw_html: String,
     sheets: Vec<(Option<(String, String)>, CssSheet)>,
+    loaded_css: HashMap<String, CssSheet>,
+    inline_sheet_cache: HashMap<(NodeId, u64), CssSheet>,
+    last_style_sig: u64,
     layout: Option<LayoutBox>,
     total_w: f32,
     total_h: f32,
     images: HashMap<String, Rc<Image>>,
     requested_images: HashSet<String>,
     requested_css: HashSet<String>,
-    seen_inline_style_hash: u64,
+    favicon_queue: VecDeque<String>,
     seen_scripts: HashSet<NodeId>,
     last_title: String,
     in_observer_flush: bool,
     js: JsEngine,
     ext_worlds: HashMap<(String, String), JsEngine>,
+    ready_state: &'static str,
+    subframes: HashMap<NodeId, SubFrame>,
+    requested_iframes: HashMap<NodeId, String>,
     requested_fonts: HashSet<String>,
     modules: ModuleGraph,
     pending_scripts: VecDeque<PendingScript>,
@@ -935,6 +1243,8 @@ struct PageState {
     last_dom_ver: u64,
     doc_seq: u64,
     pending_nav: Option<(u64, String, bool, String)>,
+    pending_nav_is_post: bool,
+    subresource_cache_mode: CacheMode,
     pending_replace: bool,
     pending_hist_idx: Option<usize>,
     ready_dispatched: bool,
@@ -962,13 +1272,17 @@ struct PageState {
     mouse_down_node: Option<NodeId>,
     mouse_down_pos: (f32, f32),
     cursor: CursorKind,
-    drag_start: Option<f32>,
-    selection: Option<(f32, f32)>,
+    drag_start: Option<(f32, f32)>,
+    selection: Option<TextSel>,
     last_mouse: (i32, i32),
     find_open: bool,
+    find_focused: bool,
+    find_sel_all: bool,
     find_query: String,
-    find_matches: Vec<RectF>,
+    find_matches: Vec<FindMatch>,
     find_idx: usize,
+    high_surrogate: Option<u16>,
+    ime_preedit: String,
     quick_on: bool,
     quick_rid: u64,
     quick_pos: (i32, i32),
@@ -993,12 +1307,158 @@ struct PageState {
 }
 
 impl PageState {
+    fn effective_scale(&self) -> f32 {
+        self.zoom.max(0.25) * self.dpr().max(1.0)
+    }
+
+    fn sync_page_selection_text(&self) {
+        let txt = self
+            .selection
+            .and_then(|sel| {
+                self.layout
+                    .as_ref()
+                    .map(|r| extract_selected_text_2d(r, sel, &HashMap::new()))
+            })
+            .unwrap_or_default();
+        self.layout_bridge.borrow_mut().selection_text = txt;
+    }
+
+    fn set_ready_state_all(&mut self, state: &'static str) {
+        self.ready_state = state;
+        self.js.set_ready_state(state);
+        for w in self.ext_worlds.values_mut() {
+            w.set_ready_state(state);
+        }
+    }
+
+    fn update_media_queries_all(&mut self) {
+        self.js.update_media_queries();
+        for w in self.ext_worlds.values_mut() {
+            w.update_media_queries();
+        }
+    }
+
+    fn dispatch_window_event_all(&mut self, ev_type: &str) {
+        self.js.dispatch_window_event(ev_type);
+        for w in self.ext_worlds.values_mut() {
+            w.dispatch_window_event(ev_type);
+        }
+    }
+
+    fn dispatch_event_all(&mut self, node: NodeId, ev_type: &str) -> bool {
+        self.js.dispatch_event(node, ev_type);
+        let mut prevented = self.js.was_prevented();
+        for w in self.ext_worlds.values_mut() {
+            w.dispatch_event(node, ev_type);
+            prevented |= w.was_prevented();
+        }
+        prevented
+    }
+
+    fn dispatch_mouse_event_all(&mut self, target: NodeId, ev_type: &str, init: &MouseEvInit) -> bool {
+        self.js.dispatch_mouse_event(target, ev_type, init);
+        let mut prevented = self.js.was_prevented();
+        for w in self.ext_worlds.values_mut() {
+            w.dispatch_mouse_event(target, ev_type, init);
+            prevented |= w.was_prevented();
+        }
+        prevented
+    }
+
+    fn dispatch_wheel_event_all(&mut self, target: NodeId, init: &MouseEvInit, dx: f32, dy: f32) -> bool {
+        self.js.dispatch_wheel_event(target, init, dx, dy);
+        let mut prevented = self.js.was_prevented();
+        for w in self.ext_worlds.values_mut() {
+            w.dispatch_wheel_event(target, init, dx, dy);
+            prevented |= w.was_prevented();
+        }
+        prevented
+    }
+
+    fn dispatch_focus_event_all(&mut self, target: NodeId, ev_type: &str, related: Option<NodeId>) {
+        self.js.dispatch_focus_event(target, ev_type, related);
+        for w in self.ext_worlds.values_mut() {
+            w.dispatch_focus_event(target, ev_type, related);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_keyboard_event_all(
+        &mut self,
+        target: NodeId,
+        ev_type: &str,
+        key: &str,
+        code: &str,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    ) -> bool {
+        self.js.dispatch_keyboard_event(target, ev_type, key, code, ctrl, shift, alt);
+        let mut prevented = self.js.was_prevented();
+        for w in self.ext_worlds.values_mut() {
+            w.dispatch_keyboard_event(target, ev_type, key, code, ctrl, shift, alt);
+            prevented |= w.was_prevented();
+        }
+        prevented
+    }
+
+    fn dispatch_media_event_all(&mut self, target: NodeId, ev_type: &str) {
+        self.js.dispatch_media_event(target, ev_type);
+        for w in self.ext_worlds.values_mut() {
+            w.dispatch_media_event(target, ev_type);
+        }
+    }
+
+    fn set_fullscreen_state(&mut self, target: Option<NodeId>, notify_host: bool, from_js: bool) {
+        if self.fullscreen_node == target {
+            if !from_js && target.is_none() {
+                let _ = self.js.eval("if(document.fullscreenElement)document.exitFullscreen();");
+                self.js.ctx.out_media_cmds.retain(|c| !matches!(c, OutMediaCmd::ExitFullscreen));
+            }
+            return;
+        }
+        let prev = self.fullscreen_node;
+        self.fullscreen_node = target;
+        if !from_js {
+            if let Some(nid) = target {
+                let vid_idx = {
+                    let d = self.doc.borrow();
+                    d.get_elements_by_tag_name(d.root, "video")
+                        .iter()
+                        .position(|&id| id == nid)
+                };
+                if let Some(i) = vid_idx {
+                    let _ = self.js.eval(&format!(
+                        "var __mfv=document.getElementsByTagName('video')[{i}];if(__mfv&&__mfv.requestFullscreen)__mfv.requestFullscreen();"
+                    ));
+                    self.js
+                        .ctx
+                        .out_media_cmds
+                        .retain(|c| !matches!(c, OutMediaCmd::RequestFullscreen(n) if *n == nid));
+                }
+            } else {
+                let _ = self.js.eval("if(document.fullscreenElement)document.exitFullscreen();");
+                self.js
+                    .ctx
+                    .out_media_cmds
+                    .retain(|c| !matches!(c, OutMediaCmd::ExitFullscreen));
+            }
+        }
+        let ev_target = target.or(prev).unwrap_or_else(|| self.doc.borrow().root);
+        self.dispatch_event_all(ev_target, "fullscreenchange");
+        self.sync_media_bounds();
+        if notify_host {
+            post(Ev::PageFullscreen(self.tab_id, target.is_some()));
+        }
+        unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
+    }
+
     fn update_find_matches(&mut self) {
         if self.find_query.trim().is_empty() {
             self.find_matches.clear();
             self.find_idx = 0;
         } else if let Some(root) = self.layout.as_ref() {
-            self.find_matches = find_text_matches(root, &self.find_query);
+            self.find_matches = find_text_matches_ext(root, &self.find_query, &HashMap::new());
             if self.find_matches.is_empty() {
                 self.find_idx = 0;
             } else {
@@ -1011,15 +1471,20 @@ impl PageState {
 
     fn scroll_to_active_match(&mut self) {
         let Some(m) = self.find_matches.get(self.find_idx).copied() else { return };
+        if m.is_fixed {
+            return;
+        }
+        let mx = m.rect.x - m.scroll_dx;
+        let my = m.rect.y - m.scroll_dy;
         let vh = self.vh.max(1) as f32;
         let vw = self.vw.max(1) as f32;
         let max_sy = (self.total_h - vh).max(0.0);
         let max_sx = (self.total_w - vw).max(0.0);
-        if m.y < self.scroll_y + 40.0 || m.y + m.h > self.scroll_y + vh - 24.0 {
-            self.scroll_y = (m.y - vh * 0.35).clamp(0.0, max_sy);
+        if my < self.scroll_y + 40.0 || my + m.rect.h > self.scroll_y + vh - 24.0 {
+            self.scroll_y = (my - vh * 0.35).clamp(0.0, max_sy);
         }
-        if m.x < self.scroll_x || m.x + m.w > self.scroll_x + vw {
-            self.scroll_x = (m.x - 40.0).clamp(0.0, max_sx);
+        if mx < self.scroll_x || mx + m.rect.w > self.scroll_x + vw {
+            self.scroll_x = (mx - 40.0).clamp(0.0, max_sx);
         }
         self.on_root_scroll_changed();
     }
@@ -1027,7 +1492,7 @@ impl PageState {
     fn on_root_scroll_changed(&mut self) {
         self.sync_bridge_scroll();
         self.sync_media_bounds();
-        self.js.dispatch_window_event("scroll");
+        self.dispatch_window_event_all("scroll");
         self.flush_observers_and_outputs();
         rearm_loop_timer(&self.env);
     }
@@ -1043,8 +1508,25 @@ impl PageState {
         if self.in_observer_flush { return; }
         self.in_observer_flush = true;
         self.js.flush_observers();
+        for w in self.ext_worlds.values_mut() {
+            w.flush_observers();
+        }
         let mutated = self.doc.borrow().mutation_ver != self.last_dom_ver;
-        if mutated || !self.js.ctx.pending_fetches.is_empty() || !self.js.ctx.out_actions.is_empty() || !self.js.ctx.out_ws_cmds.is_empty() || self.js.ctx.canvas_dirty {
+        let any_ext_out = self.ext_worlds.values().any(|w| {
+            !w.ctx.pending_fetches.is_empty()
+                || !w.ctx.out_actions.is_empty()
+                || !w.ctx.out_ws_cmds.is_empty()
+                || !w.ctx.out_ext_msgs.is_empty()
+                || w.ctx.canvas_dirty
+        });
+        if mutated
+            || !self.js.ctx.pending_fetches.is_empty()
+            || !self.js.ctx.out_actions.is_empty()
+            || !self.js.ctx.out_ws_cmds.is_empty()
+            || !self.js.ctx.out_ext_msgs.is_empty()
+            || self.js.ctx.canvas_dirty
+            || any_ext_out
+        {
             self.flush_js_all();
             let seq = self.nav_seq;
             self.queue_doc_images(seq);
@@ -1054,18 +1536,107 @@ impl PageState {
     }
 
     fn sync_dynamic_inline_styles(&mut self) {
-        let styles = self.doc.borrow().inline_styles();
-        let h = inline_styles_hash(&styles);
-        if h != self.seen_inline_style_hash {
-            self.seen_inline_style_hash = h;
-            let base_str = self.base_url_override.clone().unwrap_or_else(|| self.url.clone());
-            self.sheets.retain(|(owner, _)| !matches!(owner, Some((o, k)) if o == "__page__" && k == "__dyn_inline__"));
-            for s in styles {
-                let sh = css::parse_css_with_base(&s, Some(base_str.clone()));
-                self.queue_sheet_imports(self.nav_seq, &sh);
-                self.queue_sheet_fonts(self.nav_seq, &sh);
-                self.sheets.push((Some(("__page__".into(), "__dyn_inline__".into())), sh));
+        let base_str = self.base_url_override.clone().unwrap_or_else(|| self.url.clone());
+        let base = ParsedUrl::parse(&base_str);
+        enum StyleEntry {
+            Inline(NodeId, u64, String),
+            Link(String),
+        }
+        let (entries, sig) = {
+            let d = self.doc.borrow();
+            let mut entries = Vec::new();
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            let mix = |h: &mut u64, bytes: &[u8]| {
+                for &b in bytes {
+                    *h ^= b as u64;
+                    *h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+            };
+            for id in d.iter_elements(d.root) {
+                let Some(e) = d.elem(id) else { continue };
+                if e.tag == "style" {
+                    let css_txt = d.text_content(id);
+                    let th = fnv1a_bytes(&[css_txt.as_bytes()]);
+                    mix(&mut h, b"S");
+                    mix(&mut h, &(id.0 as u64).to_le_bytes());
+                    mix(&mut h, &th.to_le_bytes());
+                    entries.push(StyleEntry::Inline(id, th, css_txt));
+                } else if e.tag == "link" {
+                    let rel = e.get_attr("rel").unwrap_or("").to_ascii_lowercase();
+                    if rel.split_whitespace().any(|r| r == "stylesheet") {
+                        if let Some(href) = e.get_attr("href").filter(|h| !h.is_empty()) {
+                            let resolved = base
+                                .as_ref()
+                                .and_then(|b| b.resolve(href))
+                                .map(|u| u.raw)
+                                .unwrap_or_else(|| href.to_string());
+                            let is_loaded = self.loaded_css.contains_key(&resolved) as u8;
+                            mix(&mut h, b"L");
+                            mix(&mut h, resolved.as_bytes());
+                            mix(&mut h, &[is_loaded]);
+                            entries.push(StyleEntry::Link(resolved));
+                        }
+                    }
+                }
             }
+            mix(&mut h, &(self.loaded_css.len() as u64).to_le_bytes());
+            (entries, h)
+        };
+        if sig == self.last_style_sig {
+            return;
+        }
+        self.last_style_sig = sig;
+        let ext_sheets: Vec<(Option<(String, String)>, CssSheet)> = self
+            .sheets
+            .drain(..)
+            .filter(|(owner, _)| matches!(owner, Some((o, _)) if o != "__page__"))
+            .collect();
+        let mut ordered: Vec<(Option<(String, String)>, CssSheet)> = Vec::new();
+        let mut active_inline_keys: HashSet<(NodeId, u64)> = HashSet::new();
+        let mut visited_urls: HashSet<String> = HashSet::new();
+        let mut to_queue: Vec<CssSheet> = Vec::new();
+        for entry in entries {
+            match entry {
+                StyleEntry::Inline(nid, th, css_txt) => {
+                    active_inline_keys.insert((nid, th));
+                    let sheet = self
+                        .inline_sheet_cache
+                        .entry((nid, th))
+                        .or_insert_with(|| {
+                            let sh = css::parse_css_with_base(&css_txt, Some(base_str.clone()));
+                            to_queue.push(sh.clone());
+                            sh
+                        })
+                        .clone();
+                    if !sheet.imports.is_empty() {
+                        let imp_base = sheet.base_url.as_deref().unwrap_or(&base_str);
+                        if let Some(ib) = ParsedUrl::parse(imp_base) {
+                            for imp in &sheet.imports {
+                                if let Some(res) = ib.resolve(imp) {
+                                    push_css_with_imports(
+                                        &res.raw,
+                                        &self.loaded_css,
+                                        &mut visited_urls,
+                                        &mut ordered,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    ordered.push((Some(("__page__".into(), "__dyn_inline__".into())), sheet));
+                }
+                StyleEntry::Link(url) => {
+                    push_css_with_imports(&url, &self.loaded_css, &mut visited_urls, &mut ordered);
+                }
+            }
+        }
+        self.inline_sheet_cache.retain(|k, _| active_inline_keys.contains(k));
+        ordered.extend(ext_sheets);
+        self.sheets = ordered;
+        let seq = self.nav_seq;
+        for sh in &to_queue {
+            self.queue_sheet_imports(seq, sh);
+            self.queue_sheet_fonts(seq, sh);
         }
     }
 
@@ -1110,6 +1681,7 @@ impl PageState {
             }
         }
         self.queue_doc_images(seq);
+        self.sync_iframes(seq);
         for (id, src_opt, code, is_module) in new_scripts {
             self.seen_scripts.insert(id);
             if let Some(remote_url) = src_opt {
@@ -1133,6 +1705,331 @@ impl PageState {
             }
         }
         self.start_autoplay_media();
+    }
+
+    fn sync_iframes(&mut self, seq: u64) {
+        let base_str = self.base_url_override.clone().unwrap_or_else(|| self.url.clone());
+        let base = ParsedUrl::parse(&base_str);
+        let iframe_specs: Vec<(NodeId, Option<String>, Option<String>)> = {
+            let d = self.doc.borrow();
+            let mut out = Vec::new();
+            for id in d.iter_elements(d.root) {
+                if out.len() >= MAX_SUBFRAMES {
+                    break;
+                }
+                let Some(e) = d.elem(id) else { continue };
+                if e.tag != "iframe" {
+                    continue;
+                }
+                let srcdoc = e.get_attr("srcdoc").map(String::from);
+                let src = e.get_attr("src").map(|s| s.trim().to_string());
+                out.push((id, srcdoc, src));
+            }
+            out
+        };
+        let active_ids: HashSet<NodeId> = iframe_specs.iter().map(|(id, _, _)| *id).collect();
+        self.subframes.retain(|id, _| active_ids.contains(id));
+        self.requested_iframes.retain(|id, _| active_ids.contains(id));
+
+        for (nid, srcdoc_opt, src_opt) in iframe_specs {
+            if let Some(srcdoc) = srcdoc_opt {
+                let key = format!("srcdoc:{:016x}", fnv1a_bytes(&[srcdoc.as_bytes()]));
+                if self.requested_iframes.get(&nid).map(String::as_str) != Some(key.as_str()) {
+                    self.requested_iframes.insert(nid, key);
+                    let frame_url = if self.url.is_empty() {
+                        "about:srcdoc".to_string()
+                    } else {
+                        self.url.clone()
+                    };
+                    self.init_subframe(nid, frame_url, srcdoc);
+                }
+                continue;
+            }
+            let raw_src = src_opt.unwrap_or_default();
+            if raw_src.is_empty() || raw_src.eq_ignore_ascii_case("about:blank") {
+                if self.requested_iframes.get(&nid).map(String::as_str) != Some("about:blank") {
+                    self.requested_iframes.insert(nid, "about:blank".into());
+                    self.init_subframe(nid, "about:blank".into(), String::new());
+                }
+                continue;
+            }
+            if raw_src.len() >= 11 && raw_src[..11].eq_ignore_ascii_case("javascript:") {
+                continue;
+            }
+            let resolved = base
+                .as_ref()
+                .and_then(|b| b.resolve(&raw_src))
+                .map(|u| u.raw)
+                .unwrap_or(raw_src);
+            if resolved == self.url {
+                continue;
+            }
+            if self.requested_iframes.get(&nid).map(String::as_str) != Some(resolved.as_str()) {
+                self.requested_iframes.insert(nid, resolved.clone());
+                self.spawn_iframe_fetch(seq, nid, resolved);
+            }
+        }
+        self.sync_iframe_docs_to_bridge();
+    }
+
+    fn spawn_iframe_fetch(&self, seq: u64, node: NodeId, url: String) {
+        sync_adblock_flag();
+        let tx = self.env.net_tx.clone();
+        let jar = self.jar.clone();
+        let ext = if self.private { None } else { Some(self.env.ext.clone()) };
+        let tab_id = self.tab_id;
+        let initiator = self.url.clone();
+        let caller_ext_id = caller_ext_from_url(&self.url);
+        let cache_mode = self.subresource_cache_mode;
+        let adblock = GLOBAL_ADBLOCK.load(Ordering::Relaxed);
+        std::thread::spawn(move || {
+            let mut req = HttpRequest::get(&url);
+            req.tab_id = Some(tab_id);
+            req.cache_mode = cache_mode;
+            req.caller_ext_id = caller_ext_id;
+            let res = net::fetch(
+                &req,
+                &jar,
+                ext.as_deref(),
+                adblock,
+                (!initiator.is_empty()).then_some(initiator.as_str()),
+                "sub_frame",
+                &|| { GLOBAL_BLOCK_COUNT.fetch_add(1, Ordering::Relaxed); wake_engine(); },
+            );
+            let (final_url, html, ok) = match res {
+                Ok(resp) if resp.status < 400 => {
+                    let ct = base_mime(&resp.content_type);
+                    let body_html = if matches!(
+                        ct.as_str(),
+                        "text/plain" | "application/json" | "text/javascript" | "application/javascript" | "text/css"
+                    ) || ct.ends_with("+json")
+                    {
+                        format!(
+                            "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:6px;font:12px/1.4 Consolas,monospace;white-space:pre-wrap}}</style></head><body><pre>{}</pre></body></html>",
+                            html_escape(&resp.text())
+                        )
+                    } else {
+                        resp.text()
+                    };
+                    (resp.final_url, body_html, true)
+                }
+                _ => (url, String::new(), false),
+            };
+            let _ = tx.send(NetEvent::IframeLoaded {
+                tab_id,
+                seq,
+                node,
+                url: final_url,
+                html,
+                ok,
+            });
+            wake_engine();
+        });
+    }
+
+    fn init_subframe(&mut self, node: NodeId, url: String, html_src: String) {
+        let doc = html::parse_html(&html_src);
+        let sheets: Vec<CssSheet> = doc
+            .inline_styles()
+            .into_iter()
+            .map(|s| css::parse_css_with_base(&s, Some(url.clone())))
+            .collect();
+        let inline_scripts: Vec<String> = doc
+            .iter_elements(doc.root)
+            .into_iter()
+            .filter_map(|id| {
+                let e = doc.elem(id)?;
+                if e.tag != "script" || e.get_attr("src").is_some() {
+                    return None;
+                }
+                let kind = e.get_attr("type").unwrap_or("").trim().to_ascii_lowercase();
+                if !kind.is_empty() && !matches!(kind.as_str(), "text/javascript" | "application/javascript") {
+                    return None;
+                }
+                let code = doc.text_content(id);
+                (!code.trim().is_empty()).then_some(code)
+            })
+            .collect();
+        let doc_rc = Rc::new(RefCell::new(doc));
+        let mut js = JsEngine::new_with_session(
+            Some(doc_rc.clone()),
+            &url,
+            None,
+            None,
+            Some(self.local_storage.clone()),
+            Some(self.session_storage.clone()),
+            false,
+        );
+        configure_js(&mut js, self.jar.clone(), self.local_storage.clone(), None, None, ADBLOCK.get());
+        js.set_caller_tab_id(Some(self.tab_id));
+        js.set_subframe(true);
+        js.set_ready_state("loading");
+        for code in inline_scripts {
+            let _ = js.eval(&code);
+        }
+        js.set_ready_state("interactive");
+        js.dispatch_window_event("DOMContentLoaded");
+        js.set_ready_state("complete");
+        js.dispatch_window_event("load");
+        let sf_actions = std::mem::take(&mut js.ctx.out_actions);
+        let child_origin = ParsedUrl::parse(&url)
+            .map(|u| u.origin())
+            .unwrap_or_else(|| "null".into());
+        self.subframes.insert(
+            node,
+            SubFrame {
+                url,
+                doc: doc_rc,
+                sheets,
+                layout: None,
+                js,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+                total_w: 0.0,
+                total_h: 0.0,
+                surface: None,
+                last_w: 0,
+                last_h: 0,
+                loaded: true,
+                dirty: true,
+            },
+        );
+        self.sync_iframe_docs_to_bridge();
+        for act in sf_actions {
+            if let OutAction::PostFrameMessage { target_node: None, msg, target_origin } = act {
+                if origin_matches(&target_origin, &self.url) {
+                    dispatch_window_message(&mut self.js, &msg, &child_origin);
+                }
+            }
+        }
+    }
+
+    fn sync_iframe_docs_to_bridge(&self) {
+        let parent_origin = ParsedUrl::parse(&self.url).map(|u| u.origin());
+        let mut lb = self.layout_bridge.borrow_mut();
+        lb.iframe_docs.clear();
+        for (&nid, sf) in &self.subframes {
+            if !sf.loaded {
+                continue;
+            }
+            let same_origin = sf.url == "about:blank"
+                || sf.url == "about:srcdoc"
+                || (parent_origin.is_some()
+                    && ParsedUrl::parse(&sf.url).map(|u| u.origin()) == parent_origin);
+            if same_origin {
+                lb.iframe_docs.insert(nid, sf.doc.clone());
+            }
+        }
+    }
+
+    fn prepare_subframes(&mut self, dc: HDC) {
+        if self.subframes.is_empty() {
+            return;
+        }
+        let Some(root) = self.layout.as_ref() else { return };
+        let mut targets = Vec::new();
+        collect_iframe_boxes(root, &mut targets);
+        if targets.is_empty() {
+            return;
+        }
+        let scale = self.effective_scale();
+        let dark = self.dark;
+        let empty_imgs: HashMap<String, Rc<Image>> = HashMap::new();
+        let empty_img_sizes: HashMap<String, (u32, u32)> = HashMap::new();
+        let empty_scrolls: HashMap<NodeId, (f32, f32)> = HashMap::new();
+        let empty_iframes: HashMap<NodeId, (&Surface, i32, i32)> = HashMap::new();
+        for (nid, cw, ch) in targets {
+            if cw <= 0 || ch <= 0 {
+                continue;
+            }
+            let Some(sf) = self.subframes.get_mut(&nid) else { continue };
+            let needs_rebuild = sf.dirty
+                || sf.layout.is_none()
+                || sf.last_w != cw
+                || sf.last_h != ch
+                || sf.surface.is_none();
+            if !needs_rebuild {
+                continue;
+            }
+            let eff_w = (cw as f32 / scale).max(1.0);
+            let eff_h = (ch as f32 / scale).max(1.0);
+            let doc_ref = sf.doc.borrow();
+            let styles = css::compute_styles_ext(&doc_ref, &sf.sheets, dark, eff_w, eff_h, None, None, None);
+            let pseudos = css::compute_pseudo_styles_ext(&doc_ref, &sf.sheets, dark, eff_w, eff_h, None, None, None, &styles);
+            let (sub_root, sub_h) = {
+                let metrics = self.fonts.metrics();
+                layout::build_layout_ext(
+                    &doc_ref,
+                    &styles,
+                    cw as f32,
+                    ch as f32,
+                    scale,
+                    None,
+                    &metrics,
+                    &empty_img_sizes,
+                    &empty_scrolls,
+                    Some(&pseudos),
+                )
+            };
+            let sub_w = max_content_width(&sub_root);
+            let max_sx = (sub_w - cw as f32).max(0.0);
+            let max_sy = (sub_h - ch as f32).max(0.0);
+            sf.scroll_x = sf.scroll_x.clamp(0.0, max_sx);
+            sf.scroll_y = sf.scroll_y.clamp(0.0, max_sy);
+            let surf = Surface::new(dc, cw, ch);
+            let canvas = Canvas::new(surf.dc);
+            let ov = PaintOverlay {
+                selection_2d: None,
+                find_matches: &[],
+                find_cur: 0,
+                caret: None,
+                ime_preedit: None,
+                iframes: &empty_iframes,
+            };
+            render_page_v2(
+                &canvas,
+                &sub_root,
+                &empty_imgs,
+                cw,
+                ch,
+                sf.scroll_x,
+                sf.scroll_y,
+                sub_w,
+                sub_h,
+                &ov,
+                None,
+                None,
+                0xffff_ffff,
+                &mut self.fonts,
+                Some(&doc_ref.canvases),
+                None,
+            );
+            drop(doc_ref);
+            sf.total_w = sub_w;
+            sf.total_h = sub_h;
+            sf.layout = Some(sub_root);
+            sf.surface = Some(surf);
+            sf.last_w = cw;
+            sf.last_h = ch;
+            sf.dirty = false;
+        }
+    }
+
+    fn flush_subframe_messages(&mut self, node: NodeId) {
+        let (child_origin, actions) = {
+            let Some(sf) = self.subframes.get_mut(&node) else { return };
+            let orig = ParsedUrl::parse(&sf.url)
+                .map(|u| u.origin())
+                .unwrap_or_else(|| "null".into());
+            (orig, std::mem::take(&mut sf.js.ctx.out_actions))
+        };
+        for act in actions {
+            if let OutAction::PostFrameMessage { target_node: None, msg, target_origin } = act {
+                if origin_matches(&target_origin, &self.url) {
+                    dispatch_window_message(&mut self.js, &msg, &child_origin);
+                }
+            }
+        }
     }
 
     fn queue_sheet_imports(&mut self, seq: u64, sheet: &CssSheet) {
@@ -1228,7 +2125,11 @@ impl PageState {
     }
 
     fn maybe_translate_dynamic_nodes(&mut self) {
-        if !self.tr_active || self.tr_tl.is_empty() || !self.tr_queue.is_empty() {
+        if !self.tr_active
+            || self.tr_tl.is_empty()
+            || !self.tr_queue.is_empty()
+            || !self.tr_node_ids.is_empty()
+        {
             return;
         }
         let fresh: Vec<(NodeId, String)> = self
@@ -1266,20 +2167,34 @@ impl PageState {
         let ext = self.env.ext.clone();
         let jar = self.jar.clone();
         let ls = self.local_storage.clone();
+        let ss = self.session_storage.clone();
         let lb = self.layout_bridge.clone();
         let ms_rc = self.media_states.clone();
         let adblock = ADBLOCK.get();
         let tab_id = self.tab_id;
+        let ready_state = self.ready_state;
         self.ext_worlds.entry((ext_id.to_string(), wk.clone())).or_insert_with(|| {
             let mut eng = if is_user_script {
                 let wid = wk.strip_prefix("USER_SCRIPT:").unwrap_or("");
                 let (_csp, allow_messaging) = ext.user_script_world_config(ext_id, wid);
-                JsEngine::new_user_script_world(Some(doc_rc), &url, ext_id, allow_messaging)
+                let mut e = JsEngine::new_user_script_world(Some(doc_rc), &url, ext_id, allow_messaging);
+                e.set_session_storage(ss);
+                e
             } else {
-                JsEngine::new(Some(doc_rc), &url, Some(ext), Some(ext_id))
+                JsEngine::new_with_session(
+                    Some(doc_rc),
+                    &url,
+                    Some(ext),
+                    Some(ext_id.to_string()),
+                    Some(ls.clone()),
+                    Some(ss),
+                    false,
+                )
             };
             configure_js(&mut eng, jar, ls, Some(lb), Some(ms_rc), adblock);
+            eng.set_shared_mutation_pump(true);
             eng.set_caller_tab_id(Some(tab_id));
+            eng.set_ready_state(ready_state);
             eng
         })
     }
@@ -1325,45 +2240,122 @@ impl PageState {
     }
 
     fn sync_bridge_scroll(&self) {
+        let scale = self.effective_scale();
+        let inv_scale = 1.0 / scale;
         let mut lb = self.layout_bridge.borrow_mut();
-        lb.scroll_x = self.scroll_x;
-        lb.scroll_y = self.scroll_y;
-        lb.vw = self.vw.max(1) as f32;
-        lb.vh = self.vh.max(1) as f32;
-        lb.total_w = self.total_w;
-        lb.total_h = self.total_h;
+        lb.scroll_x = self.scroll_x * inv_scale;
+        lb.scroll_y = self.scroll_y * inv_scale;
+        lb.vw = (self.vw.max(1) as f32 * inv_scale).max(1.0);
+        lb.vh = (self.vh.max(1) as f32 * inv_scale).max(1.0);
+        lb.total_w = self.total_w * inv_scale;
+        lb.total_h = self.total_h * inv_scale;
         lb.dark = self.dark;
-        lb.dpr = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0;
+        lb.dpr = self.dpr();
+        lb.screen_rects.clear();
+        if let Some(root) = self.layout.as_ref() {
+            collect_screen_rects(
+                root,
+                self.scroll_x,
+                self.scroll_y,
+                0.0,
+                false,
+                inv_scale,
+                &mut lb.screen_rects,
+            );
+        }
     }
 
-    fn sync_media_bounds(&self) {
-        let Some(root) = self.layout.as_ref() else { return };
-        if self.media_players.is_empty() { return; }
+    fn sync_media_bounds(&mut self) {
+        if self.media_players.is_empty() {
+            return;
+        }
+        let detached: Vec<NodeId> = {
+            let doc = self.doc.borrow();
+            self.media_players
+                .keys()
+                .copied()
+                .filter(|&nid| !is_node_attached(&doc, nid))
+                .collect()
+        };
+        for nid in detached {
+            if let Some(mut mp) = self.media_players.remove(&nid) {
+                mp.shutdown();
+            }
+            self.media_states.borrow_mut().remove(&nid);
+            if self.pip_node == Some(nid) {
+                self.pip_node = None;
+                post(Ev::Pip(self.tab_id, false, true));
+            }
+            if self.fullscreen_node == Some(nid) {
+                self.fullscreen_node = None;
+                post(Ev::PageFullscreen(self.tab_id, false));
+            }
+        }
+        if self.media_players.is_empty() {
+            self.update_audio_indicator();
+            return;
+        }
+        let vw_i = self.vw.max(1);
+        let vh_i = self.vh.max(1);
+        let can_show = self.tab_visible && !self.suspended && self.reader_overlay.is_none();
+        if let Some(fs_nid) = self.fullscreen_node {
+            if self.media_players.contains_key(&fs_nid) {
+                for (&nid, player) in &self.media_players {
+                    if player.is_pip() {
+                        continue;
+                    }
+                    if nid == fs_nid {
+                        player.sync_bounds(0, 0, vw_i, vh_i, can_show);
+                    } else {
+                        player.sync_bounds(0, 0, 1, 1, false);
+                    }
+                }
+                return;
+            }
+        }
+        let Some(root) = self.layout.as_ref() else {
+            for player in self.media_players.values() {
+                if !player.is_pip() {
+                    player.sync_bounds(0, 0, 1, 1, false);
+                }
+            }
+            return;
+        };
         let mut boxes = Vec::new();
-        collect_media_boxes(root, &mut boxes);
-        let vw = self.vw.max(1) as f32;
-        let vh = self.vh.max(1) as f32;
+        collect_video_screen_rects(root, self.scroll_x, self.scroll_y, 0.0, false, &mut boxes);
+        let vw = vw_i as f32;
+        let vh = vh_i as f32;
         let insp_h = if self.inspector_open { 220 } else { 0 };
         let doc = self.doc.borrow();
-        for (node, _src, is_video, rect, isx, isy) in boxes {
-            if !is_video { continue; }
+        let mut laid_out: HashSet<NodeId> = HashSet::new();
+        for (node, srect) in boxes {
+            laid_out.insert(node);
             if let Some(player) = self.media_players.get(&node) {
-                if player.is_pip() { continue; }
+                if player.is_pip() {
+                    continue;
+                }
                 let has_controls = doc.elem(node).is_some_and(|e| e.get_attr("controls").is_some());
-                let sw = rect.w.round().max(1.0) as i32;
-                let bh = rect.h.round().max(1.0) as i32;
-                let bar_h = if has_controls && bh >= 36 && sw >= 80 { 34.min(bh / 2).max(24) } else { 0 };
-                let sx = (rect.x - self.scroll_x - isx).round() as i32;
-                let sy = (rect.y - self.scroll_y - isy).round() as i32;
+                let sw = srect.w.round().max(1.0) as i32;
+                let bh = srect.h.round().max(1.0) as i32;
+                let bar_h = if has_controls && bh >= 36 && sw >= 80 {
+                    34.min(bh / 2).max(24)
+                } else {
+                    0
+                };
+                let sx = srect.x.round() as i32;
+                let sy = srect.y.round() as i32;
                 let sh = (bh - bar_h).max(1);
-                let visible = self.tab_visible
-                    && !self.suspended
-                    && self.reader_overlay.is_none()
+                let visible = can_show
                     && sx + sw > 0
                     && sy + sh > 0
                     && (sx as f32) < vw
                     && (sy as f32) < (vh - insp_h as f32);
                 player.sync_bounds(sx, sy, sw, sh, visible);
+            }
+        }
+        for (&nid, player) in &self.media_players {
+            if !laid_out.contains(&nid) && !player.is_pip() {
+                player.sync_bounds(0, 0, 1, 1, false);
             }
         }
     }
@@ -1485,11 +2477,17 @@ impl PageState {
         let ext = if self.private { None } else { Some(self.env.ext.clone()) };
         let tab_id = self.tab_id;
         let initiator = self.url.clone();
+        let caller_ext_id = caller_ext_from_url(&self.url);
+        let cache_mode = self.subresource_cache_mode;
         let adblock = GLOBAL_ADBLOCK.load(Ordering::Relaxed);
         let fallback_ext = mime_to_ext_hint(crate::media::infer_mime_from_url(&url, is_video)).to_string();
         std::thread::spawn(move || {
+            let mut req = HttpRequest::get(&url);
+            req.tab_id = Some(tab_id);
+            req.cache_mode = cache_mode;
+            req.caller_ext_id = caller_ext_id;
             let res = net::fetch(
-                &HttpRequest::get(&url),
+                &req,
                 &jar,
                 ext.as_deref(),
                 adblock,
@@ -1628,9 +2626,10 @@ impl PageState {
 
     fn relayout(&mut self) {
         self.sync_dynamic_inline_styles();
-        let z = self.zoom.max(0.25);
-        let eff_vw = (self.vw.max(1) as f32) / z;
-        let eff_vh = (self.vh.max(1) as f32) / z;
+        let scale = self.effective_scale();
+        let inv_scale = 1.0 / scale;
+        let eff_vw = (self.vw.max(1) as f32 * inv_scale).max(1.0);
+        let eff_vh = (self.vh.max(1) as f32 * inv_scale).max(1.0);
         let plain_sheets: Vec<CssSheet> = self.sheets.iter().map(|(_, s)| s.clone()).collect();
         let doc_ref = self.doc.borrow();
         let layout_ver = doc_ref.mutation_ver;
@@ -1655,7 +2654,7 @@ impl PageState {
             self.active,
             &styles,
         );
-        let img_sizes: HashMap<String, (u32, u32)> = self
+        let mut img_sizes: HashMap<String, (u32, u32)> = self
             .images
             .iter()
             .map(|(k, img)| {
@@ -1663,6 +2662,29 @@ impl PageState {
                 (k.clone(), (w.max(1) as u32, h.max(1) as u32))
             })
             .collect();
+        if scale > 1.0 {
+            for id in doc_ref.iter_elements(doc_ref.root) {
+                let Some(e) = doc_ref.elem(id) else { continue };
+                if e.tag != "img" { continue; }
+                let Some((src_hi, d_hi)) = doc_ref.effective_img_src_with_density(id, scale) else { continue };
+                let Some((src_1, d_1)) = doc_ref.effective_img_src_with_density(id, 1.0) else { continue };
+                if src_hi != src_1 && d_hi > d_1.max(1.0) {
+                    if let (Some(img_hi), Some(img_1)) = (self.images.get(&src_hi), self.images.get(&src_1)) {
+                        if Rc::ptr_eq(img_hi, img_1) {
+                            let (w, h) = img_hi.size();
+                            let ratio = d_1.max(1.0) / d_hi;
+                            img_sizes.insert(
+                                src_1,
+                                (
+                                    (w.max(1) as f32 * ratio).round().max(1.0) as u32,
+                                    (h.max(1) as f32 * ratio).round().max(1.0) as u32,
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let (root, total_h) = {
             let metrics = self.fonts.metrics();
             layout::build_layout_ext(
@@ -1670,7 +2692,7 @@ impl PageState {
                 &styles,
                 self.vw.max(1) as f32,
                 self.vh.max(1) as f32,
-                self.zoom,
+                scale,
                 self.focused,
                 &metrics,
                 &img_sizes,
@@ -1680,27 +2702,40 @@ impl PageState {
         };
         drop(doc_ref);
         let mut bg_urls = Vec::new();
-        for st in &styles {
+        for st in styles
+            .iter()
+            .chain(pseudos.before.values())
+            .chain(pseudos.after.values())
+        {
             if let BackgroundImage::Url(ref u) = st.background_image {
-                if !u.is_empty() { bg_urls.push(u.clone()); }
+                if !u.is_empty() {
+                    bg_urls.push(u.clone());
+                }
             }
         }
         self.total_w = max_content_width(&root);
         let mut rects = HashMap::new();
-        collect_node_rects(&root, &mut rects);
+        collect_node_rects(&root, inv_scale, &mut rects);
+        let mut css_box_scrolls = HashMap::new();
+        collect_box_scrolls(&root, inv_scale, &mut css_box_scrolls);
+        self.box_scrolls = css_box_scrolls.clone();
         {
             let mut lb = self.layout_bridge.borrow_mut();
             lb.styles = styles;
             lb.node_rects = rects;
+            lb.box_scrolls = css_box_scrolls;
             lb.focused_node = self.focused;
             lb.image_sizes.clear();
+            lb.image_bitmaps.clear();
             for (k, img) in &self.images {
                 let (w, h) = img.size();
                 lb.image_sizes.insert(k.clone(), (w.max(0), h.max(0)));
+                lb.image_bitmaps.insert(k.clone(), Rc::clone(img));
             }
         }
+        self.sync_iframe_docs_to_bridge();
         if self.find_open && !self.find_query.trim().is_empty() {
-            self.find_matches = find_text_matches(&root, &self.find_query);
+            self.find_matches = find_text_matches_ext(&root, &self.find_query, &HashMap::new());
             if !self.find_matches.is_empty() {
                 self.find_idx %= self.find_matches.len();
             } else {
@@ -1715,6 +2750,7 @@ impl PageState {
         let max_sy = (self.total_h - self.vh.max(1) as f32).max(0.0);
         self.scroll_x = self.scroll_x.clamp(0.0, max_sx);
         self.scroll_y = self.scroll_y.clamp(0.0, max_sy);
+        self.sync_page_selection_text();
         self.sync_bridge_scroll();
         self.sync_media_bounds();
         self.queue_bg_image_urls(self.nav_seq, &bg_urls);
@@ -1727,8 +2763,8 @@ impl PageState {
         }
         self.last_dom_ver = self.doc.borrow().mutation_ver;
         if let Some(mut ov) = self.reader_overlay.take() {
-            let r_eff_vw = (self.vw.max(1) as f32) / z;
-            let r_eff_vh = (self.vh.max(1) as f32) / z;
+            let r_eff_vw = (self.vw.max(1) as f32 * inv_scale).max(1.0);
+            let r_eff_vh = (self.vh.max(1) as f32 * inv_scale).max(1.0);
             let r_styles = css::compute_styles(&ov.doc, &ov.sheets, self.dark, r_eff_vw, r_eff_vh, None, None);
             let empty_imgs = HashMap::new();
             let (r_root, r_h) = {
@@ -1738,7 +2774,7 @@ impl PageState {
                     &r_styles,
                     self.vw.max(1) as f32,
                     self.vh.max(1) as f32,
-                    self.zoom,
+                    scale,
                     None,
                     &r_metrics,
                     &empty_imgs,
@@ -1760,21 +2796,82 @@ impl PageState {
         let jar = self.jar.clone();
         let use_ext = !self.private;
         let initiator = self.url.clone();
+        let scale = self.effective_scale();
 
-        let pending_scroll = self.layout_bridge.borrow_mut().pending_scroll.take();
+        let (pending_scroll, pending_bs, focused_sel_sync) = {
+            let mut lb = self.layout_bridge.borrow_mut();
+            let ps = lb.pending_scroll.take();
+            let pbs = std::mem::take(&mut lb.pending_box_scrolls);
+            let fs = self.focused.and_then(|fid| lb.input_selection.get(&fid).copied().map(|pair| (fid, pair)));
+            (ps, pbs, fs)
+        };
+        if let Some((fid, (lo, hi))) = focused_sel_sync {
+            let max_c = self
+                .doc
+                .borrow()
+                .elem(fid)
+                .map(|e| e.value.chars().count())
+                .unwrap_or(0);
+            let clamped_lo = lo.min(max_c);
+            let clamped_hi = hi.min(max_c).max(clamped_lo);
+            let (cur_lo, cur_hi) = match self.focused_sel {
+                Some(a) => (a.min(self.focused_caret), a.max(self.focused_caret)),
+                None => (self.focused_caret, self.focused_caret),
+            };
+            if (clamped_lo, clamped_hi) != (cur_lo, cur_hi) {
+                self.focused_caret = clamped_hi;
+                self.focused_sel = (clamped_lo != clamped_hi).then_some(clamped_lo);
+                unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
+            }
+        }
         if let Some((sx, sy)) = pending_scroll {
             let max_sx = (self.total_w - self.vw.max(1) as f32).max(0.0);
             let max_sy = (self.total_h - self.vh.max(1) as f32).max(0.0);
-            self.scroll_x = sx.clamp(0.0, max_sx);
-            self.scroll_y = sy.clamp(0.0, max_sy);
+            self.scroll_x = (sx * scale).clamp(0.0, max_sx);
+            self.scroll_y = (sy * scale).clamp(0.0, max_sy);
             self.on_root_scroll_changed();
             unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
         }
+        if !pending_bs.is_empty() {
+            let mut changed_boxes = Vec::new();
+            for (nid, sx, sy) in pending_bs {
+                let next = (sx.max(0.0), sy.max(0.0));
+                if self.box_scrolls.get(&nid).copied() != Some(next) {
+                    self.box_scrolls.insert(nid, next);
+                    changed_boxes.push(nid);
+                }
+            }
+            if !changed_boxes.is_empty() {
+                if !self.in_observer_flush {
+                    self.in_observer_flush = true;
+                    self.relayout();
+                    self.in_observer_flush = false;
+                }
+                for nid in changed_boxes {
+                    self.dispatch_event_all(nid, "scroll");
+                }
+            }
+        }
 
-        self.js.flush_mutations();
+        let pump_shared_mutations = |this: &mut PageState| {
+            let any_mut = this.js.has_mutation_observers()
+                || this.ext_worlds.values().any(|w| w.has_mutation_observers());
+            let recs = {
+                let mut d = this.doc.borrow_mut();
+                d.mutation_logging = any_mut;
+                std::mem::take(&mut d.mutations)
+            };
+            if any_mut {
+                this.js.dispatch_mutations(&recs);
+                for w in this.ext_worlds.values_mut() {
+                    w.dispatch_mutations(&recs);
+                }
+            }
+        };
+
+        pump_shared_mutations(self);
         let mut ext_dirty = false;
         for w in self.ext_worlds.values_mut() {
-            w.flush_mutations();
             ext_dirty |= w.take_canvas_dirty();
         }
         let mut canvas_dirty = self.js.take_canvas_dirty() || ext_dirty;
@@ -1786,6 +2883,7 @@ impl PageState {
         let mut nav_req: Option<String> = None;
         let ext_ws = if use_ext { Some(env.ext.clone()) } else { None };
         for _round in 0..8 {
+            pump_shared_mutations(self);
             let out = drain_engine_outputs(&mut self.js);
             canvas_dirty |= self.js.take_canvas_dirty();
             register_host_rpc_waiters(&env, &JsTarget::Page(tab_id), &out.cmds);
@@ -1801,7 +2899,7 @@ impl PageState {
                         if let Some(p) = self.media_players.get(&node) {
                             p.pause();
                             if let Some(s) = self.media_states.borrow_mut().get_mut(&node) { s.paused = true; }
-                            self.js.dispatch_media_event(node, "pause");
+                            self.dispatch_media_event_all(node, "pause");
                             self.update_audio_indicator();
                             rearm_loop_timer(&self.env);
                             unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
@@ -1811,19 +2909,22 @@ impl PageState {
                         if let Some(p) = self.media_players.get(&node) {
                             p.seek(t);
                             if let Some(s) = self.media_states.borrow_mut().get_mut(&node) { s.current_time = t; }
-                            self.js.dispatch_media_event(node, "timeupdate");
+                            self.dispatch_media_event_all(node, "timeupdate");
                             unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
                         }
                     }
                     OutMediaCmd::SetMute(node, m) => {
                         if let Some(p) = self.media_players.get(&node) { p.set_mute(m || self.tab_muted); }
                         if let Some(s) = self.media_states.borrow_mut().get_mut(&node) { s.muted = m; }
+                        self.dispatch_media_event_all(node, "volumechange");
                         self.update_audio_indicator();
                         unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
                     }
                     OutMediaCmd::SetVolume(node, v) => {
-                        if let Some(p) = self.media_players.get(&node) { p.set_volume(v); }
-                        if let Some(s) = self.media_states.borrow_mut().get_mut(&node) { s.volume = v.clamp(0.0, 1.0); }
+                        let clamped = v.clamp(0.0, 1.0);
+                        if let Some(p) = self.media_players.get(&node) { p.set_volume(clamped); }
+                        if let Some(s) = self.media_states.borrow_mut().get_mut(&node) { s.volume = clamped; }
+                        self.dispatch_media_event_all(node, "volumechange");
                     }
                     OutMediaCmd::SetRate(node, r) => {
                         if let Some(p) = self.media_players.get(&node) { p.set_rate(r); }
@@ -1836,13 +2937,10 @@ impl PageState {
                         self.start_or_toggle_media(node, (!src.is_empty()).then_some(src.as_str()), false, false);
                     }
                     OutMediaCmd::RequestFullscreen(node) => {
-                        self.fullscreen_node = Some(node);
-                        post(Ev::PageFullscreen(tab_id, true));
+                        self.set_fullscreen_state(Some(node), true, true);
                     }
                     OutMediaCmd::ExitFullscreen => {
-                        if self.fullscreen_node.take().is_some() {
-                            post(Ev::PageFullscreen(tab_id, false));
-                        }
+                        self.set_fullscreen_state(None, true, true);
                     }
                     OutMediaCmd::RequestPip(node) => {
                         let (on, off) = self.toggle_pip_node(Some(node));
@@ -1866,7 +2964,6 @@ impl PageState {
             let world_keys: Vec<(String, String)> = self.ext_worlds.keys().cloned().collect();
             for wk in world_keys {
                 if let Some(w) = self.ext_worlds.get_mut(&wk) {
-                    w.flush_mutations();
                     canvas_dirty |= w.take_canvas_dirty();
                     let wo = drain_engine_outputs(w);
                     register_host_rpc_waiters(&env, &JsTarget::ContentScript(tab_id, wk.clone()), &wo.cmds);
@@ -1918,6 +3015,7 @@ impl PageState {
                 break;
             }
         }
+        pump_shared_mutations(self);
         if self.doc.borrow().mutation_ver != self.last_dom_ver {
             self.sync_dynamic_dom_resources();
         }
@@ -1938,6 +3036,9 @@ impl PageState {
                     self.hist_idx = self.history.len() - 1;
                     post(Ev::Source(tab_id, resolved, false));
                     post(Ev::Nav(tab_id, self.hist_idx > 0, self.hist_idx + 1 < self.history.len()));
+                    if is_chrome_web_store(&self.url) {
+                        scrub_chrome_web_store(&mut self.doc.borrow_mut());
+                    }
                     if self.tab_id != POP_ID && !self.private {
                         broadcast_bg_event(
                             &self.env,
@@ -1952,6 +3053,9 @@ impl PageState {
                     self.js.set_url(&resolved);
                     if let Some(slot) = self.history.get_mut(self.hist_idx) { *slot = (resolved.clone(), self.doc_seq); }
                     post(Ev::Source(tab_id, resolved, false));
+                    if is_chrome_web_store(&self.url) {
+                        scrub_chrome_web_store(&mut self.doc.borrow_mut());
+                    }
                     if self.tab_id != POP_ID && !self.private {
                         broadcast_bg_event(
                             &self.env,
@@ -1977,7 +3081,7 @@ impl PageState {
                 OutAction::Reload => {
                     let u = self.url.clone();
                     if !u.is_empty() {
-                        self.start_http_nav(&u, false, false);
+                        self.start_http_nav_mode(&u, false, false, CacheMode::Revalidate);
                         return;
                     }
                 }
@@ -1991,10 +3095,12 @@ impl PageState {
                 OutAction::ScrollIntoView(nid) => {
                     let rect_opt = self.layout_bridge.borrow().node_rects.get(&nid).copied();
                     if let Some(r) = rect_opt {
+                        let ry = r.y * scale;
+                        let rh = r.h * scale;
                         let vh = self.vh.max(1) as f32;
                         let max_sy = (self.total_h - vh).max(0.0);
-                        if r.y < self.scroll_y || r.y + r.h > self.scroll_y + vh {
-                            self.scroll_y = r.y.clamp(0.0, max_sy);
+                        if ry < self.scroll_y || ry + rh > self.scroll_y + vh {
+                            self.scroll_y = ry.clamp(0.0, max_sy);
                             self.on_root_scroll_changed();
                             unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
                         }
@@ -2010,6 +3116,65 @@ impl PageState {
                 }
                 OutAction::CloseTab => {
                     post(Ev::CloseTab(tab_id));
+                }
+                OutAction::StorageChanged { origin, key, old_val, new_val, url } => {
+                    let src_ls = self.local_storage.clone();
+                    PAGES.with(|map| {
+                        let pages: Vec<Rc<RefCell<PageState>>> = map.borrow().values().cloned().collect();
+                        for p in pages {
+                            if let Ok(mut other) = p.try_borrow_mut() {
+                                if other.tab_id == tab_id
+                                    || other.suspended
+                                    || !Arc::ptr_eq(&other.local_storage, &src_ls)
+                                {
+                                    continue;
+                                }
+                                let same_orig = ParsedUrl::parse(&other.url)
+                                    .map(|u| u.origin())
+                                    .as_deref()
+                                    == Some(origin.as_str());
+                                if !same_orig {
+                                    continue;
+                                }
+                                other.js.dispatch_storage_event(
+                                    key.as_deref(),
+                                    old_val.as_deref(),
+                                    new_val.as_deref(),
+                                    &url,
+                                );
+                                for w in other.ext_worlds.values_mut() {
+                                    w.dispatch_storage_event(
+                                        key.as_deref(),
+                                        old_val.as_deref(),
+                                        new_val.as_deref(),
+                                        &url,
+                                    );
+                                }
+                                other.flush_js_all();
+                                if other.doc.borrow().mutation_ver != other.last_dom_ver {
+                                    other.relayout();
+                                }
+                            }
+                        }
+                    });
+                }
+                OutAction::Print => {
+                    post(Ev::Print(tab_id));
+                }
+                OutAction::PostFrameMessage { target_node, msg, target_origin } => {
+                    if let Some(nid) = target_node {
+                        let parent_origin = ParsedUrl::parse(&self.url)
+                            .map(|u| u.origin())
+                            .unwrap_or_else(|| "null".into());
+                        if let Some(sf) = self.subframes.get_mut(&nid) {
+                            if origin_matches(&target_origin, &sf.url) {
+                                dispatch_window_message(&mut sf.js, &msg, &parent_origin);
+                                sf.dirty = true;
+                            }
+                        }
+                        self.flush_subframe_messages(nid);
+                        unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
+                    }
                 }
             }
         }
@@ -2053,12 +3218,18 @@ impl PageState {
         let ext = if self.private { None } else { Some(self.env.ext.clone()) };
         let tab_id = self.tab_id;
         let initiator = self.url.clone();
+        let caller_ext_id = caller_ext_from_url(&self.url);
+        let cache_mode = self.subresource_cache_mode;
         let adblock = GLOBAL_ADBLOCK.load(Ordering::Relaxed);
         std::thread::spawn(move || {
             for i in 0..urls.len() {
                 let url = &urls[i];
+                let mut req = HttpRequest::get(url);
+                req.tab_id = Some(tab_id);
+                req.cache_mode = cache_mode;
+                req.caller_ext_id = caller_ext_id.clone();
                 if let Ok(resp) = net::fetch(
-                    &HttpRequest::get(url),
+                    &req,
                     &jar,
                     ext.as_deref(),
                     adblock,
@@ -2111,19 +3282,53 @@ impl PageState {
 
     fn queue_bg_image_urls(&mut self, seq: u64, urls: &[String]) {
         let base_str = self.base_url_override.as_deref().unwrap_or(&self.url);
-        let Some(base) = ParsedUrl::parse(base_str) else { return };
+        let base = ParsedUrl::parse(base_str);
+        let mut blob_decoded = false;
         for raw in urls {
             if self.requested_images.len() >= MAX_DOC_IMAGES { break; }
-            if let Some(resolved) = base.resolve(raw) {
+            if raw.starts_with("blob:") {
                 if self.requested_images.insert(raw.clone()) {
-                    self.spawn_subresource(seq, resolved.raw, "image", raw.clone());
+                    if let Some(img) = self
+                        .js
+                        .resolve_blob_url(raw)
+                        .and_then(|(bytes, mime)| Image::from_web_bytes(&bytes, &mime))
+                    {
+                        self.register_decoded_img(raw, img);
+                        blob_decoded = true;
+                    }
+                }
+                continue;
+            }
+            if let Some(resolved) = base.as_ref().and_then(|b| b.resolve(raw)) {
+                if self.requested_images.insert(raw.clone()) {
+                    if resolved.raw.starts_with("blob:") {
+                        if let Some(img) = self
+                            .js
+                            .resolve_blob_url(&resolved.raw)
+                            .and_then(|(bytes, mime)| Image::from_web_bytes(&bytes, &mime))
+                        {
+                            self.register_decoded_img(raw, img);
+                            blob_decoded = true;
+                        }
+                    } else {
+                        self.spawn_subresource(seq, resolved.raw, "image", raw.clone());
+                    }
                 }
             }
+        }
+        if blob_decoded {
+            let mut lb = self.layout_bridge.borrow_mut();
+            for (k, img) in &self.images {
+                let (w, h) = img.size();
+                lb.image_sizes.insert(k.clone(), (w.max(0), h.max(0)));
+                lb.image_bitmaps.insert(k.clone(), Rc::clone(img));
+            }
+            unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
         }
     }
 
     fn matching_img_nodes(&self, raw_key: &str) -> Vec<NodeId> {
-        let dpr = self.dpr();
+        let dpr = self.effective_scale();
         let base_str = self.base_url_override.as_deref().unwrap_or(&self.url);
         let base = ParsedUrl::parse(base_str);
         let key_resolved = base.as_ref().and_then(|b| b.resolve(raw_key)).map(|u| u.raw);
@@ -2132,7 +3337,7 @@ impl PageState {
         for id in doc.iter_elements(doc.root) {
             let Some(e) = doc.elem(id) else { continue };
             if e.tag != "img" { continue; }
-            let eff = doc.effective_img_src(id, dpr);
+            let eff = doc.effective_img_src_with_density(id, dpr).map(|(s, _)| s);
             let raw_attr = e.get_attr("src");
             let hit = eff.as_deref() == Some(raw_key)
                 || raw_attr == Some(raw_key)
@@ -2206,7 +3411,7 @@ impl PageState {
     }
 
     fn queue_doc_images(&mut self, seq: u64) {
-        let dpr = self.dpr();
+        let dpr = self.effective_scale();
         let base_str = self.base_url_override.as_deref().unwrap_or(&self.url);
         let Some(base) = ParsedUrl::parse(base_str) else { return };
         let img_srcs: Vec<(String, String)> = {
@@ -2215,7 +3420,7 @@ impl PageState {
             for id in doc.iter_elements(doc.root) {
                 let Some(e) = doc.elem(id) else { continue };
                 if e.tag == "img" {
-                    if let Some(src) = doc.effective_img_src(id, dpr).filter(|s| !s.is_empty()) {
+                    if let Some((src, _)) = doc.effective_img_src_with_density(id, dpr).filter(|(s, _)| !s.is_empty()) {
                         if let Some(resolved) = base.resolve(&src) {
                             list.push((src, resolved.raw));
                         }
@@ -2257,12 +3462,13 @@ impl PageState {
             for (k, img) in &self.images {
                 let (w, h) = img.size();
                 lb.image_sizes.insert(k.clone(), (w.max(0), h.max(0)));
+                lb.image_bitmaps.insert(k.clone(), Rc::clone(img));
             }
             unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
         }
         if !blob_events.is_empty() {
             for (nid, ev) in blob_events {
-                self.js.dispatch_event(nid, ev);
+                self.dispatch_event_all(nid, ev);
             }
         }
     }
@@ -2315,9 +3521,10 @@ impl PageState {
         let Some(nid) = target else { return };
         let rect_opt = self.layout_bridge.borrow().node_rects.get(&nid).copied();
         if let Some(r) = rect_opt {
+            let scale = self.effective_scale();
             let vh = self.vh.max(1) as f32;
             let max_sy = (self.total_h - vh).max(0.0);
-            self.scroll_y = r.y.clamp(0.0, max_sy);
+            self.scroll_y = (r.y * scale).clamp(0.0, max_sy);
             self.on_root_scroll_changed();
             unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
         }
@@ -2416,11 +3623,11 @@ impl PageState {
             return;
         }
         self.ready_dispatched = true;
-        self.js.set_ready_state("interactive");
+        self.set_ready_state_all("interactive");
         self.run_content_phase("document_end");
         self.flush_js_all();
         post(Ev::Dom(self.tab_id));
-        self.js.dispatch_window_event("DOMContentLoaded");
+        self.dispatch_window_event_all("DOMContentLoaded");
         self.flush_js_all();
         if self.tab_id != POP_ID && !self.private {
             broadcast_bg_event(
@@ -2431,8 +3638,8 @@ impl PageState {
         }
         self.run_content_phase("document_idle");
         self.flush_js_all();
-        self.js.set_ready_state("complete");
-        self.js.dispatch_window_event("load");
+        self.set_ready_state_all("complete");
+        self.dispatch_window_event_all("load");
         self.flush_js_all();
         if self.tab_id != POP_ID && !self.private {
             broadcast_bg_event(
@@ -2466,15 +3673,25 @@ impl PageState {
                 return;
             }
         }
-        self.start_http_nav(raw_url, push_hist, replace);
+        self.start_http_nav_mode(raw_url, push_hist, replace, CacheMode::Default);
     }
 
     fn start_http_nav(&mut self, raw_url: &str, push_hist: bool, replace: bool) {
+        self.start_http_nav_mode(raw_url, push_hist, replace, CacheMode::Default);
+    }
+
+    fn start_http_nav_mode(&mut self, raw_url: &str, push_hist: bool, replace: bool, cache_mode: CacheMode) {
         sync_adblock_flag();
         self.nav_seq += 1;
         let seq = self.nav_seq;
         let referer = self.url.clone();
         self.pending_nav = Some((seq, raw_url.to_string(), push_hist, referer));
+        self.pending_nav_is_post = false;
+        self.subresource_cache_mode = if cache_mode == CacheMode::Bypass {
+            CacheMode::Bypass
+        } else {
+            CacheMode::Default
+        };
         self.pending_replace = replace;
         self.pending_hist_idx = None;
         post(Ev::Loading(self.tab_id));
@@ -2485,6 +3702,9 @@ impl PageState {
             post(Ev::InstallCrx(cid));
             post(Ev::Loaded(self.tab_id, true, 0));
             return;
+        }
+        if !self.private {
+            self.env.ext.clear_tab_dnr_state(self.tab_id);
         }
         if self.tab_id != POP_ID && !self.private {
             broadcast_bg_event(
@@ -2499,10 +3719,16 @@ impl PageState {
         let ext = if self.private { None } else { Some(self.env.ext.clone()) };
         let tab_id = self.tab_id;
         let url_owned = raw_url.to_string();
+        let caller_ext_id = caller_ext_from_url(&url_owned).or_else(|| caller_ext_from_url(&self.url));
         let adblock = GLOBAL_ADBLOCK.load(Ordering::Relaxed);
         std::thread::spawn(move || {
+            let mut req = HttpRequest::get(&url_owned);
+            req.tab_id = Some(tab_id);
+            req.cache_mode = cache_mode;
+            req.caller_ext_id = caller_ext_id;
+            req.stop_if_attachment = true;
             let res = net::fetch(
-                &HttpRequest::get(&url_owned),
+                &req,
                 &jar,
                 ext.as_deref(),
                 adblock,
@@ -2540,10 +3766,16 @@ impl PageState {
         let ext = if self.private { None } else { Some(self.env.ext.clone()) };
         let tab_id = self.tab_id;
         let initiator = self.url.clone();
+        let caller_ext_id = caller_ext_from_url(&self.url);
+        let cache_mode = self.subresource_cache_mode;
         let adblock = GLOBAL_ADBLOCK.load(Ordering::Relaxed);
         std::thread::spawn(move || {
+            let mut req = HttpRequest::get(&url);
+            req.tab_id = Some(tab_id);
+            req.cache_mode = cache_mode;
+            req.caller_ext_id = caller_ext_id;
             let res = net::fetch(
-                &HttpRequest::get(&url),
+                &req,
                 &jar,
                 ext.as_deref(),
                 adblock,
@@ -2562,6 +3794,7 @@ impl PageState {
         sync_adblock_flag();
         if seq != self.nav_seq { return; }
         let pending = self.pending_nav.take();
+        let was_post = std::mem::take(&mut self.pending_nav_is_post);
         let replace = std::mem::take(&mut self.pending_replace);
         let hist_target = self.pending_hist_idx.take();
         let (push_hist, prev_referer) = pending.map(|(_, _, ph, r)| (ph, r)).unwrap_or((false, self.url.clone()));
@@ -2591,7 +3824,7 @@ impl PageState {
             }
         };
 
-        let ct = resp.content_type.to_ascii_lowercase();
+        let ct_base = base_mime(&resp.content_type);
         let cd = resp.content_disposition.to_ascii_lowercase();
         let suggested = net::parse_cd_name(&resp.content_disposition);
         if let Some(cid) = crate::crx::download_id(&resp.final_url, suggested.as_deref().unwrap_or("")) {
@@ -2600,17 +3833,16 @@ impl PageState {
             return;
         }
         classify_and_post_media(self.tab_id, &resp, &prev_referer, &self.jar);
-        if cd.contains("attachment")
-            || (!ct.is_empty()
-                && !ct.contains("html")
-                && !ct.contains("xml")
-                && !ct.contains("text/")
-                && !ct.contains("javascript")
-                && !ct.contains("json"))
-        {
-            let ref_opt = (!prev_referer.is_empty()).then_some(prev_referer);
-            let ext_opt = if self.private { None } else { Some(self.env.ext.clone()) };
-            start_download(self.tab_id, &resp.final_url, suggested.as_deref(), Some(self.jar.clone()), ref_opt, ext_opt);
+        if net::is_likely_download_response(resp.status, &resp.content_type, &resp.content_disposition, &resp.final_url) {
+            if was_post && !resp.body.is_empty() {
+                let op = DlOp::start_bytes(&resp.final_url, suggested.as_deref(), resp.body);
+                post(Ev::Download(self.tab_id, 1));
+                post(Ev::DlNew(self.tab_id, op));
+            } else {
+                let ref_opt = (!prev_referer.is_empty()).then_some(prev_referer);
+                let ext_opt = if self.private { None } else { Some(self.env.ext.clone()) };
+                start_download(self.tab_id, &resp.final_url, suggested.as_deref(), Some(self.jar.clone()), ref_opt, ext_opt);
+            }
             post(Ev::Loaded(self.tab_id, true, 0));
             return;
         }
@@ -2623,10 +3855,13 @@ impl PageState {
         self.scroll_y = 0.0;
         self.sb_drag = false;
         self.selection = None;
+        self.layout_bridge.borrow_mut().selection_text.clear();
         self.focused = None;
         self.focused_caret = 0;
         self.focused_sel = None;
         self.focused_initial_val.clear();
+        self.high_surrogate = None;
+        self.ime_preedit.clear();
         self.active = None;
         self.mouse_down_node = None;
         self.quick_tip = None;
@@ -2647,6 +3882,12 @@ impl PageState {
         self.reader_overlay = None;
         self.last_title.clear();
         self.seen_scripts.clear();
+        self.subframes.clear();
+        self.requested_iframes.clear();
+        self.favicon_queue.clear();
+        self.loaded_css.clear();
+        self.inline_sheet_cache.clear();
+        self.last_style_sig = 0;
         self.reset_page_transient_state();
 
         self.doc_seq = self.doc_seq.wrapping_add(1);
@@ -2681,7 +3922,58 @@ impl PageState {
             );
         }
 
-        let doc = html::parse_html(&resp.text());
+        let is_attachment = cd.contains("attachment");
+        let is_plain_text = matches!(
+            ct_base.as_str(),
+            "text/plain"
+                | "application/json"
+                | "text/javascript"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "text/css"
+        ) || ct_base.ends_with("+json");
+        let is_inline_img = !is_attachment && ct_base.starts_with("image/") && !ct_base.contains("svg");
+        let is_inline_video = !is_attachment && ct_base.starts_with("video/");
+        let is_inline_audio = !is_attachment && ct_base.starts_with("audio/");
+
+        let mut predecoded_inline_img: Option<(String, Image)> = None;
+        let parsed_html = if is_plain_text {
+            let raw_src = resp.text();
+            self.raw_html = raw_src.clone();
+            let esc = html_escape(&raw_src);
+            format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:8px;font:13px/1.45 Consolas,monospace;white-space:pre-wrap;word-break:break-word}}</style></head><body><pre>{esc}</pre></body></html>"
+            )
+        } else if is_inline_img {
+            self.raw_html.clear();
+            if !resp.body.is_empty() {
+                if let Some(img) = Image::from_web_bytes(&resp.body, &resp.content_type) {
+                    predecoded_inline_img = Some((resp.final_url.clone(), img));
+                }
+            }
+            let esc_url = html_escape(&resp.final_url);
+            format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;min-height:100%;background:#111;display:flex;align-items:center;justify-content:center}}img{{max-width:100%;max-height:100vh;object-fit:contain}}</style></head><body><img src=\"{esc_url}\"></body></html>"
+            )
+        } else if is_inline_video {
+            self.raw_html.clear();
+            let esc_url = html_escape(&resp.final_url);
+            format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;min-height:100%;background:#111;display:flex;align-items:center;justify-content:center}}video{{max-width:100%;max-height:100vh}}</style></head><body><video controls autoplay src=\"{esc_url}\"></video></body></html>"
+            )
+        } else if is_inline_audio {
+            self.raw_html.clear();
+            let esc_url = html_escape(&resp.final_url);
+            format!(
+                "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{{margin:0;min-height:100%;background:#111;display:flex;align-items:center;justify-content:center}}audio{{width:min(520px,90vw)}}</style></head><body><audio controls autoplay src=\"{esc_url}\"></audio></body></html>"
+            )
+        } else {
+            let raw_src = resp.text();
+            self.raw_html = raw_src.clone();
+            raw_src
+        };
+
+        let doc = html::parse_html(&parsed_html);
         let title = doc.title();
         if !title.is_empty() {
             self.last_title = title.clone();
@@ -2694,7 +3986,6 @@ impl PageState {
             .and_then(|bh| page_base.as_ref().and_then(|pb| pb.resolve(&bh)))
             .or_else(|| page_base.clone());
         self.base_url_override = eff_base.as_ref().map(|b| b.raw.clone());
-        let base_str = self.base_url_override.clone().unwrap_or_else(|| resp.final_url.clone());
         if let Some((delay_ms, target_opt)) = doc.meta_refresh_ms() {
             let next_url = match target_opt {
                 Some(ref raw_t) => eff_base.as_ref().and_then(|b| b.resolve(raw_t)).map(|u| u.raw).unwrap_or_else(|| raw_t.clone()),
@@ -2706,12 +3997,6 @@ impl PageState {
                 delay_ms == 0,
             ));
         }
-        let inline_raw = doc.inline_styles();
-        self.seen_inline_style_hash = inline_styles_hash(&inline_raw);
-        let inline_sheets: Vec<CssSheet> = inline_raw
-            .into_iter()
-            .map(|s| css::parse_css_with_base(&s, Some(base_str.clone())))
-            .collect();
         let ext_css = eff_base.as_ref().map(|b| doc.stylesheet_urls(b)).unwrap_or_default();
         let favs = eff_base.as_ref().map(|b| doc.favicon_urls(b)).unwrap_or_default();
         let scripts = eff_base.as_ref().map(|b| doc.scripts(b)).unwrap_or_default();
@@ -2734,12 +4019,26 @@ impl PageState {
         self.pending_scripts.clear();
         self.waiting_script = None;
         self.defer_scripts.clear();
-        self.sheets = inline_sheets.into_iter().map(|s| (Some(("__page__".into(), "__dyn_inline__".into())), s)).collect();
+        self.sheets.clear();
+        self.sync_dynamic_inline_styles();
         self.apply_adclean_sheet();
+
+        if let Some((img_url, img)) = predecoded_inline_img {
+            self.requested_images.insert(img_url.clone());
+            self.register_decoded_img(&img_url, img);
+        }
 
         let ext_id_opt = page_base.as_ref().filter(|b| b.scheme == "chrome-extension").map(|b| b.host.clone());
         let ext_for_js = if self.private { None } else { Some(self.env.ext.clone()) };
-        let mut js = JsEngine::new(Some(doc_rc), &self.url, ext_for_js, ext_id_opt.as_deref());
+        let mut js = JsEngine::new_with_session(
+            Some(doc_rc),
+            &self.url,
+            ext_for_js,
+            ext_id_opt,
+            Some(self.local_storage.clone()),
+            Some(self.session_storage.clone()),
+            false,
+        );
         configure_js(
             &mut js,
             self.jar.clone(),
@@ -2748,20 +4047,17 @@ impl PageState {
             Some(self.media_states.clone()),
             ADBLOCK.get(),
         );
+        js.set_shared_mutation_pump(true);
         js.set_caller_tab_id(Some(self.tab_id));
         js.set_opened_by_script(self.opened_by_script);
         js.set_ready_state("loading");
+        self.ready_state = "loading";
         if ADBLOCK.get() {
             if let Some(code) = page_base.as_ref().and_then(|b| adclean_js(&b.host)) {
                 let _ = js.eval(code);
             }
         }
         self.js = js;
-
-        for (_, sh) in self.sheets.clone() {
-            self.queue_sheet_imports(seq, &sh);
-            self.queue_sheet_fonts(seq, &sh);
-        }
 
         self.run_content_phase("document_start");
 
@@ -2807,6 +4103,7 @@ impl PageState {
             post(Ev::Title(self.tab_id, new_title));
         }
 
+        self.sync_iframes(seq);
         self.relayout();
         let cur_url = self.url.clone();
         self.scroll_to_hash(&cur_url);
@@ -2818,7 +4115,22 @@ impl PageState {
             }
         }
         self.queue_doc_images(seq);
-        if let Some(fav_url) = favs.into_iter().next().or_else(|| page_base.map(|b| format!("{}/favicon.ico", b.origin()))) {
+
+        let mut seen_fav = HashSet::new();
+        for f in favs {
+            if seen_fav.insert(f.clone()) {
+                self.favicon_queue.push_back(f);
+            }
+        }
+        if let Some(ref pb) = page_base {
+            if matches!(pb.scheme.as_str(), "http" | "https") {
+                let fallback = format!("{}/favicon.ico", pb.origin());
+                if seen_fav.insert(fallback.clone()) {
+                    self.favicon_queue.push_back(fallback);
+                }
+            }
+        }
+        if let Some(fav_url) = self.favicon_queue.pop_front() {
             self.spawn_subresource(seq, fav_url, "favicon", String::new());
         }
         rearm_loop_timer(&self.env);
@@ -2831,15 +4143,22 @@ impl PageState {
         let ext = if self.private { None } else { Some(self.env.ext.clone()) };
         let tab_id = self.tab_id;
         let initiator = self.url.clone();
+        let caller_ext_id = caller_ext_from_url(&self.url);
+        let cache_mode = self.subresource_cache_mode;
         let adblock = GLOBAL_ADBLOCK.load(Ordering::Relaxed);
+        let net_kind = if kind == "favicon" { "image" } else { kind };
         std::thread::spawn(move || {
+            let mut req = HttpRequest::get(&url);
+            req.tab_id = Some(tab_id);
+            req.cache_mode = cache_mode;
+            req.caller_ext_id = caller_ext_id;
             let res = net::fetch(
-                &HttpRequest::get(&url),
+                &req,
                 &jar,
                 ext.as_deref(),
                 adblock,
                 Some(&initiator),
-                kind,
+                net_kind,
                 &|| { GLOBAL_BLOCK_COUNT.fetch_add(1, Ordering::Relaxed); wake_engine(); },
             );
             let Ok(resp) = res else {
@@ -2847,6 +4166,7 @@ impl PageState {
                     "script" => Some(NetEvent::ScriptLoaded { tab_id, seq, url, code: String::new(), is_module: false, ok: false }),
                     "image" => Some(NetEvent::ImgLoaded { tab_id, seq, src: orig_key, ct: String::new(), bytes: Vec::new(), ok: false }),
                     "stylesheet" => Some(NetEvent::CssLoaded { tab_id, seq, req_url: url.clone(), base_url: url, css: String::new(), ok: false }),
+                    "favicon" => Some(NetEvent::FaviconLoaded { tab_id, seq, bytes: Vec::new(), ct: String::new() }),
                     _ => None,
                 };
                 if let Some(ev) = fail_ev {
@@ -2860,6 +4180,7 @@ impl PageState {
                     "script" => Some(NetEvent::ScriptLoaded { tab_id, seq, url, code: String::new(), is_module: false, ok: false }),
                     "image" => Some(NetEvent::ImgLoaded { tab_id, seq, src: orig_key, ct: String::new(), bytes: Vec::new(), ok: false }),
                     "stylesheet" => Some(NetEvent::CssLoaded { tab_id, seq, req_url: url.clone(), base_url: resp.final_url, css: String::new(), ok: false }),
+                    "favicon" => Some(NetEvent::FaviconLoaded { tab_id, seq, bytes: Vec::new(), ct: String::new() }),
                     _ => None,
                 };
                 if let Some(ev) = fail_ev {
@@ -2881,7 +4202,7 @@ impl PageState {
                 }
                 "image" => NetEvent::ImgLoaded { tab_id, seq, src: orig_key, ct, bytes: resp.body, ok: true },
                 "script" => NetEvent::ScriptLoaded { tab_id, seq, url, code: resp.text(), is_module: false, ok: true },
-                "favicon" => NetEvent::FaviconLoaded { tab_id, bytes: resp.body, ct },
+                "favicon" => NetEvent::FaviconLoaded { tab_id, seq, bytes: resp.body, ct },
                 _ => return,
             };
             let _ = tx.send(ev);
@@ -2891,8 +4212,8 @@ impl PageState {
 
     fn submit_form(&mut self, form: NodeId, btn: Option<NodeId>) {
         sync_adblock_flag();
-        self.js.dispatch_event(form, "submit");
-        if self.js.was_prevented() {
+        let prevented = self.dispatch_event_all(form, "submit");
+        if prevented {
             self.flush_js_all();
             self.relayout();
             return;
@@ -2927,9 +4248,14 @@ impl PageState {
             let seq = self.nav_seq;
             let referer = self.url.clone();
             self.pending_nav = Some((seq, target.raw.clone(), true, referer.clone()));
+            self.pending_nav_is_post = true;
+            self.subresource_cache_mode = CacheMode::Default;
             self.pending_replace = false;
             self.pending_hist_idx = None;
             post(Ev::Loading(self.tab_id));
+            if !self.private {
+                self.env.ext.clear_tab_dnr_state(self.tab_id);
+            }
             if self.tab_id != POP_ID && !self.private {
                 broadcast_bg_event(
                     &self.env,
@@ -2941,11 +4267,81 @@ impl PageState {
                 let h = fnv1a_bytes(&[target.raw.as_bytes(), &seq.to_le_bytes()]);
                 let boundary = format!("----MadifyFormBoundary{h:016x}");
                 let mut body = Vec::new();
-                for (k, v) in &fields {
-                    let safe_k = k.replace(['\r', '\n', '"'], "");
-                    body.extend_from_slice(
-                        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{safe_k}\"\r\n\r\n{v}\r\n").as_bytes(),
-                    );
+                let d = self.doc.borrow();
+                for id in d.iter_elements(d.root) {
+                    let Some(e) = d.elem(id) else { continue };
+                    if !matches!(e.tag.as_str(), "input" | "textarea" | "select" | "button") {
+                        continue;
+                    }
+                    if d.form_owner(id) != Some(form) || d.is_control_disabled(id) {
+                        continue;
+                    }
+                    let Some(name) = e.get_attr("name").filter(|n| !n.is_empty()) else { continue };
+                    let safe_k = name.replace(['\r', '\n', '"'], "");
+                    if e.tag == "input"
+                        && e.get_attr("type").is_some_and(|t| t.eq_ignore_ascii_case("file"))
+                    {
+                        let files = d.get_file_input(id);
+                        if files.is_empty() {
+                            body.extend_from_slice(
+                                format!(
+                                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{safe_k}\"; filename=\"\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n"
+                                )
+                                .as_bytes(),
+                            );
+                        } else {
+                            for f in files {
+                                let safe_fn = f.name.replace(['\r', '\n', '"'], "");
+                                let mime = if f.mime.is_empty() {
+                                    "application/octet-stream"
+                                } else {
+                                    f.mime.as_str()
+                                };
+                                body.extend_from_slice(
+                                    format!(
+                                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{safe_k}\"; filename=\"{safe_fn}\"\r\nContent-Type: {mime}\r\n\r\n"
+                                    )
+                                    .as_bytes(),
+                                );
+                                body.extend_from_slice(&f.bytes);
+                                body.extend_from_slice(b"\r\n");
+                            }
+                        }
+                        continue;
+                    }
+                    let val_opt = match e.tag.as_str() {
+                        "input" => {
+                            let kind = e.get_attr("type").unwrap_or("text").to_ascii_lowercase();
+                            match kind.as_str() {
+                                "checkbox" | "radio" => e.checked.then(|| {
+                                    if e.value.is_empty() {
+                                        "on".to_string()
+                                    } else {
+                                        e.value.clone()
+                                    }
+                                }),
+                                "submit" | "button" | "reset" | "image" => {
+                                    (btn == Some(id)).then(|| e.value.clone())
+                                }
+                                _ => Some(e.value.clone()),
+                            }
+                        }
+                        "textarea" => Some(e.value.clone()),
+                        "button" => (btn == Some(id)).then(|| e.value.clone()),
+                        "select" => d.selected_option_node(id).and_then(|oid| {
+                            (!d.is_control_disabled(oid)).then(|| {
+                                d.get_attr(oid, "value")
+                                    .map(String::from)
+                                    .unwrap_or_else(|| d.text_content(oid).trim().to_string())
+                            })
+                        }),
+                        _ => None,
+                    };
+                    if let Some(v) = val_opt {
+                        body.extend_from_slice(
+                            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{safe_k}\"\r\n\r\n{v}\r\n").as_bytes(),
+                        );
+                    }
                 }
                 body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
                 (format!("multipart/form-data; boundary={boundary}"), body)
@@ -2970,6 +4366,7 @@ impl PageState {
             let ext = if self.private { None } else { Some(self.env.ext.clone()) };
             let tab_id = self.tab_id;
             let url_owned = target.raw;
+            let caller_ext_id = caller_ext_from_url(&url_owned).or_else(|| caller_ext_from_url(&self.url));
             let adblock = GLOBAL_ADBLOCK.load(Ordering::Relaxed);
             std::thread::spawn(move || {
                 let req = HttpRequest {
@@ -2979,6 +4376,10 @@ impl PageState {
                     headers: vec![("Content-Type".into(), content_type)],
                     redirect: net::RedirectMode::Follow,
                     credentials: net::CredentialsMode::Include,
+                    tab_id: Some(tab_id),
+                    cache_mode: CacheMode::Default,
+                    caller_ext_id,
+                    stop_if_attachment: false,
                 };
                 let ref_opt = (!referer.is_empty()).then_some(referer.as_str());
                 let res = net::fetch(&req, &jar, ext.as_deref(), adblock, ref_opt, "main_frame", &|| {
@@ -3003,6 +4404,29 @@ impl PageState {
             self.navigate_opt(&next, true, false);
         }
     }
+}
+
+fn push_css_with_imports(
+    url: &str,
+    loaded: &HashMap<String, CssSheet>,
+    visited: &mut HashSet<String>,
+    out: &mut Vec<(Option<(String, String)>, CssSheet)>,
+) {
+    if !visited.insert(url.to_string()) {
+        return;
+    }
+    let Some(sheet) = loaded.get(url) else { return };
+    if !sheet.imports.is_empty() {
+        let base_str = sheet.base_url.as_deref().unwrap_or(url);
+        if let Some(base) = ParsedUrl::parse(base_str) {
+            for imp in &sheet.imports {
+                if let Some(res) = base.resolve(imp) {
+                    push_css_with_imports(&res.raw, loaded, visited, out);
+                }
+            }
+        }
+    }
+    out.push((Some(("__page__".into(), "__link__".into())), sheet.clone()));
 }
 
 fn pick_font_urls(ff: &FontFaceRule, base: &ParsedUrl) -> Vec<String> {
@@ -3075,12 +4499,104 @@ fn configure_js(
     eng.ctx.adblock = adblock;
 }
 
-fn collect_node_rects(b: &LayoutBox, out: &mut HashMap<NodeId, RectF>) {
+fn collect_node_rects(b: &LayoutBox, inv_scale: f32, out: &mut HashMap<NodeId, RectF>) {
     if b.node.0 != usize::MAX {
-        out.entry(b.node).or_insert(b.rect);
+        out.entry(b.node).or_insert(RectF {
+            x: b.rect.x * inv_scale,
+            y: b.rect.y * inv_scale,
+            w: b.rect.w * inv_scale,
+            h: b.rect.h * inv_scale,
+        });
     }
     for c in &b.children {
-        collect_node_rects(c, out);
+        collect_node_rects(c, inv_scale, out);
+    }
+}
+
+fn collect_box_scrolls(b: &LayoutBox, inv_scale: f32, out: &mut HashMap<NodeId, (f32, f32)>) {
+    if b.node.0 != usize::MAX && (b.scroll_x != 0.0 || b.scroll_y != 0.0) {
+        out.entry(b.node)
+            .or_insert((b.scroll_x * inv_scale, b.scroll_y * inv_scale));
+    }
+    for c in &b.children {
+        collect_box_scrolls(c, inv_scale, out);
+    }
+}
+
+fn collect_screen_rects(
+    b: &LayoutBox,
+    sx: f32,
+    sy: f32,
+    sticky_off: f32,
+    has_tf_cb: bool,
+    inv_scale: f32,
+    out: &mut HashMap<NodeId, (f32, f32, f32, f32)>,
+) {
+    let (eff_sx, eff_sy, next_sticky) = if b.style.position == css::Position::Fixed && !has_tf_cb {
+        (0.0, 0.0, 0.0)
+    } else {
+        (sx, sy, sticky_off + sticky_delta(b, sy))
+    };
+    if b.node.0 != usize::MAX {
+        out.entry(b.node).or_insert((
+            (b.rect.x - eff_sx) * inv_scale,
+            (b.rect.y - eff_sy + next_sticky) * inv_scale,
+            b.rect.w * inv_scale,
+            b.rect.h * inv_scale,
+        ));
+    }
+    let next_tf_cb = has_tf_cb || !b.style.transform.is_empty();
+    let child_sx = eff_sx + b.scroll_x;
+    let child_sy = eff_sy + b.scroll_y;
+    for c in &b.children {
+        collect_screen_rects(c, child_sx, child_sy, next_sticky, next_tf_cb, inv_scale, out);
+    }
+}
+
+fn collect_video_screen_rects(
+    b: &LayoutBox,
+    sx: f32,
+    sy: f32,
+    sticky_off: f32,
+    has_tf_cb: bool,
+    out: &mut Vec<(NodeId, RectF)>,
+) {
+    let (eff_sx, eff_sy, next_sticky) = if b.style.position == css::Position::Fixed && !has_tf_cb {
+        (0.0, 0.0, 0.0)
+    } else {
+        (sx, sy, sticky_off + sticky_delta(b, sy))
+    };
+    if let BoxKind::Video { node, .. } = &b.kind {
+        out.push((
+            *node,
+            RectF {
+                x: b.rect.x - eff_sx,
+                y: b.rect.y - eff_sy + next_sticky,
+                w: b.rect.w,
+                h: b.rect.h,
+            },
+        ));
+    }
+    let next_tf_cb = has_tf_cb || !b.style.transform.is_empty();
+    let child_sx = eff_sx + b.scroll_x;
+    let child_sy = eff_sy + b.scroll_y;
+    for c in &b.children {
+        collect_video_screen_rects(c, child_sx, child_sy, next_sticky, next_tf_cb, out);
+    }
+}
+
+fn collect_iframe_boxes(b: &LayoutBox, out: &mut Vec<(NodeId, i32, i32)>) {
+    if let BoxKind::Iframe { node } = &b.kind {
+        let bw = &b.style.border_width;
+        let pad = &b.style.padding;
+        let cw = (b.rect.w - bw.left - bw.right - pad.left - pad.right).round() as i32;
+        let ch = (b.rect.h - bw.top - bw.bottom - pad.top - pad.bottom).round() as i32;
+        if cw > 0 && ch > 0 {
+            out.push((*node, cw, ch));
+        }
+    }
+    for c in &b.children {
+        collect_iframe_boxes(c, out);
     }
 }
 
@@ -3237,6 +4753,15 @@ fn spawn_js_fetch(
             wake_engine();
             return;
         }
+        let caller_ext_id = match &target {
+            JsTarget::Background(eid) => Some(eid.clone()),
+            JsTarget::ContentScript(_, (eid, _)) => Some(eid.clone()),
+            JsTarget::Page(_) => caller_ext_from_url(&init),
+        };
+        let tab_id_opt = match &target {
+            JsTarget::Page(tid) | JsTarget::ContentScript(tid, _) => Some(*tid),
+            JsTarget::Background(_) => None,
+        };
         let hreq = HttpRequest {
             method: req.method,
             url: req.url,
@@ -3244,6 +4769,10 @@ fn spawn_js_fetch(
             headers: req.headers,
             redirect: req.redirect,
             credentials: req.credentials,
+            tab_id: tab_id_opt,
+            cache_mode: CacheMode::Default,
+            caller_ext_id,
+            stop_if_attachment: false,
         };
         let result = net::fetch(&hreq, &jar_c, ext.as_deref(), adblock, Some(&init), "xmlhttprequest", &|| {
             GLOBAL_BLOCK_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -3378,6 +4907,9 @@ pub fn resolve_host_rpc_reply(reply_id: u64, res: Result<Value, String>) {
     rearm_loop_timer(&env);
 }
 
+const NO_RECEIVER_ERR: &str = "Could not establish connection. Receiving end does not exist.";
+
+#[allow(clippy::too_many_arguments)]
 fn deliver_reply_to_caller(
     env: &Env,
     ext_id: &str,
@@ -3387,9 +4919,8 @@ fn deliver_reply_to_caller(
     caller_js: &mut Option<&mut JsEngine>,
     caller_worlds: &mut Option<&mut HashMap<(String, String), JsEngine>>,
     reply: PromiseHandle,
-    value: Value,
+    res: Result<Value, String>,
 ) {
-    let res = Ok(value);
     if caller_is_page {
         if let Some(js) = caller_js.as_deref_mut() {
             js.resolve_ext_reply(reply, res);
@@ -3433,11 +4964,33 @@ fn deliver_reply_to_caller(
     let _ = with_bg(env, ext_id, |bg| bg.resolve_ext_reply(reply, res));
 }
 
-fn defer_ext_msg(env: &Env, from_tab: Option<u64>, from_url: Option<&str>, msg: OutExtMsg) {
-    env.deferred_ext_msgs
-        .borrow_mut()
-        .push_back((from_tab, from_url.map(String::from), vec![msg]));
+fn defer_ext_msg(
+    env: &Env,
+    from_tab: Option<u64>,
+    from_url: Option<&str>,
+    caller_is_page: bool,
+    caller_wk: &str,
+    msg: OutExtMsg,
+) {
+    env.deferred_ext_msgs.borrow_mut().push_back((
+        from_tab,
+        from_url.map(String::from),
+        caller_is_page,
+        caller_wk.to_string(),
+        vec![msg],
+    ));
     wake_engine();
+}
+
+fn merge_runtime_msg_res(cur: &mut RuntimeMsgResult, next: RuntimeMsgResult) {
+    let prev = std::mem::replace(cur, RuntimeMsgResult::NoListeners);
+    *cur = match (prev, next) {
+        (RuntimeMsgResult::Immediate(v), _) => RuntimeMsgResult::Immediate(v),
+        (_, RuntimeMsgResult::Immediate(v)) => RuntimeMsgResult::Immediate(v),
+        (RuntimeMsgResult::Deferred, _) | (_, RuntimeMsgResult::Deferred) => RuntimeMsgResult::Deferred,
+        (RuntimeMsgResult::NoReply, _) | (_, RuntimeMsgResult::NoReply) => RuntimeMsgResult::NoReply,
+        (RuntimeMsgResult::NoListeners, RuntimeMsgResult::NoListeners) => RuntimeMsgResult::NoListeners,
+    };
 }
 
 fn drain_deferred_ext_msgs_for_tab(
@@ -3452,7 +5005,7 @@ fn drain_deferred_ext_msgs_for_tab(
     }
     let mut delivered = false;
     let mut remaining = VecDeque::new();
-    for (from_tab, from_url, msgs) in batch {
+    for (from_tab, from_url, caller_is_page, caller_wk, msgs) in batch {
         for m in msgs {
             let targets_active = match &m {
                 OutExtMsg::TabSend { tab_id, .. } | OutExtMsg::TabConnect { tab_id, .. } => *tab_id == active_tab_id,
@@ -3477,25 +5030,26 @@ fn drain_deferred_ext_msgs_for_tab(
                         let mut agg_res = active_worlds
                             .get_mut(&iso_key)
                             .map(|w| w.dispatch_runtime_message(&message, &sender, rid))
-                            .unwrap_or(RuntimeMsgResult::NoReply);
+                            .unwrap_or(RuntimeMsgResult::NoListeners);
                         if !matches!(agg_res, RuntimeMsgResult::Immediate(_)) && active_js.ctx.page_url.starts_with(&ext_prefix) {
-                            match active_js.dispatch_runtime_message(&message, &sender, rid) {
-                                RuntimeMsgResult::Immediate(v) => agg_res = RuntimeMsgResult::Immediate(v),
-                                RuntimeMsgResult::Deferred => agg_res = RuntimeMsgResult::Deferred,
-                                RuntimeMsgResult::NoReply => {}
-                            }
+                            let r = active_js.dispatch_runtime_message(&message, &sender, rid);
+                            merge_runtime_msg_res(&mut agg_res, r);
                         }
                         match agg_res {
                             RuntimeMsgResult::Deferred => {
-                                env.pending_async_replies
-                                    .borrow_mut()
-                                    .insert(rid, (from_tab, false, (ext_id, "ISOLATED".into()), reply));
+                                env.pending_async_replies.borrow_mut().insert(
+                                    rid,
+                                    (from_tab, caller_is_page, (ext_id, caller_wk.clone()), reply),
+                                );
                             }
                             RuntimeMsgResult::Immediate(v) => {
-                                deliver_reply_to_caller(env, &ext_id, from_tab, "ISOLATED", false, &mut None, &mut None, reply, v);
+                                deliver_reply_to_caller(env, &ext_id, from_tab, &caller_wk, caller_is_page, &mut None, &mut None, reply, Ok(v));
                             }
                             RuntimeMsgResult::NoReply => {
-                                deliver_reply_to_caller(env, &ext_id, from_tab, "ISOLATED", false, &mut None, &mut None, reply, Value::Null);
+                                deliver_reply_to_caller(env, &ext_id, from_tab, &caller_wk, caller_is_page, &mut None, &mut None, reply, Ok(Value::Null));
+                            }
+                            RuntimeMsgResult::NoListeners => {
+                                deliver_reply_to_caller(env, &ext_id, from_tab, &caller_wk, caller_is_page, &mut None, &mut None, reply, Err(NO_RECEIVER_ERR.into()));
                             }
                         }
                     }
@@ -3546,10 +5100,10 @@ fn drain_deferred_ext_msgs_for_tab(
                             }
                         }
                     }
-                    other => remaining.push_back((from_tab, from_url.clone(), vec![other])),
+                    other => remaining.push_back((from_tab, from_url.clone(), caller_is_page, caller_wk.clone(), vec![other])),
                 }
             } else {
-                remaining.push_back((from_tab, from_url.clone(), vec![m]));
+                remaining.push_back((from_tab, from_url.clone(), caller_is_page, caller_wk.clone(), vec![m]));
             }
         }
     }
@@ -3561,8 +5115,9 @@ fn drain_deferred_ext_msgs_for_tab(
 
 fn drain_deferred_ext_msgs_global(env: &Env) {
     let batch: Vec<_> = env.deferred_ext_msgs.borrow_mut().drain(..).collect();
-    for (from_tab, from_url, msgs) in batch {
-        route_ext_messages(env, msgs, from_tab, from_url.as_deref(), None, None, None);
+    for (from_tab, from_url, caller_is_page, caller_wk, msgs) in batch {
+        let wk_opt = if caller_is_page { None } else { Some(caller_wk.as_str()) };
+        route_ext_messages_ext(env, msgs, from_tab, from_url.as_deref(), wk_opt, caller_is_page, None, None);
     }
 }
 
@@ -3573,10 +5128,24 @@ fn route_ext_messages(
     from_tab: Option<u64>,
     from_url: Option<&str>,
     from_world_key: Option<&str>,
+    caller_js: Option<&mut JsEngine>,
+    caller_worlds: Option<&mut HashMap<(String, String), JsEngine>>,
+) {
+    let from_page_js = from_world_key.is_none() && caller_js.is_some();
+    route_ext_messages_ext(env, msgs, from_tab, from_url, from_world_key, from_page_js, caller_js, caller_worlds);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_ext_messages_ext(
+    env: &Env,
+    msgs: Vec<OutExtMsg>,
+    from_tab: Option<u64>,
+    from_url: Option<&str>,
+    from_world_key: Option<&str>,
+    from_page_js: bool,
     mut caller_js: Option<&mut JsEngine>,
     mut caller_worlds: Option<&mut HashMap<(String, String), JsEngine>>,
 ) {
-    let from_page_js = from_world_key.is_none() && caller_js.is_some();
     let caller_wk = from_world_key.unwrap_or("ISOLATED").to_string();
     for m in msgs {
         match m {
@@ -3592,9 +5161,9 @@ fn route_ext_messages(
                             bg.dispatch_runtime_message(&message, &sender, rid)
                         }
                     })
-                    .unwrap_or(RuntimeMsgResult::NoReply)
+                    .unwrap_or(RuntimeMsgResult::NoListeners)
                 } else {
-                    RuntimeMsgResult::NoReply
+                    RuntimeMsgResult::NoListeners
                 };
 
                 if !matches!(agg_res, RuntimeMsgResult::Immediate(_)) {
@@ -3615,55 +5184,47 @@ fn route_ext_messages(
                                 if st.doc.borrow().mutation_ver != st.last_dom_ver {
                                     st.relayout();
                                 }
-                                match r {
-                                    RuntimeMsgResult::Immediate(v) => {
-                                        agg_res = RuntimeMsgResult::Immediate(v);
-                                        break;
-                                    }
-                                    RuntimeMsgResult::Deferred => {
-                                        agg_res = RuntimeMsgResult::Deferred;
-                                    }
-                                    RuntimeMsgResult::NoReply => {}
+                                merge_runtime_msg_res(&mut agg_res, r);
+                                if matches!(agg_res, RuntimeMsgResult::Immediate(_)) {
+                                    break;
                                 }
                             }
                         }
                     });
                 }
-                let res_val = match agg_res {
-                    RuntimeMsgResult::Immediate(v) => v,
+                let reply_res = match agg_res {
+                    RuntimeMsgResult::Immediate(v) => Ok(v),
                     RuntimeMsgResult::Deferred => {
                         env.pending_async_replies
                             .borrow_mut()
                             .insert(rid, (from_tab, from_page_js, (ext_id.clone(), caller_wk.clone()), reply));
                         continue;
                     }
-                    RuntimeMsgResult::NoReply => Value::Null,
+                    RuntimeMsgResult::NoReply => Ok(Value::Null),
+                    RuntimeMsgResult::NoListeners => Err(NO_RECEIVER_ERR.into()),
                 };
-                deliver_reply_to_caller(env, &ext_id, from_tab, &caller_wk, from_page_js, &mut caller_js, &mut caller_worlds, reply, res_val);
+                deliver_reply_to_caller(env, &ext_id, from_tab, &caller_wk, from_page_js, &mut caller_js, &mut caller_worlds, reply, reply_res);
             }
             OutExtMsg::TabSend { ext_id, tab_id, message, reply } => {
                 let sender = sender_json(env, &ext_id, from_tab, from_url);
                 let rid = env.next_reply_id.get();
                 env.next_reply_id.set(rid.wrapping_add(1));
                 let ext_prefix = format!("chrome-extension://{ext_id}/");
-                let mut agg_res = RuntimeMsgResult::NoReply;
+                let mut agg_res = RuntimeMsgResult::NoListeners;
                 let iso_key = (ext_id.clone(), "ISOLATED".to_string());
                 let mut busy_target = false;
                 if from_tab == Some(tab_id) {
                     if let Some(ws) = caller_worlds.as_deref_mut() {
                         if let Some(w) = ws.get_mut(&iso_key) {
-                            agg_res = w.dispatch_runtime_message(&message, &sender, rid);
+                            let r = w.dispatch_runtime_message(&message, &sender, rid);
+                            merge_runtime_msg_res(&mut agg_res, r);
                         }
                     }
                     if !matches!(agg_res, RuntimeMsgResult::Immediate(_)) {
                         if let Some(js) = caller_js.as_deref_mut() {
                             if js.ctx.page_url.starts_with(&ext_prefix) {
                                 let r = js.dispatch_runtime_message(&message, &sender, rid);
-                                match r {
-                                    RuntimeMsgResult::Immediate(v) => agg_res = RuntimeMsgResult::Immediate(v),
-                                    RuntimeMsgResult::Deferred => agg_res = RuntimeMsgResult::Deferred,
-                                    RuntimeMsgResult::NoReply => {}
-                                }
+                                merge_runtime_msg_res(&mut agg_res, r);
                             }
                         }
                     }
@@ -3678,15 +5239,12 @@ fn route_ext_messages(
                                     if st.tab_id != tab_id { continue; }
                                     found = true;
                                     if let Some(w) = st.ext_worlds.get_mut(&iso_key) {
-                                        agg_res = w.dispatch_runtime_message(&message, &sender, rid);
+                                        let r = w.dispatch_runtime_message(&message, &sender, rid);
+                                        merge_runtime_msg_res(&mut agg_res, r);
                                     }
                                     if !matches!(agg_res, RuntimeMsgResult::Immediate(_)) && st.url.starts_with(&ext_prefix) {
                                         let r = st.js.dispatch_runtime_message(&message, &sender, rid);
-                                        match r {
-                                            RuntimeMsgResult::Immediate(v) => agg_res = RuntimeMsgResult::Immediate(v),
-                                            RuntimeMsgResult::Deferred => agg_res = RuntimeMsgResult::Deferred,
-                                            RuntimeMsgResult::NoReply => {}
-                                        }
+                                        merge_runtime_msg_res(&mut agg_res, r);
                                     }
                                     st.flush_js_all();
                                     if st.doc.borrow().mutation_ver != st.last_dom_ver {
@@ -3703,20 +5261,21 @@ fn route_ext_messages(
                     });
                 }
                 if busy_target {
-                    defer_ext_msg(env, from_tab, from_url, OutExtMsg::TabSend { ext_id, tab_id, message, reply });
+                    defer_ext_msg(env, from_tab, from_url, from_page_js, &caller_wk, OutExtMsg::TabSend { ext_id, tab_id, message, reply });
                     continue;
                 }
-                let res_val = match agg_res {
+                let reply_res = match agg_res {
                     RuntimeMsgResult::Deferred => {
                         env.pending_async_replies
                             .borrow_mut()
                             .insert(rid, (from_tab, from_page_js, (ext_id, caller_wk.clone()), reply));
                         continue;
                     }
-                    RuntimeMsgResult::Immediate(v) => v,
-                    RuntimeMsgResult::NoReply => Value::Null,
+                    RuntimeMsgResult::Immediate(v) => Ok(v),
+                    RuntimeMsgResult::NoReply => Ok(Value::Null),
+                    RuntimeMsgResult::NoListeners => Err(NO_RECEIVER_ERR.into()),
                 };
-                deliver_reply_to_caller(env, &ext_id, from_tab, &caller_wk, from_page_js, &mut caller_js, &mut caller_worlds, reply, res_val);
+                deliver_reply_to_caller(env, &ext_id, from_tab, &caller_wk, from_page_js, &mut caller_js, &mut caller_worlds, reply, reply_res);
             }
             OutExtMsg::TabConnect { ext_id, tab_id, name, port_id } => {
                 let sender = sender_json(env, &ext_id, from_tab, from_url);
@@ -3774,7 +5333,7 @@ fn route_ext_messages(
                     });
                 }
                 if busy_target {
-                    defer_ext_msg(env, from_tab, from_url, OutExtMsg::TabConnect { ext_id, tab_id, name, port_id });
+                    defer_ext_msg(env, from_tab, from_url, from_page_js, &caller_wk, OutExtMsg::TabConnect { ext_id, tab_id, name, port_id });
                     continue;
                 }
                 if found {
@@ -3800,7 +5359,7 @@ fn route_ext_messages(
                     continue;
                 };
                 if target_tab == from_tab && target_tab.is_some() {
-                    deliver_reply_to_caller(env, &ext_id, from_tab, &target_wk, is_page_js, &mut caller_js, &mut caller_worlds, reply, value);
+                    deliver_reply_to_caller(env, &ext_id, from_tab, &target_wk, is_page_js, &mut caller_js, &mut caller_worlds, reply, Ok(value));
                     continue;
                 }
                 if let Some(tid) = target_tab {
@@ -3834,7 +5393,7 @@ fn route_ext_messages(
                         env.pending_async_replies
                             .borrow_mut()
                             .insert(reply_id, (target_tab, is_page_js, (ext_id, target_wk), reply));
-                        defer_ext_msg(env, from_tab, from_url, OutExtMsg::AsyncReply { reply_id, value });
+                        defer_ext_msg(env, from_tab, from_url, from_page_js, &caller_wk, OutExtMsg::AsyncReply { reply_id, value });
                         continue;
                     }
                     if delivered {
@@ -3842,7 +5401,7 @@ fn route_ext_messages(
                     }
                     continue;
                 }
-                deliver_reply_to_caller(env, &ext_id, target_tab, &target_wk, is_page_js, &mut None, &mut None, reply, value);
+                deliver_reply_to_caller(env, &ext_id, target_tab, &target_wk, is_page_js, &mut None, &mut None, reply, Ok(value));
                 rearm_loop_timer(env);
             }
             OutExtMsg::PortConnect { ext_id, port_id, name, from_user_script } => {
@@ -3919,7 +5478,7 @@ fn route_ext_messages(
                                 }
                             });
                             if !delivered && any_busy {
-                                defer_ext_msg(env, from_tab, from_url, OutExtMsg::PortMessage { ext_id, port_id, message, from_bg });
+                                defer_ext_msg(env, from_tab, from_url, from_page_js, &caller_wk, OutExtMsg::PortMessage { ext_id, port_id, message, from_bg });
                             }
                         }
                     }
@@ -4000,7 +5559,7 @@ fn route_ext_messages(
                             });
                             if !delivered && any_busy {
                                 env.port_owners.borrow_mut().insert(port_id, (wk, Some(tid), is_page_js));
-                                defer_ext_msg(env, from_tab, from_url, OutExtMsg::PortDisconnect { ext_id, port_id, from_bg });
+                                defer_ext_msg(env, from_tab, from_url, from_page_js, &caller_wk, OutExtMsg::PortDisconnect { ext_id, port_id, from_bg });
                             }
                         }
                     }
@@ -4217,32 +5776,73 @@ pub fn broadcast_tab_zoom(tab_id: u64, old_zoom: f64, new_zoom: f64) {
     );
 }
 
+fn dispatch_ext_event_to_ext(env: &Env, ext_id: &str, event: &str, args: Vec<Value>) {
+    let _ = with_bg(env, ext_id, |bg| bg.dispatch_ext_event(event, args.clone()));
+    let ext_prefix = format!("chrome-extension://{ext_id}/");
+    PAGES.with(|map| {
+        let pages: Vec<Rc<RefCell<PageState>>> = map.borrow().values().cloned().collect();
+        for p in pages {
+            if let Ok(mut st) = p.try_borrow_mut() {
+                if st.url.starts_with(&ext_prefix) {
+                    st.js.dispatch_ext_event(event, args.clone());
+                    st.flush_js_all();
+                    if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                        st.relayout();
+                    }
+                }
+            }
+        }
+    });
+}
+
 pub fn sync_exts_env(env: &Env, want: Vec<(String, PathBuf, bool, bool)>) {
-    let (bg, added, failed) = env.ext.sync(&want);
-    for (id, _dir, on, gone) in &want {
-        if *gone { post(Ev::Ext(ExtEv::Gone(id.clone()))); }
-        else if added.contains(id) { post(Ev::Ext(ExtEv::Added(id.clone(), Ok(*on)))); }
-    }
-    for (id, msg) in failed {
-        post(Ev::Ext(ExtEv::Added(id, Err(windows::core::Error::new(E_FAIL, msg)))));
+    let first_sync = !env.ext_initialized.replace(true);
+    let events = env.ext.sync_with_events(want.clone());
+    let event_map: HashMap<String, (String, Option<String>)> = events
+        .into_iter()
+        .map(|(id, reason, prev)| (id, (reason, prev)))
+        .collect();
+    {
+        let mut known = env.known_ext_ids.borrow_mut();
+        for (id, _dir, on, gone) in &want {
+            if *gone {
+                known.remove(id);
+                post(Ev::Ext(ExtEv::Gone(id.clone())));
+            } else if known.insert(id.clone()) && !first_sync {
+                if env.ext.meta(id).is_some() {
+                    post(Ev::Ext(ExtEv::Added(id.clone(), Ok(*on))));
+                } else {
+                    known.remove(id);
+                    post(Ev::Ext(ExtEv::Added(
+                        id.clone(),
+                        Err(windows::core::Error::new(E_FAIL, "Failed to load extension")),
+                    )));
+                }
+            }
+        }
     }
     let enabled = env.ext.ext_ids_enabled();
-    let bg_ids: HashSet<String> = bg.iter().map(|(id, _)| id.clone()).collect();
+    let mut enabled_sorted: Vec<String> = enabled.iter().cloned().collect();
+    enabled_sorted.sort();
     let mut pending_side_effects = Vec::new();
     {
         let mut bg_map = env.bg_engines.borrow_mut();
         let mut mod_map = env.bg_modules.borrow_mut();
-        bg_map.retain(|id, _| bg_ids.contains(id));
-        mod_map.retain(|id, _| bg_ids.contains(id));
-        for (id, entries) in bg {
+        bg_map.retain(|id, _| enabled.contains(id));
+        mod_map.retain(|id, _| enabled.contains(id));
+        for id in enabled_sorted {
             if !bg_map.contains_key(&id) {
-                let is_new = added.contains(&id);
-                let (eng, mg_opt, out) = start_bg_worker(env, &id, &entries, is_new, !is_new);
-                pending_side_effects.push((id.clone(), out));
-                if let Some(mg) = mg_opt {
-                    mod_map.insert(id.clone(), mg);
+                if let Some(spec) = env.ext.bg_load_spec(&id) {
+                    let lifecycle = event_map
+                        .get(&id)
+                        .map(|(r, p)| (r.as_str(), p.as_deref()));
+                    let (eng, mg_opt, out) = start_bg_worker(env, &id, spec, lifecycle);
+                    pending_side_effects.push((id.clone(), out));
+                    if let Some(mg) = mg_opt {
+                        mod_map.insert(id.clone(), mg);
+                    }
+                    bg_map.insert(id, eng);
                 }
-                bg_map.insert(id, eng);
             }
         }
     }
@@ -4273,53 +5873,91 @@ pub fn sync_exts_env(env: &Env, want: Vec<(String, PathBuf, bool, bool)>) {
 }
 
 pub fn reload_ext_env(env: &Env, id: String, dir: &Path, on: bool, quiet: bool) {
-    match env.ext.reload_one(&id, dir, on) {
-        Ok(_) => {
-            env.bg_engines.borrow_mut().remove(&id);
-            env.bg_modules.borrow_mut().remove(&id);
-            env.bg_ws_txs.borrow_mut().retain(|(eid, _), _| eid != &id);
-            env.port_owners.borrow_mut().retain(|_, ((eid, _), _, _)| eid != &id);
-            env.pending_async_replies.borrow_mut().retain(|_, (_, _, (eid, _), _)| eid != &id);
-            env.host_rpc_waiters.borrow_mut().retain(|_, t| match t {
-                JsTarget::Background(eid) | JsTarget::ContentScript(_, (eid, _)) => eid != &id,
-                JsTarget::Page(_) => true,
-            });
-            PAGES.with(|map| {
-                let pages: Vec<Rc<RefCell<PageState>>> = map.borrow().values().cloned().collect();
-                for p in pages {
-                    if let Ok(mut st) = p.try_borrow_mut() {
-                        st.ext_worlds.retain(|(eid, _), _| eid != &id);
-                        let before = st.sheets.len();
-                        st.sheets.retain(|(owner, _)| !matches!(owner, Some((oid, _)) if oid == &id));
-                        if st.sheets.len() != before && !st.suspended {
-                            st.relayout();
-                        }
+    let ev_opt = env.ext.reload_ext_with_event(id.clone(), dir, on, false);
+    let ok = if on { ev_opt.is_some() } else { env.ext.meta(&id).is_some() };
+    if ok {
+        env.bg_engines.borrow_mut().remove(&id);
+        env.bg_modules.borrow_mut().remove(&id);
+        env.bg_ws_txs.borrow_mut().retain(|(eid, _), _| eid != &id);
+        env.port_owners.borrow_mut().retain(|_, ((eid, _), _, _)| eid != &id);
+        env.pending_async_replies.borrow_mut().retain(|_, (_, _, (eid, _), _)| eid != &id);
+        env.host_rpc_waiters.borrow_mut().retain(|_, t| match t {
+            JsTarget::Background(eid) | JsTarget::ContentScript(_, (eid, _)) => eid != &id,
+            JsTarget::Page(_) => true,
+        });
+        PAGES.with(|map| {
+            let pages: Vec<Rc<RefCell<PageState>>> = map.borrow().values().cloned().collect();
+            for p in pages {
+                if let Ok(mut st) = p.try_borrow_mut() {
+                    st.ext_worlds.retain(|(eid, _), _| eid != &id);
+                    let before = st.sheets.len();
+                    st.sheets.retain(|(owner, _)| !matches!(owner, Some((oid, _)) if oid == &id));
+                    if st.sheets.len() != before && !st.suspended {
+                        st.relayout();
                     }
-                }
-            });
-            if on {
-                let entries = env.ext.bg_entry_scripts(&id);
-                if !entries.is_empty() {
-                    let (eng, mg_opt, out) = start_bg_worker(env, &id, &entries, false, false);
-                    if let Some(mg) = mg_opt {
-                        env.bg_modules.borrow_mut().insert(id.clone(), mg);
-                    }
-                    env.bg_engines.borrow_mut().insert(id.clone(), eng);
-                    flush_bg_outputs(env, &id, out);
                 }
             }
-            rearm_loop_timer(env);
-            if !quiet { post(Ev::Ext(ExtEv::Reloaded(id, Ok(())))); }
+        });
+        if on {
+            if let Some(spec) = env.ext.bg_load_spec(&id) {
+                let lifecycle = ev_opt
+                    .as_ref()
+                    .map(|(r, p)| (r.as_str(), p.as_deref()));
+                let (eng, mg_opt, out) = start_bg_worker(env, &id, spec, lifecycle);
+                if let Some(mg) = mg_opt {
+                    env.bg_modules.borrow_mut().insert(id.clone(), mg);
+                }
+                env.bg_engines.borrow_mut().insert(id.clone(), eng);
+                flush_bg_outputs(env, &id, out);
+            }
         }
-        Err(_) => { post(Ev::Ext(ExtEv::Reloaded(id, Err(windows::core::Error::from(E_FAIL))))); }
+        rearm_loop_timer(env);
+        if !quiet { post(Ev::Ext(ExtEv::Reloaded(id, Ok(())))); }
+    } else {
+        post(Ev::Ext(ExtEv::Reloaded(id, Err(windows::core::Error::from(E_FAIL)))));
     }
 }
 
 pub fn dispatch_action_click(ext_id: &str, tab_id: u64) {
     let Some(env) = ACTIVE_ENV.with(|e| e.borrow().clone()) else { return };
     let tab_obj = env.ext.tab_json_by_id(tab_id).unwrap_or_else(|| json!({ "id": tab_id }));
-    let _ = with_bg(&env, ext_id, |bg| bg.dispatch_ext_event("action.onClicked", vec![tab_obj]));
+    dispatch_ext_event_to_ext(&env, ext_id, "action.onClicked", vec![tab_obj]);
     rearm_loop_timer(&env);
+}
+
+pub fn dispatch_ext_command(
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    vk: u32,
+    active_tab_id: Option<u64>,
+) -> Option<String> {
+    let env = ACTIVE_ENV.with(|e| e.borrow().clone())?;
+    if env.private {
+        return None;
+    }
+    let matches = env.ext.match_command(ctrl, alt, shift, vk);
+    if matches.is_empty() {
+        return None;
+    }
+    for (ext_id, cmd_name) in &matches {
+        if matches!(
+            cmd_name.as_str(),
+            "_execute_action" | "_execute_browser_action" | "_execute_page_action"
+        ) {
+            return Some(ext_id.clone());
+        }
+    }
+    let tab_arg = active_tab_id.and_then(|tid| env.ext.tab_json_by_id(tid));
+    for (ext_id, cmd_name) in matches {
+        let mut args = vec![json!(cmd_name)];
+        if let Some(ref tab_json) = tab_arg {
+            args.push(tab_json.clone());
+        }
+        dispatch_ext_event_to_ext(&env, &ext_id, "commands.onCommand", args);
+    }
+    rearm_loop_timer(&env);
+    Some(String::new())
 }
 
 fn dispatch_context_menu_click(ext_id: &str, menu_id: &str, tab_id: u64, info: Value) {
@@ -4329,59 +5967,86 @@ fn dispatch_context_menu_click(ext_id: &str, menu_id: &str, tab_id: u64, info: V
         obj.insert("menuItemId".into(), json!(menu_id));
     }
     let tab_obj = env.ext.tab_json_by_id(tab_id).unwrap_or_else(|| json!({ "id": tab_id }));
-    let _ = with_bg(&env, ext_id, |bg| bg.dispatch_ext_event("contextMenus.onClicked", vec![payload, tab_obj]));
+    dispatch_ext_event_to_ext(&env, ext_id, "contextMenus.onClicked", vec![payload, tab_obj]);
     rearm_loop_timer(&env);
 }
 
 fn start_bg_worker(
     env: &Env,
     id: &str,
-    entries: &[String],
-    fire_installed: bool,
-    fire_startup: bool,
+    spec: BgLoadSpec,
+    lifecycle: Option<(&str, Option<&str>)>,
 ) -> (JsEngine, Option<ModuleGraph>, EngineOutputs) {
-    let first = entries.first().map(String::as_str).unwrap_or("");
-    let sw_url = format!("chrome-extension://{id}/{first}");
-    let mut eng = JsEngine::new(None, &sw_url, Some(env.ext.clone()), Some(id));
-    configure_js(&mut eng, env.jar.clone(), env.local_storage.clone(), None, None, GLOBAL_ADBLOCK.load(Ordering::Relaxed));
-    let mut mg_opt = None;
-    if env.ext.service_worker_is_module(id) && entries.len() == 1 && !first.is_empty() {
-        if let Some((bytes, _)) = env.ext.read_file(id, first) {
-            if let Ok(code) = String::from_utf8(bytes) {
-                let mut mg = ModuleGraph::default();
-                mg.entries.push(sw_url.clone());
-                let mut queue = mg.register_source(sw_url, code);
-                while let Some(dep_url) = queue.pop() {
-                    if let Some(p) = ParsedUrl::parse(&dep_url).filter(|u| u.scheme == "chrome-extension") {
-                        let rel = percent_decode(p.path.trim_start_matches('/'));
-                        if let Some((db, _)) = env.ext.read_file(&p.host, &rel) {
-                            if let Ok(ds) = String::from_utf8(db) {
-                                queue.extend(mg.register_source(dep_url, ds));
-                            }
-                        }
-                    }
-                }
-                mg.eval_ready(&mut eng);
-                mg_opt = Some(mg);
-            }
-        }
+    let (doc_opt, bg_url) = if let Some((ref page_html, ref page_url)) = spec.page_html {
+        let doc = html::parse_html(page_html);
+        (Some(Rc::new(RefCell::new(doc))), page_url.clone())
     } else {
-        for entry in entries {
-            if entry.is_empty() { continue; }
-            if let Some((bytes, _)) = env.ext.read_file(id, entry) {
-                if let Ok(code) = String::from_utf8(bytes) {
-                    let _ = eng.eval(&code);
+        let u = spec
+            .entries
+            .first()
+            .map(|e| e.url.clone())
+            .unwrap_or_else(|| format!("chrome-extension://{id}/"));
+        (None, u)
+    };
+    let mut eng = JsEngine::new(doc_opt, &bg_url, Some(env.ext.clone()), Some(id));
+    configure_js(
+        &mut eng,
+        env.jar.clone(),
+        env.local_storage.clone(),
+        None,
+        None,
+        GLOBAL_ADBLOCK.load(Ordering::Relaxed),
+    );
+    let mut mg = ModuleGraph::default();
+    let mut used_modules = false;
+    for entry in spec.entries {
+        if entry.code.trim().is_empty() {
+            continue;
+        }
+        if entry.is_module {
+            used_modules = true;
+            mg.entries.push(entry.url.clone());
+            let mut queue = mg.register_source(entry.url, entry.code);
+            while let Some(dep_url) = queue.pop() {
+                let loaded = ParsedUrl::parse(&dep_url)
+                    .filter(|u| u.scheme == "chrome-extension")
+                    .and_then(|p| {
+                        let rel = percent_decode(p.path.trim_start_matches('/'));
+                        env.ext.read_file(&p.host, &rel)
+                    })
+                    .and_then(|(db, _)| String::from_utf8(db).ok());
+                if let Some(ds) = loaded {
+                    queue.extend(mg.register_source(dep_url, ds));
+                } else {
+                    mg.failed.insert(dep_url);
                 }
             }
+            mg.eval_ready(&mut eng);
+        } else {
+            let _ = eng.eval(&entry.code);
         }
     }
-    if fire_installed {
-        eng.dispatch_ext_event("runtime.onInstalled", vec![json!({ "reason": "install" })]);
-    } else if fire_startup {
-        eng.dispatch_ext_event("runtime.onStartup", Vec::new());
+    if spec.is_sw {
+        eng.dispatch_window_event("install");
+        eng.dispatch_window_event("activate");
+    }
+    match lifecycle {
+        Some(("install", _)) => {
+            eng.dispatch_ext_event("runtime.onInstalled", vec![json!({ "reason": "install" })]);
+        }
+        Some(("update", prev)) => {
+            eng.dispatch_ext_event(
+                "runtime.onInstalled",
+                vec![json!({ "reason": "update", "previousVersion": prev.unwrap_or("") })],
+            );
+        }
+        Some(("startup", _)) => {
+            eng.dispatch_ext_event("runtime.onStartup", Vec::new());
+        }
+        _ => {}
     }
     let out = drain_engine_outputs(&mut eng);
-    (eng, mg_opt, out)
+    (eng, used_modules.then_some(mg), out)
 }
 
 pub fn ext_badge(ext_id: &str, tab_id: Option<u64>) -> Option<(String, u32, u32)> {
@@ -4398,6 +6063,7 @@ pub fn ext_title(ext_id: &str, tab_id: Option<u64>) -> Option<String> {
 
 pub fn shutdown() {
     net::set_web_request_sink(None);
+    net::set_web_request_blocking_hook(None);
     let raw = main_hwnd_raw();
     if raw != 0 {
         unsafe { let _ = KillTimer(Some(HWND(raw as _)), TIMER_LOOP_ID); }
@@ -4407,6 +6073,7 @@ pub fn shutdown() {
             if let Ok(mut st) = p.try_borrow_mut() {
                 st.shutdown_media();
                 st.ws_txs.clear();
+                st.subframes.clear();
             }
         }
         m.borrow_mut().clear();
@@ -4457,6 +6124,11 @@ fn rearm_loop_timer(env: &Env) {
                         earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
                     }
                 }
+                for sf in st.subframes.values() {
+                    if let Some(d) = sf.js.next_timer_deadline() {
+                        earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+                    }
+                }
             }
         }
     });
@@ -4503,10 +6175,14 @@ pub fn tick_engine() {
                             if st.nav_seq == seq {
                                 st.record_net_log(if ok { 200 } else { 0 }, &base_url, css.len());
                                 if ok {
-                                    let sheet = css::parse_css_with_base(&css, Some(base_url));
+                                    let sheet = css::parse_css_with_base(&css, Some(base_url.clone()));
                                     st.queue_sheet_imports(seq, &sheet);
                                     st.queue_sheet_fonts(seq, &sheet);
-                                    st.sheets.push((None, sheet));
+                                    st.loaded_css.insert(req_url.clone(), sheet.clone());
+                                    if base_url != req_url {
+                                        st.loaded_css.insert(base_url, sheet);
+                                    }
+                                    st.last_style_sig = 0;
                                     st.relayout();
                                     if let Some(frag) = st.pending_hash.clone() {
                                         let hash_url = format!("#{frag}");
@@ -4634,6 +6310,27 @@ pub fn tick_engine() {
                         }
                     }
                 }
+                NetEvent::IframeLoaded { tab_id, seq, node, url, html, ok } => {
+                    if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                        if let Ok(mut st) = p.try_borrow_mut() {
+                            if st.nav_seq == seq && is_node_attached(&st.doc.borrow(), node) {
+                                st.record_net_log(if ok { 200 } else { 0 }, &url, html.len());
+                                if ok {
+                                    st.init_subframe(node, url, html);
+                                    st.dispatch_event_all(node, "load");
+                                } else {
+                                    st.dispatch_event_all(node, "error");
+                                }
+                                st.flush_js_all();
+                                if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                                    st.relayout();
+                                } else {
+                                    unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
+                                }
+                            }
+                        }
+                    }
+                }
                 NetEvent::JsFetchDone { target, seq, fetch_id, result } => match target {
                     JsTarget::Page(tab_id) => {
                         if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
@@ -4715,21 +6412,45 @@ pub fn tick_engine() {
                         }
                     }
                 }
-                NetEvent::FaviconLoaded { tab_id, bytes, ct } => {
-                    let png = crate::icon::to_png(&bytes).or_else(|| {
-                        let is_svg = ct.contains("svg") || {
-                            let s: Vec<u8> = bytes.iter().copied().skip_while(|b| b.is_ascii_whitespace()).take(8).collect();
-                            let head = String::from_utf8_lossy(&s).to_ascii_lowercase();
-                            head.starts_with("<svg") || head.starts_with("<?xml")
-                        };
-                        if is_svg {
-                            os_d2d::rasterize_svg_to_png(&String::from_utf8_lossy(&bytes), 64, 64)
-                        } else {
-                            None
+                NetEvent::FaviconLoaded { tab_id, seq, bytes, ct } => {
+                    let mut decoded_ok = false;
+                    if !bytes.is_empty() {
+                        let png = crate::icon::to_png(&bytes).or_else(|| {
+                            let is_svg = ct.contains("svg") || {
+                                let s: Vec<u8> = bytes.iter().copied().skip_while(|b| b.is_ascii_whitespace()).take(8).collect();
+                                let head = String::from_utf8_lossy(&s).to_ascii_lowercase();
+                                head.starts_with("<svg") || head.starts_with("<?xml")
+                            };
+                            if is_svg {
+                                os_d2d::rasterize_svg_to_png(&String::from_utf8_lossy(&bytes), 64, 64)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(png_bytes) = png {
+                            if let Some(img) = Image::from_bytes(&png_bytes) {
+                                let same_seq = pages
+                                    .iter()
+                                    .find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id))
+                                    .is_none_or(|p| p.try_borrow().is_ok_and(|s| s.nav_seq == seq));
+                                if same_seq {
+                                    post(Ev::Favicon(tab_id, Some(img), png_bytes));
+                                }
+                                decoded_ok = true;
+                            }
                         }
-                    }).unwrap_or(bytes);
-                    let img = Image::from_bytes(&png);
-                    post(Ev::Favicon(tab_id, img, png));
+                    }
+                    if !decoded_ok {
+                        if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                            if let Ok(mut st) = p.try_borrow_mut() {
+                                if st.nav_seq == seq {
+                                    if let Some(next_fav) = st.favicon_queue.pop_front() {
+                                        st.spawn_subresource(seq, next_fav, "favicon", String::new());
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 NetEvent::WsEvent { target, seq, ws_id, ev: wsev } => {
                     let is_close = matches!(wsev, WsEvent::Close(..));
@@ -4777,25 +6498,74 @@ pub fn tick_engine() {
                     let url = details.get("url").and_then(Value::as_str).unwrap_or("");
                     let rtype = details.get("type").and_then(Value::as_str).unwrap_or("");
                     let tab_id = details.get("tabId").and_then(Value::as_u64);
-                    let targets = env.ext.matching_web_request_exts(&event, url, rtype, tab_id);
-                    if !targets.is_empty() {
-                        let js_ev = format!("webRequest.{event}");
-                        for eid in targets {
-                            let _ = with_bg(&env, &eid, |bg| bg.dispatch_ext_event(&js_ev, vec![details.clone()]));
-                            let ext_prefix = format!("chrome-extension://{eid}/");
-                            for p in &pages {
-                                if let Ok(mut st) = p.try_borrow_mut() {
-                                    if st.url.starts_with(&ext_prefix) {
-                                        st.js.dispatch_ext_event(&js_ev, vec![details.clone()]);
-                                        st.flush_js_all();
-                                        if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                                            st.relayout();
-                                        }
+                    let listeners = env.ext.matching_web_request_listeners(&event, url, rtype, tab_id);
+                    for (eid, lid, _blocking) in listeners {
+                        let _ = with_bg(&env, &eid, |bg| bg.dispatch_web_request_listener(lid, &details));
+                        let ext_prefix = format!("chrome-extension://{eid}/");
+                        for p in &pages {
+                            if let Ok(mut st) = p.try_borrow_mut() {
+                                if st.url.starts_with(&ext_prefix) {
+                                    let _ = st.js.dispatch_web_request_listener(lid, &details);
+                                    st.flush_js_all();
+                                    if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                                        st.relayout();
                                     }
                                 }
                             }
                         }
                     }
+                }
+                NetEvent::WebRequestBlocking { event, mut details, reply_tx } => {
+                    let url = details.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+                    let rtype = details.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+                    let tab_id = details.get("tabId").and_then(Value::as_u64);
+                    let listeners = env.ext.matching_web_request_listeners(&event, &url, &rtype, tab_id);
+                    let mut final_action: Option<Value> = None;
+                    for (eid, lid, blocking) in listeners {
+                        if !blocking {
+                            continue;
+                        }
+                        let mut act = with_bg(&env, &eid, |bg| bg.dispatch_web_request_listener(lid, &details)).flatten();
+                        if act.is_none() {
+                            let ext_prefix = format!("chrome-extension://{eid}/");
+                            for p in &pages {
+                                if let Ok(mut st) = p.try_borrow_mut() {
+                                    if st.url.starts_with(&ext_prefix) {
+                                        act = st.js.dispatch_web_request_listener(lid, &details);
+                                        st.flush_js_all();
+                                        if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                                            st.relayout();
+                                        }
+                                        if act.is_some() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(a) = act {
+                            if a.get("cancel").and_then(Value::as_bool) == Some(true) {
+                                final_action = Some(a);
+                                break;
+                            }
+                            if a.get("redirectUrl").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+                                final_action = Some(a);
+                                break;
+                            }
+                            if let Some(rh) = a.get("requestHeaders").cloned() {
+                                if let Some(obj) = details.as_object_mut() {
+                                    obj.insert("requestHeaders".into(), rh);
+                                }
+                                final_action = Some(a);
+                            } else if let Some(rh) = a.get("responseHeaders").cloned() {
+                                if let Some(obj) = details.as_object_mut() {
+                                    obj.insert("responseHeaders".into(), rh);
+                                }
+                                final_action = Some(a);
+                            }
+                        }
+                    }
+                    let _ = reply_tx.try_send(final_action);
                 }
             }
         }
@@ -4825,6 +6595,26 @@ pub fn tick_engine() {
         for w in st.ext_worlds.values_mut() {
             if w.tick_timers(now) { ticked = true; }
         }
+        let sf_nodes: Vec<NodeId> = st.subframes.keys().copied().collect();
+        let mut any_sf_dirty = false;
+        for sf_nid in sf_nodes {
+            let sf_ticked = st
+                .subframes
+                .get_mut(&sf_nid)
+                .is_some_and(|sf| {
+                    let before_v = sf.doc.borrow().mutation_ver;
+                    let t = sf.js.tick_timers(now);
+                    if t && sf.doc.borrow().mutation_ver != before_v {
+                        sf.dirty = true;
+                    }
+                    t
+                });
+            if sf_ticked {
+                st.flush_subframe_messages(sf_nid);
+                any_sf_dirty = true;
+                ticked = true;
+            }
+        }
         let mut ext_dirty = false;
         for w in st.ext_worlds.values_mut() {
             ext_dirty |= w.take_canvas_dirty();
@@ -4833,9 +6623,12 @@ pub fn tick_engine() {
         if ticked {
             st.flush_js_all();
             if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                if is_chrome_web_store(&st.url) {
+                    scrub_chrome_web_store(&mut st.doc.borrow_mut());
+                }
                 st.emit_media_dom();
                 st.relayout();
-            } else if canvas_dirty {
+            } else if canvas_dirty || any_sf_dirty {
                 unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
             }
         } else if canvas_dirty {
@@ -4852,7 +6645,33 @@ pub fn tick_engine() {
                 let mut ms = s.media_states.borrow_mut();
                 let doc_ref = s.doc.borrow();
                 let base_str = s.base_url_override.as_deref().unwrap_or(&s.url);
+                let tab_muted = s.tab_muted;
                 for (&nid, mp) in &mut s.media_players {
+                    if mp.take_mediaitem_set() {
+                        let desired = ms.entry(nid).or_default();
+                        let want_muted = desired.muted;
+                        let want_vol = if desired.volume.is_finite() && desired.volume > 0.0 {
+                            desired.volume.clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let want_rate = if desired.playback_rate.is_finite() && desired.playback_rate > 0.0 {
+                            desired.playback_rate
+                        } else {
+                            1.0
+                        };
+                        mp.set_mute(want_muted || tab_muted);
+                        mp.set_volume(want_vol);
+                        mp.set_rate(want_rate);
+                        media_events.push((nid, "loadedmetadata"));
+                        media_events.push((nid, "loadeddata"));
+                        media_events.push((nid, "canplay"));
+                        if mp.is_playing() || !desired.paused {
+                            media_events.push((nid, "playing"));
+                        }
+                        meta_changed = true;
+                        dirty = true;
+                    }
                     if mp.poll_pip_closed() {
                         closed_pip_nodes.push(nid);
                         dirty = true;
@@ -4932,7 +6751,7 @@ pub fn tick_engine() {
             }
             if !media_events.is_empty() {
                 for (nid, ev_name) in media_events {
-                    st.js.dispatch_media_event(nid, ev_name);
+                    st.dispatch_media_event_all(nid, ev_name);
                 }
                 st.flush_js_all();
             }
@@ -4959,14 +6778,14 @@ pub fn tick_engine() {
     }
 
     for (eid, alarm) in env.ext.tick_alarms() {
-        let _ = with_bg(&env, &eid, |bg| bg.dispatch_ext_event("alarms.onAlarm", vec![alarm]));
+        dispatch_ext_event_to_ext(&env, &eid, "alarms.onAlarm", vec![alarm]);
     }
     drain_deferred_ext_msgs_global(&env);
 
     rearm_loop_timer(&env);
 }
 
-pub fn create_view(env: &Env, parent: HWND, id: u64, private: bool) -> windows::core::Result<()> {
+pub fn create_view(env: &Env, parent: HWND, id: u64, burn: bool) -> windows::core::Result<()> {
     let inst = unsafe { GetModuleHandleW(None)? };
     let child = unsafe {
         CreateWindowExW(
@@ -4981,13 +6800,23 @@ pub fn create_view(env: &Env, parent: HWND, id: u64, private: bool) -> windows::
             None,
         )?
     };
-    let jar = if private { CookieJar::new(None) } else { env.jar.clone() };
-    let local_storage = if private { OriginStorage::new(None) } else { env.local_storage.clone() };
+    let private = env.private || burn;
+    let jar = if burn { CookieJar::new(None) } else { env.jar.clone() };
+    let local_storage = if burn { OriginStorage::new(None) } else { env.local_storage.clone() };
+    let session_storage = OriginStorage::new(None);
     let layout_bridge = Rc::new(RefCell::new(LayoutBridge::default()));
     let media_states = Rc::new(RefCell::new(HashMap::new()));
     let doc = Rc::new(RefCell::new(Document::new()));
     let ext_opt = if private { None } else { Some(env.ext.clone()) };
-    let mut js = JsEngine::new(Some(doc.clone()), "about:blank", ext_opt, None);
+    let mut js = JsEngine::new_with_session(
+        Some(doc.clone()),
+        "about:blank",
+        ext_opt,
+        None,
+        Some(local_storage.clone()),
+        Some(session_storage.clone()),
+        false,
+    );
     configure_js(
         &mut js,
         jar.clone(),
@@ -4996,17 +6825,20 @@ pub fn create_view(env: &Env, parent: HWND, id: u64, private: bool) -> windows::
         Some(media_states.clone()),
         ADBLOCK.get(),
     );
+    js.set_shared_mutation_pump(true);
     js.set_caller_tab_id(Some(id));
     let (dark, paper_rgb) = LOOK.get();
     let state = Rc::new(RefCell::new(PageState {
         tab_id: id,
         hwnd: child,
         env: env.clone(),
+        burn,
         private,
         tab_visible: true,
         paper_rgb,
         jar,
         local_storage,
+        session_storage,
         layout_bridge,
         media_states,
         media_players: HashMap::new(),
@@ -5020,19 +6852,26 @@ pub fn create_view(env: &Env, parent: HWND, id: u64, private: bool) -> windows::
         box_scrolls: HashMap::new(),
         ws_txs: HashMap::new(),
         doc,
+        raw_html: String::new(),
         sheets: Vec::new(),
+        loaded_css: HashMap::new(),
+        inline_sheet_cache: HashMap::new(),
+        last_style_sig: 0,
         layout: None,
         total_w: 0.0,
         total_h: 0.0,
         images: HashMap::new(),
         requested_images: HashSet::new(),
         requested_css: HashSet::new(),
-        seen_inline_style_hash: 0,
+        favicon_queue: VecDeque::new(),
         seen_scripts: HashSet::new(),
         last_title: String::new(),
         in_observer_flush: false,
         js,
         ext_worlds: HashMap::new(),
+        ready_state: "complete",
+        subframes: HashMap::new(),
+        requested_iframes: HashMap::new(),
         requested_fonts: HashSet::new(),
         modules: ModuleGraph::default(),
         pending_scripts: VecDeque::new(),
@@ -5042,6 +6881,8 @@ pub fn create_view(env: &Env, parent: HWND, id: u64, private: bool) -> windows::
         last_dom_ver: 0,
         doc_seq: 0,
         pending_nav: None,
+        pending_nav_is_post: false,
+        subresource_cache_mode: CacheMode::Default,
         pending_replace: false,
         pending_hist_idx: None,
         ready_dispatched: false,
@@ -5073,9 +6914,13 @@ pub fn create_view(env: &Env, parent: HWND, id: u64, private: bool) -> windows::
         selection: None,
         last_mouse: (0, 0),
         find_open: false,
+        find_focused: false,
+        find_sel_all: false,
         find_query: String::new(),
         find_matches: Vec::new(),
         find_idx: 0,
+        high_surrogate: None,
+        ime_preedit: String::new(),
         quick_on: TR_CFG.with(|c| c.borrow().1),
         quick_rid: 0,
         quick_pos: (0, 0),
@@ -5324,12 +7169,35 @@ impl View {
             let surf = Surface::new(ref_dc, w, h);
             let canvas = Canvas::new(surf.dc);
             let s = &mut *st;
+            s.prepare_subframes(ref_dc);
+            let empty_iframes: HashMap<NodeId, (&Surface, i32, i32)> = HashMap::new();
             if let Some(ov) = s.reader_overlay.as_ref() {
                 let empty_imgs = HashMap::new();
-                render_page_ext(&canvas, &ov.layout, &empty_imgs, w, h, 0.0, ov.scroll_y, ov.total_w, ov.total_h, None, &[], None, None, ov.paper_rgb, &mut s.fonts, None, None);
+                let po = PaintOverlay {
+                    selection_2d: None,
+                    find_matches: &[],
+                    find_cur: 0,
+                    caret: None,
+                    ime_preedit: None,
+                    iframes: &empty_iframes,
+                };
+                render_page_v2(&canvas, &ov.layout, &empty_imgs, w, h, 0.0, ov.scroll_y, ov.total_w, ov.total_h, &po, None, None, ov.paper_rgb, &mut s.fonts, None, None);
             } else if let Some(root) = s.layout.as_ref() {
+                let iframe_map: HashMap<NodeId, (&Surface, i32, i32)> = s
+                    .subframes
+                    .iter()
+                    .filter_map(|(&nid, sf)| sf.surface.as_ref().map(|su| (nid, (su, sf.last_w, sf.last_h))))
+                    .collect();
+                let po = PaintOverlay {
+                    selection_2d: None,
+                    find_matches: &[],
+                    find_cur: 0,
+                    caret: None,
+                    ime_preedit: None,
+                    iframes: &iframe_map,
+                };
                 let doc_ref = s.doc.borrow();
-                render_page_ext(&canvas, root, &s.images, w, h, s.scroll_x, s.scroll_y, s.total_w, s.total_h, None, &[], None, None, s.paper_rgb, &mut s.fonts, Some(&doc_ref.canvases), Some(&p_media));
+                render_page_v2(&canvas, root, &s.images, w, h, s.scroll_x, s.scroll_y, s.total_w, s.total_h, &po, None, None, s.paper_rgb, &mut s.fonts, Some(&doc_ref.canvases), Some(&p_media));
             } else {
                 canvas.fill(&RECT { left: 0, top: 0, right: w, bottom: h }, s.paper_rgb);
             }
@@ -5371,11 +7239,12 @@ impl View {
         st.tr_queue.clear();
         st.tr_gen = st.tr_gen.wrapping_add(1);
         st.tr_tl = tl.clone();
+        let scale = st.effective_scale();
         let raw_nodes = st.doc.borrow().collect_text_nodes();
         let mut nodes: Vec<(usize, u8, NodeId, String)> = {
             let lb = st.layout_bridge.borrow();
-            let vp_top = st.scroll_y;
-            let vp_bot = st.scroll_y + st.vh.max(1) as f32;
+            let vp_top = st.scroll_y / scale;
+            let vp_bot = (st.scroll_y + st.vh.max(1) as f32) / scale;
             raw_nodes
                 .into_iter()
                 .enumerate()
@@ -5463,10 +7332,14 @@ impl View {
     pub fn find_toggle(&self) {
         let mut st = self.handle.state.borrow_mut();
         st.find_open = !st.find_open;
+        st.find_sel_all = false;
         if st.find_open {
+            st.find_focused = true;
             st.focused = None;
             st.update_find_matches();
+            unsafe { let _ = SetFocus(Some(st.hwnd)); }
         } else {
+            st.find_focused = false;
             st.find_matches.clear();
             st.find_idx = 0;
             unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
@@ -5475,8 +7348,39 @@ impl View {
 
     pub fn scheme(&self) {
         let mut st = self.handle.state.borrow_mut();
-        st.dark = LOOK.get().0;
+        let dark = LOOK.get().0;
+        st.dark = dark;
+        if let Some(old_ov) = st.reader_overlay.take() {
+            let reader_html = st.doc.borrow().extract_reader_html(dark);
+            if let Some(reader_html) = reader_html {
+                let doc = html::parse_html(&reader_html);
+                let sheets: Vec<CssSheet> = doc.inline_styles().into_iter().map(|s| css::parse_css(&s)).collect();
+                let paper_rgb = if dark { 0x16161a } else { 0xfaf9f6 };
+                st.reader_overlay = Some(ReaderOverlay {
+                    doc,
+                    sheets,
+                    layout: old_ov.layout,
+                    total_w: old_ov.total_w,
+                    total_h: old_ov.total_h,
+                    scroll_y: old_ov.scroll_y,
+                    paper_rgb,
+                });
+            }
+        }
         st.relayout();
+        st.update_media_queries_all();
+        st.flush_js_all();
+    }
+
+    pub fn on_dpi_changed(&self) {
+        let mut st = self.handle.state.borrow_mut();
+        if !st.suspended {
+            st.relayout();
+            st.update_media_queries_all();
+            st.flush_js_all();
+            st.sync_media_bounds();
+            unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
+        }
     }
 
     pub fn paper(&self, rgb: u32) {
@@ -5519,7 +7423,71 @@ impl View {
     pub fn reload(&self) {
         let mut st = self.handle.state.borrow_mut();
         let u = st.url.clone();
-        if !u.is_empty() { st.start_http_nav(&u, false, false); }
+        if !u.is_empty() { st.start_http_nav_mode(&u, false, false, CacheMode::Revalidate); }
+    }
+
+    pub fn hard_reload(&self) {
+        let mut st = self.handle.state.borrow_mut();
+        let u = st.url.clone();
+        if !u.is_empty() { st.start_http_nav_mode(&u, false, false, CacheMode::Bypass); }
+    }
+
+    pub fn save_page(&self) {
+        let (owner, suggested, html_src) = {
+            let st = self.handle.state.borrow();
+            let src = if !st.raw_html.is_empty() {
+                st.raw_html.clone()
+            } else {
+                let d = st.doc.borrow();
+                d.outer_html(d.root)
+            };
+            let title = st.doc.borrow().title();
+            let raw_name = if !title.trim().is_empty() {
+                title
+            } else {
+                ParsedUrl::parse(&st.url)
+                    .filter(|u| !u.host.is_empty())
+                    .map(|u| u.host)
+                    .unwrap_or_else(|| "page".into())
+            };
+            let mut clean: String = raw_name
+                .chars()
+                .map(|c| if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c })
+                .take(80)
+                .collect();
+            clean = clean.trim().trim_matches('.').to_string();
+            if clean.is_empty() {
+                clean = "page".into();
+            }
+            if !clean.to_ascii_lowercase().ends_with(".html") && !clean.to_ascii_lowercase().ends_with(".htm") {
+                clean.push_str(".html");
+            }
+            (HWND(main_hwnd_raw() as _), clean, src)
+        };
+        if let Some(path) = pick_save_html_dialog(owner, &suggested) {
+            let _ = std::fs::write(path, html_src.as_bytes());
+        }
+    }
+
+    pub fn view_source(&self) {
+        let (tab_id, src) = {
+            let st = self.handle.state.borrow();
+            let src = if !st.raw_html.is_empty() {
+                st.raw_html.clone()
+            } else {
+                let d = st.doc.borrow();
+                d.outer_html(d.root)
+            };
+            (st.tab_id, src)
+        };
+        let data_url = format!("data:text/plain;charset=utf-8,{}", encode_uri_component(&src));
+        post(Ev::OpenTab(tab_id, data_url));
+    }
+
+    pub fn exit_fullscreen(&self) {
+        let mut st = self.handle.state.borrow_mut();
+        st.set_fullscreen_state(None, false, false);
+        st.flush_js_all();
     }
 
     pub fn stop(&self) {
@@ -5612,6 +7580,12 @@ impl View {
             st.layout = None;
             st.images.clear();
             st.images.shrink_to_fit();
+            st.requested_images.clear();
+            for sf in st.subframes.values_mut() {
+                sf.surface = None;
+                sf.layout = None;
+                sf.dirty = true;
+            }
             st.fonts.clear_hfonts();
             st.js.ctx.logs.clear();
             for w in st.ext_worlds.values_mut() {
@@ -5627,7 +7601,7 @@ impl View {
         for w in st.ext_worlds.values_mut() {
             w.ctx.logs.clear();
         }
-        let dpr = st.dpr();
+        let dpr = st.effective_scale();
         let base_str = st.base_url_override.as_deref().unwrap_or(&st.url).to_string();
         let base = ParsedUrl::parse(&base_str);
         let mut active_srcs: HashSet<String> = {
@@ -5636,7 +7610,11 @@ impl View {
             for id in doc.iter_elements(doc.root) {
                 let Some(e) = doc.elem(id) else { continue };
                 if e.tag == "img" {
-                    for cand in [doc.effective_img_src(id, dpr), doc.effective_img_src(id, 1.0), e.get_attr("src").map(String::from)] {
+                    for cand in [
+                        doc.effective_img_src_with_density(id, dpr).map(|(s, _)| s),
+                        doc.effective_img_src_with_density(id, 1.0).map(|(s, _)| s),
+                        e.get_attr("src").map(String::from),
+                    ] {
                         if let Some(s) = cand.filter(|s| !s.is_empty()) {
                             if let Some(res) = base.as_ref().and_then(|b| b.resolve(&s)).map(|u| u.raw) {
                                 set.insert(res);
@@ -5665,28 +7643,30 @@ impl View {
     pub fn toggle_inspector(&self) {
         let mut st = self.handle.state.borrow_mut();
         st.inspector_open = !st.inspector_open;
+        if st.inspector_open {
+            unsafe { let _ = SetFocus(Some(st.hwnd)); }
+        }
         st.sync_media_bounds();
         unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
     }
     pub fn mute(&self, on: bool) {
         let mut st = self.handle.state.borrow_mut();
         st.tab_muted = on;
-        for mp in st.media_players.values() {
-            mp.set_mute(on);
+        {
+            let ms = st.media_states.borrow();
+            for (&nid, mp) in &st.media_players {
+                let elem_muted = ms.get(&nid).is_some_and(|s| s.muted);
+                mp.set_mute(elem_muted || on);
+            }
         }
-        for s in st.media_states.borrow_mut().values_mut() {
-            s.muted = on;
-        }
-        if on && st.last_audio_playing {
-            st.last_audio_playing = false;
-            post(Ev::Audio(st.tab_id, false));
-        }
+        st.update_audio_indicator();
     }
     pub fn clear_data(&self) {
         let st = self.handle.state.borrow();
         st.jar.clear();
         st.local_storage.clear();
         st.env.local_storage.clear();
+        net::clear_http_cache();
     }
     pub fn print(&self) {
         unsafe {
@@ -5721,21 +7701,42 @@ impl View {
                 let dst_h = (vh as f32 * scale).round() as i32;
                 let total_h = st.total_h.max(vh as f32);
                 let pages = ((total_h / vh as f32).ceil() as i32).clamp(1, 50);
-                if let Some(root) = st.layout.clone() {
-                    let imgs = st.images.clone();
-                    let tw = st.total_w;
-                    let th = st.total_h;
-                    for p in 0..pages {
-                        if StartPage(pdc) <= 0 { break; }
-                        let sy = (p * vh) as f32;
-                        let surf = Surface::new(pdc, vw, vh);
-                        let canvas = Canvas::new(surf.dc);
+                let hwnd = st.hwnd;
+                let screen_dc = GetDC(Some(hwnd));
+                if !screen_dc.is_invalid() {
+                    st.prepare_subframes(screen_dc);
+                    if let Some(root) = st.layout.clone() {
+                        let imgs = st.images.clone();
+                        let tw = st.total_w;
+                        let th = st.total_h;
                         let p_media = st.paint_media_map();
                         let canvases_opt = st.doc.borrow().canvases.clone();
-                        render_page_ext(&canvas, &root, &imgs, vw, vh, 0.0, sy, tw, th, None, &[], None, None, st.paper_rgb, &mut st.fonts, Some(&canvases_opt), Some(&p_media));
-                        let _ = StretchBlt(pdc, 0, 0, dst_w, dst_h, Some(surf.dc), 0, 0, vw, vh, SRCCOPY);
-                        let _ = EndPage(pdc);
+                        let paper = st.paper_rgb;
+                        let s = &mut *st;
+                        let iframe_map: HashMap<NodeId, (&Surface, i32, i32)> = s
+                            .subframes
+                            .iter()
+                            .filter_map(|(&nid, sf)| sf.surface.as_ref().map(|su| (nid, (su, sf.last_w, sf.last_h))))
+                            .collect();
+                        let po = PaintOverlay {
+                            selection_2d: None,
+                            find_matches: &[],
+                            find_cur: 0,
+                            caret: None,
+                            ime_preedit: None,
+                            iframes: &iframe_map,
+                        };
+                        for p in 0..pages {
+                            if StartPage(pdc) <= 0 { break; }
+                            let sy = (p * vh) as f32;
+                            let surf = Surface::new(screen_dc, vw, vh);
+                            let canvas = Canvas::new(surf.dc);
+                            render_page_v2(&canvas, &root, &imgs, vw, vh, 0.0, sy, tw, th, &po, None, None, paper, &mut s.fonts, Some(&canvases_opt), Some(&p_media));
+                            let _ = StretchBlt(pdc, 0, 0, dst_w, dst_h, Some(surf.dc), 0, 0, vw, vh, SRCCOPY);
+                            let _ = EndPage(pdc);
+                        }
                     }
+                    let _ = ReleaseDC(Some(hwnd), screen_dc);
                 }
                 let _ = EndDoc(pdc);
             }
@@ -5775,9 +7776,9 @@ impl View {
         let Some(reader_html) = st.doc.borrow().extract_reader_html(dark) else { return };
         let doc = html::parse_html(&reader_html);
         let sheets: Vec<CssSheet> = doc.inline_styles().into_iter().map(|s| css::parse_css(&s)).collect();
-        let z = st.zoom.max(0.25);
-        let eff_vw = (st.vw.max(1) as f32) / z;
-        let eff_vh = (st.vh.max(1) as f32) / z;
+        let scale = st.effective_scale();
+        let eff_vw = (st.vw.max(1) as f32 / scale).max(1.0);
+        let eff_vh = (st.vh.max(1) as f32 / scale).max(1.0);
         let styles = css::compute_styles(&doc, &sheets, dark, eff_vw, eff_vh, None, None);
         let empty_imgs = HashMap::new();
         let (layout, total_h) = {
@@ -5787,7 +7788,7 @@ impl View {
                 &styles,
                 st.vw.max(1) as f32,
                 st.vh.max(1) as f32,
-                st.zoom,
+                scale,
                 None,
                 &metrics,
                 &empty_imgs,
@@ -5806,6 +7807,8 @@ impl View {
         let mut st = self.handle.state.borrow_mut();
         st.zoom = if step == 0.0 { 1.0 } else { (st.zoom + step as f32).clamp(0.3, 4.0) };
         st.relayout();
+        st.update_media_queries_all();
+        st.flush_js_all();
     }
 }
 
@@ -5884,7 +7887,7 @@ fn word_at_point(root: &LayoutBox, vx: f32, vy: f32, scroll_x: f32, scroll_y: f3
 }
 
 fn measure_popup_size(st: &PageState) -> (i32, i32) {
-    let z = st.zoom.max(0.25);
+    let scale = st.effective_scale();
     fn walk(b: &LayoutBox, clip_r: Option<f32>, max_r: &mut f32, max_b: &mut f32) {
         if b.style.position == css::Position::Fixed {
             return;
@@ -5914,14 +7917,14 @@ fn measure_popup_size(st: &PageState) -> (i32, i32) {
         let mut max_r = 0.0f32;
         let mut max_b = 0.0f32;
         walk(root, None, &mut max_r, &mut max_b);
-        let w = if max_r > 1.0 { max_r } else { 360.0 };
+        let w = if max_r > 1.0 { max_r } else { 360.0 * scale };
         let h = if max_b > 1.0 { max_b.max(st.total_h) } else { st.total_h };
         (w, h)
     } else {
-        (360.0, st.total_h)
+        (360.0 * scale, st.total_h)
     };
-    let w = (raw_w / z).ceil() as i32;
-    let h = (raw_h / z).ceil() as i32;
+    let w = (raw_w / scale).ceil() as i32;
+    let h = (raw_h / scale).ceil() as i32;
     (w.clamp(240, 800), h.clamp(80, 600))
 }
 
@@ -5940,15 +7943,18 @@ fn make_mouse_init(
     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
     let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
     let meta = unsafe { GetKeyState(VK_LWIN.0 as i32) < 0 || GetKeyState(VK_RWIN.0 as i32) < 0 };
+    let inv_scale = 1.0 / st.effective_scale();
+    let cx = x * inv_scale;
+    let cy = y * inv_scale;
     let (ox, oy) = match box_rect {
-        Some(r) => (x - r.x, y - r.y),
-        None => (x, y),
+        Some(r) => ((x - r.x) * inv_scale, (y - r.y) * inv_scale),
+        None => (cx, cy),
     };
     MouseEvInit {
-        client_x: x,
-        client_y: y,
-        page_x: x + st.scroll_x,
-        page_y: y + st.scroll_y,
+        client_x: cx,
+        client_y: cy,
+        page_x: (x + st.scroll_x) * inv_scale,
+        page_y: (y + st.scroll_y) * inv_scale,
         offset_x: ox,
         offset_y: oy,
         button,
@@ -5967,6 +7973,8 @@ fn set_focus_node(st: &mut PageState, next: Option<NodeId>) {
     if prev == next {
         return;
     }
+    st.ime_preedit.clear();
+    st.high_surrogate = None;
     if let Some(old) = prev {
         let changed_val = {
             let d = st.doc.borrow();
@@ -5975,10 +7983,10 @@ fn set_focus_node(st: &mut PageState, next: Option<NodeId>) {
                 .is_some_and(|e| e.value != st.focused_initial_val)
         };
         if changed_val {
-            st.js.dispatch_event(old, "change");
+            st.dispatch_event_all(old, "change");
         }
-        st.js.dispatch_focus_event(old, "blur", next);
-        st.js.dispatch_focus_event(old, "focusout", next);
+        st.dispatch_focus_event_all(old, "blur", next);
+        st.dispatch_focus_event_all(old, "focusout", next);
     }
     st.focused = next;
     if let Some(nid) = next {
@@ -5997,8 +8005,8 @@ fn set_focus_node(st: &mut PageState, next: Option<NodeId>) {
         st.layout_bridge.borrow_mut().focused_node = None;
     }
     if let Some(nid) = next {
-        st.js.dispatch_focus_event(nid, "focus", prev);
-        st.js.dispatch_focus_event(nid, "focusin", prev);
+        st.dispatch_focus_event_all(nid, "focus", prev);
+        st.dispatch_focus_event_all(nid, "focusin", prev);
     }
 }
 
@@ -6007,7 +8015,10 @@ fn is_text_input_elem(d: &Document, fid: NodeId) -> bool {
         let it = e.get_attr("type").unwrap_or("").to_ascii_lowercase();
         e.tag == "textarea"
             || (e.tag == "input"
-                && !matches!(it.as_str(), "checkbox" | "radio" | "submit" | "button" | "reset" | "hidden" | "range" | "color"))
+                && !matches!(
+                    it.as_str(),
+                    "checkbox" | "radio" | "submit" | "button" | "reset" | "hidden" | "range" | "color" | "file"
+                ))
     })
 }
 
@@ -6021,6 +8032,155 @@ fn is_range_input(d: &Document, id: NodeId) -> bool {
     })
 }
 
+fn is_file_input(d: &Document, id: NodeId) -> bool {
+    d.elem(id).is_some_and(|e| {
+        e.tag == "input" && e.get_attr("type").is_some_and(|t| t.eq_ignore_ascii_case("file"))
+    })
+}
+
+fn is_color_input(d: &Document, id: NodeId) -> bool {
+    d.elem(id).is_some_and(|e| {
+        e.tag == "input" && e.get_attr("type").is_some_and(|t| t.eq_ignore_ascii_case("color"))
+    })
+}
+
+fn textarea_line_bounds(val: &str, caret: usize) -> (usize, usize) {
+    let chars: Vec<char> = val.chars().collect();
+    let c = caret.min(chars.len());
+    let mut start = c;
+    while start > 0 && chars[start - 1] != '\n' {
+        start -= 1;
+    }
+    let mut end = c;
+    while end < chars.len() && chars[end] != '\n' {
+        end += 1;
+    }
+    (start, end)
+}
+
+fn textarea_move_vert(val: &str, caret: usize, up: bool) -> usize {
+    let chars: Vec<char> = val.chars().collect();
+    let c = caret.min(chars.len());
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut line_start = 0usize;
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch == '\n' {
+            lines.push((line_start, i));
+            line_start = i + 1;
+        }
+    }
+    lines.push((line_start, chars.len()));
+    let cur_idx = lines
+        .iter()
+        .position(|&(s, e)| c >= s && c <= e)
+        .unwrap_or(lines.len() - 1);
+    let col = c.saturating_sub(lines[cur_idx].0);
+    if up {
+        if cur_idx == 0 {
+            return 0;
+        }
+        let (ps, pe) = lines[cur_idx - 1];
+        ps + col.min(pe - ps)
+    } else {
+        if cur_idx + 1 >= lines.len() {
+            return chars.len();
+        }
+        let (ns, ne) = lines[cur_idx + 1];
+        ns + col.min(ne - ns)
+    }
+}
+
+fn position_ime_window(himc: isize, st: &PageState) {
+    let scale = st.effective_scale();
+    let pt = if st.find_open && st.find_focused {
+        let has_v = st.total_h > st.vh as f32;
+        let bar_w = 280.min((st.vw - 24).max(120));
+        let right_pad = if has_v { 16 } else { 10 };
+        POINT {
+            x: (st.vw - right_pad - bar_w + 16).max(0),
+            y: 36,
+        }
+    } else if let Some(fid) = st.focused {
+        st.layout_bridge
+            .borrow()
+            .screen_rects
+            .get(&fid)
+            .map(|&(sx, sy, _sw, sh)| POINT {
+                x: (sx * scale + 8.0).round() as i32,
+                y: ((sy + sh) * scale).round() as i32,
+            })
+            .unwrap_or(POINT { x: 16, y: 32 })
+    } else {
+        POINT { x: 16, y: 32 }
+    };
+    let cf = CompositionForm {
+        dw_style: CFS_POINT,
+        pt_current_pos: pt,
+        rc_area: RECT::default(),
+    };
+    unsafe {
+        ImmSetCompositionWindow(himc, &cf);
+    }
+}
+
+fn insert_committed_text(st: &mut PageState, hwnd: HWND, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if st.find_open && st.find_focused {
+        if st.find_sel_all {
+            st.find_query.clear();
+            st.find_sel_all = false;
+        }
+        st.find_query.push_str(&text.replace(['\r', '\n'], ""));
+        st.update_find_matches();
+    } else if st.inspector_open && st.focused.is_none() {
+        st.inspector_repl.push_str(&text.replace(['\r', '\n'], ""));
+        unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+    } else if let Some(fid) = st.focused {
+        let (editable, is_single_line) = {
+            let d = st.doc.borrow();
+            (
+                is_editable_input(&d, fid),
+                d.elem(fid).is_some_and(|e| e.tag == "input"),
+            )
+        };
+        if editable {
+            let ins = if is_single_line {
+                text.replace(['\r', '\n'], "")
+            } else {
+                text.replace("\r\n", "\n").replace('\r', "\n")
+            };
+            if ins.is_empty() {
+                return;
+            }
+            let new_pos = {
+                let mut d = st.doc.borrow_mut();
+                let max_len = control_maxlength(&d, fid);
+                d.elem_mut(fid).and_then(|e| {
+                    let len = e.value.chars().count();
+                    let c = st.focused_caret.min(len);
+                    let (lo, hi) = match st.focused_sel.map(|a| a.min(len)).filter(|&a| a != c) {
+                        Some(a) => (a.min(c), a.max(c)),
+                        None => (c, c),
+                    };
+                    let before_len = e.value.len();
+                    let pos = replace_char_range(&mut e.value, lo, hi, &ins, max_len);
+                    (e.value.len() != before_len || lo != hi).then_some(pos)
+                })
+            };
+            if let Some(pos) = new_pos {
+                st.focused_caret = pos;
+                st.focused_sel = None;
+                st.sync_selection_to_bridge();
+                st.dispatch_event_all(fid, "input");
+                st.flush_js_all();
+                st.relayout();
+            }
+        }
+    }
+}
+
 fn estimate_input_caret(st: &mut PageState, node: NodeId, box_rect: RectF, x: f32, y: f32) -> usize {
     let (val, multiline, password) = {
         let d = st.doc.borrow();
@@ -6029,12 +8189,13 @@ fn estimate_input_caret(st: &mut PageState, node: NodeId, box_rect: RectF, x: f3
         let pw = e.tag == "input" && e.get_attr("type").is_some_and(|t| t.eq_ignore_ascii_case("password"));
         (e.value.clone(), ml, pw)
     };
+    let scale = st.effective_scale();
     let (font_size, bold, italic, mono, family) = {
         let lb = st.layout_bridge.borrow();
         lb.styles
             .get(node.0)
-            .map(|s| (s.font_size, s.font_bold, s.font_italic, s.font_mono, s.font_family.clone()))
-            .unwrap_or_else(|| (14.0, false, false, false, Vec::new()))
+            .map(|s| (s.font_size * scale, s.font_bold, s.font_italic, s.font_mono, s.font_family.clone()))
+            .unwrap_or_else(|| (14.0 * scale, false, false, false, Vec::new()))
     };
     let disp = if password { "•".repeat(val.chars().count()) } else { val };
     let rel_x = (x - box_rect.x - 8.0).max(0.0);
@@ -6059,7 +8220,7 @@ fn estimate_input_caret(st: &mut PageState, node: NodeId, box_rect: RectF, x: f3
     if !multiline {
         return pick_col(&disp);
     }
-    let line_h = metrics.measure("Ag", font_size, bold, italic, mono, &family).1.max(font_size * 1.2).max(12.0);
+    let line_h = metrics.measure("Ag", font_size, bold, italic, mono, &family).1.max(font_size * 1.2).max(12.0 * scale);
     let target_line = ((y - box_rect.y - 6.0).max(0.0) / line_h) as usize;
     let mut char_off = 0usize;
     let lines: Vec<&str> = disp.split('\n').collect();
@@ -6118,22 +8279,7 @@ enum SelectMenuEntry {
 }
 
 fn collect_select_menu(d: &Document, sel_id: NodeId) -> Vec<SelectMenuEntry> {
-    let cur_val = d.elem(sel_id).map(|e| e.value.as_str()).unwrap_or("");
-    let mut flat_opts: Vec<(NodeId, String, String, bool)> = Vec::new();
-    for oid in d.iter_elements(sel_id) {
-        if let Some(oe) = d.elem(oid).filter(|e| e.tag == "option") {
-            let label = d.text_content(oid).trim().to_string();
-            let val = oe.get_attr("value").map(String::from).unwrap_or_else(|| label.clone());
-            flat_opts.push((oid, label, val, oe.get_attr("selected").is_some()));
-        }
-    }
-    let selected_node = if !cur_val.is_empty() {
-        flat_opts.iter().find(|(_, lbl, val, _)| val == cur_val || lbl == cur_val).map(|x| x.0)
-    } else {
-        None
-    }
-    .or_else(|| flat_opts.iter().rev().find(|x| x.3).map(|x| x.0))
-    .or_else(|| flat_opts.first().map(|x| x.0));
+    let selected_node = d.selected_option_node(sel_id);
 
     let mut entries = Vec::new();
     let push_opt = |entries: &mut Vec<SelectMenuEntry>, oid: NodeId, indent: bool| {
@@ -6167,33 +8313,26 @@ fn collect_select_menu(d: &Document, sel_id: NodeId) -> Vec<SelectMenuEntry> {
 }
 
 fn apply_select_option(st: &mut PageState, sel_id: NodeId, opt_id: NodeId, next_val: String) {
-    st.select_defaults.entry(sel_id).or_insert_with(|| {
-        let d = st.doc.borrow();
-        d.iter_elements(sel_id).into_iter().rev().find(|&oid| {
-            d.elem(oid).is_some_and(|e| e.tag == "option" && e.get_attr("selected").is_some())
-        })
-    });
     {
         let mut d = st.doc.borrow_mut();
-        let all_opts: Vec<NodeId> = d
+        let opt_idx = d
             .iter_elements(sel_id)
             .into_iter()
-            .filter(|&oid| d.elem(oid).is_some_and(|e| e.tag == "option"))
-            .collect();
-        for oid in all_opts {
-            if oid == opt_id {
-                d.set_attr(oid, "selected", "");
-            } else {
-                d.remove_attr(oid, "selected");
+            .filter(|&oid| oid != sel_id && d.elem(oid).is_some_and(|e| e.tag == "option"))
+            .position(|oid| oid == opt_id);
+        let applied = opt_idx.is_some_and(|i| d.set_select_index(sel_id, i));
+        if !applied {
+            if !d.set_select_value(sel_id, &next_val) {
+                if let Some(se) = d.elem_mut(sel_id) {
+                    se.value = next_val;
+                    se.selected_option = Some(opt_id);
+                }
+                d.mutation_ver = d.mutation_ver.wrapping_add(1);
             }
         }
-        if let Some(se) = d.elem_mut(sel_id) {
-            se.value = next_val;
-        }
-        d.mutation_ver = d.mutation_ver.wrapping_add(1);
     }
-    st.js.dispatch_event(sel_id, "input");
-    st.js.dispatch_event(sel_id, "change");
+    st.dispatch_event_all(sel_id, "input");
+    st.dispatch_event_all(sel_id, "change");
     st.flush_js_all();
     st.relayout();
 }
@@ -6227,19 +8366,27 @@ fn resolve_click_target(d: &Document, h: &layout::HitInfo) -> (NodeId, bool, boo
 }
 
 fn reset_form_controls(st: &mut PageState, form: NodeId) {
-    st.js.dispatch_event(form, "reset");
-    if st.js.was_prevented() {
+    let prevented = st.dispatch_event_all(form, "reset");
+    if prevented {
         st.flush_js_all();
         return;
     }
-    let select_defs = st.select_defaults.clone();
     let mut d = st.doc.borrow_mut();
-    let fields: Vec<NodeId> = d.iter_elements(form);
+    let fields: Vec<NodeId> = d
+        .iter_elements(d.root)
+        .into_iter()
+        .filter(|&fid| d.form_owner(fid) == Some(form))
+        .collect();
     for fid in fields {
         let tag = d.elem(fid).map(|e| e.tag.clone()).unwrap_or_default();
         match tag.as_str() {
             "input" => {
-                if let Some(e) = d.elem_mut(fid) {
+                let is_file = d
+                    .get_attr(fid, "type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("file"));
+                if is_file {
+                    d.set_file_input(fid, Vec::new());
+                } else if let Some(e) = d.elem_mut(fid) {
                     let init_val = e.get_attr("value").unwrap_or("").to_string();
                     let init_chk = e.get_attr("checked").is_some();
                     e.value = init_val;
@@ -6253,22 +8400,9 @@ fn reset_form_controls(st: &mut PageState, form: NodeId) {
                 }
             }
             "select" => {
-                if let Some(&orig_opt) = select_defs.get(&fid) {
-                    let all_opts: Vec<NodeId> = d
-                        .iter_elements(fid)
-                        .into_iter()
-                        .filter(|&oid| d.elem(oid).is_some_and(|e| e.tag == "option"))
-                        .collect();
-                    for oid in all_opts {
-                        if orig_opt == Some(oid) {
-                            d.set_attr(oid, "selected", "");
-                        } else {
-                            d.remove_attr(oid, "selected");
-                        }
-                    }
-                }
                 if let Some(se) = d.elem_mut(fid) {
                     se.value.clear();
+                    se.selected_option = None;
                 }
             }
             _ => {}
@@ -6293,39 +8427,21 @@ fn activate_click_default(
             let mut d = st.doc.borrow_mut();
             let input_type = d.get_attr(eff_node, "type").unwrap_or("").to_ascii_lowercase();
             if input_type == "radio" {
-                let name = d.get_attr(eff_node, "name").unwrap_or("").to_string();
-                if !name.is_empty() {
-                    let scope = d.closest_tag(eff_node, "form").unwrap_or(d.root);
-                    let peers: Vec<NodeId> = d
-                        .iter_elements(scope)
-                        .into_iter()
-                        .filter(|&id| {
-                            d.elem(id).is_some_and(|e| {
-                                e.tag == "input"
-                                    && e.get_attr("type").is_some_and(|t| t.eq_ignore_ascii_case("radio"))
-                                    && e.get_attr("name") == Some(name.as_str())
-                            })
-                        })
-                        .collect();
-                    for pid in peers {
-                        if let Some(e) = d.elem_mut(pid) { e.checked = pid == eff_node; }
-                    }
-                } else if let Some(e) = d.elem_mut(eff_node) {
-                    e.checked = true;
-                }
+                d.set_radio_checked(eff_node, true);
             } else if let Some(e) = d.elem_mut(eff_node) {
                 e.checked = !e.checked;
+                d.mutation_ver = d.mutation_ver.wrapping_add(1);
             }
         }
-        st.js.dispatch_event(eff_node, "input");
-        st.js.dispatch_event(eff_node, "change");
+        st.dispatch_event_all(eff_node, "input");
+        st.dispatch_event_all(eff_node, "change");
         st.flush_js_all();
         st.relayout();
     } else if is_button {
         let (btn_type, form) = {
             let d = st.doc.borrow();
             let bt = d.get_attr(eff_node, "type").unwrap_or("").to_ascii_lowercase();
-            let f = d.closest_tag(eff_node, "form");
+            let f = d.form_owner(eff_node);
             (bt, f)
         };
         if btn_type == "button" {
@@ -6391,13 +8507,9 @@ fn activate_click_default(
                 if rx < 36.0 {
                     st.start_or_toggle_media(h.node, None, true, true);
                 } else if bw >= 180 && rx >= (bw - 28) as f32 {
-                    if st.fullscreen_node == Some(h.node) {
-                        st.fullscreen_node = None;
-                        post(Ev::PageFullscreen(st.tab_id, false));
-                    } else {
-                        st.fullscreen_node = Some(h.node);
-                        post(Ev::PageFullscreen(st.tab_id, true));
-                    }
+                    let next_fs = if st.fullscreen_node == Some(h.node) { None } else { Some(h.node) };
+                    st.set_fullscreen_state(next_fs, true, false);
+                    st.flush_js_all();
                 } else if rx >= (bw - right_icons_w) as f32 {
                     let next_mute = {
                         let mut ms = st.media_states.borrow_mut();
@@ -6408,7 +8520,7 @@ fn activate_click_default(
                     if let Some(mp) = st.media_players.get(&h.node) {
                         mp.set_mute(next_mute || st.tab_muted);
                     }
-                    st.js.dispatch_media_event(h.node, "volumechange");
+                    st.dispatch_media_event_all(h.node, "volumechange");
                     st.update_audio_indicator();
                     unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
                 } else if rx >= track_l && rx <= track_r {
@@ -6417,7 +8529,7 @@ fn activate_click_default(
                         let target_t = (((rx - track_l) / (track_r - track_l).max(1.0)).clamp(0.0, 1.0) as f64) * dur;
                         if let Some(mp) = st.media_players.get(&h.node) { mp.seek(target_t); }
                         if let Some(s) = st.media_states.borrow_mut().get_mut(&h.node) { s.current_time = target_t; }
-                        st.js.dispatch_media_event(h.node, "timeupdate");
+                        st.dispatch_media_event_all(h.node, "timeupdate");
                         unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
                     }
                 }
@@ -6437,7 +8549,7 @@ fn activate_click_default(
                     if let Some(mp) = st.media_players.get(&h.node) {
                         mp.set_mute(next_mute || st.tab_muted);
                     }
-                    st.js.dispatch_media_event(h.node, "volumechange");
+                    st.dispatch_media_event_all(h.node, "volumechange");
                     st.update_audio_indicator();
                     unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
                 } else if bw >= 80 && rx >= track_l && rx <= track_r {
@@ -6446,7 +8558,7 @@ fn activate_click_default(
                         let target_t = (((rx - track_l) / (track_r - track_l).max(1.0)).clamp(0.0, 1.0) as f64) * dur;
                         if let Some(mp) = st.media_players.get(&h.node) { mp.seek(target_t); }
                         if let Some(s) = st.media_states.borrow_mut().get_mut(&h.node) { s.current_time = target_t; }
-                        st.js.dispatch_media_event(h.node, "timeupdate");
+                        st.dispatch_media_event_all(h.node, "timeupdate");
                         unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
                     }
                 } else {
@@ -6457,6 +8569,193 @@ fn activate_click_default(
             }
         } else {
             st.relayout();
+        }
+    }
+}
+
+fn handle_iframe_click(st: &mut PageState, hwnd: HWND, iframe_node: NodeId, box_rect: RectF, x: f32, y: f32) -> bool {
+    let scale = st.effective_scale();
+    let (pad_l, pad_t) = st
+        .layout_bridge
+        .borrow()
+        .styles
+        .get(iframe_node.0)
+        .map(|s| {
+            (
+                (s.border_width.left + s.padding.left) * scale,
+                (s.border_width.top + s.padding.top) * scale,
+            )
+        })
+        .unwrap_or((0.0, 0.0));
+    let lx = x - box_rect.x - pad_l;
+    let ly = y - box_rect.y - pad_t;
+    let nav_action: Option<(String, bool)> = {
+        let Some(sf) = st.subframes.get_mut(&iframe_node) else {
+            return false;
+        };
+        let Some(sub_root) = sf.layout.as_ref() else {
+            return false;
+        };
+        let sub_vh = sf.last_h.max(1) as f32;
+        let Some(sub_hit) = hit_test(sub_root, lx, ly, sf.scroll_x, sf.scroll_y, sub_vh) else {
+            return true;
+        };
+        let inv_scale = 1.0 / scale;
+        let minit = MouseEvInit {
+            client_x: lx * inv_scale,
+            client_y: ly * inv_scale,
+            page_x: (lx + sf.scroll_x) * inv_scale,
+            page_y: (ly + sf.scroll_y) * inv_scale,
+            offset_x: (lx - sub_hit.box_rect.x) * inv_scale,
+            offset_y: (ly - sub_hit.box_rect.y) * inv_scale,
+            button: 0,
+            buttons: 0,
+            detail: 1,
+            ctrl: false,
+            shift: false,
+            alt: false,
+            meta: false,
+            related_target: None,
+        };
+        let before_v = sf.doc.borrow().mutation_ver;
+        sf.js.dispatch_mouse_event(sub_hit.node, "click", &minit);
+        let prevented = sf.js.was_prevented();
+        if sf.doc.borrow().mutation_ver != before_v {
+            sf.dirty = true;
+        }
+        if !prevented {
+            if let Some(ref href) = sub_hit.link_href {
+                let target_blank = sub_hit
+                    .link_node
+                    .and_then(|ln| sf.doc.borrow().get_attr(ln, "target").map(String::from))
+                    .is_some_and(|t| t == "_blank" || t == "_top");
+                ParsedUrl::parse(&sf.url)
+                    .and_then(|b| b.resolve(href))
+                    .map(|u| (u.raw, target_blank))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    st.flush_subframe_messages(iframe_node);
+    st.flush_js_all();
+    if let Some((next_url, open_tab)) = nav_action {
+        if open_tab {
+            post(Ev::OpenTab(st.tab_id, next_url));
+        } else {
+            let seq = st.nav_seq;
+            st.requested_iframes.insert(iframe_node, next_url.clone());
+            st.spawn_iframe_fetch(seq, iframe_node, next_url);
+        }
+    }
+    unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+    true
+}
+
+fn handle_iframe_wheel(st: &mut PageState, hwnd: HWND, iframe_node: NodeId, delta: f32, shift: bool) -> bool {
+    let scrolled = if let Some(sf) = st.subframes.get_mut(&iframe_node) {
+        if shift {
+            let max_sx = (sf.total_w - sf.last_w.max(1) as f32).max(0.0);
+            if max_sx > 0.5 {
+                let next = (sf.scroll_x - delta * 0.65).clamp(0.0, max_sx);
+                if (next - sf.scroll_x).abs() > 0.1 {
+                    sf.scroll_x = next;
+                    sf.dirty = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            let max_sy = (sf.total_h - sf.last_h.max(1) as f32).max(0.0);
+            if max_sy > 0.5 {
+                let next = (sf.scroll_y - delta * 0.65).clamp(0.0, max_sy);
+                if (next - sf.scroll_y).abs() > 0.1 {
+                    sf.scroll_y = next;
+                    sf.dirty = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if scrolled {
+        unsafe { let _ = InvalidateRect(Some(hwnd), None, false); }
+    }
+    scrolled
+}
+
+enum DeferredDialog {
+    FileInput(Rc<RefCell<PageState>>, NodeId, bool),
+    ColorInput(Rc<RefCell<PageState>>, NodeId, String),
+}
+
+fn run_deferred_dialog(hwnd: HWND, dlg: DeferredDialog) {
+    match dlg {
+        DeferredDialog::FileInput(st_rc, nid, multiple) => {
+            let paths = pick_open_files_dialog(hwnd, multiple);
+            if paths.is_empty() {
+                return;
+            }
+            let mut selected = Vec::new();
+            for p in paths {
+                let Ok(meta) = std::fs::metadata(&p) else { continue };
+                if !meta.is_file() || meta.len() > 64 * 1024 * 1024 {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&p) else { continue };
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "file".into());
+                let mime = infer_mime_from_path(&p).to_string();
+                selected.push(SelectedFile { name, mime, bytes });
+            }
+            if selected.is_empty() {
+                return;
+            }
+            if let Ok(mut st) = st_rc.try_borrow_mut() {
+                if is_node_attached(&st.doc.borrow(), nid) {
+                    st.doc.borrow_mut().set_file_input(nid, selected);
+                    st.js.set_user_gesture(true);
+                    st.dispatch_event_all(nid, "input");
+                    st.dispatch_event_all(nid, "change");
+                    st.flush_js_all();
+                    st.relayout();
+                    st.js.set_user_gesture(false);
+                }
+            }
+        }
+        DeferredDialog::ColorInput(st_rc, nid, current) => {
+            let Some(hex) = pick_color_dialog(hwnd, &current) else {
+                return;
+            };
+            if let Ok(mut st) = st_rc.try_borrow_mut() {
+                if is_node_attached(&st.doc.borrow(), nid) {
+                    {
+                        let mut d = st.doc.borrow_mut();
+                        if let Some(e) = d.elem_mut(nid) {
+                            e.value = hex;
+                        }
+                        d.mutation_ver = d.mutation_ver.wrapping_add(1);
+                    }
+                    st.js.set_user_gesture(true);
+                    st.dispatch_event_all(nid, "input");
+                    st.dispatch_event_all(nid, "change");
+                    st.flush_js_all();
+                    st.relayout();
+                    st.js.set_user_gesture(false);
+                }
+            }
         }
     }
 }
@@ -6535,42 +8834,67 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                     let canvas = Canvas::new(surf.dc);
                     let p_media = st.paint_media_map();
                     let s = &mut *st;
-                    if let Some(ov) = s.reader_overlay.as_ref() {
+                    if s.fullscreen_node
+                        .is_some_and(|nid| s.media_players.contains_key(&nid))
+                        && s.reader_overlay.is_none()
+                    {
+                        canvas.fill(&RECT { left: 0, top: 0, right: w, bottom: h }, 0x0000_0000);
+                    } else if let Some(ov) = s.reader_overlay.as_ref() {
                         let empty_imgs = HashMap::new();
-                        render_page_ext(&canvas, &ov.layout, &empty_imgs, w, h, 0.0, ov.scroll_y, ov.total_w, ov.total_h, None, &[], None, None, ov.paper_rgb, &mut s.fonts, None, None);
-                    } else if let Some(root) = s.layout.as_ref() {
-                        let (sx, sy, tw, th, sel, paper) = (s.scroll_x, s.scroll_y, s.total_w, s.total_h, s.selection, s.paper_rgb);
-                        let fmatches: Vec<(RectF, bool)> = s
-                            .find_matches
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &r)| (r, i == s.find_idx))
-                            .collect();
-                        let fbar = s.find_open.then(|| FindOverlay {
-                            query: &s.find_query,
-                            active_idx: s.find_idx,
-                            total: s.find_matches.len(),
-                        });
-                        let qtip = s.quick_tip.as_ref().map(|q| QuickTip {
-                            x: q.x,
-                            y: q.y,
-                            text: &q.text,
-                            src_lang: &q.src_lang,
-                            dst_lang: &q.dst_lang,
-                            phonetic: &q.phonetic,
-                            dict: &q.dict,
-                            dark: s.dark,
-                            error: q.error,
-                        });
-                        let caret = s.focused.map(|node| InputCaret {
-                            node,
-                            caret: s.focused_caret,
-                            sel_anchor: s.focused_sel,
-                        });
-                        let doc_ref = s.doc.borrow();
-                        render_page_ext_caret(&canvas, root, &s.images, w, h, sx, sy, tw, th, sel, &fmatches, fbar.as_ref(), qtip.as_ref(), paper, &mut s.fonts, Some(&doc_ref.canvases), Some(&p_media), caret.as_ref());
+                        let empty_iframes: HashMap<NodeId, (&Surface, i32, i32)> = HashMap::new();
+                        let po = PaintOverlay {
+                            selection_2d: None,
+                            find_matches: &[],
+                            find_cur: 0,
+                            caret: None,
+                            ime_preedit: None,
+                            iframes: &empty_iframes,
+                        };
+                        render_page_v2(&canvas, &ov.layout, &empty_imgs, w, h, 0.0, ov.scroll_y, ov.total_w, ov.total_h, &po, None, None, ov.paper_rgb, &mut s.fonts, None, None);
                     } else {
-                        canvas.fill(&RECT { left: 0, top: 0, right: w, bottom: h }, s.paper_rgb);
+                        s.prepare_subframes(dc);
+                        if let Some(root) = s.layout.as_ref() {
+                            let (sx, sy, tw, th, sel, paper) = (s.scroll_x, s.scroll_y, s.total_w, s.total_h, s.selection, s.paper_rgb);
+                            let fbar = s.find_open.then(|| FindOverlay {
+                                query: &s.find_query,
+                                active_idx: s.find_idx,
+                                total: s.find_matches.len(),
+                            });
+                            let qtip = s.quick_tip.as_ref().map(|q| QuickTip {
+                                x: q.x,
+                                y: q.y,
+                                text: &q.text,
+                                src_lang: &q.src_lang,
+                                dst_lang: &q.dst_lang,
+                                phonetic: &q.phonetic,
+                                dict: &q.dict,
+                                dark: s.dark,
+                                error: q.error,
+                            });
+                            let caret = s.focused.map(|node| InputCaret {
+                                node,
+                                caret: s.focused_caret,
+                                sel_anchor: s.focused_sel,
+                            });
+                            let ime_pre = (!s.ime_preedit.is_empty()).then_some(s.ime_preedit.as_str());
+                            let iframe_map: HashMap<NodeId, (&Surface, i32, i32)> = s
+                                .subframes
+                                .iter()
+                                .filter_map(|(&nid, sf)| sf.surface.as_ref().map(|su| (nid, (su, sf.last_w, sf.last_h))))
+                                .collect();
+                            let po = PaintOverlay {
+                                selection_2d: sel,
+                                find_matches: &s.find_matches,
+                                find_cur: s.find_idx,
+                                caret,
+                                ime_preedit: ime_pre,
+                                iframes: &iframe_map,
+                            };
+                            let doc_ref = s.doc.borrow();
+                            render_page_v2(&canvas, root, &s.images, w, h, sx, sy, tw, th, &po, fbar.as_ref(), qtip.as_ref(), paper, &mut s.fonts, Some(&doc_ref.canvases), Some(&p_media));
+                        } else {
+                            canvas.fill(&RECT { left: 0, top: 0, right: w, bottom: h }, s.paper_rgb);
+                        }
                     }
                     if s.inspector_open {
                         let console_rows: Vec<(u8, String)> = s
@@ -6647,8 +8971,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                     d.body().unwrap_or(d.root)
                 });
                 let cm_init = make_mouse_init(&st, cx, cy, hit.as_ref().map(|h| h.box_rect), 2, 2, 1, None);
-                st.js.dispatch_mouse_event(target, "contextmenu", &cm_init);
-                let prevented = st.js.was_prevented();
+                let prevented = st.dispatch_mouse_event_all(target, "contextmenu", &cm_init);
                 st.flush_js_all();
                 if st.doc.borrow().mutation_ver != st.last_dom_ver {
                     st.relayout();
@@ -6663,52 +8986,139 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 let base = ParsedUrl::parse(base_str);
                 let link_url = hit.as_ref().and_then(|h| h.link_href.as_ref()).and_then(|href| base.as_ref().and_then(|b| b.resolve(href))).map(|u| u.raw);
                 let img_url = hit.as_ref().and_then(|h| h.image_src.as_ref()).and_then(|src| base.as_ref().and_then(|b| b.resolve(src))).map(|u| u.raw);
-                let sel_text = st.selection.and_then(|(a, b)| st.layout.as_ref().map(|r| extract_selected_text(r, a, b))).filter(|s| !s.trim().is_empty());
+                let editable_node = hit.as_ref().map(|h| h.node).filter(|&nid| is_editable_input(&st.doc.borrow(), nid));
+                if let Some(en) = editable_node {
+                    if st.focused != Some(en) {
+                        set_focus_node(&mut st, Some(en));
+                        st.flush_js_all();
+                        st.relayout();
+                    }
+                }
+                let editable = editable_node.is_some();
+                let (media_type, media_src): (Option<&'static str>, Option<String>) = if img_url.is_some() {
+                    (Some("image"), img_url.clone())
+                } else if let Some(h) = hit.as_ref() {
+                    let d = st.doc.borrow();
+                    match resolve_media_url(&d, h.node) {
+                        Some((raw, true)) => {
+                            let u = base.as_ref().and_then(|b| b.resolve(&raw)).map(|r| r.raw).unwrap_or(raw);
+                            (Some("video"), Some(u))
+                        }
+                        Some((raw, false)) => {
+                            let u = base.as_ref().and_then(|b| b.resolve(&raw)).map(|r| r.raw).unwrap_or(raw);
+                            (Some("audio"), Some(u))
+                        }
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+                let sel_text = if let Some(en) = editable_node {
+                    let d = st.doc.borrow();
+                    d.elem(en)
+                        .filter(|e| !(e.tag == "input" && e.get_attr("type").is_some_and(|t| t.eq_ignore_ascii_case("password"))))
+                        .and_then(|e| {
+                            let len = e.value.chars().count();
+                            let c = st.focused_caret.min(len);
+                            let a = st.focused_sel.map(|a| a.min(len)).filter(|&a| a != c)?;
+                            let b_lo = char_to_byte(&e.value, a.min(c));
+                            let b_hi = char_to_byte(&e.value, a.max(c));
+                            let s = e.value[b_lo..b_hi].to_string();
+                            (!s.is_empty()).then_some(s)
+                        })
+                } else {
+                    st.selection
+                        .and_then(|sel| st.layout.as_ref().map(|r| extract_selected_text_2d(r, sel, &HashMap::new())))
+                        .filter(|s| !s.trim().is_empty())
+                };
                 let ext_items = if st.private {
                     Vec::new()
                 } else {
-                    st.env.ext.context_menus_for(sel_text.is_some(), link_url.is_some(), img_url.is_some(), &st.url)
+                    st.env.ext.context_menus_for_ext(
+                        &st.url,
+                        sel_text.is_some(),
+                        link_url.as_deref(),
+                        img_url.as_deref(),
+                        media_type,
+                        editable,
+                    )
                 };
-                Some((st_rc.clone(), env_c, st.tab_id, st.url.clone(), st.hist_idx > 0, st.hist_idx + 1 < st.history.len(), link_url, img_url, sel_text, ext_items))
+                Some((
+                    st_rc.clone(),
+                    env_c,
+                    st.tab_id,
+                    st.url.clone(),
+                    st.hist_idx > 0,
+                    st.hist_idx + 1 < st.history.len(),
+                    link_url,
+                    img_url,
+                    media_type,
+                    media_src,
+                    editable_node,
+                    sel_text,
+                    ext_items,
+                ))
             });
-            let Some((st_rc, env_c, tab_id, page_url, can_back, can_fwd, link_url, img_url, sel_text, ext_items)) = ctx_info else {
+            let Some((st_rc, env_c, tab_id, page_url, can_back, can_fwd, link_url, img_url, media_type, media_src, editable_node, sel_text, ext_items)) = ctx_info else {
                 return LRESULT(0);
             };
             rearm_loop_timer(&env_c);
+            let editable = editable_node.is_some();
             let Ok(menu) = CreatePopupMenu() else { return LRESULT(0) };
             let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
             let t_back = wide(crate::lang::tr("Kembali"));
             let t_fwd = wide(crate::lang::tr("Maju"));
             let t_reload = wide(crate::lang::tr("Muat ulang"));
+            let t_cut = wide(crate::lang::tr("Potong"));
             let t_copy = wide(crate::lang::tr("Salin"));
+            let t_paste = wide(crate::lang::tr("Tempel"));
+            let t_sel_all = wide(crate::lang::tr("Pilih semua"));
             let t_open_link = wide(crate::lang::tr("Buka tautan di tab baru"));
+            let t_copy_link = wide(crate::lang::tr("Salin alamat tautan"));
             let t_save_link = wide(crate::lang::tr("Simpan tautan sebagai..."));
+            let t_copy_img = wide(crate::lang::tr("Salin alamat gambar"));
             let t_save_img = wide(crate::lang::tr("Simpan gambar sebagai..."));
+            let t_translate = wide(crate::lang::tr("Terjemahkan halaman"));
             let t_view_src = wide(crate::lang::tr("Lihat sumber halaman"));
             let t_inspect = wide(crate::lang::tr("Inspeksi"));
+            if editable {
+                let has_clip = crate::clip_has_text();
+                let _ = AppendMenuW(menu, MF_STRING, 10, PCWSTR(t_cut.as_ptr()));
+                let _ = AppendMenuW(menu, MF_STRING, 4, PCWSTR(t_copy.as_ptr()));
+                let _ = AppendMenuW(menu, if has_clip { MF_STRING } else { MF_STRING | MF_GRAYED }, 11, PCWSTR(t_paste.as_ptr()));
+                let _ = AppendMenuW(menu, MF_STRING, 12, PCWSTR(t_sel_all.as_ptr()));
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            }
             let _ = AppendMenuW(menu, if can_back { MF_STRING } else { MF_STRING | MF_GRAYED }, 1, PCWSTR(t_back.as_ptr()));
             let _ = AppendMenuW(menu, if can_fwd { MF_STRING } else { MF_STRING | MF_GRAYED }, 2, PCWSTR(t_fwd.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, 3, PCWSTR(t_reload.as_ptr()));
-            if sel_text.is_some() {
+            if !editable && sel_text.is_some() {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(menu, MF_STRING, 4, PCWSTR(t_copy.as_ptr()));
             }
             if link_url.is_some() {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(menu, MF_STRING, 5, PCWSTR(t_open_link.as_ptr()));
+                let _ = AppendMenuW(menu, MF_STRING, 13, PCWSTR(t_copy_link.as_ptr()));
                 let _ = AppendMenuW(menu, MF_STRING, 6, PCWSTR(t_save_link.as_ptr()));
             }
             if img_url.is_some() {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(menu, MF_STRING, 14, PCWSTR(t_copy_img.as_ptr()));
                 let _ = AppendMenuW(menu, MF_STRING, 7, PCWSTR(t_save_img.as_ptr()));
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            if tab_id != POP_ID {
+                let _ = AppendMenuW(menu, MF_STRING, 15, PCWSTR(t_translate.as_ptr()));
+            }
             let _ = AppendMenuW(menu, MF_STRING, 8, PCWSTR(t_view_src.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, 9, PCWSTR(t_inspect.as_ptr()));
             let mut ext_titles: Vec<Vec<u16>> = Vec::new();
             if !ext_items.is_empty() {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 for (i, (_, _, title)) in ext_items.iter().enumerate() {
-                    ext_titles.push(wide(title));
+                    let formatted = format_context_menu_title(title, sel_text.as_deref());
+                    ext_titles.push(wide(&formatted));
                     let _ = AppendMenuW(menu, MF_STRING, 100 + i, PCWSTR(ext_titles[i].as_ptr()));
                 }
             }
@@ -6732,10 +9142,23 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 3 => {
                     let mut st = st_rc.borrow_mut();
                     let u = st.url.clone();
-                    if !u.is_empty() { st.start_http_nav(&u, false, false); }
+                    if !u.is_empty() { st.start_http_nav_mode(&u, false, false, CacheMode::Revalidate); }
                 }
                 4 => {
-                    if let Some(txt) = sel_text { crate::clip_set_text(hwnd, &txt); }
+                    if let Some(txt) = sel_text {
+                        crate::clip_set_text(hwnd, &txt);
+                    } else if let Some(en) = editable_node {
+                        let val_opt = {
+                            let st = st_rc.borrow();
+                            let d = st.doc.borrow();
+                            d.elem(en)
+                                .filter(|e| !(e.tag == "input" && e.get_attr("type").is_some_and(|t| t.eq_ignore_ascii_case("password"))))
+                                .map(|e| e.value.clone())
+                        };
+                        if let Some(v) = val_opt {
+                            crate::clip_set_text(hwnd, &v);
+                        }
+                    }
                 }
                 5 => {
                     if let Some(u) = link_url { post(Ev::OpenTab(tab_id, u)); }
@@ -6761,28 +9184,98 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 8 => {
                     let src = {
                         let st = st_rc.borrow();
-                        let d = st.doc.borrow();
-                        d.outer_html(d.root)
+                        if !st.raw_html.is_empty() {
+                            st.raw_html.clone()
+                        } else {
+                            let d = st.doc.borrow();
+                            d.outer_html(d.root)
+                        }
                     };
-                    let data_url = format!("data:text/plain;charset=utf-8,{}", encode_form_component(&src));
+                    let data_url = format!("data:text/plain;charset=utf-8,{}", encode_uri_component(&src));
                     post(Ev::OpenTab(tab_id, data_url));
                 }
                 9 => {
                     if let Ok(mut st) = st_rc.try_borrow_mut() {
                         st.inspector_open = !st.inspector_open;
+                        if st.inspector_open {
+                            let _ = SetFocus(Some(hwnd));
+                        }
                         st.sync_media_bounds();
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                 }
+                10 => {
+                    if let (Some(fid), Ok(mut st)) = (editable_node, st_rc.try_borrow_mut()) {
+                        let editable_non_pw = {
+                            let d = st.doc.borrow();
+                            is_editable_input(&d, fid)
+                                && !d.elem(fid).is_some_and(|e| {
+                                    e.tag == "input"
+                                        && e.get_attr("type").is_some_and(|t| t.eq_ignore_ascii_case("password"))
+                                })
+                        };
+                        if editable_non_pw {
+                            let cut_info = {
+                                let mut d = st.doc.borrow_mut();
+                                d.elem_mut(fid).map(|e| {
+                                    let len = e.value.chars().count();
+                                    let c = st.focused_caret.min(len);
+                                    let (lo, hi) = match st.focused_sel.map(|a| a.min(len)).filter(|&a| a != c) {
+                                        Some(a) => (a.min(c), a.max(c)),
+                                        None => (0, len),
+                                    };
+                                    let b_lo = char_to_byte(&e.value, lo);
+                                    let b_hi = char_to_byte(&e.value, hi);
+                                    let slice = e.value[b_lo..b_hi].to_string();
+                                    e.value.replace_range(b_lo..b_hi, "");
+                                    (slice, lo)
+                                })
+                            };
+                            if let Some((slice, lo)) = cut_info {
+                                if !slice.is_empty() {
+                                    crate::clip_set_text(hwnd, &slice);
+                                }
+                                st.focused_caret = lo;
+                                st.focused_sel = None;
+                                st.sync_selection_to_bridge();
+                                st.dispatch_event_all(fid, "input");
+                                st.flush_js_all();
+                                st.relayout();
+                            }
+                        }
+                    }
+                }
+                11 => {
+                    if let Ok(mut st) = st_rc.try_borrow_mut() {
+                        let raw_paste = crate::clip_text(hwnd);
+                        insert_committed_text(&mut st, hwnd, &raw_paste);
+                    }
+                }
+                12 => {
+                    if let (Some(fid), Ok(mut st)) = (editable_node, st_rc.try_borrow_mut()) {
+                        let len = st.doc.borrow().elem(fid).map(|e| e.value.chars().count()).unwrap_or(0);
+                        st.focused_sel = (len > 0).then_some(0);
+                        st.focused_caret = len;
+                        st.sync_selection_to_bridge();
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                13 => {
+                    if let Some(u) = link_url { crate::clip_set_text(hwnd, &u); }
+                }
+                14 => {
+                    if let Some(u) = img_url { crate::clip_set_text(hwnd, &u); }
+                }
+                15 => {
+                    post(Ev::TranslatePage(tab_id));
+                }
                 id if id >= 100 && id - 100 < ext_items.len() => {
                     let (ext_id, menu_id, _) = ext_items[id - 100].clone();
-                    let mut info = json!({ "pageUrl": page_url, "editable": false });
+                    let mut info = json!({ "pageUrl": page_url, "editable": editable });
                     if let Some(ref s) = sel_text { info["selectionText"] = json!(s); }
                     if let Some(ref u) = link_url { info["linkUrl"] = json!(u); }
-                    if let Some(ref u) = img_url {
-                        info["srcUrl"] = json!(u);
-                        info["mediaType"] = json!("image");
-                    }
+                    if let Some(mt) = media_type { info["mediaType"] = json!(mt); }
+                    if let Some(ref u) = media_src { info["srcUrl"] = json!(u); }
                     dispatch_context_menu_click(&ext_id, &menu_id, tab_id, info);
                 }
                 _ => {}
@@ -6802,7 +9295,8 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                             st.vh = nh;
                             if !st.suspended {
                                 st.relayout();
-                                st.js.dispatch_window_event("resize");
+                                st.update_media_queries_all();
+                                st.dispatch_window_event_all("resize");
                                 st.flush_observers_and_outputs();
                             }
                             Some(st.env.clone())
@@ -6835,7 +9329,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
         WM_SETFOCUS => {
             let env_opt = PAGES.with(|m| m.borrow().get(&key).cloned()).and_then(|st_rc| {
                 let mut st = st_rc.try_borrow_mut().ok()?;
-                st.js.dispatch_window_event("focus");
+                st.dispatch_window_event_all("focus");
                 st.flush_js_all();
                 if st.doc.borrow().mutation_ver != st.last_dom_ver {
                     st.relayout();
@@ -6848,7 +9342,9 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
         WM_KILLFOCUS => {
             let env_opt = PAGES.with(|m| m.borrow().get(&key).cloned()).and_then(|st_rc| {
                 let mut st = st_rc.try_borrow_mut().ok()?;
-                st.js.dispatch_window_event("blur");
+                st.ime_preedit.clear();
+                st.high_surrogate = None;
+                st.dispatch_window_event_all("blur");
                 st.flush_js_all();
                 if st.doc.borrow().mutation_ver != st.last_dom_ver {
                     st.relayout();
@@ -6872,6 +9368,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 let mut st = st_rc.try_borrow_mut().ok()?;
                 let env_c = st.env.clone();
                 st.last_mouse = (x as i32, y as i32);
+                let px = x + st.scroll_x;
                 let py = y + st.scroll_y;
                 if st.sb_drag {
                     st.pending_hash = None;
@@ -6886,11 +9383,26 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 }
                 if let Some(md_id) = st.mouse_down_node {
                     if is_range_input(&st.doc.borrow(), md_id) {
-                        let rect_opt = st.layout_bridge.borrow().node_rects.get(&md_id).copied();
-                        if let Some(r) = rect_opt {
-                            let sr = RectF { x: r.x - st.scroll_x, y: r.y - st.scroll_y, w: r.w, h: r.h };
+                        let scale = st.effective_scale();
+                        let sr_opt = {
+                            let lb = st.layout_bridge.borrow();
+                            lb.screen_rects.get(&md_id).map(|&(sx, sy, sw, sh)| RectF {
+                                x: sx * scale,
+                                y: sy * scale,
+                                w: sw * scale,
+                                h: sh * scale,
+                            }).or_else(|| {
+                                lb.node_rects.get(&md_id).map(|r| RectF {
+                                    x: r.x * scale - st.scroll_x,
+                                    y: r.y * scale - st.scroll_y,
+                                    w: r.w * scale,
+                                    h: r.h * scale,
+                                })
+                            })
+                        };
+                        if let Some(sr) = sr_opt {
                             if update_range_from_x(&mut st, md_id, sr, x) {
-                                st.js.dispatch_event(md_id, "input");
+                                st.dispatch_event_all(md_id, "input");
                                 st.flush_js_all();
                                 st.relayout();
                             }
@@ -6898,8 +9410,9 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                         return Some(env_c);
                     }
                 }
-                if let Some(start) = st.drag_start {
-                    st.selection = Some((start, py));
+                if let Some((sx0, sy0)) = st.drag_start {
+                    st.selection = Some(TextSel { x0: sx0, y0: sy0, x1: px, y1: py });
+                    st.sync_page_selection_text();
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 } else {
                     let hit = st.layout.as_ref().and_then(|root| {
@@ -6911,23 +9424,38 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                     st.cursor = next_cur;
                     let prev_hov = st.hovered;
                     if next_hov != prev_hov {
+                        let (left_nodes, entered_nodes) = {
+                            let d = st.doc.borrow();
+                            let old_anc = prev_hov.map(|id| ancestor_chain(&d, id)).unwrap_or_default();
+                            let new_anc = next_hov.map(|id| ancestor_chain(&d, id)).unwrap_or_default();
+                            let old_set: HashSet<NodeId> = old_anc.iter().copied().collect();
+                            let new_set: HashSet<NodeId> = new_anc.iter().copied().collect();
+                            let left: Vec<NodeId> = old_anc.into_iter().filter(|id| !new_set.contains(id)).collect();
+                            let mut entered: Vec<NodeId> = new_anc.into_iter().filter(|id| !old_set.contains(id)).collect();
+                            entered.reverse();
+                            (left, entered)
+                        };
                         if let Some(old) = prev_hov {
                             let out_init = make_mouse_init(&st, x, y, None, 0, buttons, 0, next_hov);
-                            st.js.dispatch_mouse_event(old, "mouseout", &out_init);
-                            st.js.dispatch_mouse_event(old, "mouseleave", &out_init);
+                            st.dispatch_mouse_event_all(old, "mouseout", &out_init);
+                            for anc in left_nodes {
+                                st.dispatch_mouse_event_all(anc, "mouseleave", &out_init);
+                            }
                         }
                         st.hovered = next_hov;
                         if let Some(new_id) = next_hov {
                             let over_init = make_mouse_init(&st, x, y, hit.as_ref().map(|h| h.box_rect), 0, buttons, 0, prev_hov);
-                            st.js.dispatch_mouse_event(new_id, "mouseover", &over_init);
-                            st.js.dispatch_mouse_event(new_id, "mouseenter", &over_init);
+                            st.dispatch_mouse_event_all(new_id, "mouseover", &over_init);
+                            for anc in entered_nodes {
+                                st.dispatch_mouse_event_all(anc, "mouseenter", &over_init);
+                            }
                         }
                         st.flush_js_all();
                         st.relayout();
                     }
                     if let Some(ref h) = hit {
                         let mv_init = make_mouse_init(&st, x, y, Some(h.box_rect), 0, buttons, 0, None);
-                        st.js.dispatch_mouse_event(h.node, "mousemove", &mv_init);
+                        st.dispatch_mouse_event_all(h.node, "mousemove", &mv_init);
                         st.flush_js_all();
                         if st.doc.borrow().mutation_ver != st.last_dom_ver {
                             st.relayout();
@@ -6955,8 +9483,11 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 if let Some(old) = prev_hov {
                     let (mx, my) = (st.last_mouse.0 as f32, st.last_mouse.1 as f32);
                     let out_init = make_mouse_init(&st, mx, my, None, 0, 0, 0, None);
-                    st.js.dispatch_mouse_event(old, "mouseout", &out_init);
-                    st.js.dispatch_mouse_event(old, "mouseleave", &out_init);
+                    let chain = ancestor_chain(&st.doc.borrow(), old);
+                    st.dispatch_mouse_event_all(old, "mouseout", &out_init);
+                    for anc in chain {
+                        st.dispatch_mouse_event_all(anc, "mouseleave", &out_init);
+                    }
                     st.flush_js_all();
                 }
                 if prev_hov.is_some() || had_active { st.relayout(); }
@@ -6969,6 +9500,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
             let _ = SetFocus(Some(hwnd));
             let x = lp.0 as i16 as f32;
             let y = (lp.0 >> 16) as i16 as f32;
+            let mut deferred_dlg: Option<DeferredDialog> = None;
             let env_opt = PAGES.with(|m| m.borrow().get(&key).cloned()).and_then(|st_rc| {
                 let mut st = st_rc.try_borrow_mut().ok()?;
                 let env_c = st.env.clone();
@@ -6978,8 +9510,8 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 let hit = st.layout.as_ref().and_then(|r| hit_test(r, x, y, st.scroll_x, st.scroll_y, st.vh.max(1) as f32));
                 if let Some(h) = hit {
                     let md_init = make_mouse_init(&st, x, y, Some(h.box_rect), 0, 1, 2, None);
-                    st.js.dispatch_mouse_event(h.node, "pointerdown", &md_init);
-                    st.js.dispatch_mouse_event(h.node, "mousedown", &md_init);
+                    st.dispatch_mouse_event_all(h.node, "pointerdown", &md_init);
+                    st.dispatch_mouse_event_all(h.node, "mousedown", &md_init);
                     st.flush_js_all();
                     let (eff_node, is_input, is_select, is_checkbox, is_button) = {
                         let d = st.doc.borrow();
@@ -6987,10 +9519,11 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                     };
                     let ctrl_disabled = (is_input || is_select || is_checkbox || is_button) && st.doc.borrow().is_control_disabled(eff_node);
                     let up_init = make_mouse_init(&st, x, y, Some(h.box_rect), 0, 0, 2, None);
-                    st.js.dispatch_mouse_event(h.node, "pointerup", &up_init);
-                    st.js.dispatch_mouse_event(h.node, "mouseup", &up_init);
+                    st.dispatch_mouse_event_all(h.node, "pointerup", &up_init);
+                    st.dispatch_mouse_event_all(h.node, "mouseup", &up_init);
                     st.flush_js_all();
                     if !ctrl_disabled {
+                        let via_label = eff_node != h.node;
                         let click_target = if is_input || is_select || is_checkbox || is_button {
                             eff_node
                         } else if let Some(ln) = h.link_node {
@@ -6998,13 +9531,33 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                         } else {
                             h.node
                         };
-                        st.js.dispatch_mouse_event(click_target, "click", &up_init);
-                        let prevented = st.js.was_prevented();
-                        st.flush_js_all();
-                        if !prevented && !is_input && !is_select {
-                            activate_click_default(&mut st, hwnd, &h, x, y, eff_node, is_checkbox, is_button);
+                        let prevented = if via_label {
+                            let lp_prev = st.dispatch_mouse_event_all(h.node, "click", &up_init);
+                            st.flush_js_all();
+                            if lp_prev {
+                                true
+                            } else {
+                                let cp = st.dispatch_mouse_event_all(eff_node, "click", &up_init);
+                                st.flush_js_all();
+                                cp
+                            }
+                        } else {
+                            let cp = st.dispatch_mouse_event_all(click_target, "click", &up_init);
+                            st.flush_js_all();
+                            cp
+                        };
+                        if !prevented {
+                            if is_input && is_file_input(&st.doc.borrow(), eff_node) {
+                                let mult = st.doc.borrow().get_attr(eff_node, "multiple").is_some();
+                                deferred_dlg = Some(DeferredDialog::FileInput(st_rc.clone(), eff_node, mult));
+                            } else if is_input && is_color_input(&st.doc.borrow(), eff_node) {
+                                let cur = st.doc.borrow().elem(eff_node).map(|e| e.value.clone()).unwrap_or_default();
+                                deferred_dlg = Some(DeferredDialog::ColorInput(st_rc.clone(), eff_node, cur));
+                            } else if !is_input && !is_select {
+                                activate_click_default(&mut st, hwnd, &h, x, y, eff_node, is_checkbox, is_button);
+                            }
                         }
-                        st.js.dispatch_mouse_event(click_target, "dblclick", &up_init);
+                        st.dispatch_mouse_event_all(click_target, "dblclick", &up_init);
                         st.flush_js_all();
                         if st.doc.borrow().mutation_ver != st.last_dom_ver {
                             st.relayout();
@@ -7025,6 +9578,9 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 st.js.set_user_gesture(false);
                 Some(env_c)
             });
+            if let Some(dlg) = deferred_dlg {
+                run_deferred_dialog(hwnd, dlg);
+            }
             if let Some(env) = env_opt { rearm_loop_timer(&env); }
             return LRESULT(0);
         }
@@ -7037,10 +9593,26 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
             let env_opt = if let Some(st_rc) = PAGES.with(|m| m.borrow().get(&key).cloned()) {
                 let Ok(mut st) = st_rc.try_borrow_mut() else { return LRESULT(0) };
                 let env_c = st.env.clone();
+                if st.find_open {
+                    let has_v = st.total_h > st.vh as f32;
+                    let bar_w = 280.min((st.vw - 24).max(120));
+                    let right_pad = if has_v { 16 } else { 10 };
+                    let bar_l = (st.vw - right_pad - bar_w) as f32;
+                    let bar_r = (st.vw - right_pad) as f32;
+                    if x >= bar_l && x <= bar_r && y >= 10.0 && y <= 42.0 {
+                        st.find_focused = true;
+                        let _ = ReleaseCapture();
+                        return LRESULT(0);
+                    }
+                    st.find_focused = false;
+                    st.find_sel_all = false;
+                }
                 st.js.set_user_gesture(true);
                 st.quick_tip = None;
+                let px = x + st.scroll_x;
                 let py = y + st.scroll_y;
                 st.selection = None;
+                st.sync_page_selection_text();
                 if x >= (st.vw - 12).max(0) as f32 && st.total_h > st.vh as f32 + 1.0 {
                     st.pending_hash = None;
                     let vh = st.vh.max(1) as f32;
@@ -7055,9 +9627,8 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 let hit = st.layout.as_ref().and_then(|r| hit_test(r, x, y, st.scroll_x, st.scroll_y, st.vh.max(1) as f32));
                 if let Some(h) = hit {
                     let md_init = make_mouse_init(&st, x, y, Some(h.box_rect), 0, 1, 1, None);
-                    st.js.dispatch_mouse_event(h.node, "pointerdown", &md_init);
-                    st.js.dispatch_mouse_event(h.node, "mousedown", &md_init);
-                    let md_prevented = st.js.was_prevented();
+                    st.dispatch_mouse_event_all(h.node, "pointerdown", &md_init);
+                    let md_prevented = st.dispatch_mouse_event_all(h.node, "mousedown", &md_init);
                     st.flush_js_all();
                     st.active = Some(h.node);
                     st.mouse_down_node = Some(h.node);
@@ -7076,22 +9647,29 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                         let d = st.doc.borrow();
                         resolve_click_target(&d, &h)
                     };
+                    let via_label = eff_node != h.node;
                     let ctrl_disabled = st.doc.borrow().is_control_disabled(eff_node);
                     if !md_prevented {
                         if is_input {
                             if !ctrl_disabled {
                                 set_focus_node(&mut st, Some(eff_node));
-                                if is_range_input(&st.doc.borrow(), eff_node) {
-                                    st.mouse_down_node = Some(eff_node);
-                                    if update_range_from_x(&mut st, eff_node, h.box_rect, x) {
-                                        st.js.dispatch_event(eff_node, "input");
-                                        st.js.dispatch_event(eff_node, "change");
+                                let (is_rng, is_file, is_clr) = {
+                                    let d = st.doc.borrow();
+                                    (is_range_input(&d, eff_node), is_file_input(&d, eff_node), is_color_input(&d, eff_node))
+                                };
+                                if !via_label {
+                                    if is_rng {
+                                        st.mouse_down_node = Some(eff_node);
+                                        if update_range_from_x(&mut st, eff_node, h.box_rect, x) {
+                                            st.dispatch_event_all(eff_node, "input");
+                                            st.dispatch_event_all(eff_node, "change");
+                                        }
+                                    } else if !is_file && !is_clr {
+                                        let caret = estimate_input_caret(&mut st, eff_node, h.box_rect, x, y);
+                                        st.focused_caret = caret;
+                                        st.focused_sel = None;
+                                        st.sync_selection_to_bridge();
                                     }
-                                } else {
-                                    let caret = estimate_input_caret(&mut st, eff_node, h.box_rect, x, y);
-                                    st.focused_caret = caret;
-                                    st.focused_sel = None;
-                                    st.sync_selection_to_bridge();
                                 }
                             }
                             st.flush_js_all();
@@ -7103,9 +9681,25 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                                 st.relayout();
                                 let entries = collect_select_menu(&st.doc.borrow(), eff_node);
                                 if !entries.is_empty() {
+                                    let scale = st.effective_scale();
+                                    let anchor_rect = if via_label {
+                                        st.layout_bridge
+                                            .borrow()
+                                            .screen_rects
+                                            .get(&eff_node)
+                                            .map(|&(sx, sy, sw, sh)| RectF {
+                                                x: sx * scale,
+                                                y: sy * scale,
+                                                w: sw * scale,
+                                                h: sh * scale,
+                                            })
+                                            .unwrap_or(h.box_rect)
+                                    } else {
+                                        h.box_rect
+                                    };
                                     let mut pt = POINT {
-                                        x: h.box_rect.x.round() as i32,
-                                        y: (h.box_rect.y + h.box_rect.h).round() as i32,
+                                        x: anchor_rect.x.round() as i32,
+                                        y: (anchor_rect.y + anchor_rect.h).round() as i32,
                                     };
                                     let _ = ClientToScreen(hwnd, &mut pt);
                                     select_popup = Some((st_rc.clone(), eff_node, entries, pt));
@@ -7137,9 +9731,11 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                             };
                             set_focus_node(&mut st, focus_target);
                             st.flush_js_all();
-                            let is_media = st.doc.borrow().elem(h.node).is_some_and(|e| e.tag == "video" || e.tag == "audio");
-                            if h.link_href.is_none() && !is_media {
-                                st.drag_start = Some(py);
+                            let is_media_or_frame = st.doc.borrow().elem(h.node).is_some_and(|e| {
+                                matches!(e.tag.as_str(), "video" | "audio" | "iframe")
+                            });
+                            if h.link_href.is_none() && !is_media_or_frame {
+                                st.drag_start = Some((px, py));
                             }
                             st.relayout();
                         }
@@ -7205,6 +9801,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
             let _ = ReleaseCapture();
             let x = lp.0 as i16 as f32;
             let y = (lp.0 >> 16) as i16 as f32;
+            let mut deferred_dlg: Option<DeferredDialog> = None;
             let env_opt = PAGES.with(|m| m.borrow().get(&key).cloned()).and_then(|st_rc| {
                 let mut st = st_rc.try_borrow_mut().ok()?;
                 let env_c = st.env.clone();
@@ -7216,26 +9813,28 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 let md_pos = st.mouse_down_pos;
                 let had_active = st.active.take().is_some();
                 let mut is_text_drag = false;
-                if let Some((a, b)) = st.selection {
-                    if (a - b).abs() < 6.0 {
+                if let Some(sel) = st.selection {
+                    let dx = sel.x1 - sel.x0;
+                    let dy = sel.y1 - sel.y0;
+                    if dx.hypot(dy) < 4.0 {
                         st.selection = None;
+                        st.sync_page_selection_text();
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     } else {
                         is_text_drag = true;
+                        st.sync_page_selection_text();
                         if st.tab_id != POP_ID && st.quick_on {
-                            if let Some(root) = st.layout.as_ref() {
-                                let txt = extract_selected_text(root, a, b);
-                                let t = txt.trim();
-                                let n = t.chars().count();
-                                if (2..=240).contains(&n) {
-                                    st.quick_rid = st.quick_rid.wrapping_add(1);
-                                    let rid = st.quick_rid;
-                                    let tab_id = st.tab_id;
-                                    st.quick_pos = st.last_mouse;
-                                    let tl = TR_CFG.with(|c| crate::translate::valid_target(&c.borrow().0).to_string());
-                                    let req = json!({ "__madify_tr": true, "kind": "quick", "rid": rid, "tl": tl, "text": t, "auto": true }).to_string();
-                                    post_cross(CrossEv::TrReq(tab_id, req));
-                                }
+                            let txt = st.layout_bridge.borrow().selection_text.clone();
+                            let t = txt.trim();
+                            let n = t.chars().count();
+                            if (2..=240).contains(&n) {
+                                st.quick_rid = st.quick_rid.wrapping_add(1);
+                                let rid = st.quick_rid;
+                                let tab_id = st.tab_id;
+                                st.quick_pos = st.last_mouse;
+                                let tl = TR_CFG.with(|c| crate::translate::valid_target(&c.borrow().0).to_string());
+                                let req = json!({ "__madify_tr": true, "kind": "quick", "rid": rid, "tl": tl, "text": t, "auto": true }).to_string();
+                                post_cross(CrossEv::TrReq(tab_id, req));
                             }
                         }
                     }
@@ -7244,23 +9843,30 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                     let hit = st.layout.as_ref().and_then(|r| hit_test(r, x, y, st.scroll_x, st.scroll_y, st.vh.max(1) as f32));
                     if let Some(h) = hit {
                         let up_init = make_mouse_init(&st, x, y, Some(h.box_rect), 0, 0, 1, None);
-                        st.js.dispatch_mouse_event(h.node, "pointerup", &up_init);
-                        st.js.dispatch_mouse_event(h.node, "mouseup", &up_init);
+                        st.dispatch_mouse_event_all(h.node, "pointerup", &up_init);
+                        st.dispatch_mouse_event_all(h.node, "mouseup", &up_init);
                         st.flush_js_all();
                         let was_range_drag = md_node.is_some_and(|nid| {
                             is_range_input(&st.doc.borrow(), nid) && (x - md_pos.0).abs() > 1.0
                         });
                         if was_range_drag {
                             if let Some(nid) = md_node {
-                                st.js.dispatch_event(nid, "change");
+                                st.dispatch_event_all(nid, "change");
                                 st.flush_js_all();
                                 st.relayout();
                             }
                         } else if !is_text_drag && md_node.is_some() {
+                            if st.subframes.contains_key(&h.node)
+                                && handle_iframe_click(&mut st, hwnd, h.node, h.box_rect, x, y)
+                            {
+                                st.js.set_user_gesture(false);
+                                return Some(env_c);
+                            }
                             let (eff_node, is_input, is_select, is_checkbox, is_button) = {
                                 let d = st.doc.borrow();
                                 resolve_click_target(&d, &h)
                             };
+                            let via_label = eff_node != h.node;
                             let ctrl_disabled = (is_input || is_select || is_checkbox || is_button)
                                 && st.doc.borrow().is_control_disabled(eff_node);
                             if !ctrl_disabled {
@@ -7271,11 +9877,35 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                                 } else {
                                     h.node
                                 };
-                                st.js.dispatch_mouse_event(click_target, "click", &up_init);
-                                let prevented = st.js.was_prevented();
-                                st.flush_js_all();
-                                if !prevented && !is_input && !is_select {
-                                    activate_click_default(&mut st, hwnd, &h, x, y, eff_node, is_checkbox, is_button);
+                                let prevented = if via_label {
+                                    let lp_prev = st.dispatch_mouse_event_all(h.node, "click", &up_init);
+                                    st.flush_js_all();
+                                    if lp_prev {
+                                        true
+                                    } else {
+                                        let cp = st.dispatch_mouse_event_all(eff_node, "click", &up_init);
+                                        st.flush_js_all();
+                                        cp
+                                    }
+                                } else {
+                                    let cp = st.dispatch_mouse_event_all(click_target, "click", &up_init);
+                                    st.flush_js_all();
+                                    cp
+                                };
+                                if !prevented {
+                                    if is_input && is_file_input(&st.doc.borrow(), eff_node) {
+                                        let mult = st.doc.borrow().get_attr(eff_node, "multiple").is_some();
+                                        deferred_dlg = Some(DeferredDialog::FileInput(st_rc.clone(), eff_node, mult));
+                                        if had_active { st.relayout(); }
+                                    } else if is_input && is_color_input(&st.doc.borrow(), eff_node) {
+                                        let cur = st.doc.borrow().elem(eff_node).map(|e| e.value.clone()).unwrap_or_default();
+                                        deferred_dlg = Some(DeferredDialog::ColorInput(st_rc.clone(), eff_node, cur));
+                                        if had_active { st.relayout(); }
+                                    } else if !is_input && !is_select {
+                                        activate_click_default(&mut st, hwnd, &h, x, y, eff_node, is_checkbox, is_button);
+                                    } else if had_active || st.doc.borrow().mutation_ver != st.last_dom_ver {
+                                        st.relayout();
+                                    }
                                 } else if had_active || st.doc.borrow().mutation_ver != st.last_dom_ver {
                                     st.relayout();
                                 }
@@ -7294,6 +9924,9 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 st.js.set_user_gesture(false);
                 Some(env_c)
             });
+            if let Some(dlg) = deferred_dlg {
+                run_deferred_dialog(hwnd, dlg);
+            }
             if let Some(env) = env_opt { rearm_loop_timer(&env); }
             return LRESULT(0);
         }
@@ -7350,8 +9983,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 });
                 let (dx, dy) = if shift { (-delta * 0.65, 0.0) } else { (0.0, -delta * 0.65) };
                 let winit = make_mouse_init(&st, x, y, hit.as_ref().map(|h| h.box_rect), 0, 0, 0, None);
-                st.js.dispatch_wheel_event(target, &winit, dx, dy);
-                let prevented = st.js.was_prevented();
+                let prevented = st.dispatch_wheel_event_all(target, &winit, dx, dy);
                 st.flush_js_all();
                 if st.doc.borrow().mutation_ver != st.last_dom_ver {
                     st.relayout();
@@ -7363,21 +9995,28 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                     let step = if delta > 0.0 { 0.1f32 } else { -0.1f32 };
                     st.zoom = (st.zoom + step).clamp(0.3, 4.0);
                     st.relayout();
+                    st.update_media_queries_all();
+                    st.flush_js_all();
+                } else if hit
+                    .as_ref()
+                    .is_some_and(|h| st.subframes.contains_key(&h.node) && handle_iframe_wheel(&mut st, hwnd, h.node, delta, shift))
+                {
+                    return Some(env_c);
                 } else {
-                    let z = st.zoom.max(0.25);
+                    let scale = st.effective_scale();
                     let mut scrolled_box = None;
                     if let Some(root) = st.layout.as_ref() {
                         if let Some((nid, max_sx, max_sy, cur_sx, cur_sy)) = find_scrollable_at(root, x, y, st.scroll_x, st.scroll_y, vh) {
                             if shift && max_sx > 0.5 {
                                 let next_sx = (cur_sx - delta * 0.65).clamp(0.0, max_sx);
                                 if (next_sx - cur_sx).abs() > 0.1 {
-                                    st.box_scrolls.insert(nid, (next_sx / z, cur_sy / z));
+                                    st.box_scrolls.insert(nid, (next_sx / scale, cur_sy / scale));
                                     scrolled_box = Some(nid);
                                 }
                             } else if !shift && max_sy > 0.5 {
                                 let next_sy = (cur_sy - delta * 0.65).clamp(0.0, max_sy);
                                 if (next_sy - cur_sy).abs() > 0.1 {
-                                    st.box_scrolls.insert(nid, (cur_sx / z, next_sy / z));
+                                    st.box_scrolls.insert(nid, (cur_sx / scale, next_sy / scale));
                                     scrolled_box = Some(nid);
                                 }
                             }
@@ -7385,7 +10024,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                     }
                     if let Some(nid) = scrolled_box {
                         st.relayout();
-                        st.js.dispatch_event(nid, "scroll");
+                        st.dispatch_event_all(nid, "scroll");
                         st.flush_observers_and_outputs();
                     } else if shift {
                         let max_sx = (st.total_w - st.vw.max(1) as f32).max(0.0);
@@ -7423,21 +10062,26 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                     d.body().unwrap_or(d.root)
                 });
                 let winit = make_mouse_init(&st, x, y, hit.as_ref().map(|h| h.box_rect), 0, 0, 0, None);
-                st.js.dispatch_wheel_event(target, &winit, dx, 0.0);
-                let prevented = st.js.was_prevented();
+                let prevented = st.dispatch_wheel_event_all(target, &winit, dx, 0.0);
                 st.flush_js_all();
                 if st.doc.borrow().mutation_ver != st.last_dom_ver {
                     st.relayout();
                 }
                 if !prevented {
-                    let z = st.zoom.max(0.25);
+                    if hit
+                        .as_ref()
+                        .is_some_and(|h| st.subframes.contains_key(&h.node) && handle_iframe_wheel(&mut st, hwnd, h.node, -delta, true))
+                    {
+                        return Some(env_c);
+                    }
+                    let scale = st.effective_scale();
                     let mut scrolled_box = None;
                     if let Some(root) = st.layout.as_ref() {
                         if let Some((nid, max_sx, _max_sy, cur_sx, cur_sy)) = find_scrollable_at(root, x, y, st.scroll_x, st.scroll_y, vh) {
                             if max_sx > 0.5 {
                                 let next_sx = (cur_sx + dx).clamp(0.0, max_sx);
                                 if (next_sx - cur_sx).abs() > 0.1 {
-                                    st.box_scrolls.insert(nid, (next_sx / z, cur_sy / z));
+                                    st.box_scrolls.insert(nid, (next_sx / scale, cur_sy / scale));
                                     scrolled_box = Some(nid);
                                 }
                             }
@@ -7445,7 +10089,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                     }
                     if let Some(nid) = scrolled_box {
                         st.relayout();
-                        st.js.dispatch_event(nid, "scroll");
+                        st.dispatch_event_all(nid, "scroll");
                         st.flush_observers_and_outputs();
                     } else {
                         let max_sx = (st.total_w - st.vw.max(1) as f32).max(0.0);
@@ -7459,18 +10103,110 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
             if let Some(env) = env_opt { rearm_loop_timer(&env); }
             return LRESULT(0);
         }
+        WM_IME_STARTCOMPOSITION => {
+            if let Some(st_rc) = PAGES.with(|m| m.borrow().get(&key).cloned()) {
+                if let Ok(mut st) = st_rc.try_borrow_mut() {
+                    let himc = ImmGetContext(hwnd);
+                    if himc != 0 {
+                        position_ime_window(himc, &st);
+                        ImmReleaseContext(hwnd, himc);
+                    }
+                    st.ime_preedit.clear();
+                    if let Some(fid) = st.focused {
+                        if is_editable_input(&st.doc.borrow(), fid) {
+                            st.dispatch_event_all(fid, "compositionstart");
+                            st.flush_js_all();
+                        }
+                    }
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_IME_COMPOSITION => {
+            let flags = lp.0 as u32;
+            let mut handled = false;
+            let env_opt = PAGES.with(|m| m.borrow().get(&key).cloned()).and_then(|st_rc| {
+                let mut st = st_rc.try_borrow_mut().ok()?;
+                let env_c = st.env.clone();
+                let himc = ImmGetContext(hwnd);
+                if himc != 0 {
+                    position_ime_window(himc, &st);
+                    if flags & GCS_COMPSTR != 0 {
+                        let comp = read_imm_string(himc, GCS_COMPSTR);
+                        st.ime_preedit = comp;
+                        if let Some(fid) = st.focused {
+                            if is_editable_input(&st.doc.borrow(), fid) {
+                                st.dispatch_event_all(fid, "compositionupdate");
+                                st.flush_js_all();
+                            }
+                        }
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        handled = true;
+                    }
+                    if flags & GCS_RESULTSTR != 0 {
+                        let committed = read_imm_string(himc, GCS_RESULTSTR);
+                        st.ime_preedit.clear();
+                        insert_committed_text(&mut st, hwnd, &committed);
+                        if let Some(fid) = st.focused {
+                            if is_editable_input(&st.doc.borrow(), fid) {
+                                st.dispatch_event_all(fid, "compositionend");
+                                st.flush_js_all();
+                            }
+                        }
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        handled = true;
+                    }
+                    ImmReleaseContext(hwnd, himc);
+                }
+                Some(env_c)
+            });
+            if let Some(env) = env_opt {
+                rearm_loop_timer(&env);
+            }
+            if handled {
+                return LRESULT(0);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_IME_ENDCOMPOSITION => {
+            let env_opt = PAGES.with(|m| m.borrow().get(&key).cloned()).and_then(|st_rc| {
+                let mut st = st_rc.try_borrow_mut().ok()?;
+                let env_c = st.env.clone();
+                let had_pre = !st.ime_preedit.is_empty();
+                st.ime_preedit.clear();
+                if let Some(fid) = st.focused {
+                    if is_editable_input(&st.doc.borrow(), fid) {
+                        st.dispatch_event_all(fid, "compositionend");
+                        st.flush_js_all();
+                    }
+                }
+                if had_pre {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                Some(env_c)
+            });
+            if let Some(env) = env_opt {
+                rearm_loop_timer(&env);
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         WM_SYSCHAR => return LRESULT(0),
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wp.0 as u16;
+            if vk == VK_PROCESSKEY {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            let alt = msg == WM_SYSKEYDOWN || GetKeyState(VK_MENU.0 as i32) < 0;
             let mut is_popup = false;
             if let Some(st_rc) = PAGES.with(|m| m.borrow().get(&key).cloned()) {
                 if let Ok(mut st) = st_rc.try_borrow_mut() {
                     is_popup = st.tab_id == POP_ID;
                     if VIRTUAL_KEY(vk) == VK_ESCAPE {
-                        if st.fullscreen_node.take().is_some() {
-                            post(Ev::PageFullscreen(st.tab_id, false));
+                        if st.fullscreen_node.is_some() {
+                            st.set_fullscreen_state(None, true, false);
+                            st.flush_js_all();
                             return LRESULT(0);
                         }
                         if st.reader_overlay.take().is_some() {
@@ -7480,6 +10216,8 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                         }
                         if st.find_open {
                             st.find_open = false;
+                            st.find_focused = false;
+                            st.find_sel_all = false;
                             st.find_matches.clear();
                             st.find_idx = 0;
                             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -7513,8 +10251,14 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 let env_c = st.env.clone();
                 st.js.set_user_gesture(true);
                 let mut early = false;
+                let is_mod_key = matches!(
+                    VIRTUAL_KEY(vk),
+                    VK_CONTROL | VK_SHIFT | VK_MENU | VK_LWIN | VK_RWIN
+                );
+                let edit_shortcut = ctrl && !alt && !shift && matches!(VIRTUAL_KEY(vk), VK_A | VK_C | VK_X | VK_V);
                 if VIRTUAL_KEY(vk) == VK_F3 && !st.find_query.trim().is_empty() {
                     st.find_open = true;
+                    st.find_focused = true;
                     if st.find_matches.is_empty() {
                         st.update_find_matches();
                     } else if shift {
@@ -7527,26 +10271,71 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                     early = true;
-                } else if st.find_open {
-                    match VIRTUAL_KEY(vk) {
-                        VK_BACK => {
-                            st.find_query.pop();
+                } else if st.find_open && st.find_focused {
+                    if ctrl && !alt && !shift && VIRTUAL_KEY(vk) == VK_A {
+                        st.find_sel_all = !st.find_query.is_empty();
+                        early = true;
+                    } else if ctrl && !alt && !shift && VIRTUAL_KEY(vk) == VK_C {
+                        if !st.find_query.is_empty() {
+                            crate::clip_set_text(hwnd, &st.find_query);
+                        }
+                        early = true;
+                    } else if ctrl && !alt && !shift && VIRTUAL_KEY(vk) == VK_X {
+                        if !st.find_query.is_empty() {
+                            crate::clip_set_text(hwnd, &st.find_query);
+                            st.find_query.clear();
+                            st.find_sel_all = false;
                             st.update_find_matches();
-                            early = true;
                         }
-                        VK_RETURN => {
-                            if !st.find_matches.is_empty() {
-                                st.find_idx = if shift {
-                                    (st.find_idx + st.find_matches.len() - 1) % st.find_matches.len()
-                                } else {
-                                    (st.find_idx + 1) % st.find_matches.len()
-                                };
-                                st.scroll_to_active_match();
-                                let _ = InvalidateRect(Some(hwnd), None, false);
+                        early = true;
+                    } else if ctrl && !alt && !shift && VIRTUAL_KEY(vk) == VK_V {
+                        let pasted = crate::clip_text(hwnd).replace(['\r', '\n'], "");
+                        if !pasted.is_empty() {
+                            if st.find_sel_all {
+                                st.find_query.clear();
+                                st.find_sel_all = false;
                             }
-                            early = true;
+                            st.find_query.push_str(&pasted);
+                            st.update_find_matches();
                         }
-                        _ => {}
+                        early = true;
+                    } else {
+                        match VIRTUAL_KEY(vk) {
+                            VK_BACK => {
+                                if st.find_sel_all {
+                                    st.find_query.clear();
+                                    st.find_sel_all = false;
+                                } else {
+                                    st.find_query.pop();
+                                }
+                                st.update_find_matches();
+                                early = true;
+                            }
+                            VK_DELETE => {
+                                st.find_query.clear();
+                                st.find_sel_all = false;
+                                st.update_find_matches();
+                                early = true;
+                            }
+                            VK_RETURN => {
+                                st.find_sel_all = false;
+                                if !st.find_matches.is_empty() {
+                                    st.find_idx = if shift {
+                                        (st.find_idx + st.find_matches.len() - 1) % st.find_matches.len()
+                                    } else {
+                                        (st.find_idx + 1) % st.find_matches.len()
+                                    };
+                                    st.scroll_to_active_match();
+                                    let _ = InvalidateRect(Some(hwnd), None, false);
+                                }
+                                early = true;
+                            }
+                            VK_SPACE | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT => {
+                                st.find_sel_all = false;
+                                early = true;
+                            }
+                            _ => {}
+                        }
                     }
                 } else if st.inspector_open && st.focused.is_none() {
                     match VIRTUAL_KEY(vk) {
@@ -7572,7 +10361,16 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                         VK_SPACE => { early = true; }
                         _ => {}
                     }
-                } else if ctrl && VIRTUAL_KEY(vk) == VK_A {
+                } else if (ctrl || alt)
+                    && !is_mod_key
+                    && !edit_shortcut
+                    && !st.private
+                    && !st.focused.is_some_and(|fid| is_text_input_elem(&st.doc.borrow(), fid))
+                    && !st.env.ext.match_command(ctrl, alt, shift, vk as u32).is_empty()
+                {
+                    post(Ev::ExtCommand(ctrl, alt, shift, vk as u32));
+                    early = true;
+                } else if ctrl && !alt && !shift && VIRTUAL_KEY(vk) == VK_A {
                     if let Some(fid) = st.focused {
                         let len_opt = {
                             let d = st.doc.borrow();
@@ -7586,11 +10384,17 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                     } else {
-                        st.selection = Some((0.0, st.total_h.max(1.0)));
+                        st.selection = Some(TextSel {
+                            x0: 0.0,
+                            y0: 0.0,
+                            x1: st.total_w.max(st.vw.max(1) as f32),
+                            y1: st.total_h.max(1.0),
+                        });
+                        st.sync_page_selection_text();
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                     early = true;
-                } else if ctrl && VIRTUAL_KEY(vk) == VK_C {
+                } else if ctrl && !alt && !shift && VIRTUAL_KEY(vk) == VK_C {
                     if let Some(fid) = st.focused {
                         let copy_txt = {
                             let d = st.doc.borrow();
@@ -7615,11 +10419,11 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                         if let Some(txt) = copy_txt {
                             crate::clip_set_text(hwnd, &txt);
                         }
-                    } else if let (Some((y1, y2)), Some(root)) = (st.selection, st.layout.as_ref()) {
-                        crate::clip_set_text(hwnd, &extract_selected_text(root, y1, y2));
+                    } else if let (Some(sel), Some(root)) = (st.selection, st.layout.as_ref()) {
+                        crate::clip_set_text(hwnd, &extract_selected_text_2d(root, sel, &HashMap::new()));
                     }
                     early = true;
-                } else if ctrl && VIRTUAL_KEY(vk) == VK_X {
+                } else if ctrl && !alt && !shift && VIRTUAL_KEY(vk) == VK_X {
                     if let Some(fid) = st.focused {
                         let editable_non_pw = {
                             let d = st.doc.borrow();
@@ -7653,21 +10457,21 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                                 st.focused_caret = lo;
                                 st.focused_sel = None;
                                 st.sync_selection_to_bridge();
-                                st.js.dispatch_event(fid, "input");
+                                st.dispatch_event_all(fid, "input");
                                 st.flush_js_all();
                                 st.relayout();
                             }
                         }
                     }
                     early = true;
-                } else if ctrl && VIRTUAL_KEY(vk) == VK_V {
+                } else if ctrl && !alt && !shift && VIRTUAL_KEY(vk) == VK_V {
                     if let Some(fid) = st.focused {
+                        let raw_paste = crate::clip_text(hwnd);
                         let (editable, is_single_line) = {
                             let d = st.doc.borrow();
                             (is_editable_input(&d, fid), d.elem(fid).is_some_and(|e| e.tag == "input"))
                         };
                         if editable {
-                            let raw_paste = crate::clip_text(hwnd);
                             let pasted = if is_single_line {
                                 raw_paste.replace(['\r', '\n'], "")
                             } else {
@@ -7690,7 +10494,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                                 st.focused_caret = pos;
                                 st.focused_sel = None;
                                 st.sync_selection_to_bridge();
-                                st.js.dispatch_event(fid, "input");
+                                st.dispatch_event_all(fid, "input");
                                 st.flush_js_all();
                                 st.relayout();
                             }
@@ -7715,12 +10519,15 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                         };
                         set_focus_node(&mut st, Some(next_node));
                         st.flush_js_all();
+                        let scale = st.effective_scale();
                         let rect_opt = st.layout_bridge.borrow().node_rects.get(&next_node).copied();
                         if let Some(r) = rect_opt {
+                            let ry = r.y * scale;
+                            let rh = r.h * scale;
                             let vh = st.vh.max(1) as f32;
                             let max_sy = (st.total_h - vh).max(0.0);
-                            if r.y < st.scroll_y || r.y + r.h > st.scroll_y + vh {
-                                st.scroll_y = r.y.clamp(0.0, max_sy);
+                            if ry < st.scroll_y || ry + rh > st.scroll_y + vh {
+                                st.scroll_y = ry.clamp(0.0, max_sy);
                                 st.on_root_scroll_changed();
                             }
                         }
@@ -7742,14 +10549,12 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                     }
                 }
                 if !early {
-                    let alt = msg == WM_SYSKEYDOWN;
                     let target = st.focused.unwrap_or_else(|| {
                         let d = st.doc.borrow();
                         d.body().unwrap_or(d.root)
                     });
                     let (kname, kcode) = vk_to_key_code(vk, shift);
-                    st.js.dispatch_keyboard_event(target, "keydown", kname, kcode, ctrl, shift, alt);
-                    let key_prevented = st.js.was_prevented();
+                    let key_prevented = st.dispatch_keyboard_event_all(target, "keydown", kname, kcode, ctrl, shift, alt);
                     st.flush_js_all();
                     if !key_prevented {
                         match VIRTUAL_KEY(vk) {
@@ -7797,18 +10602,27 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                             }
                             VK_HOME => {
                                 if let Some(fid) = st.focused {
-                                    let len_opt = {
+                                    let info_opt = {
                                         let d = st.doc.borrow();
-                                        is_text_input_elem(&d, fid).then(|| d.elem(fid).map(|e| e.value.chars().count()).unwrap_or(0))
+                                        is_text_input_elem(&d, fid).then(|| {
+                                            let is_ta = d.elem(fid).is_some_and(|e| e.tag == "textarea");
+                                            let val = d.elem(fid).map(|e| e.value.clone()).unwrap_or_default();
+                                            (is_ta, val)
+                                        })
                                     };
-                                    if let Some(len) = len_opt {
+                                    if let Some((is_ta, val)) = info_opt {
+                                        let len = val.chars().count();
                                         let c = st.focused_caret.min(len);
                                         if shift {
                                             if st.focused_sel.is_none() { st.focused_sel = Some(c); }
                                         } else {
                                             st.focused_sel = None;
                                         }
-                                        st.focused_caret = 0;
+                                        st.focused_caret = if is_ta && !ctrl {
+                                            textarea_line_bounds(&val, c).0
+                                        } else {
+                                            0
+                                        };
                                         st.sync_selection_to_bridge();
                                         let _ = InvalidateRect(Some(hwnd), None, false);
                                     }
@@ -7821,18 +10635,27 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                             }
                             VK_END => {
                                 if let Some(fid) = st.focused {
-                                    let len_opt = {
+                                    let info_opt = {
                                         let d = st.doc.borrow();
-                                        is_text_input_elem(&d, fid).then(|| d.elem(fid).map(|e| e.value.chars().count()).unwrap_or(0))
+                                        is_text_input_elem(&d, fid).then(|| {
+                                            let is_ta = d.elem(fid).is_some_and(|e| e.tag == "textarea");
+                                            let val = d.elem(fid).map(|e| e.value.clone()).unwrap_or_default();
+                                            (is_ta, val)
+                                        })
                                     };
-                                    if let Some(len) = len_opt {
+                                    if let Some((is_ta, val)) = info_opt {
+                                        let len = val.chars().count();
                                         let c = st.focused_caret.min(len);
                                         if shift {
                                             if st.focused_sel.is_none() { st.focused_sel = Some(c); }
                                         } else {
                                             st.focused_sel = None;
                                         }
-                                        st.focused_caret = len;
+                                        st.focused_caret = if is_ta && !ctrl {
+                                            textarea_line_bounds(&val, c).1
+                                        } else {
+                                            len
+                                        };
                                         st.sync_selection_to_bridge();
                                         let _ = InvalidateRect(Some(hwnd), None, false);
                                     }
@@ -7863,7 +10686,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                                             st.focused_caret = pos;
                                             st.focused_sel = None;
                                             st.sync_selection_to_bridge();
-                                            st.js.dispatch_event(fid, "input");
+                                            st.dispatch_event_all(fid, "input");
                                             st.flush_js_all();
                                             st.relayout();
                                         }
@@ -7890,7 +10713,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                                             st.focused_caret = pos;
                                             st.focused_sel = None;
                                             st.sync_selection_to_bridge();
-                                            st.js.dispatch_event(fid, "input");
+                                            st.dispatch_event_all(fid, "input");
                                             st.flush_js_all();
                                             st.relayout();
                                         }
@@ -7918,32 +10741,14 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                                         {
                                             let mut d = st.doc.borrow_mut();
                                             if input_type == "radio" {
-                                                let name = d.get_attr(fid, "name").unwrap_or("").to_string();
-                                                if !name.is_empty() {
-                                                    let scope = d.closest_tag(fid, "form").unwrap_or(d.root);
-                                                    let peers: Vec<NodeId> = d
-                                                        .iter_elements(scope)
-                                                        .into_iter()
-                                                        .filter(|&id| {
-                                                            d.elem(id).is_some_and(|e| {
-                                                                e.tag == "input"
-                                                                    && e.get_attr("type").is_some_and(|t| t.eq_ignore_ascii_case("radio"))
-                                                                    && e.get_attr("name") == Some(name.as_str())
-                                                            })
-                                                        })
-                                                        .collect();
-                                                    for pid in peers {
-                                                        if let Some(e) = d.elem_mut(pid) { e.checked = pid == fid; }
-                                                    }
-                                                } else if let Some(e) = d.elem_mut(fid) {
-                                                    e.checked = true;
-                                                }
+                                                d.set_radio_checked(fid, true);
                                             } else if let Some(e) = d.elem_mut(fid) {
                                                 e.checked = !e.checked;
+                                                d.mutation_ver = d.mutation_ver.wrapping_add(1);
                                             }
                                         }
-                                        st.js.dispatch_event(fid, "input");
-                                        st.js.dispatch_event(fid, "change");
+                                        st.dispatch_event_all(fid, "input");
+                                        st.dispatch_event_all(fid, "change");
                                         st.flush_js_all();
                                         st.relayout();
                                     }
@@ -7980,7 +10785,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                                                 st.focused_caret = pos;
                                                 st.focused_sel = None;
                                                 st.sync_selection_to_bridge();
-                                                st.js.dispatch_event(fid, "input");
+                                                st.dispatch_event_all(fid, "input");
                                                 st.flush_js_all();
                                                 st.relayout();
                                             }
@@ -7988,56 +10793,70 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                                     } else if !disabled {
                                         if is_inp && cur_val != st.focused_initial_val {
                                             st.focused_initial_val = cur_val;
-                                            st.js.dispatch_event(fid, "change");
+                                            st.dispatch_event_all(fid, "change");
                                             st.flush_js_all();
                                         }
-                                        let form = st.doc.borrow().closest_tag(fid, "form");
+                                        let form = st.doc.borrow().form_owner(fid);
                                         if let Some(form) = form { st.submit_form(form, None); }
                                     }
                                 }
                             }
                             VK_UP | VK_DOWN if st.focused.is_some() => {
                                 if let Some(fid) = st.focused {
-                                    let next_opt = {
+                                    let ta_val_opt = {
                                         let d = st.doc.borrow();
-                                        if d.elem(fid).is_some_and(|e| e.tag == "select") && !d.is_control_disabled(fid) {
-                                            let cur_val = d.elem(fid).map(|e| e.value.as_str()).unwrap_or("");
-                                            let enabled_opts: Vec<(NodeId, String, bool)> = d
-                                                .iter_elements(fid)
-                                                .into_iter()
-                                                .filter(|&oid| d.elem(oid).is_some_and(|e| e.tag == "option") && !d.is_control_disabled(oid))
-                                                .map(|oid| {
-                                                    let val = d
-                                                        .get_attr(oid, "value")
-                                                        .map(String::from)
-                                                        .unwrap_or_else(|| d.text_content(oid).trim().to_string());
-                                                    let sel = d.get_attr(oid, "selected").is_some();
-                                                    (oid, val, sel)
-                                                })
-                                                .collect();
-                                            if !enabled_opts.is_empty() {
-                                                let cur_i = if !cur_val.is_empty() {
-                                                    enabled_opts.iter().position(|(_, v, _)| v == cur_val)
+                                        d.elem(fid)
+                                            .filter(|e| e.tag == "textarea")
+                                            .map(|e| e.value.clone())
+                                    };
+                                    if let Some(val) = ta_val_opt {
+                                        let len = val.chars().count();
+                                        let c = st.focused_caret.min(len);
+                                        if shift {
+                                            if st.focused_sel.is_none() { st.focused_sel = Some(c); }
+                                        } else {
+                                            st.focused_sel = None;
+                                        }
+                                        st.focused_caret = textarea_move_vert(&val, c, VIRTUAL_KEY(vk) == VK_UP);
+                                        st.sync_selection_to_bridge();
+                                        let _ = InvalidateRect(Some(hwnd), None, false);
+                                    } else {
+                                        let next_opt = {
+                                            let d = st.doc.borrow();
+                                            if d.elem(fid).is_some_and(|e| e.tag == "select") && !d.is_control_disabled(fid) {
+                                                let cur_sel = d.selected_option_node(fid);
+                                                let enabled_opts: Vec<(NodeId, String)> = d
+                                                    .iter_elements(fid)
+                                                    .into_iter()
+                                                    .filter(|&oid| oid != fid && d.elem(oid).is_some_and(|e| e.tag == "option") && !d.is_control_disabled(oid))
+                                                    .map(|oid| {
+                                                        let val = d
+                                                            .get_attr(oid, "value")
+                                                            .map(String::from)
+                                                            .unwrap_or_else(|| d.text_content(oid).trim().to_string());
+                                                        (oid, val)
+                                                    })
+                                                    .collect();
+                                                if !enabled_opts.is_empty() {
+                                                    let cur_i = cur_sel
+                                                        .and_then(|cs| enabled_opts.iter().position(|(oid, _)| *oid == cs))
+                                                        .unwrap_or(0);
+                                                    let next_i = if VIRTUAL_KEY(vk) == VK_UP {
+                                                        cur_i.saturating_sub(1)
+                                                    } else {
+                                                        (cur_i + 1).min(enabled_opts.len() - 1)
+                                                    };
+                                                    (next_i != cur_i).then(|| enabled_opts[next_i].clone())
                                                 } else {
                                                     None
                                                 }
-                                                .or_else(|| enabled_opts.iter().rposition(|(_, _, s)| *s))
-                                                .unwrap_or(0);
-                                                let next_i = if VIRTUAL_KEY(vk) == VK_UP {
-                                                    cur_i.saturating_sub(1)
-                                                } else {
-                                                    (cur_i + 1).min(enabled_opts.len() - 1)
-                                                };
-                                                (next_i != cur_i).then(|| (enabled_opts[next_i].0, enabled_opts[next_i].1.clone()))
                                             } else {
                                                 None
                                             }
-                                        } else {
-                                            None
+                                        };
+                                        if let Some((oid, val)) = next_opt {
+                                            apply_select_option(&mut st, fid, oid, val);
                                         }
-                                    };
-                                    if let Some((oid, val)) = next_opt {
-                                        apply_select_option(&mut st, fid, oid, val);
                                     }
                                 }
                             }
@@ -8092,12 +10911,13 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                 if let Ok(mut st) = st_rc.try_borrow_mut() {
                     let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                     let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                    let alt = GetKeyState(VK_MENU.0 as i32) < 0;
                     let target = st.focused.unwrap_or_else(|| {
                         let d = st.doc.borrow();
                         d.body().unwrap_or(d.root)
                     });
                     let (kname, kcode) = vk_to_key_code(vk, shift);
-                    st.js.dispatch_keyboard_event(target, "keyup", kname, kcode, ctrl, shift, false);
+                    st.dispatch_keyboard_event_all(target, "keyup", kname, kcode, ctrl, shift, alt);
                     st.flush_js_all();
                     Some(st.env.clone())
                 } else {
@@ -8112,55 +10932,34 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
             return LRESULT(0);
         }
         WM_CHAR => {
-            if let Some(ch) = char::from_u32(wp.0 as u32) {
-                if !ch.is_control() {
-                    let env_opt = if let Some(st_rc) = PAGES.with(|m| m.borrow().get(&key).cloned()) {
-                        if let Ok(mut st) = st_rc.try_borrow_mut() {
-                            if st.find_open {
-                                st.find_query.push(ch);
-                                st.update_find_matches();
-                            } else if st.inspector_open && st.focused.is_none() {
-                                st.inspector_repl.push(ch);
-                                let _ = InvalidateRect(Some(hwnd), None, false);
-                            } else if let Some(fid) = st.focused {
-                                if is_editable_input(&st.doc.borrow(), fid) {
-                                    let s = ch.to_string();
-                                    let new_pos = {
-                                        let mut d = st.doc.borrow_mut();
-                                        let max_len = control_maxlength(&d, fid);
-                                        d.elem_mut(fid).and_then(|e| {
-                                            let len = e.value.chars().count();
-                                            let c = st.focused_caret.min(len);
-                                            let (lo, hi) = match st.focused_sel.map(|a| a.min(len)).filter(|&a| a != c) {
-                                                Some(a) => (a.min(c), a.max(c)),
-                                                None => (c, c),
-                                            };
-                                            let before_len = e.value.len();
-                                            let pos = replace_char_range(&mut e.value, lo, hi, &s, max_len);
-                                            (e.value.len() != before_len || lo != hi).then_some(pos)
-                                        })
-                                    };
-                                    if let Some(pos) = new_pos {
-                                        st.focused_caret = pos;
-                                        st.focused_sel = None;
-                                        st.sync_selection_to_bridge();
-                                        st.js.dispatch_event(fid, "input");
-                                        st.flush_js_all();
-                                        st.relayout();
-                                    }
-                                }
-                            }
-                            Some(st.env.clone())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(env) = env_opt {
-                        rearm_loop_timer(&env);
+            let code_unit = wp.0 as u32;
+            let env_opt = PAGES.with(|m| m.borrow().get(&key).cloned()).and_then(|st_rc| {
+                let mut st = st_rc.try_borrow_mut().ok()?;
+                let env_c = st.env.clone();
+                if (0xD800..=0xDBFF).contains(&code_unit) {
+                    st.high_surrogate = Some(code_unit as u16);
+                    return Some(env_c);
+                }
+                let ch_opt = if (0xDC00..=0xDFFF).contains(&code_unit) {
+                    st.high_surrogate.take().and_then(|hi| {
+                        let cp = 0x10000 + ((((hi as u32) - 0xD800) << 10) | (code_unit - 0xDC00));
+                        char::from_u32(cp)
+                    })
+                } else {
+                    st.high_surrogate = None;
+                    char::from_u32(code_unit)
+                };
+                if let Some(ch) = ch_opt {
+                    if !ch.is_control() {
+                        let mut buf = [0u8; 4];
+                        let s = ch.encode_utf8(&mut buf);
+                        insert_committed_text(&mut st, hwnd, s);
                     }
                 }
+                Some(env_c)
+            });
+            if let Some(env) = env_opt {
+                rearm_loop_timer(&env);
             }
             return LRESULT(0);
         }
@@ -8355,5 +11154,37 @@ mod tests {
         let other = doc.get_element_by_id("other").unwrap();
         assert!(closest_store_install_button(&doc, add_span));
         assert!(!closest_store_install_button(&doc, other));
+        assert!(is_chrome_web_store("https://microsoftedge.microsoft.com/addons/detail/demo/abcdefghijklmnopabcdefghijklmnop"));
+    }
+
+    #[test]
+    fn wave3a_helpers_scrub_response_json_textarea_and_origins() {
+        let mut yt_js = JsEngine::new(None, "https://www.youtube.com/watch?v=2", None, None);
+        yt_js.eval("const origParse = JSON.parse;").unwrap();
+        yt_js.eval(adclean_js("www.youtube.com").unwrap()).unwrap();
+        yt_js
+            .eval(
+                r#"
+                JSON.parse = origParse;
+                let rOut = "";
+                new Response('{"adPlacements":[1],"adSlots":[2],"playerAds":[3],"ok":42}').json().then(d => {
+                    rOut = (d.adPlacements || d.adSlots || d.playerAds) ? "bad" : ("" + d.ok);
+                });
+                "#,
+            )
+            .unwrap();
+        assert_eq!(yt_js.eval("rOut").unwrap().to_str_val(), "42");
+
+        let txt = "abc\ndefgh\nij";
+        assert_eq!(textarea_line_bounds(txt, 5), (4, 9));
+        assert_eq!(textarea_move_vert(txt, 6, true), 2);
+        assert_eq!(textarea_move_vert(txt, 6, false), 12);
+        assert_eq!(textarea_move_vert(txt, 1, true), 0);
+        assert_eq!(textarea_move_vert(txt, 11, false), 12);
+
+        assert_eq!(html_escape("<script>&\"'"), "&lt;script&gt;&amp;&quot;&#39;");
+        assert!(origin_matches("*", "https://a.example/x"));
+        assert!(origin_matches("https://a.example", "https://a.example/path"));
+        assert!(!origin_matches("https://b.example", "https://a.example/path"));
     }
 }

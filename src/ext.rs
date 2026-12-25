@@ -41,7 +41,7 @@ pub struct Ext {
 pub struct ExtPop {
     hwnd: HWND,
     url: String,
-    view: Option<View>,
+    pub(super) view: Option<View>,
     right: i32,
     top: i32,
 }

@@ -260,15 +260,31 @@ unsafe fn pre_translate(m: &MSG, hwnd: HWND, edit: HWND) -> bool {
             return true;
         }
         let ev = match VIRTUAL_KEY(vk) {
-            VK_APPS => Ev::EditMenu,
-            VK_RETURN => Ev::UrlEnter,
-            VK_ESCAPE => Ev::UrlEsc,
-            VK_DOWN => Ev::UrlArrow(1),
-            VK_UP => Ev::UrlArrow(-1),
-            _ => return false,
+            VK_APPS => Some(Ev::EditMenu),
+            VK_RETURN => Some(Ev::UrlEnter),
+            VK_ESCAPE => Some(Ev::UrlEsc),
+            VK_DOWN => Some(Ev::UrlArrow(1)),
+            VK_UP => Some(Ev::UrlArrow(-1)),
+            _ => None,
         };
-        dispatch(ev);
-        return true;
+        if let Some(ev) = ev {
+            dispatch(ev);
+            return true;
+        }
+    }
+    let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+    let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+    let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+    let bare_mod = matches!(
+        VIRTUAL_KEY(vk),
+        VK_CONTROL | VK_LCONTROL | VK_RCONTROL | VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_MENU | VK_LMENU | VK_RMENU
+    );
+    if (ctrl || alt) && !bare_mod {
+        let _ = app::take_ext_cmd_hit();
+        dispatch(Ev::ExtCommand(ctrl, alt, shift, vk as u32));
+        if app::take_ext_cmd_hit() {
+            return true;
+        }
     }
     false
 }

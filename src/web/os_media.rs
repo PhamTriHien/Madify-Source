@@ -145,6 +145,7 @@ struct MediaSharedState {
     ended: AtomicBool,
     last_error: AtomicI32,
     pip_closed_by_user: AtomicBool,
+    mediaitem_set: AtomicBool,
 }
 
 impl MediaSharedState {
@@ -154,6 +155,7 @@ impl MediaSharedState {
             ended: AtomicBool::new(false),
             last_error: AtomicI32::new(0),
             pip_closed_by_user: AtomicBool::new(false),
+            mediaitem_set: AtomicBool::new(false),
         }
     }
 }
@@ -236,7 +238,11 @@ unsafe extern "system" fn cb_on_event(this: *mut c_void, header: *mut MfpEventHe
     }
     match h.e_event_type {
         MFP_EVENT_TYPE_PLAYBACK_ENDED => cb.state.ended.store(true, Ordering::Release),
-        MFP_EVENT_TYPE_PLAY | MFP_EVENT_TYPE_POSITION_SET | MFP_EVENT_TYPE_MEDIAITEM_SET => {
+        MFP_EVENT_TYPE_MEDIAITEM_SET => {
+            cb.state.ended.store(false, Ordering::Release);
+            cb.state.mediaitem_set.store(true, Ordering::Release);
+        }
+        MFP_EVENT_TYPE_PLAY | MFP_EVENT_TYPE_POSITION_SET => {
             cb.state.ended.store(false, Ordering::Release);
         }
         MFP_EVENT_TYPE_ERROR => cb.state.last_error.store(h.hr_event, Ordering::Release),
@@ -531,6 +537,15 @@ impl MediaPlayer {
 
     pub fn is_ended(&self) -> bool {
         self.shared.ended.load(Ordering::Acquire)
+    }
+
+    pub fn take_mediaitem_set(&self) -> bool {
+        self.shared.mediaitem_set.swap(false, Ordering::AcqRel)
+    }
+
+    #[cfg(test)]
+    pub fn is_mediaitem_ready(&self) -> bool {
+        self.shared.mediaitem_set.load(Ordering::Acquire)
     }
 
     pub fn has_error(&self) -> bool {
@@ -855,5 +870,47 @@ mod tests {
             };
         }
         assert!(!temp_path.exists(), "temp file was not removed on Drop");
+    }
+
+    #[test]
+    fn mediaitem_set_flag_transitions() {
+        let shared = Arc::new(MediaSharedState::new());
+        let player = MediaPlayer {
+            player: None,
+            callback: None,
+            shared: Arc::clone(&shared),
+            parent: HWND::default(),
+            video_hwnd: None,
+            pip_hwnd: None,
+            temp_file: None,
+            error_reported: false,
+        };
+        assert!(!player.is_mediaitem_ready());
+        assert!(!player.take_mediaitem_set());
+
+        shared.ended.store(true, Ordering::Release);
+        let cb = MediaCallback {
+            vtbl: &CALLBACK_VTBL,
+            refs: AtomicU32::new(1),
+            state: Arc::clone(&shared),
+        };
+        let mut header = MfpEventHeader {
+            e_event_type: MFP_EVENT_TYPE_MEDIAITEM_SET,
+            hr_event: S_OK,
+            p_media_player: ptr::null_mut(),
+            e_state: MFP_MEDIAPLAYER_STATE_PAUSED,
+            _pad: 0,
+            p_property_store: ptr::null_mut(),
+        };
+        unsafe {
+            cb_on_event(&cb as *const MediaCallback as *mut c_void, &mut header);
+        }
+
+        assert!(!player.is_ended());
+        assert!(player.is_mediaitem_ready());
+        assert!(player.is_mediaitem_ready());
+        assert!(player.take_mediaitem_set());
+        assert!(!player.is_mediaitem_ready());
+        assert!(!player.take_mediaitem_set());
     }
 }

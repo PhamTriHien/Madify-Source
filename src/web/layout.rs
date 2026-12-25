@@ -113,15 +113,72 @@ impl Mat2D {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextSel {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+impl TextSel {
+    pub fn normalized(self) -> Self {
+        if self.y0 > self.y1 || ((self.y0 - self.y1).abs() < 4.0 && self.x0 > self.x1) {
+            Self { x0: self.x1, y0: self.y1, x1: self.x0, y1: self.y0 }
+        } else {
+            self
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FindMatch {
+    pub rect: RectF,
+    pub is_fixed: bool,
+    pub scroll_dx: f32,
+    pub scroll_dy: f32,
+}
+
+pub fn text_run_sel_span(run: RectF, sel: TextSel) -> Option<(f32, f32)> {
+    if run.w <= 0.0 || run.h <= 0.0 {
+        return None;
+    }
+    let s = sel.normalized();
+    let run_top = run.y;
+    let run_bot = run.y + run.h;
+    let run_left = run.x;
+    let run_right = run.x + run.w;
+
+    if run_bot <= s.y0 || run_top > s.y1 || (run_top == s.y1 && s.y0 < s.y1) {
+        return None;
+    }
+
+    let on_start = s.y0 >= run_top && s.y0 < run_bot;
+    let on_end = s.y1 >= run_top && s.y1 <= run_bot;
+
+    let (lx, rx) = match (on_start, on_end) {
+        (true, true) => {
+            let lo = s.x0.min(s.x1);
+            let hi = s.x0.max(s.x1);
+            (lo.max(run_left), hi.min(run_right))
+        }
+        (true, false) => (s.x0.max(run_left), run_right),
+        (false, true) => (run_left, s.x1.min(run_right)),
+        (false, false) => (run_left, run_right),
+    };
+    (rx > lx).then_some((lx, rx))
+}
+
 #[derive(Clone, Debug)]
 pub enum BoxKind {
     Container,
     TextRun { text: String, link_href: Option<String>, link_node: Option<NodeId> },
     Image { src: String, alt: String, link_href: Option<String>, link_node: Option<NodeId> },
     Svg { xml: String, link_href: Option<String>, link_node: Option<NodeId> },
-    Video { node: NodeId, src: String, poster: Option<String>, controls: bool },
-    Audio { node: NodeId, src: String },
+    Video { node: NodeId, #[cfg(test)] src: String, poster: Option<String>, controls: bool },
+    Audio { node: NodeId, #[cfg(test)] src: String },
     Canvas { node: NodeId },
+    Iframe { node: NodeId },
     Input { value: String, placeholder: String, password: bool, focused: bool, multiline: bool, input_kind: u8 },
     Button { label: String },
     Checkbox { checked: bool, radio: bool },
@@ -736,6 +793,7 @@ fn canvas_intrinsic_size(doc: &Document, id: NodeId) -> (f32, f32) {
     (w, h)
 }
 
+#[cfg(test)]
 fn media_src(doc: &Document, id: NodeId) -> String {
     if let Some(s) = doc.elem(id).and_then(|e| e.get_attr("src")).map(str::trim).filter(|s| !s.is_empty()) {
         return s.to_string();
@@ -827,6 +885,7 @@ fn replaced_kind_and_size(
         }
         "video" => {
             let e = doc.elem(id)?;
+            #[cfg(test)]
             let src = media_src(doc, id);
             let poster = e
                 .get_attr("poster")
@@ -841,12 +900,13 @@ fn replaced_kind_and_size(
                 180.0
             });
             let (w, h) = compute_replaced_size(st, nw, nh, avail_w, avail_h);
-            Some((BoxKind::Video { node: id, src, poster, controls }, w, h))
+            Some((BoxKind::Video { node: id, #[cfg(test)] src, poster, controls }, w, h))
         }
         "audio" => {
+            #[cfg(test)]
             let src = media_src(doc, id);
             let (w, h) = compute_replaced_size(st, 300.0, 40.0, avail_w, avail_h);
-            Some((BoxKind::Audio { node: id, src }, w, h))
+            Some((BoxKind::Audio { node: id, #[cfg(test)] src }, w, h))
         }
         "canvas" => {
             let (nw, nh) = canvas_intrinsic_size(doc, id);
@@ -858,7 +918,7 @@ fn replaced_kind_and_size(
             let nw = e.get_attr("width").and_then(parse_attr_len).unwrap_or(300.0);
             let nh = e.get_attr("height").and_then(parse_attr_len).unwrap_or(150.0);
             let (w, h) = compute_replaced_size(st, nw, nh, avail_w, avail_h);
-            Some((BoxKind::Container, w, h))
+            Some((BoxKind::Iframe { node: id }, w, h))
         }
         _ => None,
     }
@@ -867,15 +927,17 @@ fn replaced_kind_and_size(
 fn compute_img_size(
     st: &ComputedStyle,
     src: &str,
+    density: f32,
     avail_w: f32,
     avail_h: Option<f32>,
     img_sizes: &HashMap<String, (u32, u32)>,
 ) -> (f32, f32) {
+    let inv_d = if density.is_finite() && density > 1.0 { 1.0 / density } else { 1.0 };
     let nat = img_sizes
         .get(src)
         .copied()
         .filter(|&(iw, ih)| iw > 0 && ih > 0)
-        .map(|(iw, ih)| (iw as f32, ih as f32));
+        .map(|(iw, ih)| (iw as f32 * inv_d, ih as f32 * inv_d));
     let w_opt = resolve_opt_len_calc(st.width, st.width_calc.as_ref(), Some(avail_w));
     let h_opt = resolve_opt_len_calc(st.height, st.height_calc.as_ref(), avail_h);
     let (mut w, mut h) = match (w_opt, h_opt) {
@@ -1111,9 +1173,11 @@ fn layout_block(
 
     if elem_tag == "img" {
         let e = doc.elem(id).unwrap();
-        let src = doc.effective_img_src(id, 1.0).unwrap_or_default();
+        let (src, density) = doc
+            .effective_img_src_with_density(id, 1.0)
+            .unwrap_or_else(|| (String::new(), 1.0));
         let alt = e.get_attr("alt").unwrap_or("").to_string();
-        let (iw, ih) = compute_img_size(st, &src, avail_w, avail_h, ctx.img_sizes);
+        let (iw, ih) = compute_img_size(st, &src, density, avail_w, avail_h, ctx.img_sizes);
         let pad_x = st.padding.left + st.padding.right + st.border_width.left + st.border_width.right;
         let pad_y = st.padding.top + st.padding.bottom + st.border_width.top + st.border_width.bottom;
         let full_w = iw + pad_x;
@@ -1589,8 +1653,10 @@ fn intrinsic_width(
     if let Some(e) = doc.elem(id) {
         match e.tag.as_str() {
             "img" => {
-                let src = doc.effective_img_src(id, 1.0).unwrap_or_default();
-                return (compute_img_size(st, &src, avail_w, None, img_sizes).0 + pad_b).min(avail_w.max(0.0));
+                let (src, density) = doc
+                    .effective_img_src_with_density(id, 1.0)
+                    .unwrap_or_else(|| (String::new(), 1.0));
+                return (compute_img_size(st, &src, density, avail_w, None, img_sizes).0 + pad_b).min(avail_w.max(0.0));
             }
             "svg" => {
                 let (nw, nh) = svg_intrinsic_size(doc, id, st, avail_w, None);
@@ -1608,6 +1674,11 @@ fn intrinsic_width(
                 let (nw, nh) = canvas_intrinsic_size(doc, id);
                 return (compute_replaced_size(st, nw, nh, avail_w, None).0 + pad_b).min(avail_w.max(0.0));
             }
+            "iframe" => {
+                let nw = e.get_attr("width").and_then(parse_attr_len).unwrap_or(300.0);
+                let nh = e.get_attr("height").and_then(parse_attr_len).unwrap_or(150.0);
+                return (compute_replaced_size(st, nw, nh, avail_w, None).0 + pad_b).min(avail_w.max(0.0));
+            }
             "input" => {
                 let kind = e.get_attr("type").unwrap_or("text").to_ascii_lowercase();
                 if kind == "checkbox" || kind == "radio" {
@@ -1617,6 +1688,17 @@ fn intrinsic_width(
                     let label = if e.value.is_empty() { "Submit" } else { e.value.as_str() };
                     let (tw, _) = metrics.measure(label, st.font_size, false, false, false, &st.font_family);
                     return (tw + 24.0).max(56.0);
+                }
+                if kind == "image" {
+                    if let Some(src) = e.get_attr("src").map(str::trim).filter(|s| !s.is_empty()) {
+                        return (compute_img_size(st, src, 1.0, avail_w, None, img_sizes).0 + pad_b).min(avail_w.max(0.0));
+                    }
+                    let label = e.get_attr("alt").map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Submit");
+                    let (tw, _) = metrics.measure(label, st.font_size, false, false, false, &st.font_family);
+                    return (tw + 24.0).max(56.0);
+                }
+                if kind == "file" {
+                    return 240.0;
                 }
                 if kind == "color" {
                     return 44.0;
@@ -2727,6 +2809,67 @@ fn build_form_control_box(
                     BoxKind::Button { label },
                 ));
             }
+            if kind == "image" {
+                let alt = e.get_attr("alt").unwrap_or("").to_string();
+                if let Some(src) = e.get_attr("src").map(str::trim).filter(|s| !s.is_empty()) {
+                    let (mut w, mut h) = compute_img_size(st, src, 1.0, cb.w, None, ctx.img_sizes);
+                    if st.width_calc.is_none() && matches!(st.width, SizeVal::Auto) {
+                        if let Some(aw) = e.get_attr("width").and_then(parse_attr_len) {
+                            w = aw;
+                        }
+                    }
+                    if st.height_calc.is_none() && matches!(st.height, SizeVal::Auto) {
+                        if let Some(ah) = e.get_attr("height").and_then(parse_attr_len) {
+                            h = ah;
+                        }
+                    }
+                    let mut img_st = st.clone();
+                    img_st.cursor = CursorKind::Pointer;
+                    return Some(LayoutBox::leaf(
+                        id,
+                        RectF { x: 0.0, y: 0.0, w, h },
+                        img_st,
+                        BoxKind::Image {
+                            src: src.to_string(),
+                            alt,
+                            link_href: None,
+                            link_node: None,
+                        },
+                    ));
+                }
+                let label = if alt.trim().is_empty() { "Submit".to_string() } else { alt };
+                let (tw, th) = ctx.metrics.measure(&label, st.font_size, false, false, false, &st.font_family);
+                return Some(LayoutBox::leaf(
+                    id,
+                    RectF { x: 0.0, y: 0.0, w: (tw + 24.0).max(56.0), h: th + 12.0 },
+                    st.clone(),
+                    BoxKind::Button { label },
+                ));
+            }
+            if kind == "file" {
+                let files = doc.get_file_input(id);
+                let value = match files.len() {
+                    0 => "Choose File".to_string(),
+                    1 => format!("Choose File · {}", files[0].name),
+                    n => format!("Choose File · {} (+{})", files[0].name, n - 1),
+                };
+                let w = resolve_opt_len_calc(st.width, st.width_calc.as_ref(), Some(cb.w)).unwrap_or(240.0);
+                let h = resolve_opt_len_calc(st.height, st.height_calc.as_ref(), None)
+                    .unwrap_or(st.font_size * 1.4 + 10.0);
+                return Some(LayoutBox::leaf(
+                    id,
+                    RectF { x: 0.0, y: 0.0, w, h },
+                    st.clone(),
+                    BoxKind::Input {
+                        value,
+                        placeholder: String::new(),
+                        password: false,
+                        focused: ctx.focused == Some(id),
+                        multiline: false,
+                        input_kind: 3,
+                    },
+                ));
+            }
             let (input_kind, def_w, def_h) = match kind.as_str() {
                 "range" => (1u8, 150.0, 24.0),
                 "color" => (2u8, 44.0, 28.0),
@@ -2775,21 +2918,14 @@ fn build_form_control_box(
         "select" => {
             let mut options = Vec::new();
             collect_select_options(doc, id, &mut options);
-            let selected_label = if !e.value.is_empty() {
-                options
-                    .iter()
-                    .find(|(val, text, _)| val.as_deref() == Some(e.value.as_str()) || text == &e.value)
-                    .map(|(_, text, _)| text.clone())
-            } else {
-                None
-            }
-            .or_else(|| options.iter().find(|(_, _, sel)| *sel).map(|(_, text, _)| text.clone()))
-            .or_else(|| options.first().map(|(_, text, _)| text.clone()))
-            .unwrap_or_default();
+            let selected_label = doc
+                .selected_option_node(id)
+                .map(|oid| doc.text_content(oid).trim().to_string())
+                .unwrap_or_default();
             let w = resolve_opt_len_calc(st.width, st.width_calc.as_ref(), Some(cb.w)).unwrap_or_else(|| {
                 let max_w = options
                     .iter()
-                    .map(|(_, text, _)| {
+                    .map(|text| {
                         ctx.metrics
                             .measure(text, st.font_size, false, false, false, &st.font_family)
                             .0
@@ -2867,9 +3003,11 @@ fn collect_inline_elem(
 
     match e.tag.as_str() {
         "img" => {
-            let src = doc.effective_img_src(id, 1.0).unwrap_or_default();
+            let (src, density) = doc
+                .effective_img_src_with_density(id, 1.0)
+                .unwrap_or_else(|| (String::new(), 1.0));
             let alt = e.get_attr("alt").unwrap_or("").to_string();
-            let (w, h) = compute_img_size(st, &src, cb.w, None, ctx.img_sizes);
+            let (w, h) = compute_img_size(st, &src, density, cb.w, None, ctx.img_sizes);
             out.push(InlineItem::Leaf(LayoutBox::leaf(
                 id,
                 RectF { x: 0.0, y: 0.0, w, h },
@@ -3171,14 +3309,11 @@ fn collapse_ws(s: &str) -> String {
     out
 }
 
-fn collect_select_options(doc: &Document, id: NodeId, out: &mut Vec<(Option<String>, String, bool)>) {
+fn collect_select_options(doc: &Document, id: NodeId, out: &mut Vec<String>) {
     for &cid in &doc.nodes[id.0].children {
         if let Some(ce) = doc.elem(cid) {
             if ce.tag == "option" {
-                let val = ce.get_attr("value").map(String::from);
-                let text = doc.text_content(cid).trim().to_string();
-                let selected = ce.get_attr("selected").is_some();
-                out.push((val, text, selected));
+                out.push(doc.text_content(cid).trim().to_string());
             } else {
                 collect_select_options(doc, cid, out);
             }
@@ -3216,6 +3351,80 @@ pub fn max_content_width(root: &LayoutBox) -> f32 {
     max_r
 }
 
+pub fn find_text_matches_ext(
+    root: &LayoutBox,
+    query: &str,
+    box_scrolls: &HashMap<NodeId, (f32, f32)>,
+) -> Vec<FindMatch> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let q_chars = q.chars().count();
+    let mut out = Vec::new();
+    collect_find_matches_ext(root, None, false, 0.0, 0.0, false, &q, q_chars, box_scrolls, &mut out);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_find_matches_ext(
+    b: &LayoutBox,
+    parent_node: Option<NodeId>,
+    anc_fixed: bool,
+    acc_dx: f32,
+    acc_dy: f32,
+    has_tf_cb: bool,
+    q: &str,
+    q_chars: usize,
+    box_scrolls: &HashMap<NodeId, (f32, f32)>,
+    out: &mut Vec<FindMatch>,
+) {
+    let is_text_run = matches!(b.kind, BoxKind::TextRun { .. });
+    let (cur_fixed, cur_dx, cur_dy) = if !is_text_run && b.style.position == Position::Fixed && !has_tf_cb {
+        (true, 0.0, 0.0)
+    } else {
+        (anc_fixed, acc_dx, acc_dy)
+    };
+    if let BoxKind::TextRun { text, .. } = &b.kind {
+        let hay = text.to_lowercase();
+        let total_chars = hay.chars().count();
+        if total_chars > 0 {
+            let mut offset = 0;
+            while let Some(rel) = hay[offset..].find(q) {
+                let start = offset + rel;
+                let end = start + q.len();
+                let start_chars = hay[..start].chars().count();
+                let x0 = b.rect.x + b.rect.w * (start_chars as f32 / total_chars as f32);
+                let x1 = b.rect.x + b.rect.w * ((start_chars + q_chars) as f32 / total_chars as f32);
+                out.push(FindMatch {
+                    rect: RectF {
+                        x: x0,
+                        y: b.rect.y,
+                        w: (x1 - x0).max(2.0),
+                        h: b.rect.h,
+                    },
+                    is_fixed: cur_fixed,
+                    scroll_dx: cur_dx,
+                    scroll_dy: cur_dy,
+                });
+                offset = end;
+            }
+        }
+    }
+    let (own_dx, own_dy) = if !is_text_run && Some(b.node) != parent_node {
+        box_scrolls.get(&b.node).copied().unwrap_or((b.scroll_x, b.scroll_y))
+    } else {
+        (0.0, 0.0)
+    };
+    let next_tf_cb = has_tf_cb || (!is_text_run && !b.style.transform.is_empty());
+    let next_dx = cur_dx + own_dx;
+    let next_dy = cur_dy + own_dy;
+    for c in &b.children {
+        collect_find_matches_ext(c, Some(b.node), cur_fixed, next_dx, next_dy, next_tf_cb, q, q_chars, box_scrolls, out);
+    }
+}
+
+#[cfg(test)]
 pub fn find_text_matches(root: &LayoutBox, query: &str) -> Vec<RectF> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -3227,6 +3436,7 @@ pub fn find_text_matches(root: &LayoutBox, query: &str) -> Vec<RectF> {
     out
 }
 
+#[cfg(test)]
 fn collect_find_matches(b: &LayoutBox, q: &str, q_chars: usize, out: &mut Vec<RectF>) {
     if let BoxKind::TextRun { text, .. } = &b.kind {
         let hay = text.to_lowercase();
@@ -3415,6 +3625,7 @@ fn find_scrollable_inner(
     None
 }
 
+#[cfg(test)]
 pub fn collect_media_boxes(
     root: &LayoutBox,
     out: &mut Vec<(NodeId, String, bool, RectF, f32, f32)>,
@@ -3567,7 +3778,7 @@ fn hit_test_inner(
             link_href: link_href.clone(),
             link_node: *link_node,
             image_src: Some(src.clone()),
-            cursor: if link_href.is_some() { CursorKind::Pointer } else { CursorKind::Default },
+            cursor: if link_href.is_some() { CursorKind::Pointer } else { root.style.cursor },
             box_rect: screen_rect,
             is_input: false,
             is_button: false,
@@ -3673,22 +3884,118 @@ fn hit_test_inner(
     }
 }
 
-pub fn extract_selected_text(root: &LayoutBox, y1: f32, y2: f32) -> String {
-    let (lo, hi) = (y1.min(y2), y1.max(y2));
-    let mut parts = Vec::new();
-    collect_selected(root, lo, hi, &mut parts);
-    parts.join("")
+pub fn extract_selected_text_2d(
+    root: &LayoutBox,
+    sel: TextSel,
+    box_scrolls: &HashMap<NodeId, (f32, f32)>,
+) -> String {
+    let norm = sel.normalized();
+    let mut out = String::new();
+    let mut prev: Option<(f32, f32, f32)> = None;
+    collect_selected_2d(root, None, 0.0, 0.0, false, None, norm, box_scrolls, &mut prev, &mut out);
+    out
 }
 
-fn collect_selected(b: &LayoutBox, lo: f32, hi: f32, out: &mut Vec<String>) {
+#[allow(clippy::too_many_arguments)]
+fn collect_selected_2d(
+    b: &LayoutBox,
+    parent_node: Option<NodeId>,
+    acc_dx: f32,
+    acc_dy: f32,
+    has_tf_cb: bool,
+    clip: Option<RectF>,
+    sel: TextSel,
+    box_scrolls: &HashMap<NodeId, (f32, f32)>,
+    prev: &mut Option<(f32, f32, f32)>,
+    out: &mut String,
+) {
+    let is_text_run = matches!(b.kind, BoxKind::TextRun { .. });
+    let (cur_dx, cur_dy) = if !is_text_run && b.style.position == Position::Fixed && !has_tf_cb {
+        (0.0, 0.0)
+    } else {
+        (acc_dx, acc_dy)
+    };
+    let vis = RectF {
+        x: b.rect.x - cur_dx,
+        y: b.rect.y - cur_dy,
+        w: b.rect.w,
+        h: b.rect.h,
+    };
     if let BoxKind::TextRun { text, .. } = &b.kind {
-        let mid = b.rect.y + b.rect.h * 0.5;
-        if mid >= lo && mid <= hi {
-            out.push(text.clone());
+        let clipped_out = clip.is_some_and(|cr| {
+            vis.x + vis.w <= cr.x
+                || vis.x >= cr.x + cr.w
+                || vis.y + vis.h <= cr.y
+                || vis.y >= cr.y + cr.h
+        });
+        if !clipped_out && !text.is_empty() {
+            if let Some((lx, rx)) = text_run_sel_span(vis, sel) {
+                let n = text.chars().count();
+                if n > 0 && vis.w > 0.0 {
+                    let c0 = (((lx - vis.x) / vis.w).clamp(0.0, 1.0) * n as f32)
+                        .round()
+                        .clamp(0.0, n as f32) as usize;
+                    let c1 = (((rx - vis.x) / vis.w).clamp(0.0, 1.0) * n as f32)
+                        .round()
+                        .clamp(0.0, n as f32) as usize;
+                    if c1 > c0 {
+                        let b0 = text.char_indices().nth(c0).map_or(text.len(), |(i, _)| i);
+                        let b1 = text.char_indices().nth(c1).map_or(text.len(), |(i, _)| i);
+                        let slice = &text[b0..b1];
+                        let mid_y = vis.y + vis.h * 0.5;
+                        if let Some((prev_mid, prev_h, prev_right)) = *prev {
+                            let line_thresh = (prev_h.min(vis.h) * 0.5).max(4.0);
+                            if (mid_y - prev_mid).abs() > line_thresh {
+                                while out.ends_with(' ') {
+                                    out.pop();
+                                }
+                                if !out.is_empty() && !out.ends_with('\n') {
+                                    out.push('\n');
+                                }
+                            } else if vis.x > prev_right + 1.0
+                                && !out.is_empty()
+                                && !out.ends_with(char::is_whitespace)
+                                && !slice.starts_with(char::is_whitespace)
+                            {
+                                out.push(' ');
+                            }
+                        }
+                        out.push_str(slice);
+                        *prev = Some((mid_y, vis.h, vis.x + vis.w));
+                    }
+                }
+            }
         }
+        return;
     }
+
+    let next_clip = if b.style.clips_overflow() {
+        Some(match clip {
+            Some(cr) => {
+                let x0 = cr.x.max(vis.x);
+                let y0 = cr.y.max(vis.y);
+                let x1 = (cr.x + cr.w).min(vis.x + vis.w);
+                let y1 = (cr.y + cr.h).min(vis.y + vis.h);
+                RectF { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) }
+            }
+            None => vis,
+        })
+    } else if !is_text_run && b.style.position == Position::Fixed && !has_tf_cb {
+        None
+    } else {
+        clip
+    };
+
+    let (own_dx, own_dy) = if Some(b.node) != parent_node {
+        box_scrolls.get(&b.node).copied().unwrap_or((b.scroll_x, b.scroll_y))
+    } else {
+        (0.0, 0.0)
+    };
+    let next_tf_cb = has_tf_cb || !b.style.transform.is_empty();
+    let next_dx = cur_dx + own_dx;
+    let next_dy = cur_dy + own_dy;
     for c in &b.children {
-        collect_selected(c, lo, hi, out);
+        collect_selected_2d(c, Some(b.node), next_dx, next_dy, next_tf_cb, next_clip, sel, box_scrolls, prev, out);
     }
 }
 
@@ -4342,7 +4649,7 @@ mod tests {
         assert!(matches!(chk.kind, BoxKind::Checkbox { checked: false, radio: false }));
 
         let fr = find_box(&root, doc.get_element_by_id("fr").unwrap()).unwrap();
-        assert!(matches!(fr.kind, BoxKind::Container));
+        assert!(matches!(fr.kind, BoxKind::Iframe { node } if node == doc.get_element_by_id("fr").unwrap()));
         assert!((fr.rect.w - 302.0).abs() < 0.5 || (fr.rect.w - 300.0).abs() < 0.5);
         assert!((fr.rect.h - 152.0).abs() < 0.5 || (fr.rect.h - 150.0).abs() < 0.5);
     }
@@ -4390,5 +4697,161 @@ mod tests {
         assert!(matches!(&clr.kind, BoxKind::Input { input_kind: 2, value, .. } if value == "#ff00aa"));
         assert!((clr.rect.w - 44.0).abs() < 0.5);
         assert!((clr.rect.h - 28.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn pass3_wave1b_iframe_file_image_select_density_find_and_sel2d() {
+        let mut doc = html::parse_html(
+            r##"<body style="margin:0; font-size:16px;">
+              <iframe id="ifr-def" src="https://example.com"></iframe>
+              <iframe id="ifr-css" style="width:420px; height:210px;"></iframe>
+              <input id="fi" type="file">
+              <input id="img-btn" type="image" src="go.png" alt="Go" width="48" height="24">
+              <input id="img-fallback" type="image" alt="SendNow">
+              <select id="sel">
+                <option value="">Empty</option>
+                <option value="a" selected>Alpha</option>
+                <option value="b" selected>Beta</option>
+              </select>
+              <img id="hi" srcset="hi@2x.png 2x" src="lo.png">
+              <div id="sc" style="overflow:auto; width:300px; height:40px;">
+                <p style="margin:0;">alpha needle one</p>
+                <p style="margin:0;">beta needle two</p>
+              </div>
+              <div id="fix" style="position:fixed; top:10px; left:20px;">fixed needle</div>
+              <div id="txt" style="width:600px;">
+                <p style="margin:0;">Hello World</p>
+                <p style="margin:0;">Second Line</p>
+              </div>
+            </body>"##,
+        );
+
+        let fi_id = doc.get_element_by_id("fi").unwrap();
+        let sel_id = doc.get_element_by_id("sel").unwrap();
+        let sc_id = doc.get_element_by_id("sc").unwrap();
+        let ifr_def_id = doc.get_element_by_id("ifr-def").unwrap();
+        let ifr_css_id = doc.get_element_by_id("ifr-css").unwrap();
+
+        let mut img_sizes = HashMap::new();
+        img_sizes.insert("hi@2x.png".to_string(), (200, 100));
+        img_sizes.insert("go.png".to_string(), (48, 24));
+
+        let styles = css::compute_styles(&doc, &[], false, 1000.0, 600.0, None, None);
+        let (root, _) = build_layout(&doc, &styles, 1000.0, 600.0, 1.0, None, &FixedMetrics, &img_sizes);
+
+        fn find_box<'a>(r: &'a LayoutBox, nid: NodeId) -> Option<&'a LayoutBox> {
+            if r.node == nid {
+                return Some(r);
+            }
+            for c in &r.children {
+                if let Some(x) = find_box(c, nid) {
+                    return Some(x);
+                }
+            }
+            None
+        }
+
+        let b_ifr_def = find_box(&root, ifr_def_id).unwrap();
+        assert!(matches!(b_ifr_def.kind, BoxKind::Iframe { node } if node == ifr_def_id));
+        assert!((b_ifr_def.rect.w - 300.0).abs() <= 2.5);
+        assert!((b_ifr_def.rect.h - 150.0).abs() <= 2.5);
+
+        let b_ifr_css = find_box(&root, ifr_css_id).unwrap();
+        assert!(matches!(b_ifr_css.kind, BoxKind::Iframe { node } if node == ifr_css_id));
+        assert!((b_ifr_css.rect.w - 420.0).abs() <= 2.5);
+        assert!((b_ifr_css.rect.h - 210.0).abs() <= 2.5);
+
+        let b_fi0 = find_box(&root, fi_id).unwrap();
+        assert!(matches!(&b_fi0.kind, BoxKind::Input { input_kind: 3, value, .. } if value == "Choose File"));
+
+        let b_img_btn = find_box(&root, doc.get_element_by_id("img-btn").unwrap()).unwrap();
+        assert!(matches!(&b_img_btn.kind, BoxKind::Image { src, alt, .. } if src == "go.png" && alt == "Go"));
+        let b_img_fb = find_box(&root, doc.get_element_by_id("img-fallback").unwrap()).unwrap();
+        assert!(matches!(&b_img_fb.kind, BoxKind::Button { label } if label == "SendNow"));
+
+        let b_sel0 = find_box(&root, sel_id).unwrap();
+        assert!(matches!(&b_sel0.kind, BoxKind::Select { selected_label } if selected_label == "Beta"));
+
+        let b_hi = find_box(&root, doc.get_element_by_id("hi").unwrap()).unwrap();
+        assert!((b_hi.rect.w - 100.0).abs() < 0.5);
+        assert!((b_hi.rect.h - 50.0).abs() < 0.5);
+
+        doc.set_file_input(
+            fi_id,
+            vec![crate::web::dom::SelectedFile {
+                name: "notes.txt".into(),
+                mime: "text/plain".into(),
+                bytes: b"hi".to_vec(),
+            }],
+        );
+        assert!(doc.set_select_value(sel_id, ""));
+        let styles2 = css::compute_styles(&doc, &[], false, 1000.0, 600.0, None, None);
+        let (root2, _) = build_layout(&doc, &styles2, 1000.0, 600.0, 1.0, None, &FixedMetrics, &img_sizes);
+        let b_fi1 = find_box(&root2, fi_id).unwrap();
+        assert!(matches!(&b_fi1.kind, BoxKind::Input { input_kind: 3, value, .. } if value == "Choose File · notes.txt"));
+        let b_sel1 = find_box(&root2, sel_id).unwrap();
+        assert!(matches!(&b_sel1.kind, BoxKind::Select { selected_label } if selected_label == "Empty"));
+
+        let mut scrolls = HashMap::new();
+        scrolls.insert(sc_id, (5.0, 22.0));
+        let matches = find_text_matches_ext(&root2, "needle", &scrolls);
+        assert_eq!(matches.len(), 3);
+        assert!(!matches[0].is_fixed);
+        assert!((matches[0].scroll_dx - 5.0).abs() < 0.1);
+        assert!((matches[0].scroll_dy - 22.0).abs() < 0.1);
+        assert!(!matches[1].is_fixed);
+        assert!((matches[1].scroll_dy - 22.0).abs() < 0.1);
+        assert!(matches[2].is_fixed);
+        assert!((matches[2].scroll_dx).abs() < 0.1);
+        assert!((matches[2].scroll_dy).abs() < 0.1);
+
+        let txt_box = find_box(&root2, doc.get_element_by_id("txt").unwrap()).unwrap();
+        let line1 = &txt_box.children[0];
+        let line2 = &txt_box.children[1];
+        let l1_y = line1.rect.y + line1.rect.h * 0.5;
+        let l2_y = line2.rect.y + line2.rect.h * 0.5;
+        let cw = 16.0 * 0.55;
+        let part_fwd = extract_selected_text_2d(
+            &root2,
+            TextSel { x0: line1.rect.x + cw * 2.0, y0: l1_y, x1: line1.rect.x + cw * 8.0, y1: l1_y },
+            &HashMap::new(),
+        );
+        assert_eq!(part_fwd, "llo Wo");
+        let part_rev = extract_selected_text_2d(
+            &root2,
+            TextSel { x0: line1.rect.x + cw * 8.0, y0: l1_y, x1: line1.rect.x + cw * 2.0, y1: l1_y },
+            &HashMap::new(),
+        );
+        assert_eq!(part_rev, "llo Wo");
+
+        let multi = extract_selected_text_2d(
+            &root2,
+            TextSel { x0: line1.rect.x + cw * 6.0, y0: l1_y, x1: line2.rect.x + cw * 6.0, y1: l2_y },
+            &HashMap::new(),
+        );
+        assert_eq!(multi, "World\nSecond");
+        let multi_rev = extract_selected_text_2d(
+            &root2,
+            TextSel { x0: line2.rect.x + cw * 6.0, y0: l2_y, x1: line1.rect.x + cw * 6.0, y1: l1_y },
+            &HashMap::new(),
+        );
+        assert_eq!(multi_rev, "World\nSecond");
+
+        let sc_box = find_box(&root2, sc_id).unwrap();
+        let sc_top_y = sc_box.rect.y + 8.0;
+        let sc_scrolled_xy = extract_selected_text_2d(
+            &root2,
+            TextSel { x0: sc_box.rect.x, y0: sc_top_y, x1: sc_box.rect.x + 250.0, y1: sc_top_y },
+            &scrolls,
+        );
+        assert_eq!(sc_scrolled_xy, "eta needle two");
+        let mut scrolls_v = HashMap::new();
+        scrolls_v.insert(sc_id, (0.0, 22.0));
+        let sc_scrolled_y = extract_selected_text_2d(
+            &root2,
+            TextSel { x0: sc_box.rect.x, y0: sc_top_y, x1: sc_box.rect.x + 250.0, y1: sc_top_y },
+            &scrolls_v,
+        );
+        assert_eq!(sc_scrolled_y, "beta needle two");
     }
 }

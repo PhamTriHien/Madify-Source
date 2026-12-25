@@ -45,6 +45,7 @@ thread_local! {
     pub static SETTING_TEXT: Cell<bool> = const { Cell::new(false) };
     /// Layar penuh sedang aktif, jadi Esc berarti keluar darinya.
     static FULL: Cell<bool> = const { Cell::new(false) };
+    static EXT_CMD_HIT: Cell<bool> = const { Cell::new(false) };
     /// Warna teks, latar, dan kuas kotak alamat. Terpisah dari `APP` karena Windows
     /// memintanya juga saat `APP` sedang dipinjam (kalau gagal, kotaknya jadi putih).
     pub static EDIT_COLORS: Cell<(COLORREF, COLORREF, HBRUSH)> =
@@ -97,8 +98,8 @@ type Painted = (String, i32, i32, Vec<u32>);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cmd {
-    NewTab, CloseTab, Reopen, NextTab, PrevTab, TabN(usize), FocusUrl, Reload, Back, Forward, Home,
-    Star, History, Bookmarks, Downloads, Settings, Memory, Private, ToggleBar, Fullscreen, Print,
+    NewTab, CloseTab, Reopen, NextTab, PrevTab, TabN(usize), FocusUrl, Reload, HardReload, Back, Forward, Home,
+    Star, History, Bookmarks, Downloads, Settings, Memory, Private, ToggleBar, Fullscreen, Print, SavePage, ViewSource,
     ZoomIn, ZoomOut, ZoomReset, Quit, Burn, Unfull,
     Pip, SideTabs, Extensions, Reader, Translate, Media, Find, Inspect,
 }
@@ -266,6 +267,9 @@ pub enum Ev {
     MediaDlReady(crate::media::MediaItem),
     MediaProbeReady(u64, crate::media::MediaItem),
     ExtRpc(crate::web::ext_runtime::HostCmd),
+    Print(u64),
+    TranslatePage(u64),
+    ExtCommand(bool, bool, bool, u32),
 }
 
 pub enum Modal {
@@ -617,6 +621,10 @@ pub fn drain() {
     }
 }
 
+pub fn take_ext_cmd_hit() -> bool {
+    EXT_CMD_HIT.replace(false)
+}
+
 pub fn key_to_cmd(vk: u16) -> Option<Cmd> {
     if VIRTUAL_KEY(vk) == VK_ESCAPE && FULL.get() {
         return Some(Cmd::Unfull);
@@ -634,14 +642,17 @@ fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
             VK_W | VK_F4 => CloseTab,
             VK_L | VK_K => FocusUrl,
             VK_R => Reload,
+            VK_F5 => HardReload,
             VK_D => Star,
             VK_H => History,
             VK_J => Downloads,
             VK_F => Find,
             VK_P => Print,
-            VK_OEM_PLUS => ZoomIn,
-            VK_OEM_MINUS => ZoomOut,
-            VK_0 => ZoomReset,
+            VK_S => SavePage,
+            VK_U => ViewSource,
+            VK_OEM_PLUS | VK_ADD => ZoomIn,
+            VK_OEM_MINUS | VK_SUBTRACT => ZoomOut,
+            VK_0 | VK_NUMPAD0 => ZoomReset,
             VK_TAB | VK_NEXT => NextTab,
             VK_PRIOR => PrevTab,
             _ if (0x31..=0x39).contains(&vk) => TabN((vk - 0x31) as usize),
@@ -650,6 +661,7 @@ fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
         (true, true, false) => match v {
             VK_T => Reopen,
             VK_N => Private,
+            VK_R => HardReload,
             VK_B => ToggleBar,
             VK_O => Bookmarks,
             VK_E => Burn,
@@ -1074,7 +1086,7 @@ impl App {
         self.tabs[i].creating = true;
         self.tabs[i].loading = true;
         if let Some(env) = &self.env {
-            if let Err(e) = engine::create_view(env, self.hwnd, self.tabs[i].id, self.private || self.tabs[i].burn.is_some()) {
+            if let Err(e) = engine::create_view(env, self.hwnd, self.tabs[i].id, self.tabs[i].burn.is_some()) {
                 self.view_failed(i, &e);
             }
         } else if !self.env_creating {
@@ -1609,6 +1621,9 @@ impl App {
                     if ok {
                         self.tabs[i].tidy = 2;
                         self.visit(i);
+                    } else {
+                        self.tabs[i].translated = false;
+                        self.tabs[i].translating = false;
                     }
                     self.sync_ext_tabs();
                 }
@@ -1636,7 +1651,7 @@ impl App {
                         }
                     }
                     // Simpan logo situs agar bookmark tetap berlogo setelah Madify dibuka ulang.
-                    if !self.private && !bytes.is_empty() {
+                    if !self.private && self.tabs[i].burn.is_none() && !bytes.is_empty() {
                         if marked && !sharper {
                             let _ = std::fs::write(store::icon_file(&self.dir, &host), &bytes);
                         }
@@ -1905,6 +1920,14 @@ impl App {
                 self.dpi = d as i32;
                 self.fonts = Fonts::new(self.dpi);
                 self.set_edit_font();
+                for t in &self.tabs {
+                    if let Some(v) = &t.view {
+                        v.on_dpi_changed();
+                    }
+                }
+                if let Some(v) = self.ext_pop.as_ref().and_then(|p| p.view.as_ref()) {
+                    v.on_dpi_changed();
+                }
             }
             Ev::Focus => {
                 // Pengguna mungkin baru kembali dari pengaturan Windows.
@@ -1957,6 +1980,37 @@ impl App {
             Ev::Ext(e) => self.ext_event(e),
             Ev::ExtMsg => self.ext_msg(),
             Ev::ExtRpc(cmd) => self.handle_ext_rpc(cmd),
+            Ev::Print(id) => {
+                if let Some(v) = self.index(id).and_then(|i| self.tabs[i].view.as_ref()) {
+                    v.print();
+                }
+                paint = false;
+            }
+            Ev::TranslatePage(id) => {
+                if let Some(i) = self.index(id) {
+                    let t = &self.tabs[i];
+                    if t.translated {
+                        if let Some(v) = t.view.as_ref() {
+                            v.translate_restore();
+                        }
+                    } else {
+                        match &t.view {
+                            Some(v) if t.page == Page::Web && t.url.starts_with("http") => v.translate_page(&self.set.tr_lang),
+                            _ => self.modals.push(Modal::Msg(tr("Buka halaman web dulu untuk memakai fitur ini.").into())),
+                        }
+                    }
+                }
+            }
+            Ev::ExtCommand(ctrl, alt, shift, vk) => {
+                let active_tid = self.tabs.get(self.active).map(|t| t.id);
+                let hit = engine::dispatch_ext_command(ctrl, alt, shift, vk, active_tid);
+                EXT_CMD_HIT.set(hit.is_some());
+                match hit {
+                    Some(eid) if !eid.is_empty() => self.open_ext(&eid),
+                    Some(_) => {}
+                    None => paint = false,
+                }
+            }
             Ev::InstallCrx(id) => self.fetch_ext(id),
             Ev::TrReq(id, raw) => {
                 let v = serde_json::from_str::<serde_json::Value>(&raw).unwrap_or_default();
@@ -3109,6 +3163,13 @@ impl App {
                     _ => self.entered_page(),
                 }
             }
+            Cmd::HardReload => {
+                let t = self.cur();
+                match (t.page, &t.view) {
+                    (Page::Web, Some(v)) => v.hard_reload(),
+                    _ => self.entered_page(),
+                }
+            }
             Cmd::Back => {
                 let t = self.cur();
                 if t.page == Page::Web {
@@ -3191,7 +3252,7 @@ impl App {
                 self.set.side_tabs = !self.set.side_tabs;
                 self.save_settings();
             }
-            Cmd::Pip | Cmd::Reader | Cmd::Print | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset | Cmd::Find | Cmd::Inspect => {
+            Cmd::Pip | Cmd::Reader | Cmd::Print | Cmd::SavePage | Cmd::ViewSource | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset | Cmd::Find | Cmd::Inspect => {
                 let dark = self.dark;
                 let t = self.cur();
                 match (t.page, &t.view) {
@@ -3199,6 +3260,8 @@ impl App {
                         Cmd::Pip => v.pip(t.id),
                         Cmd::Reader => v.reader(dark),
                         Cmd::Print => v.print(),
+                        Cmd::SavePage => v.save_page(),
+                        Cmd::ViewSource => v.view_source(),
                         Cmd::Find => v.find_toggle(),
                         Cmd::Inspect => v.toggle_inspector(),
                         _ => {
@@ -3229,8 +3292,13 @@ impl App {
                 self.set_full(!self.user_full);
             }
             Cmd::Unfull => {
-                self.page_full = false;
+                let was_page = std::mem::take(&mut self.page_full);
                 self.set_full(false);
+                if was_page {
+                    if let Some(v) = self.tabs.get(self.active).and_then(|t| t.view.as_ref()) {
+                        v.exit_fullscreen();
+                    }
+                }
             }
             Cmd::Quit => self.quit(),
         }
@@ -3394,12 +3462,23 @@ impl App {
     }
 
     fn use_image(&mut self, src: PathBuf) {
-        let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("jpg").to_ascii_lowercase();
         if Image::from_file(&src).is_none() {
             self.modals.push(Modal::Msg(tr("Gambar itu tidak bisa dibaca. Pakai berkas JPG, PNG, atau BMP.").into()));
             return;
         }
+        if self.private {
+            let path = if src.is_absolute() {
+                src
+            } else {
+                std::env::current_dir().map(|d| d.join(&src)).unwrap_or(src)
+            };
+            self.set.wallpaper = format!("file:{}", path.to_string_lossy());
+            self.wall = None;
+            self.own_thumb = None;
+            return;
+        }
         // Disalin supaya wallpaper tetap ada walau gambar aslinya dipindah.
+        let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("jpg").to_ascii_lowercase();
         let name = format!("wallpaper-{}.{ext}", now());
         match std::fs::copy(&src, self.dir.join(&name)) {
             Ok(_) => {
@@ -3407,7 +3486,7 @@ impl App {
                 self.set.wallpaper = format!("file:{name}");
                 self.wall = None;
                 self.save_settings();
-                if let (Some(old), false) = (old, self.private) {
+                if let Some(old) = old {
                     let _ = std::fs::remove_file(old);
                 }
             }
@@ -3626,8 +3705,13 @@ impl App {
             Hit::Group(g) => self.handle(Ev::Collapse(g)),
             Hit::Close => self.command(Cmd::Quit),
             Hit::Max if self.full() => {
-                self.page_full = false;
+                let was_page = std::mem::take(&mut self.page_full);
                 self.set_full(false);
+                if was_page {
+                    if let Some(v) = self.tabs.get(self.active).and_then(|t| t.view.as_ref()) {
+                        v.exit_fullscreen();
+                    }
+                }
             }
             Hit::Max | Hit::Min => unsafe {
                 let how = match h {
@@ -3892,9 +3976,16 @@ mod tests {
         assert_eq!(map_key(VK_T.0, false, false, true), Some(Cmd::Translate));
         assert_eq!(map_key(VK_F.0, true, false, false), Some(Cmd::Find));
         assert_eq!(map_key(VK_P.0, true, false, false), Some(Cmd::Print));
+        assert_eq!(map_key(VK_S.0, true, false, false), Some(Cmd::SavePage));
+        assert_eq!(map_key(VK_U.0, true, false, false), Some(Cmd::ViewSource));
+        assert_eq!(map_key(VK_R.0, true, true, false), Some(Cmd::HardReload));
+        assert_eq!(map_key(VK_F5.0, true, false, false), Some(Cmd::HardReload));
         assert_eq!(map_key(VK_OEM_PLUS.0, true, false, false), Some(Cmd::ZoomIn));
+        assert_eq!(map_key(VK_ADD.0, true, false, false), Some(Cmd::ZoomIn));
         assert_eq!(map_key(VK_OEM_MINUS.0, true, false, false), Some(Cmd::ZoomOut));
+        assert_eq!(map_key(VK_SUBTRACT.0, true, false, false), Some(Cmd::ZoomOut));
         assert_eq!(map_key(VK_0.0, true, false, false), Some(Cmd::ZoomReset));
+        assert_eq!(map_key(VK_NUMPAD0.0, true, false, false), Some(Cmd::ZoomReset));
         assert_eq!(map_key(0x39, true, false, false), Some(Cmd::TabN(8)));
         assert_eq!(map_key(VK_T.0, false, false, false), None);
         // AltGr (Ctrl+Alt) dipakai untuk mengetik, bukan pintasan.

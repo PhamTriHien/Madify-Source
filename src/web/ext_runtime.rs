@@ -8,6 +8,15 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_BACK, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_HOME, VK_INSERT, VK_LEFT,
+    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_NEXT,
+    VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA,
+    VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
+    VK_UP,
+};
+
+const MAX_MATCHED_RULES: usize = 200;
 
 const UNSUPPORTED_APIS: &[&str] = &["tabCapture", "debugger", "proxy", "nativeMessaging"];
 
@@ -295,11 +304,88 @@ struct WebAccessibleRule {
     mv2: bool,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug)]
 struct WebRequestFilter {
     urls: Vec<String>,
     types: Vec<String>,
     tab_id: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtCommand {
+    pub name: String,
+    pub description: String,
+    pub shortcut: String,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub vk: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct BgScriptEntry {
+    pub code: String,
+    pub url: String,
+    pub is_module: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BgLoadSpec {
+    pub entries: Vec<BgScriptEntry>,
+    pub page_html: Option<(String, String)>,
+    pub is_sw: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct WebRequestListener {
+    pub listener_id: u64,
+    pub ext_id: String,
+    pub event: String,
+    pub urls: Vec<String>,
+    pub types: Vec<String>,
+    pub tab_id: Option<i64>,
+    pub blocking: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContextMenuItem {
+    pub id: String,
+    pub title: String,
+    pub contexts: Vec<String>,
+    pub document_url_patterns: Vec<String>,
+    pub target_url_patterns: Vec<String>,
+    pub parent_id: Option<String>,
+    pub item_type: String,
+    pub checked: bool,
+    pub visible: bool,
+    pub enabled: bool,
+}
+
+impl ContextMenuItem {
+    #[cfg(test)]
+    fn to_json(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        map.insert("id".into(), Value::String(self.id.clone()));
+        map.insert("title".into(), Value::String(self.title.clone()));
+        map.insert("type".into(), Value::String(self.item_type.clone()));
+        map.insert("checked".into(), Value::Bool(self.checked));
+        map.insert("visible".into(), Value::Bool(self.visible));
+        map.insert("enabled".into(), Value::Bool(self.enabled));
+        if !self.contexts.is_empty() {
+            map.insert("contexts".into(), json!(self.contexts));
+        }
+        if !self.document_url_patterns.is_empty() {
+            map.insert("documentUrlPatterns".into(), json!(self.document_url_patterns));
+        }
+        if !self.target_url_patterns.is_empty() {
+            map.insert("targetUrlPatterns".into(), json!(self.target_url_patterns));
+        }
+        if let Some(ref pid) = self.parent_id {
+            map.insert("parentId".into(), Value::String(pid.clone()));
+        }
+        Value::Object(map)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -321,7 +407,9 @@ struct LoadedExt {
     popup_page: String,
     service_worker: String,
     service_worker_module: bool,
+    bg_page: String,
     bg_scripts: Vec<String>,
+    commands: Vec<ExtCommand>,
     permissions: Vec<String>,
     optional_granted: HashSet<String>,
     content_scripts: Vec<ContentScriptRule>,
@@ -336,15 +424,21 @@ struct LoadedExt {
     storage: ExtStorage,
     alarms: HashMap<String, AlarmInfo>,
     action: ActionState,
-    context_menus: Vec<Value>,
+    context_menus: Vec<ContextMenuItem>,
     notifications: HashMap<String, Value>,
     web_accessible: Vec<WebAccessibleRule>,
+    #[cfg(test)]
     web_request_listeners: HashMap<String, Vec<WebRequestFilter>>,
 }
 
 struct RuntimeInner {
     data_dir: PathBuf,
     exts: HashMap<String, LoadedExt>,
+    installed_versions: HashMap<String, String>,
+    allow_all_tabs: HashMap<u64, i64>,
+    matched_rules: HashMap<String, Vec<Value>>,
+    next_wr_id: u64,
+    wr_listeners_v2: Vec<WebRequestListener>,
     tabs: Vec<TabSnap>,
     bookmarks: Vec<Value>,
     history: Vec<Value>,
@@ -362,10 +456,16 @@ pub struct ExtRuntime {
 
 impl ExtRuntime {
     pub fn new(data_dir: PathBuf, locale: &str, jar: Arc<CookieJar>) -> Arc<Self> {
+        let installed_versions = load_installed_versions(&data_dir);
         Arc::new(Self {
             inner: Mutex::new(RuntimeInner {
                 data_dir,
                 exts: HashMap::new(),
+                installed_versions,
+                allow_all_tabs: HashMap::new(),
+                matched_rules: HashMap::new(),
+                next_wr_id: 1,
+                wr_listeners_v2: Vec::new(),
                 tabs: Vec::new(),
                 bookmarks: Vec::new(),
                 history: Vec::new(),
@@ -424,6 +524,7 @@ impl ExtRuntime {
             .and_then(|g| g.tabs.iter().find(|t| t.id == tab_id).map(tab_to_json))
     }
 
+    #[cfg(test)]
     pub fn sync(&self, want: &[(String, PathBuf, bool, bool)]) -> (Vec<(String, Vec<String>)>, Vec<String>, Vec<(String, String)>) {
         let mut g = match self.inner.lock() {
             Ok(g) => g,
@@ -438,6 +539,8 @@ impl ExtRuntime {
         for (id, dir, on, gone) in want {
             if *gone {
                 g.exts.remove(id);
+                g.wr_listeners_v2.retain(|l| l.ext_id != *id);
+                g.matched_rules.remove(id);
                 continue;
             }
             if let Some(ext) = g.exts.get_mut(id) {
@@ -466,12 +569,184 @@ impl ExtRuntime {
         (bg, added, failed)
     }
 
+    pub fn sync_with_events(
+        &self,
+        items: Vec<(String, PathBuf, bool, bool)>,
+    ) -> Vec<(String, String, Option<String>)> {
+        let mut g = match self.inner.lock() {
+            Ok(g) => g,
+            Err(_) => return Vec::new(),
+        };
+        g.initialized = true;
+        let data_dir = g.data_dir.clone();
+        let locale = g.locale.clone();
+        let mut events = Vec::new();
+        let mut versions_dirty = false;
+
+        for (id, dir, on, gone) in items {
+            if gone {
+                g.exts.remove(&id);
+                g.wr_listeners_v2.retain(|l| l.ext_id != id);
+                g.matched_rules.remove(&id);
+                if g.installed_versions.remove(&id).is_some() {
+                    versions_dirty = true;
+                }
+                continue;
+            }
+            let newly_activated = if let Some(ext) = g.exts.get_mut(&id) {
+                let was_on = ext.on;
+                ext.on = on;
+                if was_on && !on {
+                    g.wr_listeners_v2.retain(|l| l.ext_id != id);
+                }
+                !was_on && on
+            } else {
+                match load_ext_from_dir(&id, &dir, &data_dir, &locale, on) {
+                    Ok(ext) => {
+                        g.exts.insert(id.clone(), ext);
+                        on
+                    }
+                    Err(_) => false,
+                }
+            };
+            if newly_activated {
+                let cur_ver = g
+                    .exts
+                    .get(&id)
+                    .and_then(|e| e.manifest["version"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let (reason, prev, dirty) =
+                    record_ext_lifecycle_event(&mut g.installed_versions, &id, &cur_ver);
+                versions_dirty |= dirty;
+                events.push((id, reason, prev));
+            }
+        }
+
+        if versions_dirty {
+            save_installed_versions(&data_dir, &g.installed_versions);
+        }
+        events
+    }
+
+    pub fn reload_ext_with_event(
+        &self,
+        id: String,
+        folder: &Path,
+        on: bool,
+        _allow_incognito: bool,
+    ) -> Option<(String, Option<String>)> {
+        let mut g = self.inner.lock().ok()?;
+        let data_dir = g.data_dir.clone();
+        let locale = g.locale.clone();
+        let ext = load_ext_from_dir(&id, folder, &data_dir, &locale, on).ok()?;
+        g.wr_listeners_v2.retain(|l| l.ext_id != id);
+        let enabled = ext.on;
+        let cur_ver = ext.manifest["version"].as_str().unwrap_or("").to_string();
+        g.exts.insert(id.clone(), ext);
+        if !enabled {
+            return None;
+        }
+        let (reason, prev, dirty) =
+            record_ext_lifecycle_event(&mut g.installed_versions, &id, &cur_ver);
+        if dirty {
+            save_installed_versions(&data_dir, &g.installed_versions);
+        }
+        Some((reason, prev))
+    }
+
+    #[cfg(test)]
     pub fn bg_entry_scripts(&self, id: &str) -> Vec<String> {
         self.inner
             .lock()
             .ok()
             .and_then(|g| g.exts.get(id).map(bg_entries_for))
             .unwrap_or_default()
+    }
+
+    pub fn bg_load_spec(&self, ext_id: &str) -> Option<BgLoadSpec> {
+        let g = self.inner.lock().ok()?;
+        let ext = g.exts.get(ext_id).filter(|e| e.on)?;
+        if !ext.service_worker.is_empty() {
+            let bytes = read_ext_file(&ext.dir, &ext.service_worker)?;
+            let code = String::from_utf8(bytes).ok()?;
+            let url = format!("chrome-extension://{ext_id}/{}", ext.service_worker);
+            return Some(BgLoadSpec {
+                entries: vec![BgScriptEntry {
+                    code,
+                    url,
+                    is_module: ext.service_worker_module,
+                }],
+                page_html: None,
+                is_sw: true,
+            });
+        }
+        if !ext.bg_page.is_empty() {
+            let bytes = read_ext_file(&ext.dir, &ext.bg_page)?;
+            let html = String::from_utf8(bytes).ok()?;
+            let page_url = format!("chrome-extension://{ext_id}/{}", ext.bg_page);
+            let base_dir = ext.bg_page.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            let entries = extract_bg_page_entries(ext_id, &ext.dir, &html, base_dir, &page_url);
+            return Some(BgLoadSpec {
+                entries,
+                page_html: Some((html, page_url)),
+                is_sw: false,
+            });
+        }
+        if !ext.bg_scripts.is_empty() {
+            let mut entries = Vec::new();
+            for rel in &ext.bg_scripts {
+                if is_madify_shim_script(rel) {
+                    continue;
+                }
+                if let Some(bytes) = read_ext_file(&ext.dir, rel) {
+                    if let Ok(code) = String::from_utf8(bytes) {
+                        entries.push(BgScriptEntry {
+                            code,
+                            url: format!("chrome-extension://{ext_id}/{rel}"),
+                            is_module: false,
+                        });
+                    }
+                }
+            }
+            if !entries.is_empty() {
+                return Some(BgLoadSpec {
+                    entries,
+                    page_html: None,
+                    is_sw: false,
+                });
+            }
+        }
+        None
+    }
+
+    pub fn match_command(&self, ctrl: bool, alt: bool, shift: bool, vk: u32) -> Vec<(String, String)> {
+        if vk == 0 {
+            return Vec::new();
+        }
+        let Ok(g) = self.inner.lock() else { return Vec::new() };
+        let mut exts: Vec<&LoadedExt> = g.exts.values().filter(|e| e.on && !e.commands.is_empty()).collect();
+        exts.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut out = Vec::new();
+        for ext in exts {
+            for cmd in &ext.commands {
+                if cmd.vk == vk && cmd.ctrl == ctrl && cmd.alt == alt && cmd.shift == shift {
+                    out.push((ext.id.clone(), cmd.name.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub fn has_host_permission(&self, ext_id: &str, url: &str) -> bool {
+        let Ok(g) = self.inner.lock() else { return false };
+        let Some(ext) = g.exts.get(ext_id).filter(|e| e.on) else { return false };
+        let is_host_pat = |p: &str| p == "<all_urls>" || p.contains("://");
+        ext.permissions
+            .iter()
+            .chain(ext.optional_granted.iter())
+            .any(|p| is_host_pat(p) && match_pattern(p, url))
     }
 
     pub fn ext_ids_enabled(&self) -> HashSet<String> {
@@ -490,22 +765,16 @@ impl ExtRuntime {
         (csp, messaging)
     }
 
+    #[cfg(test)]
     pub fn reload_one(&self, id: &str, dir: &Path, on: bool) -> Result<Option<String>, String> {
         let mut g = self.inner.lock().map_err(|_| "lock poisoned".to_string())?;
         let data_dir = g.data_dir.clone();
         let locale = g.locale.clone();
         let ext = load_ext_from_dir(id, dir, &data_dir, &locale, on)?;
+        g.wr_listeners_v2.retain(|l| l.ext_id != id);
         let bg = (ext.on && !ext.service_worker.is_empty()).then(|| ext.service_worker.clone());
         g.exts.insert(id.to_string(), ext);
         Ok(bg)
-    }
-
-    pub fn service_worker_is_module(&self, id: &str) -> bool {
-        self.inner
-            .lock()
-            .ok()
-            .and_then(|g| g.exts.get(id).map(|e| e.service_worker_module))
-            .unwrap_or(false)
     }
 
     pub fn meta(&self, id: &str) -> Option<LoadedExtMeta> {
@@ -584,6 +853,7 @@ impl ExtRuntime {
         }
     }
 
+    #[cfg(test)]
     pub fn context_menus_for(
         &self,
         has_sel: bool,
@@ -591,43 +861,85 @@ impl ExtRuntime {
         has_img: bool,
         page_url: &str,
     ) -> Vec<(String, String, String)> {
+        self.context_menus_for_ext(
+            page_url,
+            has_sel,
+            has_link.then_some(""),
+            has_img.then_some(""),
+            None,
+            false,
+        )
+    }
+
+    pub fn context_menus_for_ext(
+        &self,
+        page_url: &str,
+        has_sel: bool,
+        link_url: Option<&str>,
+        img_url: Option<&str>,
+        media_type: Option<&str>,
+        editable: bool,
+    ) -> Vec<(String, String, String)> {
         let Ok(g) = self.inner.lock() else { return Vec::new() };
         let mut exts: Vec<&LoadedExt> = g.exts.values().filter(|e| e.on && !e.context_menus.is_empty()).collect();
         exts.sort_by(|a, b| a.id.cmp(&b.id));
+        let has_link = link_url.is_some();
+        let has_img = img_url.is_some() || media_type.is_some_and(|m| m.eq_ignore_ascii_case("image"));
+        let is_video = media_type.is_some_and(|m| m.eq_ignore_ascii_case("video"));
+        let is_audio = media_type.is_some_and(|m| m.eq_ignore_ascii_case("audio"));
+        let is_page = !has_sel && !has_link && !has_img && !is_video && !is_audio && !editable;
         let mut out = Vec::new();
-        let is_page = !has_sel && !has_link && !has_img;
         for ext in exts {
             for item in &ext.context_menus {
-                if item["visible"].as_bool() == Some(false)
-                    || item["enabled"].as_bool() == Some(false)
-                    || item["type"].as_str() == Some("separator")
-                {
+                if !item.visible || !item.enabled || item.item_type == "separator" {
                     continue;
                 }
-                let Some(menu_id) = item["id"].as_str().filter(|s| !s.is_empty()) else { continue };
-                let Some(title) = item["title"].as_str().filter(|s| !s.is_empty()) else { continue };
-                let ctx_ok = match item.get("contexts").and_then(Value::as_array).filter(|a| !a.is_empty()) {
-                    Some(ctxs) => ctxs.iter().filter_map(Value::as_str).any(|c| match c {
+                if let Some(ref pid) = item.parent_id {
+                    if let Some(parent) = ext.context_menus.iter().find(|m| m.id == *pid) {
+                        if !parent.visible || !parent.enabled {
+                            continue;
+                        }
+                    }
+                }
+                if item.id.is_empty() || item.title.is_empty() {
+                    continue;
+                }
+                let ctx_ok = if item.contexts.is_empty() {
+                    is_page
+                } else {
+                    item.contexts.iter().any(|c| match c.as_str() {
                         "all" => true,
                         "page" => is_page,
                         "selection" => has_sel,
                         "link" => has_link,
                         "image" => has_img,
+                        "video" => is_video,
+                        "audio" => is_audio,
+                        "editable" => editable,
                         _ => false,
-                    }),
-                    None => is_page,
+                    })
                 };
                 if !ctx_ok {
                     continue;
                 }
-                let url_ok = match item.get("documentUrlPatterns").and_then(Value::as_array).filter(|a| !a.is_empty()) {
-                    Some(pats) => pats.iter().filter_map(Value::as_str).any(|p| match_pattern(p, page_url)),
-                    None => true,
-                };
+                let url_ok = item.document_url_patterns.is_empty()
+                    || item.document_url_patterns.iter().any(|p| match_pattern(p, page_url));
                 if !url_ok {
                     continue;
                 }
-                out.push((ext.id.clone(), menu_id.to_string(), title.to_string()));
+                let target_ok = if item.target_url_patterns.is_empty() {
+                    true
+                } else {
+                    [link_url, img_url]
+                        .into_iter()
+                        .flatten()
+                        .filter(|u| !u.is_empty())
+                        .any(|u| item.target_url_patterns.iter().any(|p| match_pattern(p, u)))
+                };
+                if !target_ok {
+                    continue;
+                }
+                out.push((ext.id.clone(), item.id.clone(), item.title.clone()));
             }
         }
         out
@@ -637,7 +949,7 @@ impl ExtRuntime {
     pub fn context_menu_item(&self, ext_id: &str, menu_id: &str) -> Option<Value> {
         let g = self.inner.lock().ok()?;
         let ext = g.exts.get(ext_id).filter(|e| e.on)?;
-        ext.context_menus.iter().find(|m| m["id"].as_str() == Some(menu_id)).cloned()
+        ext.context_menus.iter().find(|m| m.id == menu_id).map(ContextMenuItem::to_json)
     }
 
     pub fn read_file(&self, ext_id: &str, rel_path: &str) -> Option<(Vec<u8>, &'static str)> {
@@ -673,6 +985,7 @@ impl ExtRuntime {
         })
     }
 
+    #[cfg(test)]
     pub fn add_web_request_listener(&self, ext_id: &str, event: &str, urls: Vec<String>, types: Vec<String>, tab_id: Option<u64>) {
         if let Ok(mut g) = self.inner.lock() {
             if let Some(ext) = g.exts.get_mut(ext_id) {
@@ -684,6 +997,7 @@ impl ExtRuntime {
         }
     }
 
+    #[cfg(test)]
     pub fn remove_web_request_listeners(&self, ext_id: &str, event: &str) {
         if let Ok(mut g) = self.inner.lock() {
             if let Some(ext) = g.exts.get_mut(ext_id) {
@@ -692,13 +1006,98 @@ impl ExtRuntime {
         }
     }
 
-    pub fn has_web_request_listeners(&self, event: &str) -> bool {
-        let Ok(g) = self.inner.lock() else { return false };
-        g.exts
-            .values()
-            .any(|e| e.on && e.web_request_listeners.get(event).is_some_and(|v| !v.is_empty()))
+    pub fn add_web_request_listener_id(
+        &self,
+        ext_id: &str,
+        event: &str,
+        urls: Vec<String>,
+        types: Vec<String>,
+        tab_id: Option<i64>,
+        blocking: bool,
+    ) -> u64 {
+        let Ok(mut g) = self.inner.lock() else { return 0 };
+        let id = g.next_wr_id;
+        g.next_wr_id = g.next_wr_id.wrapping_add(1).max(1);
+        g.wr_listeners_v2.push(WebRequestListener {
+            listener_id: id,
+            ext_id: ext_id.to_string(),
+            event: event.to_string(),
+            urls,
+            types,
+            tab_id,
+            blocking,
+        });
+        id
     }
 
+    pub fn remove_web_request_listener_by_id(&self, listener_id: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.wr_listeners_v2.retain(|l| l.listener_id != listener_id);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn remove_web_request_listeners_for_ext(&self, ext_id: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.wr_listeners_v2.retain(|l| l.ext_id != ext_id);
+            if let Some(ext) = g.exts.get_mut(ext_id) {
+                ext.web_request_listeners.clear();
+            }
+        }
+    }
+
+    pub fn has_blocking_web_request_listeners(&self, event: &str) -> bool {
+        let Ok(g) = self.inner.lock() else { return false };
+        g.wr_listeners_v2.iter().any(|l| {
+            l.blocking && l.event == event && g.exts.get(&l.ext_id).is_some_and(|e| e.on)
+        })
+    }
+
+    pub fn matching_web_request_listeners(
+        &self,
+        event: &str,
+        url: &str,
+        rtype: &str,
+        tab_id: Option<u64>,
+    ) -> Vec<(String, u64, bool)> {
+        let Ok(g) = self.inner.lock() else { return Vec::new() };
+        let mut out: Vec<(String, u64, bool)> = g
+            .wr_listeners_v2
+            .iter()
+            .filter(|l| {
+                if l.event != event || !g.exts.get(&l.ext_id).is_some_and(|e| e.on) {
+                    return false;
+                }
+                let urls_ok = l.urls.is_empty() || l.urls.iter().any(|p| match_pattern(p, url));
+                let types_ok = l.types.is_empty() || l.types.iter().any(|t| t.eq_ignore_ascii_case(rtype));
+                let tab_ok = match l.tab_id {
+                    None | Some(-1) => true,
+                    Some(want) if want >= 0 => tab_id == Some(want as u64),
+                    Some(_) => false,
+                };
+                urls_ok && types_ok && tab_ok
+            })
+            .map(|l| (l.ext_id.clone(), l.listener_id, l.blocking))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        out
+    }
+
+    pub fn has_web_request_listeners(&self, event: &str) -> bool {
+        let Ok(g) = self.inner.lock() else { return false };
+        #[cfg(test)]
+        if g.exts
+            .values()
+            .any(|e| e.on && e.web_request_listeners.get(event).is_some_and(|v| !v.is_empty()))
+        {
+            return true;
+        }
+        g.wr_listeners_v2
+            .iter()
+            .any(|l| l.event == event && g.exts.get(&l.ext_id).is_some_and(|e| e.on))
+    }
+
+    #[cfg(test)]
     pub fn matching_web_request_exts(&self, event: &str, url: &str, rtype: &str, tab_id: Option<u64>) -> Vec<String> {
         let Ok(g) = self.inner.lock() else { return Vec::new() };
         let mut exts: Vec<&LoadedExt> = g.exts.values().filter(|e| e.on).collect();
@@ -719,69 +1118,81 @@ impl ExtRuntime {
         out
     }
 
+    pub fn clear_tab_dnr_state(&self, tab_id: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.allow_all_tabs.remove(&tab_id);
+        }
+    }
+
     #[cfg(test)]
     pub fn evaluate_dnr(&self, url: &str, initiator: Option<&str>, resource_type: &str) -> DnrDecision {
         self.evaluate_dnr_ext(url, initiator, resource_type, None, "GET")
     }
 
     pub fn evaluate_dnr_ext(&self, url: &str, initiator: Option<&str>, resource_type: &str, tab_id: Option<u64>, method: &str) -> DnrDecision {
-        let g = match self.inner.lock() {
+        let mut g = match self.inner.lock() {
             Ok(g) => g,
             Err(_) => return DnrDecision::default(),
         };
-        let mut best: Option<(i64, DnrVerdict)> = None;
-        let mut req_ops: Vec<(i64, DnrHeaderOp)> = Vec::new();
-        let mut resp_ops: Vec<(i64, DnrHeaderOp)> = Vec::new();
-        let mut exts: Vec<&LoadedExt> = g.exts.values().filter(|e| e.on).collect();
-        exts.sort_by(|a, b| a.id.cmp(&b.id));
-
-        for ext in exts {
-            let static_iter = ext
-                .dnr_static_sets
-                .iter()
-                .filter(|(id, _)| ext.enabled_rulesets.contains(id))
-                .flat_map(|(_, rules)| rules.iter());
-            for rule in static_iter.chain(ext.dnr_dynamic.iter()).chain(ext.dnr_session.iter()) {
-                if !dnr_matches(&rule.condition, url, initiator, resource_type, tab_id, method) {
-                    continue;
-                }
-                match rule.action.kind.as_str() {
-                    "modifyHeaders" => {
-                        for op in &rule.action.request_headers {
-                            req_ops.push((rule.priority, op.clone()));
-                        }
-                        for op in &rule.action.response_headers {
-                            resp_ops.push((rule.priority, op.clone()));
-                        }
-                    }
-                    "block" => update_verdict(&mut best, rule.priority, DnrVerdict::Block),
-                    "allow" | "allowAllRequests" => update_verdict(&mut best, rule.priority, DnrVerdict::Allow),
-                    "upgradeScheme" => {
-                        if let Some(rest) = strip_prefix_ascii_ci(url, "http://") {
-                            update_verdict(&mut best, rule.priority, DnrVerdict::Redirect(format!("https://{rest}")));
-                        }
-                    }
-                    "redirect" => {
-                        if let Some(target) = rule
-                            .action
-                            .redirect
-                            .as_ref()
-                            .and_then(|r| resolve_dnr_redirect(&ext.id, url, &rule.condition, r))
-                            .filter(|t| t != url)
-                        {
-                            update_verdict(&mut best, rule.priority, DnrVerdict::Redirect(target));
-                        }
-                    }
-                    _ => {}
+        let is_main_frame = resource_type.eq_ignore_ascii_case("main_frame");
+        let mut state = DnrEvalState::default();
+        if !is_main_frame {
+            if let Some(tid) = tab_id {
+                if let Some(&prio) = g.allow_all_tabs.get(&tid) {
+                    state.best = Some((prio, DnrVerdict::Allow, None));
                 }
             }
         }
-        req_ops.sort_by_key(|(p, _)| *p);
-        resp_ops.sort_by_key(|(p, _)| *p);
+        let mut ext_ids: Vec<String> = g.exts.values().filter(|e| e.on).map(|e| e.id.clone()).collect();
+        ext_ids.sort();
+        for eid in &ext_ids {
+            if let Some(ext) = g.exts.get(eid) {
+                eval_ext_dnr_rules(ext, url, initiator, resource_type, tab_id, method, is_main_frame, &mut state);
+            }
+        }
+        finalize_dnr_eval(&mut state);
+
+        if is_main_frame {
+            if let Some(tid) = tab_id {
+                if let (Some(p), Some((_, DnrVerdict::Allow, _))) = (state.best_allow_all, &state.best) {
+                    g.allow_all_tabs.insert(tid, p);
+                } else {
+                    g.allow_all_tabs.remove(&tid);
+                }
+            }
+        }
+
+        let ts = now_ms();
+        let tid_i64 = tab_id.map_or(-1i64, |t| t as i64);
+        if let Some((_, _, Some(meta))) = &state.best {
+            push_matched_rule(
+                &mut g.matched_rules,
+                &meta.ext_id,
+                json!({
+                    "rule": { "ruleId": meta.rule_id, "rulesetId": meta.ruleset_id },
+                    "tabId": tid_i64,
+                    "timeStamp": ts,
+                }),
+            );
+        }
+        for (_, meta) in &state.mh_rules {
+            push_matched_rule(
+                &mut g.matched_rules,
+                &meta.ext_id,
+                json!({
+                    "rule": { "ruleId": meta.rule_id, "rulesetId": meta.ruleset_id },
+                    "tabId": tid_i64,
+                    "timeStamp": ts,
+                }),
+            );
+        }
+
+        state.req_ops.sort_by_key(|(p, _)| *p);
+        state.resp_ops.sort_by_key(|(p, _)| *p);
         DnrDecision {
-            verdict: best.map(|(_, v)| v).unwrap_or(DnrVerdict::None),
-            req_headers: req_ops.into_iter().map(|(_, op)| op).collect(),
-            resp_headers: resp_ops.into_iter().map(|(_, op)| op).collect(),
+            verdict: state.best.map(|(_, v, _)| v).unwrap_or(DnrVerdict::None),
+            req_headers: state.req_ops.into_iter().map(|(_, op)| op).collect(),
+            resp_headers: state.resp_ops.into_iter().map(|(_, op)| op).collect(),
         }
     }
 
@@ -1136,7 +1547,7 @@ impl ExtRuntime {
                 _ => Value::Null,
             }),
             "tabs.captureVisibleTab" => {
-                let tab_id = args["tabId"].as_u64();
+                let tab_id = json_opt_tab_id(args.get("tabId"));
                 let fmt_raw = args["format"]
                     .as_str()
                     .or_else(|| args["options"]["format"].as_str())
@@ -1512,6 +1923,21 @@ impl ExtRuntime {
                 save_dnr_enabled_rulesets(&data_dir, ext_id, &ext.enabled_rulesets);
                 Ok(Value::Null)
             }
+            "commands.getAll" => {
+                let ext = g.exts.get(ext_id).unwrap();
+                Ok(Value::Array(
+                    ext.commands
+                        .iter()
+                        .map(|c| {
+                            json!({
+                                "name": c.name,
+                                "description": c.description,
+                                "shortcut": c.shortcut,
+                            })
+                        })
+                        .collect(),
+                ))
+            }
             "declarativeNetRequest.isRegexSupported" => {
                 let Some(pattern) = args["regex"].as_str() else {
                     return Ok(Some(json!({ "isSupported": false, "reason": "syntaxError" })));
@@ -1522,6 +1948,55 @@ impl ExtRuntime {
                     Ok(_) => Ok(json!({ "isSupported": true })),
                     Err(_) => Ok(json!({ "isSupported": false, "reason": "syntaxError" })),
                 }
+            }
+            "declarativeNetRequest.getMatchedRules" => {
+                let want_tab = json_opt_i64(args.get("tabId"));
+                let min_ts = args["minTimeStamp"].as_f64();
+                let list: Vec<Value> = g
+                    .matched_rules
+                    .get(ext_id)
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter(|entry| {
+                                let tab_ok = want_tab.is_none_or(|t| entry["tabId"].as_i64() == Some(t));
+                                let ts_ok = min_ts.is_none_or(|m| entry["timeStamp"].as_f64().unwrap_or(0.0) >= m);
+                                tab_ok && ts_ok
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(json!({ "rulesMatchedInfo": list }))
+            }
+            "declarativeNetRequest.testMatchOutcome" => {
+                let Some(url) = args["url"].as_str().filter(|s| !s.is_empty()) else {
+                    return Err("url required".into());
+                };
+                let initiator = args["initiator"].as_str();
+                let resource_type = args["type"].as_str().unwrap_or("other");
+                let tab_id = json_opt_tab_id(args.get("tabId"));
+                let method = args["method"].as_str().unwrap_or("get");
+                let is_main_frame = resource_type.eq_ignore_ascii_case("main_frame");
+                let mut state = DnrEvalState::default();
+                if !is_main_frame {
+                    if let Some(tid) = tab_id {
+                        if let Some(&prio) = g.allow_all_tabs.get(&tid) {
+                            state.best = Some((prio, DnrVerdict::Allow, None));
+                        }
+                    }
+                }
+                let ext = g.exts.get(ext_id).unwrap();
+                eval_ext_dnr_rules(ext, url, initiator, resource_type, tab_id, method, is_main_frame, &mut state);
+                finalize_dnr_eval(&mut state);
+                let mut matched = Vec::new();
+                if let Some((_, _, Some(meta))) = state.best {
+                    matched.push(json!({ "ruleId": meta.rule_id, "rulesetId": meta.ruleset_id }));
+                }
+                for (_, meta) in state.mh_rules {
+                    matched.push(json!({ "ruleId": meta.rule_id, "rulesetId": meta.ruleset_id }));
+                }
+                Ok(json!({ "matchedRules": matched }))
             }
             "action.setBadgeText" => {
                 let ext = g.exts.get_mut(ext_id).unwrap();
@@ -1894,24 +2369,39 @@ impl ExtRuntime {
             }
             "contextMenus.create" => {
                 let ext = g.exts.get_mut(ext_id).unwrap();
-                let id = args["id"].as_str().map(String::from).unwrap_or_else(|| format!("menu_{}", ext.context_menus.len()));
-                let mut item = args;
-                if item.get("id").is_none() {
-                    item["id"] = Value::String(id.clone());
+                let id = args["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("menu_{}", ext.context_menus.len()));
+                let item = parse_context_menu_item(&id, &args);
+                if item.item_type == "radio" && item.checked {
+                    for existing in &mut ext.context_menus {
+                        if existing.item_type == "radio" && existing.parent_id == item.parent_id {
+                            existing.checked = false;
+                        }
+                    }
                 }
-                ext.context_menus.retain(|m| m["id"].as_str() != Some(id.as_str()));
+                ext.context_menus.retain(|m| m.id != id);
                 ext.context_menus.push(item);
                 Ok(Value::String(id))
             }
             "contextMenus.update" => {
                 let ext = g.exts.get_mut(ext_id).unwrap();
                 let id = args["id"].as_str().unwrap_or("");
-                if let Some(m) = ext.context_menus.iter_mut().find(|m| m["id"].as_str() == Some(id)) {
+                let mut radio_checked_parent: Option<Option<String>> = None;
+                if let Some(m) = ext.context_menus.iter_mut().find(|m| m.id == id) {
                     if let Some(props) = args["updateProperties"].as_object() {
-                        if let Some(obj) = m.as_object_mut() {
-                            for (k, v) in props {
-                                obj.insert(k.clone(), v.clone());
-                            }
+                        apply_context_menu_updates(m, props);
+                        if m.item_type == "radio" && m.checked {
+                            radio_checked_parent = Some(m.parent_id.clone());
+                        }
+                    }
+                }
+                if let Some(parent_id) = radio_checked_parent {
+                    for existing in &mut ext.context_menus {
+                        if existing.id != id && existing.item_type == "radio" && existing.parent_id == parent_id {
+                            existing.checked = false;
                         }
                     }
                 }
@@ -1920,7 +2410,7 @@ impl ExtRuntime {
             "contextMenus.remove" => {
                 let ext = g.exts.get_mut(ext_id).unwrap();
                 let id = args["menuItemId"].as_str().or_else(|| args.as_str()).unwrap_or("");
-                ext.context_menus.retain(|m| m["id"].as_str() != Some(id));
+                ext.context_menus.retain(|m| m.id != id && m.parent_id.as_deref() != Some(id));
                 Ok(Value::Null)
             }
             "contextMenus.removeAll" => {
@@ -1996,14 +2486,476 @@ impl ExtRuntime {
     }
 }
 
-fn update_verdict(best: &mut Option<(i64, DnrVerdict)>, prio: i64, verdict: DnrVerdict) {
+#[derive(Clone, Debug)]
+struct DnrMatchMeta {
+    ext_id: String,
+    rule_id: i64,
+    ruleset_id: String,
+}
+
+#[derive(Default)]
+struct DnrEvalState {
+    best: Option<(i64, DnrVerdict, Option<DnrMatchMeta>)>,
+    best_allow_all: Option<i64>,
+    req_ops: Vec<(i64, DnrHeaderOp)>,
+    resp_ops: Vec<(i64, DnrHeaderOp)>,
+    mh_rules: Vec<(i64, DnrMatchMeta)>,
+}
+
+fn update_verdict(
+    best: &mut Option<(i64, DnrVerdict, Option<DnrMatchMeta>)>,
+    prio: i64,
+    verdict: DnrVerdict,
+    meta: Option<DnrMatchMeta>,
+) {
     let replace = match best {
         None => true,
-        Some((bp, _)) => prio > *bp || (prio == *bp && verdict == DnrVerdict::Allow),
+        Some((bp, bv, bm)) => {
+            prio > *bp
+                || (prio == *bp
+                    && verdict == DnrVerdict::Allow
+                    && (*bv != DnrVerdict::Allow || bm.is_none()))
+        }
     };
     if replace {
-        *best = Some((prio, verdict));
+        *best = Some((prio, verdict, meta));
     }
+}
+
+fn eval_ext_dnr_rules(
+    ext: &LoadedExt,
+    url: &str,
+    initiator: Option<&str>,
+    resource_type: &str,
+    tab_id: Option<u64>,
+    method: &str,
+    is_main_frame: bool,
+    state: &mut DnrEvalState,
+) {
+    let static_iter = ext
+        .dnr_static_sets
+        .iter()
+        .filter(|(id, _)| ext.enabled_rulesets.contains(id))
+        .flat_map(|(id, rules)| rules.iter().map(move |r| (id.as_str(), r)));
+    let dyn_iter = ext.dnr_dynamic.iter().map(|r| ("_dynamic", r));
+    let ses_iter = ext.dnr_session.iter().map(|r| ("_session", r));
+
+    for (ruleset_id, rule) in static_iter.chain(dyn_iter).chain(ses_iter) {
+        if !dnr_matches(&rule.condition, url, initiator, resource_type, tab_id, method) {
+            continue;
+        }
+        let mk_meta = || DnrMatchMeta {
+            ext_id: ext.id.clone(),
+            rule_id: rule.id,
+            ruleset_id: ruleset_id.to_string(),
+        };
+        match rule.action.kind.as_str() {
+            "modifyHeaders" => {
+                for op in &rule.action.request_headers {
+                    state.req_ops.push((rule.priority, op.clone()));
+                }
+                for op in &rule.action.response_headers {
+                    state.resp_ops.push((rule.priority, op.clone()));
+                }
+                if !rule.action.request_headers.is_empty() || !rule.action.response_headers.is_empty() {
+                    state.mh_rules.push((rule.priority, mk_meta()));
+                }
+            }
+            "block" => update_verdict(&mut state.best, rule.priority, DnrVerdict::Block, Some(mk_meta())),
+            "allow" => update_verdict(&mut state.best, rule.priority, DnrVerdict::Allow, Some(mk_meta())),
+            "allowAllRequests" => {
+                update_verdict(&mut state.best, rule.priority, DnrVerdict::Allow, Some(mk_meta()));
+                if is_main_frame {
+                    state.best_allow_all = Some(match state.best_allow_all {
+                        Some(prev) => prev.max(rule.priority),
+                        None => rule.priority,
+                    });
+                }
+            }
+            "upgradeScheme" => {
+                if let Some(rest) = strip_prefix_ascii_ci(url, "http://") {
+                    update_verdict(
+                        &mut state.best,
+                        rule.priority,
+                        DnrVerdict::Redirect(format!("https://{rest}")),
+                        Some(mk_meta()),
+                    );
+                }
+            }
+            "redirect" => {
+                if let Some(target) = rule
+                    .action
+                    .redirect
+                    .as_ref()
+                    .and_then(|r| resolve_dnr_redirect(&ext.id, url, &rule.condition, r))
+                    .filter(|t| t != url)
+                {
+                    update_verdict(&mut state.best, rule.priority, DnrVerdict::Redirect(target), Some(mk_meta()));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn finalize_dnr_eval(state: &mut DnrEvalState) {
+    match &state.best {
+        Some((allow_prio, DnrVerdict::Allow, _)) => {
+            let min_p = *allow_prio;
+            state.req_ops.retain(|(p, _)| *p >= min_p);
+            state.resp_ops.retain(|(p, _)| *p >= min_p);
+            state.mh_rules.retain(|(p, _)| *p >= min_p);
+        }
+        Some((_, DnrVerdict::Block, _)) => {
+            state.mh_rules.clear();
+        }
+        _ => {}
+    }
+}
+
+fn push_matched_rule(store: &mut HashMap<String, Vec<Value>>, ext_id: &str, entry: Value) {
+    let list = store.entry(ext_id.to_string()).or_default();
+    list.push(entry);
+    if list.len() > MAX_MATCHED_RULES {
+        let excess = list.len() - MAX_MATCHED_RULES;
+        list.drain(..excess);
+    }
+}
+
+fn json_opt_tab_id(v: Option<&Value>) -> Option<u64> {
+    let v = v?;
+    if let Some(i) = v.as_i64() {
+        return (i >= 0).then_some(i as u64);
+    }
+    let f = v.as_f64()?;
+    (f >= 0.0 && f.is_finite()).then_some(f as u64)
+}
+
+fn json_opt_i64(v: Option<&Value>) -> Option<i64> {
+    let v = v?;
+    v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+}
+
+fn normalize_context_menu_type(raw: &str) -> String {
+    match raw {
+        "checkbox" | "radio" | "separator" => raw.to_string(),
+        _ => "normal".to_string(),
+    }
+}
+
+fn parse_str_list(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(String::from)
+        .collect()
+}
+
+fn parse_parent_id(v: Option<&Value>) -> Option<String> {
+    let v = v?;
+    if let Some(s) = v.as_str() {
+        return (!s.is_empty()).then(|| s.to_string());
+    }
+    v.as_i64().map(|n| n.to_string())
+}
+
+fn parse_context_menu_item(id: &str, args: &Value) -> ContextMenuItem {
+    ContextMenuItem {
+        id: id.to_string(),
+        title: args["title"].as_str().unwrap_or("").to_string(),
+        contexts: parse_str_list(args.get("contexts")),
+        document_url_patterns: parse_str_list(args.get("documentUrlPatterns")),
+        target_url_patterns: parse_str_list(args.get("targetUrlPatterns")),
+        parent_id: parse_parent_id(args.get("parentId")),
+        item_type: normalize_context_menu_type(args["type"].as_str().unwrap_or("normal")),
+        checked: args["checked"].as_bool().unwrap_or(false),
+        visible: args["visible"].as_bool().unwrap_or(true),
+        enabled: args["enabled"].as_bool().unwrap_or(true),
+    }
+}
+
+fn apply_context_menu_updates(item: &mut ContextMenuItem, props: &serde_json::Map<String, Value>) {
+    if let Some(t) = props.get("title").and_then(Value::as_str) {
+        item.title = t.to_string();
+    }
+    if let Some(v) = props.get("contexts").filter(|v| v.is_array()) {
+        item.contexts = parse_str_list(Some(v));
+    }
+    if let Some(v) = props.get("documentUrlPatterns").filter(|v| v.is_array()) {
+        item.document_url_patterns = parse_str_list(Some(v));
+    }
+    if let Some(v) = props.get("targetUrlPatterns").filter(|v| v.is_array()) {
+        item.target_url_patterns = parse_str_list(Some(v));
+    }
+    if let Some(v) = props.get("parentId") {
+        item.parent_id = if v.is_null() { None } else { parse_parent_id(Some(v)) };
+    }
+    if let Some(t) = props.get("type").and_then(Value::as_str) {
+        item.item_type = normalize_context_menu_type(t);
+    }
+    if let Some(b) = props.get("checked").and_then(Value::as_bool) {
+        item.checked = b;
+    }
+    if let Some(b) = props.get("visible").and_then(Value::as_bool) {
+        item.visible = b;
+    }
+    if let Some(b) = props.get("enabled").and_then(Value::as_bool) {
+        item.enabled = b;
+    }
+}
+
+pub fn format_context_menu_title(title: &str, selection_text: Option<&str>) -> String {
+    if !title.contains("%s") {
+        return title.to_string();
+    }
+    let Some(sel) = selection_text else {
+        return title.to_string();
+    };
+    let collapsed = sel.split_whitespace().collect::<Vec<_>>().join(" ");
+    let snippet = if collapsed.chars().count() > 32 {
+        let mut s: String = collapsed.chars().take(32).collect();
+        s.push_str("...");
+        s
+    } else {
+        collapsed
+    };
+    title.replace("%s", &snippet)
+}
+
+fn parse_key_vk(tok: &str) -> Option<u32> {
+    let bytes = tok.as_bytes();
+    if bytes.len() == 1 {
+        let b = bytes[0];
+        if b.is_ascii_alphabetic() {
+            return Some(b.to_ascii_uppercase() as u32);
+        }
+        if b.is_ascii_digit() {
+            return Some(b as u32);
+        }
+    }
+    if let Some(rest) = tok.strip_prefix('f') {
+        if let Ok(n) = rest.parse::<u32>() {
+            if (1..=24).contains(&n) {
+                return Some(VK_F1.0 as u32 + (n - 1));
+            }
+        }
+    }
+    let vk = match tok {
+        "comma" | "," => VK_OEM_COMMA.0,
+        "period" | "." => VK_OEM_PERIOD.0,
+        "home" => VK_HOME.0,
+        "end" => VK_END.0,
+        "pageup" => VK_PRIOR.0,
+        "pagedown" => VK_NEXT.0,
+        "space" => VK_SPACE.0,
+        "insert" => VK_INSERT.0,
+        "delete" => VK_DELETE.0,
+        "up" => VK_UP.0,
+        "down" => VK_DOWN.0,
+        "left" => VK_LEFT.0,
+        "right" => VK_RIGHT.0,
+        "tab" => VK_TAB.0,
+        "enter" | "return" => VK_RETURN.0,
+        "escape" | "esc" => VK_ESCAPE.0,
+        "backspace" => VK_BACK.0,
+        "medianexttrack" => VK_MEDIA_NEXT_TRACK.0,
+        "mediaprevtrack" => VK_MEDIA_PREV_TRACK.0,
+        "mediastop" => VK_MEDIA_STOP.0,
+        "mediaplaypause" => VK_MEDIA_PLAY_PAUSE.0,
+        "minus" | "-" => VK_OEM_MINUS.0,
+        "equal" | "=" => VK_OEM_PLUS.0,
+        "semicolon" | ";" => VK_OEM_1.0,
+        "slash" | "/" => VK_OEM_2.0,
+        "backquote" | "`" => VK_OEM_3.0,
+        "bracketleft" | "[" => VK_OEM_4.0,
+        "backslash" | "\\" => VK_OEM_5.0,
+        "bracketright" | "]" => VK_OEM_6.0,
+        "quote" | "'" => VK_OEM_7.0,
+        _ => return None,
+    };
+    Some(vk as u32)
+}
+
+fn parse_command_shortcut(shortcut: &str) -> (bool, bool, bool, u32) {
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut vk = 0u32;
+    for raw_tok in shortcut.split('+') {
+        let tok = raw_tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        match tok.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" | "command" | "macctrl" => ctrl = true,
+            "alt" => alt = true,
+            "shift" => shift = true,
+            other => {
+                if let Some(code) = parse_key_vk(other) {
+                    vk = code;
+                }
+            }
+        }
+    }
+    (ctrl, alt, shift, vk)
+}
+
+fn parse_manifest_commands(manifest: &Value) -> Vec<ExtCommand> {
+    let Some(obj) = manifest.get("commands").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(obj.len());
+    for (name, val) in obj {
+        let description = val["description"].as_str().unwrap_or("").to_string();
+        let shortcut = if let Some(sk_obj) = val.get("suggested_key").and_then(Value::as_object) {
+            sk_obj
+                .get("windows")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    sk_obj
+                        .get("default")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("")
+                .to_string()
+        } else {
+            val["suggested_key"].as_str().map(str::trim).unwrap_or("").to_string()
+        };
+        let (ctrl, alt, shift, vk) = if shortcut.is_empty() {
+            (false, false, false, 0)
+        } else {
+            parse_command_shortcut(&shortcut)
+        };
+        out.push(ExtCommand {
+            name: name.clone(),
+            description,
+            shortcut,
+            ctrl,
+            alt,
+            shift,
+            vk,
+        });
+    }
+    out
+}
+
+fn record_ext_lifecycle_event(
+    versions: &mut HashMap<String, String>,
+    id: &str,
+    cur_ver: &str,
+) -> (String, Option<String>, bool) {
+    match versions.get(id) {
+        None => {
+            versions.insert(id.to_string(), cur_ver.to_string());
+            ("install".into(), None, true)
+        }
+        Some(old) if old != cur_ver => {
+            let prev = old.clone();
+            versions.insert(id.to_string(), cur_ver.to_string());
+            ("update".into(), Some(prev), true)
+        }
+        Some(_) => ("startup".into(), None, false),
+    }
+}
+
+fn is_madify_shim_script(rel: &str) -> bool {
+    rel.rsplit('/').next().is_some_and(|f| f.eq_ignore_ascii_case("madify-ekstensi.js"))
+}
+
+fn is_js_script_type(raw_type: &str) -> (bool, bool) {
+    let t = raw_type.trim();
+    if t.is_empty() {
+        return (true, false);
+    }
+    if t.eq_ignore_ascii_case("module") {
+        return (true, true);
+    }
+    let mime = t.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let is_js = matches!(
+        mime.as_str(),
+        "text/javascript"
+            | "application/javascript"
+            | "application/ecmascript"
+            | "text/ecmascript"
+            | "application/x-javascript"
+            | "text/x-javascript"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+    );
+    (is_js, false)
+}
+
+fn resolve_bg_script_src(ext_id: &str, base_dir: &str, raw_src: &str) -> Option<String> {
+    let trimmed = raw_src.trim();
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "chrome-extension://") {
+        let (host, path) = rest.split_once('/')?;
+        if !host.eq_ignore_ascii_case(ext_id) {
+            return None;
+        }
+        return resolve_rel_path("", path);
+    }
+    resolve_rel_path(base_dir, trimmed)
+}
+
+fn extract_bg_page_entries(
+    ext_id: &str,
+    dir: &Path,
+    html: &str,
+    base_dir: &str,
+    page_url: &str,
+) -> Vec<BgScriptEntry> {
+    let doc = crate::web::html::parse_html(html);
+    let mut out = Vec::new();
+    let mut stack = vec![doc.root];
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.nodes.get(id.0) else { continue };
+        if let crate::web::dom::NodeKind::Element(el) = &node.kind {
+            if el.tag.eq_ignore_ascii_case("script") {
+                let (runnable, is_module) = is_js_script_type(el.get_attr("type").unwrap_or(""));
+                if runnable {
+                    if let Some(src) = el.get_attr("src") {
+                        if let Some(rel) = resolve_bg_script_src(ext_id, base_dir, src) {
+                            if !is_madify_shim_script(&rel) {
+                                if let Some(bytes) = read_ext_file(dir, &rel) {
+                                    if let Ok(code) = String::from_utf8(bytes) {
+                                        out.push(BgScriptEntry {
+                                            code,
+                                            url: format!("chrome-extension://{ext_id}/{rel}"),
+                                            is_module,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let code = doc.text_content(id);
+                        if !code.trim().is_empty() {
+                            out.push(BgScriptEntry {
+                                code,
+                                url: page_url.to_string(),
+                                is_module,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for &child in node.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    out
 }
 
 fn apply_dnr_updates(target: &mut Vec<DnrRule>, args: &Value) {
@@ -2037,6 +2989,7 @@ fn parse_badge_color(v: &Value) -> u32 {
     0xffe0_3e3e
 }
 
+#[cfg(test)]
 fn bg_entries_for(ext: &LoadedExt) -> Vec<String> {
     if !ext.service_worker.is_empty() {
         vec![ext.service_worker.clone()]
@@ -2391,6 +3344,7 @@ fn load_ext_from_dir(id: &str, dir: &Path, data_dir: &Path, locale: &str, on: bo
     }
     let service_worker_module = manifest["background"]["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("module"));
     let mut bg_scripts = Vec::new();
+    let mut bg_page = String::new();
     if service_worker.is_empty() {
         for s in list_str(&manifest["background"]["scripts"]) {
             let clean = s.trim_start_matches('/').to_string();
@@ -2400,16 +3354,20 @@ fn load_ext_from_dir(id: &str, dir: &Path, data_dir: &Path, locale: &str, on: bo
         }
         if bg_scripts.is_empty() {
             if let Some(page) = manifest["background"]["page"].as_str() {
-                let page_clean = page.trim_start_matches('/');
-                if let Some(bytes) = read_ext_file(dir, page_clean) {
-                    if let Ok(html) = String::from_utf8(bytes) {
-                        let base_dir = page_clean.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-                        bg_scripts = extract_bg_page_scripts(&html, base_dir);
+                let page_clean = page.trim_start_matches('/').to_string();
+                if !page_clean.is_empty() {
+                    bg_page = page_clean.clone();
+                    if let Some(bytes) = read_ext_file(dir, &page_clean) {
+                        if let Ok(html) = String::from_utf8(bytes) {
+                            let base_dir = page_clean.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                            bg_scripts = extract_bg_page_scripts(&html, base_dir);
+                        }
                     }
                 }
             }
         }
     }
+    let commands = parse_manifest_commands(&manifest);
     #[cfg(test)]
     let name = manifest["name"].as_str().unwrap_or(id).to_string();
 
@@ -2424,7 +3382,9 @@ fn load_ext_from_dir(id: &str, dir: &Path, data_dir: &Path, locale: &str, on: bo
         popup_page: popup_page.clone(),
         service_worker,
         service_worker_module,
+        bg_page,
         bg_scripts,
+        commands,
         permissions,
         optional_granted: load_optional_permissions(data_dir, id),
         content_scripts,
@@ -2446,6 +3406,7 @@ fn load_ext_from_dir(id: &str, dir: &Path, data_dir: &Path, locale: &str, on: bo
         context_menus: Vec::new(),
         notifications: HashMap::new(),
         web_accessible,
+        #[cfg(test)]
         web_request_listeners: HashMap::new(),
     })
 }
@@ -2610,6 +3571,33 @@ fn replace_ascii_ci(haystack: &str, needle_upper: &str, repl: &str) -> String {
 
 fn ext_data_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("ekstensi_data")
+}
+
+fn load_installed_versions(data_dir: &Path) -> HashMap<String, String> {
+    if data_dir.as_os_str().is_empty() {
+        return HashMap::new();
+    }
+    std::fs::read(ext_data_dir(data_dir).join("_installed_versions.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_installed_versions(data_dir: &Path, versions: &HashMap<String, String>) {
+    if data_dir.as_os_str().is_empty() {
+        return;
+    }
+    let dir = ext_data_dir(data_dir);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let tmp = dir.join("_installed_versions.tmp");
+    let dst = dir.join("_installed_versions.json");
+    if let Ok(bytes) = serde_json::to_vec(versions) {
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &dst);
+        }
+    }
 }
 
 fn load_storage(data_dir: &Path, id: &str) -> ExtStorage {
@@ -4552,6 +5540,549 @@ mod tests {
         assert_eq!(c_rm, json!({"url":"https://example.com","name":"sid","storeId":"0"}));
         let c_rm2 = rt.handle_rpc("ext_w1c", "cookies.remove", json!({"url":"https://example.com","name":"sid"}), &mut |_| {}).unwrap();
         assert_eq!(c_rm2, Value::Null);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn manifest_commands_parsing_get_all_and_match_command() {
+        let tmp = std::env::temp_dir().join(format!("madify-cmd-ext-{}", std::process::id()));
+        let ext_a = tmp.join("ext_a");
+        let ext_b = tmp.join("ext_b");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&ext_a).unwrap();
+        std::fs::create_dir_all(&ext_b).unwrap();
+        std::fs::write(
+            ext_a.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"CmdA","version":"1.0","commands":{
+                "toggle-panel":{"suggested_key":{"default":"Ctrl+Shift+Y","windows":"Alt+Shift+U"},"description":"Toggle panel"},
+                "media-next":{"suggested_key":{"default":"MediaNextTrack"},"description":"Next track"},
+                "no-key":{"description":"Unbound command"},
+                "fn-key":{"suggested_key":{"default":"Ctrl+F12"},"description":"Open tools"},
+                "nav-key":{"suggested_key":{"default":"Command+Alt+PageUp"},"description":"Jump up"}
+            }}"#,
+        ).unwrap();
+        std::fs::write(
+            ext_b.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"CmdB","version":"1.0","commands":{
+                "shared-key":{"suggested_key":{"default":"Alt+Shift+U"},"description":"Shared shortcut"},
+                "punct-key":{"suggested_key":{"default":"Ctrl+Comma"},"description":"Comma key"},
+                "arrow-key":{"suggested_key":{"default":"Alt+Up"},"description":"Arrow up"}
+            }}"#,
+        ).unwrap();
+
+        let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        rt.sync(&[
+            ("ext_b".into(), ext_b.clone(), true, false),
+            ("ext_a".into(), ext_a.clone(), true, false),
+        ]);
+
+        let all_a = rt.handle_rpc("ext_a", "commands.getAll", json!({}), &mut |_| {}).unwrap();
+        let arr_a = all_a.as_array().unwrap();
+        assert_eq!(arr_a.len(), 5);
+        let toggle = arr_a.iter().find(|c| c["name"] == "toggle-panel").unwrap();
+        assert_eq!(toggle["description"], "Toggle panel");
+        assert_eq!(toggle["shortcut"], "Alt+Shift+U");
+        let no_key = arr_a.iter().find(|c| c["name"] == "no-key").unwrap();
+        assert_eq!(no_key["shortcut"], "");
+
+        assert_eq!(
+            rt.match_command(false, true, true, b'U' as u32),
+            vec![("ext_a".into(), "toggle-panel".into()), ("ext_b".into(), "shared-key".into())]
+        );
+        assert!(rt.match_command(true, false, true, b'Y' as u32).is_empty());
+        assert_eq!(
+            rt.match_command(false, false, false, VK_MEDIA_NEXT_TRACK.0 as u32),
+            vec![("ext_a".into(), "media-next".into())]
+        );
+        assert_eq!(
+            rt.match_command(true, false, false, VK_F1.0 as u32 + 11),
+            vec![("ext_a".into(), "fn-key".into())]
+        );
+        assert_eq!(
+            rt.match_command(true, true, false, VK_PRIOR.0 as u32),
+            vec![("ext_a".into(), "nav-key".into())]
+        );
+        assert_eq!(
+            rt.match_command(true, false, false, VK_OEM_COMMA.0 as u32),
+            vec![("ext_b".into(), "punct-key".into())]
+        );
+        assert_eq!(
+            rt.match_command(false, true, false, VK_UP.0 as u32),
+            vec![("ext_b".into(), "arrow-key".into())]
+        );
+        assert!(rt.match_command(false, false, false, 0).is_empty());
+
+        rt.sync(&[
+            ("ext_b".into(), ext_b, true, false),
+            ("ext_a".into(), ext_a, false, false),
+        ]);
+        assert_eq!(
+            rt.match_command(false, true, true, b'U' as u32),
+            vec![("ext_b".into(), "shared-key".into())]
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn persisted_on_installed_startup_and_update_events() {
+        let tmp = std::env::temp_dir().join(format!("madify-ver-ext-{}", std::process::id()));
+        let ext_dir = tmp.join("ext_v");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Ver","version":"1.0.0"}"#,
+        ).unwrap();
+
+        let rt1 = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        let ev1 = rt1.sync_with_events(vec![("ext_v".into(), ext_dir.clone(), true, false)]);
+        assert_eq!(ev1, vec![("ext_v".into(), "install".into(), None)]);
+        assert!(tmp.join("ekstensi_data/_installed_versions.json").is_file());
+
+        let ev_repeat = rt1.sync_with_events(vec![("ext_v".into(), ext_dir.clone(), true, false)]);
+        assert!(ev_repeat.is_empty());
+
+        let rel_same = rt1.reload_ext_with_event("ext_v".into(), &ext_dir, true, false);
+        assert_eq!(rel_same, Some(("startup".into(), None)));
+        assert_eq!(rt1.reload_ext_with_event("ext_v".into(), &ext_dir, false, false), None);
+
+        let rt2 = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        let ev2 = rt2.sync_with_events(vec![("ext_v".into(), ext_dir.clone(), true, false)]);
+        assert_eq!(ev2, vec![("ext_v".into(), "startup".into(), None)]);
+
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Ver","version":"2.0.0"}"#,
+        ).unwrap();
+        let rel_upd = rt2.reload_ext_with_event("ext_v".into(), &ext_dir, true, false);
+        assert_eq!(rel_upd, Some(("update".into(), Some("1.0.0".into()))));
+
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Ver","version":"2.1.0"}"#,
+        ).unwrap();
+        let rt3 = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        let ev3 = rt3.sync_with_events(vec![("ext_v".into(), ext_dir.clone(), true, false)]);
+        assert_eq!(ev3, vec![("ext_v".into(), "update".into(), Some("2.0.0".into()))]);
+
+        let ev_gone = rt3.sync_with_events(vec![("ext_v".into(), ext_dir.clone(), false, true)]);
+        assert!(ev_gone.is_empty());
+        let rt4 = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        let ev_reinstall = rt4.sync_with_events(vec![("ext_v".into(), ext_dir.clone(), true, false)]);
+        assert_eq!(ev_reinstall, vec![("ext_v".into(), "install".into(), None)]);
+
+        let rt_empty = ExtRuntime::new(PathBuf::new(), "en", CookieJar::new(None));
+        let ev_mem = rt_empty.sync_with_events(vec![("ext_v".into(), ext_dir, true, false)]);
+        assert_eq!(ev_mem, vec![("ext_v".into(), "install".into(), None)]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bg_load_spec_mv2_page_inline_external_module_and_mv3_sw() {
+        let tmp = std::env::temp_dir().join(format!("madify-bgspec-{}", std::process::id()));
+        let ext_page = tmp.join("ext_page");
+        let ext_scripts = tmp.join("ext_scripts");
+        let ext_sw = tmp.join("ext_sw");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(ext_page.join("bg/js")).unwrap();
+        std::fs::create_dir_all(&ext_scripts).unwrap();
+        std::fs::create_dir_all(&ext_sw).unwrap();
+
+        std::fs::write(
+            ext_page.join("manifest.json"),
+            r#"{"manifest_version":2,"name":"BgPage","version":"1.0","background":{"page":"bg/background.html"}}"#,
+        ).unwrap();
+        let bg_html = r#"<!doctype html><html><head>
+            <script src="/madify-ekstensi.js"></script>
+            <script src="js/first.js?v=1"></script>
+            <script>window.seq = ['inline1'];</script>
+            <script type="module" src="./js/mod.mjs"></script>
+            <script type="module">import './x.mjs';</script>
+            <script type="application/json">{"skip":true}</script>
+            <script src="https://cdn.example/remote.js"></script>
+            <script src="chrome-extension://ext_page/bg/js/abs.js"></script>
+        </head><body></body></html>"#;
+        std::fs::write(ext_page.join("bg/background.html"), bg_html).unwrap();
+        std::fs::write(ext_page.join("bg/js/first.js"), "var a = 1;").unwrap();
+        std::fs::write(ext_page.join("bg/js/mod.mjs"), "export const m = 2;").unwrap();
+        std::fs::write(ext_page.join("bg/js/abs.js"), "var z = 9;").unwrap();
+
+        std::fs::write(
+            ext_scripts.join("manifest.json"),
+            r#"{"manifest_version":2,"name":"BgScripts","version":"1.0","background":{"scripts":["/madify-ekstensi.js","a.js","b.js"]}}"#,
+        ).unwrap();
+        std::fs::write(ext_scripts.join("a.js"), "var s1 = 1;").unwrap();
+        std::fs::write(ext_scripts.join("b.js"), "var s2 = 2;").unwrap();
+
+        std::fs::write(
+            ext_sw.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"BgSw","version":"1.0","background":{"service_worker":"madify-latar.js","type":"module"}}"#,
+        ).unwrap();
+        std::fs::write(ext_sw.join("madify-latar.js"), "import \"/madify-ekstensi.js\";\nimport \"./real_sw.js\";\n").unwrap();
+        std::fs::write(ext_sw.join("real_sw.js"), "export const sw = true;").unwrap();
+
+        let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        rt.sync(&[
+            ("ext_page".into(), ext_page, true, false),
+            ("ext_scripts".into(), ext_scripts, true, false),
+            ("ext_sw".into(), ext_sw, true, false),
+        ]);
+
+        let spec_page = rt.bg_load_spec("ext_page").unwrap();
+        assert!(!spec_page.is_sw);
+        let (html_out, page_url) = spec_page.page_html.unwrap();
+        assert_eq!(html_out, bg_html);
+        assert_eq!(page_url, "chrome-extension://ext_page/bg/background.html");
+        assert_eq!(spec_page.entries.len(), 5);
+        assert_eq!(spec_page.entries[0].url, "chrome-extension://ext_page/bg/js/first.js");
+        assert_eq!(spec_page.entries[0].code, "var a = 1;");
+        assert!(!spec_page.entries[0].is_module);
+        assert_eq!(spec_page.entries[1].url, "chrome-extension://ext_page/bg/background.html");
+        assert_eq!(spec_page.entries[1].code, "window.seq = ['inline1'];");
+        assert!(!spec_page.entries[1].is_module);
+        assert_eq!(spec_page.entries[2].url, "chrome-extension://ext_page/bg/js/mod.mjs");
+        assert_eq!(spec_page.entries[2].code, "export const m = 2;");
+        assert!(spec_page.entries[2].is_module);
+        assert_eq!(spec_page.entries[3].url, "chrome-extension://ext_page/bg/background.html");
+        assert_eq!(spec_page.entries[3].code, "import './x.mjs';");
+        assert!(spec_page.entries[3].is_module);
+        assert_eq!(spec_page.entries[4].url, "chrome-extension://ext_page/bg/js/abs.js");
+        assert_eq!(spec_page.entries[4].code, "var z = 9;");
+        assert!(!spec_page.entries[4].is_module);
+
+        let spec_scripts = rt.bg_load_spec("ext_scripts").unwrap();
+        assert!(!spec_scripts.is_sw);
+        assert!(spec_scripts.page_html.is_none());
+        assert_eq!(spec_scripts.entries.len(), 2);
+        assert_eq!(spec_scripts.entries[0].url, "chrome-extension://ext_scripts/a.js");
+        assert_eq!(spec_scripts.entries[1].url, "chrome-extension://ext_scripts/b.js");
+
+        let spec_sw = rt.bg_load_spec("ext_sw").unwrap();
+        assert!(spec_sw.is_sw);
+        assert!(spec_sw.page_html.is_none());
+        assert_eq!(spec_sw.entries.len(), 1);
+        assert_eq!(spec_sw.entries[0].url, "chrome-extension://ext_sw/real_sw.js");
+        assert_eq!(spec_sw.entries[0].code, "export const sw = true;");
+        assert!(spec_sw.entries[0].is_module);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dnr_allow_all_requests_modify_headers_suppression_matched_rules_and_test_outcome() {
+        let tmp = std::env::temp_dir().join(format!("madify-dnr-p3-{}", std::process::id()));
+        let ext_a = tmp.join("ext_a");
+        let ext_b = tmp.join("ext_b");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&ext_a).unwrap();
+        std::fs::create_dir_all(&ext_b).unwrap();
+        std::fs::write(
+            ext_a.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"DnrA","version":"1.0","permissions":["declarativeNetRequest"],
+                "declarative_net_request":{"rule_resources":[{"id":"static1","enabled":true,"path":"rules.json"}]}}"#,
+        ).unwrap();
+        std::fs::write(
+            ext_a.join("rules.json"),
+            r#"[
+                {"id":1,"priority":5,"action":{"type":"allowAllRequests"},"condition":{"urlFilter":"||trusted.example^","resourceTypes":["main_frame"]}},
+                {"id":2,"priority":5,"action":{"type":"block"},"condition":{"urlFilter":"||ads.example^","resourceTypes":["script"]}},
+                {"id":3,"priority":10,"action":{"type":"block"},"condition":{"urlFilter":"||malware.example^","resourceTypes":["script"]}},
+                {"id":4,"priority":5,"action":{"type":"allow"},"condition":{"urlFilter":"||api.example^"}},
+                {"id":5,"priority":2,"action":{"type":"modifyHeaders","requestHeaders":[{"header":"X-Low","operation":"set","value":"0"}]},"condition":{"urlFilter":"||api.example^"}},
+                {"id":6,"priority":5,"action":{"type":"modifyHeaders","requestHeaders":[{"header":"X-Eq","operation":"set","value":"1"}]},"condition":{"urlFilter":"||api.example^"}},
+                {"id":7,"priority":8,"action":{"type":"modifyHeaders","responseHeaders":[{"header":"X-High","operation":"set","value":"2"}]},"condition":{"urlFilter":"||api.example^"}}
+            ]"#,
+        ).unwrap();
+        std::fs::write(
+            ext_b.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"DnrB","version":"1.0","permissions":["declarativeNetRequest"]}"#,
+        ).unwrap();
+
+        let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        rt.sync(&[
+            ("ext_a".into(), ext_a, true, false),
+            ("ext_b".into(), ext_b, true, false),
+        ]);
+
+        assert_eq!(
+            rt.evaluate_dnr_ext("https://trusted.example/", None, "main_frame", Some(7), "GET").verdict,
+            DnrVerdict::Allow
+        );
+        assert_eq!(
+            rt.evaluate_dnr_ext("https://ads.example/a.js", Some("https://trusted.example/"), "script", Some(7), "GET").verdict,
+            DnrVerdict::Allow
+        );
+        assert_eq!(
+            rt.evaluate_dnr_ext("https://malware.example/m.js", Some("https://trusted.example/"), "script", Some(7), "GET").verdict,
+            DnrVerdict::Block
+        );
+        assert_eq!(
+            rt.evaluate_dnr_ext("https://ads.example/a.js", Some("https://other.example/"), "script", Some(8), "GET").verdict,
+            DnrVerdict::Block
+        );
+
+        rt.clear_tab_dnr_state(7);
+        assert_eq!(
+            rt.evaluate_dnr_ext("https://ads.example/a.js", Some("https://trusted.example/"), "script", Some(7), "GET").verdict,
+            DnrVerdict::Block
+        );
+
+        let mh = rt.evaluate_dnr_ext("https://api.example/v1", None, "xmlhttprequest", Some(9), "GET");
+        assert_eq!(mh.verdict, DnrVerdict::Allow);
+        let req_names: Vec<&str> = mh.req_headers.iter().map(|h| h.header.as_str()).collect();
+        let resp_names: Vec<&str> = mh.resp_headers.iter().map(|h| h.header.as_str()).collect();
+        assert_eq!(req_names, vec!["X-Eq"]);
+        assert_eq!(resp_names, vec!["X-High"]);
+
+        let matched_tab7 = rt
+            .handle_rpc("ext_a", "declarativeNetRequest.getMatchedRules", json!({"tabId": 7}), &mut |_| {})
+            .unwrap();
+        let tab7_info = matched_tab7["rulesMatchedInfo"].as_array().unwrap();
+        assert!(tab7_info.iter().any(|m| m["rule"]["ruleId"] == 1 && m["rule"]["rulesetId"] == "static1" && m["tabId"] == 7));
+        assert!(tab7_info.iter().any(|m| m["rule"]["ruleId"] == 3 && m["tabId"] == 7));
+        assert!(tab7_info.iter().all(|m| m["tabId"] == 7));
+
+        let matched_future = rt
+            .handle_rpc("ext_a", "declarativeNetRequest.getMatchedRules", json!({"minTimeStamp": (now_ms() + 60_000) as f64}), &mut |_| {})
+            .unwrap();
+        assert!(matched_future["rulesMatchedInfo"].as_array().unwrap().is_empty());
+
+        let matched_b = rt
+            .handle_rpc("ext_b", "declarativeNetRequest.getMatchedRules", json!({}), &mut |_| {})
+            .unwrap();
+        assert!(matched_b["rulesMatchedInfo"].as_array().unwrap().is_empty());
+
+        let outcome = rt
+            .handle_rpc(
+                "ext_a",
+                "declarativeNetRequest.testMatchOutcome",
+                json!({"url":"https://api.example/v1","type":"xmlhttprequest","tabId":9,"method":"GET"}),
+                &mut |_| {},
+            )
+            .unwrap();
+        let out_ids: Vec<i64> = outcome["matchedRules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["ruleId"].as_i64())
+            .collect();
+        assert_eq!(out_ids, vec![4, 6, 7]);
+        let outcome_b = rt
+            .handle_rpc(
+                "ext_b",
+                "declarativeNetRequest.testMatchOutcome",
+                json!({"url":"https://api.example/v1","type":"xmlhttprequest"}),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(outcome_b["matchedRules"].as_array().unwrap().is_empty());
+
+        for _ in 0..220 {
+            let _ = rt.evaluate_dnr_ext("https://ads.example/a.js", None, "script", Some(8), "GET");
+        }
+        let capped = rt
+            .handle_rpc("ext_a", "declarativeNetRequest.getMatchedRules", json!({}), &mut |_| {})
+            .unwrap();
+        assert_eq!(capped["rulesMatchedInfo"].as_array().unwrap().len(), 200);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn web_request_v2_per_listener_isolation_and_blocking() {
+        let tmp = std::env::temp_dir().join(format!("madify-wr-v2-{}", std::process::id()));
+        let ext_a = tmp.join("ext_a");
+        let ext_b = tmp.join("ext_b");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&ext_a).unwrap();
+        std::fs::create_dir_all(&ext_b).unwrap();
+        std::fs::write(ext_a.join("manifest.json"), r#"{"manifest_version":2,"name":"A","version":"1.0"}"#).unwrap();
+        std::fs::write(ext_b.join("manifest.json"), r#"{"manifest_version":2,"name":"B","version":"1.0"}"#).unwrap();
+
+        let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        rt.sync(&[
+            ("ext_b".into(), ext_b.clone(), true, false),
+            ("ext_a".into(), ext_a.clone(), true, false),
+        ]);
+        assert!(!rt.has_web_request_listeners("onBeforeRequest"));
+        assert!(!rt.has_blocking_web_request_listeners("onBeforeRequest"));
+
+        let l1 = rt.add_web_request_listener_id(
+            "ext_a",
+            "onBeforeRequest",
+            vec!["https://api.example/*".into()],
+            vec!["xmlhttprequest".into()],
+            Some(5),
+            false,
+        );
+        let l2 = rt.add_web_request_listener_id(
+            "ext_a",
+            "onBeforeRequest",
+            vec!["<all_urls>".into()],
+            vec![],
+            Some(-1),
+            true,
+        );
+        let l3 = rt.add_web_request_listener_id(
+            "ext_b",
+            "onBeforeRequest",
+            vec!["https://api.example/*".into()],
+            vec![],
+            None,
+            true,
+        );
+        assert_eq!((l1, l2, l3), (1, 2, 3));
+        assert!(rt.has_web_request_listeners("onBeforeRequest"));
+        assert!(rt.has_blocking_web_request_listeners("onBeforeRequest"));
+
+        assert_eq!(
+            rt.matching_web_request_listeners("onBeforeRequest", "https://api.example/v1", "xmlhttprequest", Some(5)),
+            vec![
+                ("ext_a".into(), 1, false),
+                ("ext_a".into(), 2, true),
+                ("ext_b".into(), 3, true),
+            ]
+        );
+        assert_eq!(
+            rt.matching_web_request_listeners("onBeforeRequest", "https://api.example/v1", "script", Some(9)),
+            vec![("ext_a".into(), 2, true), ("ext_b".into(), 3, true)]
+        );
+
+        rt.remove_web_request_listener_by_id(l2);
+        assert_eq!(
+            rt.matching_web_request_listeners("onBeforeRequest", "https://api.example/v1", "xmlhttprequest", Some(5)),
+            vec![("ext_a".into(), 1, false), ("ext_b".into(), 3, true)]
+        );
+        assert!(rt.has_blocking_web_request_listeners("onBeforeRequest"));
+
+        rt.remove_web_request_listeners_for_ext("ext_b");
+        assert!(!rt.has_blocking_web_request_listeners("onBeforeRequest"));
+        assert!(rt.has_web_request_listeners("onBeforeRequest"));
+        assert_eq!(
+            rt.matching_web_request_listeners("onBeforeRequest", "https://api.example/v1", "xmlhttprequest", Some(5)),
+            vec![("ext_a".into(), 1, false)]
+        );
+
+        rt.remove_web_request_listener_by_id(l1);
+        assert!(!rt.has_web_request_listeners("onBeforeRequest"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn host_permissions_context_menus_ext_and_capture_visible_tab_window_id() {
+        let tmp = std::env::temp_dir().join(format!("madify-host-ctx-{}", std::process::id()));
+        let ext_mv3 = tmp.join("ext_mv3");
+        let ext_mv2 = tmp.join("ext_mv2");
+        let ext_all = tmp.join("ext_all");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&ext_mv3).unwrap();
+        std::fs::create_dir_all(&ext_mv2).unwrap();
+        std::fs::create_dir_all(&ext_all).unwrap();
+
+        std::fs::write(
+            ext_mv3.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"H3","version":"1.0","permissions":["storage","contextMenus"],"host_permissions":["https://api.example.com/*"]}"#,
+        ).unwrap();
+        std::fs::write(
+            ext_mv2.join("manifest.json"),
+            r#"{"manifest_version":2,"name":"H2","version":"1.0","permissions":["tabs","https://*.docs.example/*"]}"#,
+        ).unwrap();
+        std::fs::write(
+            ext_all.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"All","version":"1.0","host_permissions":["<all_urls>"]}"#,
+        ).unwrap();
+
+        let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        rt.sync(&[
+            ("ext_mv3".into(), ext_mv3.clone(), true, false),
+            ("ext_mv2".into(), ext_mv2, true, false),
+            ("ext_all".into(), ext_all, true, false),
+        ]);
+
+        assert!(rt.has_host_permission("ext_mv3", "https://api.example.com/v1"));
+        assert!(!rt.has_host_permission("ext_mv3", "https://other.example.com/v1"));
+        assert!(rt.has_host_permission("ext_mv2", "https://sub.docs.example/guide"));
+        assert!(!rt.has_host_permission("ext_mv2", "http://sub.docs.example/guide"));
+        assert!(rt.has_host_permission("ext_all", "https://anything.example/x"));
+        assert!(!rt.has_host_permission("ext_all", "chrome://settings"));
+
+        rt.handle_rpc("ext_mv3", "permissions.request", json!({"origins":["*://dyn.example/*"]}), &mut |_| {}).unwrap();
+        assert!(rt.has_host_permission("ext_mv3", "http://dyn.example/a"));
+        rt.handle_rpc("ext_mv3", "permissions.remove", json!({"origins":["*://dyn.example/*"]}), &mut |_| {}).unwrap();
+        assert!(!rt.has_host_permission("ext_mv3", "http://dyn.example/a"));
+
+        rt.handle_rpc("ext_mv3", "contextMenus.create", json!({"id":"ed","title":"Insert Emoji","contexts":["editable"]}), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_mv3", "contextMenus.create", json!({"id":"vid","title":"Save Video","contexts":["video"],"targetUrlPatterns":["https://media.example/*.mp4"]}), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_mv3", "contextMenus.create", json!({"id":"aud","title":"Save Audio","contexts":["audio"]}), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_mv3", "contextMenus.create", json!({"id":"sel","title":"Lookup '%s'","contexts":["selection"],"type":"checkbox","checked":true}), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_mv3", "contextMenus.create", json!({"id":"r1","title":"Opt 1","contexts":["page"],"type":"radio","checked":true}), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_mv3", "contextMenus.create", json!({"id":"r2","title":"Opt 2","contexts":["page"],"type":"radio","checked":true}), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_mv3", "contextMenus.create", json!({"id":"parent","title":"Parent","contexts":["all"]}), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_mv3", "contextMenus.create", json!({"id":"child","title":"Child","parentId":"parent","contexts":["all"]}), &mut |_| {}).unwrap();
+
+        assert_eq!(rt.context_menu_item("ext_mv3", "r1").unwrap()["checked"], false);
+        assert_eq!(rt.context_menu_item("ext_mv3", "r2").unwrap()["checked"], true);
+        assert_eq!(rt.context_menu_item("ext_mv3", "sel").unwrap()["type"], "checkbox");
+        assert_eq!(rt.context_menu_item("ext_mv3", "child").unwrap()["parentId"], "parent");
+
+        let ed_ids: Vec<String> = rt
+            .context_menus_for_ext("https://site.example/", false, None, None, None, true)
+            .into_iter()
+            .map(|(_, id, _)| id)
+            .collect();
+        assert_eq!(ed_ids, vec!["ed", "parent", "child"]);
+
+        let vid_ok: Vec<String> = rt
+            .context_menus_for_ext("https://site.example/", false, None, Some("https://media.example/clip.mp4"), Some("video"), false)
+            .into_iter()
+            .map(|(_, id, _)| id)
+            .collect();
+        assert_eq!(vid_ok, vec!["vid", "parent", "child"]);
+
+        let vid_miss: Vec<String> = rt
+            .context_menus_for_ext("https://site.example/", false, None, Some("https://other.example/clip.mp4"), Some("video"), false)
+            .into_iter()
+            .map(|(_, id, _)| id)
+            .collect();
+        assert_eq!(vid_miss, vec!["parent", "child"]);
+
+        let aud_ok: Vec<String> = rt
+            .context_menus_for_ext("https://site.example/", false, None, Some("https://media.example/a.mp3"), Some("audio"), false)
+            .into_iter()
+            .map(|(_, id, _)| id)
+            .collect();
+        assert_eq!(aud_ok, vec!["aud", "parent", "child"]);
+
+        assert_eq!(format_context_menu_title("Lookup '%s'", Some("hello   world")), "Lookup 'hello world'");
+        assert_eq!(
+            format_context_menu_title("Lookup '%s'", Some("1234567890123456789012345678901234567890")),
+            "Lookup '12345678901234567890123456789012...'"
+        );
+        assert_eq!(format_context_menu_title("Lookup '%s'", None), "Lookup '%s'");
+
+        let mut cmds = Vec::new();
+        assert_eq!(
+            rt.handle_rpc_with_reply("ext_mv3", "tabs.captureVisibleTab", json!({"windowId": 1, "options": {"format": "jpeg"}}), None, 91, &mut |c| cmds.push(c)).unwrap(),
+            None
+        );
+        assert_eq!(
+            rt.handle_rpc_with_reply("ext_mv3", "tabs.captureVisibleTab", json!({"windowId": -2}), None, 92, &mut |c| cmds.push(c)).unwrap(),
+            None
+        );
+        assert_eq!(
+            rt.handle_rpc_with_reply("ext_mv3", "tabs.captureVisibleTab", json!({"tabId": 42, "format": "png"}), None, 93, &mut |c| cmds.push(c)).unwrap(),
+            None
+        );
+        assert!(cmds.iter().any(|c| matches!(c, HostCmd::CaptureVisibleTab { tab_id: None, format, reply_id: 91 } if format == "jpeg")));
+        assert!(cmds.iter().any(|c| matches!(c, HostCmd::CaptureVisibleTab { tab_id: None, format, reply_id: 92 } if format == "png")));
+        assert!(cmds.iter().any(|c| matches!(c, HostCmd::CaptureVisibleTab { tab_id: Some(42), format, reply_id: 93 } if format == "png")));
+
+        rt.sync(&[("ext_mv3".into(), ext_mv3, false, false)]);
+        assert!(!rt.has_host_permission("ext_mv3", "https://api.example.com/v1"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

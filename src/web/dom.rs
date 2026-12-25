@@ -15,6 +15,7 @@ pub struct ElemData {
     pub attrs: Vec<(String, String)>,
     pub value: String,
     pub checked: bool,
+    pub selected_option: Option<NodeId>,
 }
 
 impl ElemData {
@@ -116,6 +117,13 @@ impl CanvasBuffer {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedFile {
+    pub name: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Document {
     pub nodes: Vec<Node>,
@@ -124,6 +132,7 @@ pub struct Document {
     pub mutations: Vec<DomMutation>,
     pub mutation_logging: bool,
     pub canvases: HashMap<NodeId, CanvasBuffer>,
+    pub file_inputs: HashMap<NodeId, Vec<SelectedFile>>,
 }
 
 impl Default for Document {
@@ -147,6 +156,7 @@ impl Document {
             mutations: Vec::new(),
             mutation_logging: false,
             canvases: HashMap::new(),
+            file_inputs: HashMap::new(),
         }
     }
 
@@ -194,6 +204,7 @@ impl Document {
                 attrs: norm_attrs,
                 value,
                 checked,
+                selected_option: None,
             }),
             shadow_root: None,
         });
@@ -211,6 +222,7 @@ impl Document {
                 attrs: Vec::new(),
                 value: String::new(),
                 checked: false,
+                selected_option: None,
             }),
             shadow_root: None,
         });
@@ -542,8 +554,9 @@ impl Document {
                 e.checked = false;
                 changed = true;
             }
-            if low == "value" && !e.value.is_empty() {
+            if low == "value" && (!e.value.is_empty() || e.selected_option.is_some()) {
                 e.value.clear();
+                e.selected_option = None;
                 changed = true;
             }
             if e.attrs.len() != before {
@@ -927,9 +940,9 @@ impl Document {
         None
     }
 
-    pub fn effective_img_src(&self, img_id: NodeId, dpr: f32) -> Option<String> {
+    pub fn effective_img_src_with_density(&self, img_id: NodeId, dpr: f32) -> Option<(String, f32)> {
         let e = self.elem(img_id)?;
-        let mut unsupported_fallback: Option<String> = None;
+        let mut unsupported_fallback: Option<(String, f32)> = None;
         if let Some(pid) = self.parent_of(img_id) {
             if self.elem(pid).is_some_and(|pe| pe.tag == "picture") {
                 for cid in self.element_children_of(pid) {
@@ -951,26 +964,30 @@ impl Document {
                             ce.get_attr("src")
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
-                                .map(String::from)
+                                .map(|s| (s.to_string(), 1.0))
                         });
-                    if let Some(url) = cand {
+                    if let Some(pair) = cand {
                         if supported {
-                            return Some(url);
+                            return Some(pair);
                         }
                         if unsupported_fallback.is_none() {
-                            unsupported_fallback = Some(url);
+                            unsupported_fallback = Some(pair);
                         }
                     }
                 }
             }
         }
-        if let Some(url) = e.get_attr("srcset").and_then(|s| pick_srcset_candidate(s, dpr)) {
-            return Some(url);
+        if let Some(pair) = e.get_attr("srcset").and_then(|s| pick_srcset_candidate(s, dpr)) {
+            return Some(pair);
         }
         if let Some(src) = e.get_attr("src").map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(src.to_string());
+            return Some((src.to_string(), 1.0));
         }
         unsupported_fallback
+    }
+
+    pub fn effective_img_src(&self, img_id: NodeId, dpr: f32) -> Option<String> {
+        self.effective_img_src_with_density(img_id, dpr).map(|(s, _)| s)
     }
 
     pub fn meta_refresh_ms(&self) -> Option<(u64, Option<String>)> {
@@ -1792,13 +1809,189 @@ impl Document {
         false
     }
 
+    pub fn set_file_input(&mut self, id: NodeId, files: Vec<SelectedFile>) {
+        let next_val = files
+            .first()
+            .map(|f| format!("C:\\fakepath\\{}", f.name))
+            .unwrap_or_default();
+        if files.is_empty() {
+            self.file_inputs.remove(&id);
+        } else {
+            self.file_inputs.insert(id, files);
+        }
+        if let Some(e) = self.elem_mut(id) {
+            e.value = next_val;
+        }
+        self.mutation_ver = self.mutation_ver.wrapping_add(1);
+    }
+
+    pub fn get_file_input(&self, id: NodeId) -> &[SelectedFile] {
+        self.file_inputs.get(&id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn form_owner(&self, id: NodeId) -> Option<NodeId> {
+        let e = self.elem(id)?;
+        if let Some(fid) = e.get_attr("form").filter(|s| !s.is_empty()) {
+            let target = self.get_element_by_id(fid)?;
+            return self
+                .elem(target)
+                .is_some_and(|te| te.tag == "form")
+                .then_some(target);
+        }
+        self.closest_tag(id, "form")
+    }
+
+    pub fn set_radio_checked(&mut self, id: NodeId, checked: bool) {
+        let radio_name = {
+            let Some(e) = self.elem_mut(id) else {
+                return;
+            };
+            e.checked = checked;
+            if checked
+                && e.tag == "input"
+                && e.get_attr("type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+            {
+                e.get_attr("name")
+                    .filter(|n| !n.is_empty())
+                    .map(String::from)
+            } else {
+                None
+            }
+        };
+        if let Some(name) = radio_name {
+            let owner = self.form_owner(id);
+            let siblings: Vec<NodeId> = self
+                .iter_elements(self.root)
+                .into_iter()
+                .filter(|&other| {
+                    other != id
+                        && self.elem(other).is_some_and(|oe| {
+                            oe.tag == "input"
+                                && oe
+                                    .get_attr("type")
+                                    .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+                                && oe.get_attr("name") == Some(name.as_str())
+                        })
+                        && self.form_owner(other) == owner
+                })
+                .collect();
+            for other in siblings {
+                if let Some(oe) = self.elem_mut(other) {
+                    oe.checked = false;
+                }
+            }
+        }
+        self.mutation_ver = self.mutation_ver.wrapping_add(1);
+    }
+
+    fn select_option_nodes(&self, sel_id: NodeId) -> Vec<NodeId> {
+        self.iter_elements(sel_id)
+            .into_iter()
+            .filter(|&oid| oid != sel_id && self.elem(oid).is_some_and(|oe| oe.tag == "option"))
+            .collect()
+    }
+
+    fn option_value(&self, oid: NodeId) -> String {
+        let Some(oe) = self.elem(oid) else {
+            return String::new();
+        };
+        oe.get_attr("value")
+            .map(String::from)
+            .unwrap_or_else(|| self.text_content(oid).trim().to_string())
+    }
+
+    pub fn set_select_index(&mut self, sel_id: NodeId, idx: usize) -> bool {
+        if !self.elem(sel_id).is_some_and(|e| e.tag == "select") {
+            return false;
+        }
+        let opts = self.select_option_nodes(sel_id);
+        let Some(&oid) = opts.get(idx) else {
+            return false;
+        };
+        let val = self.option_value(oid);
+        if let Some(e) = self.elem_mut(sel_id) {
+            e.value = val;
+            e.selected_option = Some(oid);
+            self.mutation_ver = self.mutation_ver.wrapping_add(1);
+            return true;
+        }
+        false
+    }
+
+    pub fn set_select_value(&mut self, sel_id: NodeId, val: &str) -> bool {
+        if !self.elem(sel_id).is_some_and(|e| e.tag == "select") {
+            return false;
+        }
+        let opts = self.select_option_nodes(sel_id);
+        let picked = opts
+            .iter()
+            .copied()
+            .find(|&oid| self.option_value(oid) == val)
+            .or_else(|| {
+                if !val.is_empty() {
+                    opts.iter()
+                        .copied()
+                        .find(|&oid| self.text_content(oid).trim() == val)
+                } else {
+                    None
+                }
+            });
+        let Some(oid) = picked else {
+            return false;
+        };
+        let opt_val = self.option_value(oid);
+        if let Some(e) = self.elem_mut(sel_id) {
+            e.value = opt_val;
+            e.selected_option = Some(oid);
+            self.mutation_ver = self.mutation_ver.wrapping_add(1);
+            return true;
+        }
+        false
+    }
+
+    pub fn selected_option_node(&self, sel_id: NodeId) -> Option<NodeId> {
+        let e = self.elem(sel_id)?;
+        let opts = self.select_option_nodes(sel_id);
+        if opts.is_empty() {
+            return None;
+        }
+        if let Some(oid) = e.selected_option {
+            if opts.contains(&oid) && self.option_value(oid) == e.value {
+                return Some(oid);
+            }
+        }
+        if !e.value.is_empty() {
+            if let Some(oid) = opts
+                .iter()
+                .copied()
+                .find(|&oid| self.option_value(oid) == e.value)
+                .or_else(|| {
+                    opts.iter()
+                        .copied()
+                        .find(|&oid| self.text_content(oid).trim() == e.value)
+                })
+            {
+                return Some(oid);
+            }
+        }
+        if let Some(pos) = opts.iter().rposition(|&oid| {
+            !self.is_control_disabled(oid)
+                && self.elem(oid).is_some_and(|oe| oe.get_attr("selected").is_some())
+        }) {
+            return Some(opts[pos]);
+        }
+        opts.into_iter().find(|&oid| !self.is_control_disabled(oid))
+    }
+
     pub fn collect_form_data(&self, form: NodeId, submit_btn: Option<NodeId>) -> Vec<(String, String)> {
         let mut out = Vec::new();
-        for id in self.iter_elements(form) {
+        for id in self.iter_elements(self.root) {
             let Some(e) = self.elem(id) else { continue };
-            if matches!(e.tag.as_str(), "input" | "textarea" | "select" | "button")
-                && self.is_control_disabled(id)
-            {
+            if !matches!(e.tag.as_str(), "input" | "textarea" | "select" | "button") {
+                continue;
+            }
+            if self.form_owner(id) != Some(form) || self.is_control_disabled(id) {
                 continue;
             }
             let Some(name) = e.get_attr("name").filter(|n| !n.is_empty()) else { continue };
@@ -1827,34 +2020,10 @@ impl Document {
                     }
                 }
                 "select" => {
-                    let mut picked = if e.value.is_empty() {
-                        None
-                    } else {
-                        Some(e.value.clone())
-                    };
-                    let mut first_enabled = None;
-                    if picked.is_none() {
-                        for oid in self.iter_elements(id) {
-                            if let Some(oe) = self.elem(oid).filter(|o| o.tag == "option") {
-                                if self.is_control_disabled(oid) {
-                                    continue;
-                                }
-                                let opt_val = || {
-                                    oe.get_attr("value")
-                                        .map(String::from)
-                                        .unwrap_or_else(|| self.text_content(oid).trim().to_string())
-                                };
-                                if oe.get_attr("selected").is_some() {
-                                    picked = Some(opt_val());
-                                }
-                                if first_enabled.is_none() {
-                                    first_enabled = Some(opt_val());
-                                }
-                            }
+                    if let Some(oid) = self.selected_option_node(id) {
+                        if !self.is_control_disabled(oid) {
+                            out.push((name.to_string(), self.option_value(oid)));
                         }
-                    }
-                    if let Some(v) = picked.or(first_enabled) {
-                        out.push((name.to_string(), v));
                     }
                 }
                 _ => {}
@@ -1982,10 +2151,10 @@ fn is_supported_img_mime(raw: &str) -> (bool, bool) {
     (true, supported)
 }
 
-fn pick_srcset_candidate(srcset: &str, dpr: f32) -> Option<String> {
+fn pick_srcset_candidate(srcset: &str, dpr: f32) -> Option<(String, f32)> {
     let b = srcset.as_bytes();
     let mut i = 0usize;
-    let mut cands: Vec<(&str, f32)> = Vec::new();
+    let mut cands: Vec<(&str, f32, f32)> = Vec::new();
     while i < b.len() {
         while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b',') {
             i += 1;
@@ -2001,7 +2170,7 @@ fn pick_srcset_candidate(srcset: &str, dpr: f32) -> Option<String> {
         if raw_url.ends_with(',') {
             let url = raw_url.trim_end_matches(',');
             if !url.is_empty() {
-                cands.push((url, 1.0));
+                cands.push((url, 1.0, 1.0));
             }
             continue;
         }
@@ -2026,8 +2195,8 @@ fn pick_srcset_candidate(srcset: &str, dpr: f32) -> Option<String> {
         if raw_url.is_empty() {
             continue;
         }
-        let score = if desc.is_empty() {
-            Some(1.0f32)
+        let parsed_pair = if desc.is_empty() {
+            Some((1.0f32, 1.0f32))
         } else {
             let mut parsed = None;
             for tok in desc.split_whitespace() {
@@ -2035,14 +2204,14 @@ fn pick_srcset_candidate(srcset: &str, dpr: f32) -> Option<String> {
                 if let Some(num) = tl.strip_suffix('x') {
                     if let Ok(v) = num.parse::<f32>() {
                         if v.is_finite() && v > 0.0 {
-                            parsed = Some(v);
+                            parsed = Some((v, v));
                             break;
                         }
                     }
                 } else if let Some(num) = tl.strip_suffix('w') {
                     if let Ok(v) = num.parse::<f32>() {
                         if v.is_finite() && v > 0.0 {
-                            parsed = Some(v / 800.0);
+                            parsed = Some((v / 800.0, 1.0));
                             break;
                         }
                     }
@@ -2050,26 +2219,26 @@ fn pick_srcset_candidate(srcset: &str, dpr: f32) -> Option<String> {
             }
             parsed
         };
-        if let Some(sc) = score {
-            cands.push((raw_url, sc));
+        if let Some((sc, density)) = parsed_pair {
+            cands.push((raw_url, sc, density));
         }
     }
     if cands.is_empty() {
         return None;
     }
     let target = if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 };
-    let mut best_ge: Option<(&str, f32)> = None;
-    let mut best_lt: Option<(&str, f32)> = None;
-    for (url, sc) in cands {
+    let mut best_ge: Option<(&str, f32, f32)> = None;
+    let mut best_lt: Option<(&str, f32, f32)> = None;
+    for (url, sc, density) in cands {
         if sc >= target {
-            if best_ge.is_none_or(|(_, bsc)| sc < bsc) {
-                best_ge = Some((url, sc));
+            if best_ge.is_none_or(|(_, bsc, _)| sc < bsc) {
+                best_ge = Some((url, sc, density));
             }
-        } else if best_lt.is_none_or(|(_, bsc)| sc > bsc) {
-            best_lt = Some((url, sc));
+        } else if best_lt.is_none_or(|(_, bsc, _)| sc > bsc) {
+            best_lt = Some((url, sc, density));
         }
     }
-    best_ge.or(best_lt).map(|(u, _)| u.to_string())
+    best_ge.or(best_lt).map(|(u, _, d)| (u.to_string(), d))
 }
 
 fn is_untranslatable_elem(e: &ElemData) -> bool {
@@ -2957,5 +3126,158 @@ mod tests {
         assert_eq!(items[1]["src"], "blob:https://example.com/aud-1");
         assert_eq!(items[1]["kind"], "audio");
         assert_eq!(items[1]["p"], true);
+    }
+
+    #[test]
+    fn pass3_wave1b_form_owner_radio_select_file_and_density() {
+        let mut doc = html::parse_html(
+            r##"<!doctype html><html><body>
+              <input id="before" name="a" value="1" form="f1">
+              <div id="not-form"></div>
+              <form id="f1">
+                <input id="inside" name="b" value="2">
+                <input id="reassigned" name="c" value="3" form="f2">
+                <input id="bad-owner" name="d" value="4" form="not-form">
+                <input id="missing-owner" name="e" value="5" form="does-not-exist">
+                <input id="empty-owner" name="f" value="6" form="">
+                <input id="rf1" type="radio" name="grp" value="f1a" checked>
+                <input id="rf2" type="radio" name="grp" value="f1b">
+                <select id="sel" name="choice">
+                  <option id="opt-empty" value="">None</option>
+                  <option id="opt-1" value="one" selected>One</option>
+                  <option id="opt-2" value="two" selected>Two</option>
+                </select>
+                <input id="fi" type="file" name="upload">
+              </form>
+              <form id="f2">
+                <input id="rf3" type="radio" name="grp" value="f2a" checked>
+              </form>
+              <input id="after" name="g" value="7" form="f1">
+              <input id="ext-radio" type="radio" name="grp" value="f1ext" form="f1">
+              <input id="loose1" type="radio" name="grp" value="l1" checked>
+              <input id="loose2" type="radio" name="grp" value="l2">
+              <picture>
+                <source type="image/webp" srcset="pic1.webp 1x, pic2.webp 2x">
+                <img id="img-pic" src="fallback.jpg">
+              </picture>
+              <img id="img-2x" srcset="hi.png 2x" src="lo.png">
+              <img id="img-w" srcset="a.jpg 800w, b.jpg 1600w" src="c.jpg">
+              <img id="img-plain" src="plain.png">
+            </body></html>"##,
+        );
+
+        let f1 = doc.get_element_by_id("f1").unwrap();
+        let f2 = doc.get_element_by_id("f2").unwrap();
+        let before = doc.get_element_by_id("before").unwrap();
+        let inside = doc.get_element_by_id("inside").unwrap();
+        let reassigned = doc.get_element_by_id("reassigned").unwrap();
+        let bad_owner = doc.get_element_by_id("bad-owner").unwrap();
+        let missing_owner = doc.get_element_by_id("missing-owner").unwrap();
+        let empty_owner = doc.get_element_by_id("empty-owner").unwrap();
+        let after = doc.get_element_by_id("after").unwrap();
+        let loose1 = doc.get_element_by_id("loose1").unwrap();
+        let loose2 = doc.get_element_by_id("loose2").unwrap();
+        let rf1 = doc.get_element_by_id("rf1").unwrap();
+        let rf2 = doc.get_element_by_id("rf2").unwrap();
+        let rf3 = doc.get_element_by_id("rf3").unwrap();
+        let ext_radio = doc.get_element_by_id("ext-radio").unwrap();
+        let sel = doc.get_element_by_id("sel").unwrap();
+        let opt_empty = doc.get_element_by_id("opt-empty").unwrap();
+        let opt_2 = doc.get_element_by_id("opt-2").unwrap();
+        let fi = doc.get_element_by_id("fi").unwrap();
+
+        assert_eq!(doc.form_owner(before), Some(f1));
+        assert_eq!(doc.form_owner(inside), Some(f1));
+        assert_eq!(doc.form_owner(reassigned), Some(f2));
+        assert_eq!(doc.form_owner(bad_owner), None);
+        assert_eq!(doc.form_owner(missing_owner), None);
+        assert_eq!(doc.form_owner(empty_owner), Some(f1));
+        assert_eq!(doc.form_owner(after), Some(f1));
+        assert_eq!(doc.form_owner(loose1), None);
+
+        assert_eq!(doc.selected_option_node(sel), Some(opt_2));
+        assert_eq!(
+            doc.collect_form_data(f1, None),
+            vec![
+                ("a".into(), "1".into()),
+                ("b".into(), "2".into()),
+                ("f".into(), "6".into()),
+                ("grp".into(), "f1a".into()),
+                ("choice".into(), "two".into()),
+                ("upload".into(), "".into()),
+                ("g".into(), "7".into()),
+            ]
+        );
+        assert_eq!(
+            doc.collect_form_data(f2, None),
+            vec![("c".into(), "3".into()), ("grp".into(), "f2a".into())]
+        );
+
+        doc.set_radio_checked(loose2, true);
+        assert!(!doc.elem(loose1).unwrap().checked);
+        assert!(doc.elem(loose2).unwrap().checked);
+        assert!(doc.elem(loose1).unwrap().get_attr("checked").is_some());
+        assert!(doc.elem(loose2).unwrap().get_attr("checked").is_none());
+        assert!(doc.elem(rf1).unwrap().checked);
+        assert!(doc.elem(rf3).unwrap().checked);
+
+        doc.set_radio_checked(ext_radio, true);
+        assert!(!doc.elem(rf1).unwrap().checked);
+        assert!(!doc.elem(rf2).unwrap().checked);
+        assert!(doc.elem(ext_radio).unwrap().checked);
+        assert!(doc.elem(rf1).unwrap().get_attr("checked").is_some());
+        assert!(doc.elem(rf3).unwrap().checked);
+        assert!(doc.elem(loose2).unwrap().checked);
+
+        assert!(doc.set_select_index(sel, 0));
+        assert_eq!(doc.selected_option_node(sel), Some(opt_empty));
+        assert_eq!(doc.elem(sel).unwrap().value, "");
+        assert!(!doc.set_select_index(sel, 99));
+        let f1_after_empty = doc.collect_form_data(f1, None);
+        assert!(f1_after_empty.contains(&("choice".into(), "".into())));
+
+        assert!(doc.set_select_value(sel, "one"));
+        assert_eq!(doc.elem(sel).unwrap().value, "one");
+        assert!(doc.set_select_value(sel, ""));
+        assert_eq!(doc.selected_option_node(sel), Some(opt_empty));
+        assert!(!doc.set_select_value(sel, "missing"));
+
+        let v0 = doc.mutation_ver;
+        doc.set_file_input(
+            fi,
+            vec![SelectedFile {
+                name: "report.pdf".into(),
+                mime: "application/pdf".into(),
+                bytes: vec![1, 2, 3],
+            }],
+        );
+        assert_eq!(doc.mutation_ver, v0.wrapping_add(1));
+        assert_eq!(doc.elem(fi).unwrap().value, "C:\\fakepath\\report.pdf");
+        assert_eq!(doc.get_file_input(fi).len(), 1);
+        assert_eq!(doc.get_file_input(fi)[0].name, "report.pdf");
+        doc.set_file_input(fi, Vec::new());
+        assert_eq!(doc.elem(fi).unwrap().value, "");
+        assert!(doc.get_file_input(fi).is_empty());
+
+        let img_pic = doc.get_element_by_id("img-pic").unwrap();
+        let img_2x = doc.get_element_by_id("img-2x").unwrap();
+        let img_w = doc.get_element_by_id("img-w").unwrap();
+        let img_plain = doc.get_element_by_id("img-plain").unwrap();
+        assert_eq!(
+            doc.effective_img_src_with_density(img_pic, 2.0),
+            Some(("pic2.webp".into(), 2.0))
+        );
+        assert_eq!(
+            doc.effective_img_src_with_density(img_2x, 1.0),
+            Some(("hi.png".into(), 2.0))
+        );
+        assert_eq!(
+            doc.effective_img_src_with_density(img_w, 2.0),
+            Some(("b.jpg".into(), 1.0))
+        );
+        assert_eq!(
+            doc.effective_img_src_with_density(img_plain, 2.0),
+            Some(("plain.png".into(), 1.0))
+        );
     }
 }
