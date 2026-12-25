@@ -318,6 +318,12 @@ enum ClassItem {
 }
 
 #[derive(Clone, Debug)]
+struct SeqData {
+    nodes: Vec<Node>,
+    det: Vec<bool>,
+}
+
+#[derive(Clone, Debug)]
 enum Node {
     Lit(char),
     Surrogate,
@@ -327,12 +333,17 @@ enum Node {
     WordBound,
     NonWordBound,
     Class { negated: bool, items: Vec<ClassItem> },
-    Seq(Vec<Node>),
+    Seq(SeqData),
     Alt(Vec<Node>),
     Group { index: usize, inner: Box<Node> },
     NonCap(Box<Node>),
     Lookahead { positive: bool, inner: Box<Node> },
-    Lookbehind { positive: bool, inner: Box<Node> },
+    Lookbehind {
+        positive: bool,
+        inner: Box<Node>,
+        min_len: usize,
+        max_len: Option<usize>,
+    },
     BackRef(usize),
     Repeat {
         inner: Box<Node>,
@@ -341,6 +352,8 @@ enum Node {
         greedy: bool,
         cap_start: usize,
         cap_end: usize,
+        simple_atom: bool,
+        deterministic: bool,
     },
 }
 
@@ -363,10 +376,11 @@ impl JsRegex {
             named_groups: Vec::new(),
             depth: 0,
         };
-        let root = p.parse_alt()?;
+        let mut root = p.parse_alt()?;
         if p.pos != chars.len() {
             return Err("unexpected ')' in regex".into());
         }
+        analyze_node(&mut root);
         Ok(Self {
             pattern: pattern.to_string(),
             flags,
@@ -537,6 +551,7 @@ impl JsRegex {
         budget: &mut ExecBudget,
     ) -> Result<Option<usize>, String> {
         while let Node::NonCap(inner) = node {
+            budget.tick()?;
             node = inner;
         }
         match node {
@@ -610,9 +625,10 @@ impl JsRegex {
                 }
                 Ok(Some(pos + len))
             }
-            Node::Seq(nodes) => {
+            Node::Seq(seq) => {
+                budget.tick()?;
                 let mut cur = pos;
-                for item in nodes {
+                for item in &seq.nodes {
                     let Some(next) = self.match_deterministic(item, chars, cur, caps, budget)?
                     else {
                         return Ok(None);
@@ -622,6 +638,7 @@ impl JsRegex {
                 Ok(Some(cur))
             }
             Node::Alt(branches) => {
+                budget.tick()?;
                 for br in branches {
                     if let Some(next) = self.match_deterministic(br, chars, pos, caps, budget)? {
                         return Ok(Some(next));
@@ -629,24 +646,29 @@ impl JsRegex {
                 }
                 Ok(None)
             }
-            _ => Ok(None),
+            _ => {
+                budget.tick()?;
+                Ok(None)
+            }
         }
     }
 
     fn advance_seq_deterministic(
         &self,
-        nodes: &[Node],
+        seq: &SeqData,
         mut idx: usize,
         chars: &[char],
         mut pos: usize,
         caps: &[Option<(usize, usize)>],
         budget: &mut ExecBudget,
     ) -> Result<Option<(usize, usize)>, String> {
-        while idx < nodes.len() {
-            if deterministic_len(&nodes[idx]).is_none() {
+        while idx < seq.nodes.len() {
+            if !seq.det[idx] {
                 break;
             }
-            let Some(next_pos) = self.match_deterministic(&nodes[idx], chars, pos, caps, budget)?
+            budget.tick()?;
+            let Some(next_pos) =
+                self.match_deterministic(&seq.nodes[idx], chars, pos, caps, budget)?
             else {
                 return Ok(None);
             };
@@ -781,25 +803,25 @@ impl JsRegex {
                                 state = Step::Backtrack;
                             }
                         }
-                        Node::Seq(nodes) => {
+                        Node::Seq(seq) => {
                             match self
-                                .advance_seq_deterministic(nodes, 0, chars, pos, caps, budget)?
+                                .advance_seq_deterministic(seq, 0, chars, pos, caps, budget)?
                             {
                                 None => state = Step::Backtrack,
                                 Some((ci, new_pos)) => {
                                     pos = new_pos;
-                                    if ci >= nodes.len() {
+                                    if ci >= seq.nodes.len() {
                                         state = Step::Cont;
                                     } else {
-                                        if ci + 1 < nodes.len() {
+                                        if ci + 1 < seq.nodes.len() {
                                             push_cont(
                                                 &mut cont,
                                                 &mut cont_log,
                                                 !choices.is_empty(),
-                                                Cont::Seq(nodes, ci + 1),
+                                                Cont::Seq(seq, ci + 1),
                                             );
                                         }
-                                        state = Step::Node(&nodes[ci]);
+                                        state = Step::Node(&seq.nodes[ci]);
                                     }
                                 }
                             }
@@ -853,8 +875,13 @@ impl JsRegex {
                                 state = Step::Backtrack;
                             }
                         }
-                        Node::Lookbehind { positive, inner } => {
-                            let (min_len, max_len) = node_len_bounds(inner);
+                        Node::Lookbehind {
+                            positive,
+                            inner,
+                            min_len,
+                            max_len,
+                        } => {
+                            let (min_len, max_len) = (*min_len, *max_len);
                             let mut hit = false;
                             let mut winning_caps = None;
                             if min_len <= pos {
@@ -921,8 +948,10 @@ impl JsRegex {
                             greedy,
                             cap_start,
                             cap_end,
+                            simple_atom,
+                            deterministic,
                         } => {
-                            if is_simple_atom(inner) {
+                            if *simple_atom {
                                 let mut cur = pos;
                                 let mut matched = 0usize;
                                 let mut ok = true;
@@ -980,7 +1009,7 @@ impl JsRegex {
                                     pos = cur;
                                     state = Step::Cont;
                                 }
-                            } else if deterministic_len(inner).is_some() {
+                            } else if *deterministic {
                                 let mut cur = pos;
                                 let mut matched = 0usize;
                                 let mut ok = true;
@@ -1136,30 +1165,31 @@ impl JsRegex {
                     }
                 }
                 Step::Cont => {
+                    budget.tick()?;
                     let Some(head) = pop_cont(&mut cont, &mut cont_log, !choices.is_empty()) else {
                         *matched_end = Some(pos);
                         return Ok(true);
                     };
                     match head {
-                        Cont::Seq(nodes, idx) => {
+                        Cont::Seq(seq, idx) => {
                             match self.advance_seq_deterministic(
-                                nodes, idx, chars, pos, caps, budget,
+                                seq, idx, chars, pos, caps, budget,
                             )? {
                                 None => state = Step::Backtrack,
                                 Some((ci, new_pos)) => {
                                     pos = new_pos;
-                                    if ci >= nodes.len() {
+                                    if ci >= seq.nodes.len() {
                                         state = Step::Cont;
                                     } else {
-                                        if ci + 1 < nodes.len() {
+                                        if ci + 1 < seq.nodes.len() {
                                             push_cont(
                                                 &mut cont,
                                                 &mut cont_log,
                                                 !choices.is_empty(),
-                                                Cont::Seq(nodes, ci + 1),
+                                                Cont::Seq(seq, ci + 1),
                                             );
                                         }
-                                        state = Step::Node(&nodes[ci]);
+                                        state = Step::Node(&seq.nodes[ci]);
                                     }
                                 }
                             }
@@ -1207,6 +1237,7 @@ impl JsRegex {
                     }
                 }
                 Step::Backtrack => {
+                    budget.tick()?;
                     let Some(choice) = choices.pop() else {
                         return Ok(false);
                     };
@@ -1271,7 +1302,6 @@ impl JsRegex {
                             state = Step::Node(inner);
                         }
                         ChoiceAction::StepGreedy { min_pos, stride } => {
-                            budget.tick()?;
                             if pos > min_pos {
                                 choices.push(Choice {
                                     pos: pos - stride,
@@ -1287,7 +1317,6 @@ impl JsRegex {
                             matched,
                             max,
                         } => {
-                            budget.tick()?;
                             if max.is_none_or(|m| matched < m)
                                 && pos < chars.len()
                                 && self.matches_simple_atom(inner, chars, pos)
@@ -1310,7 +1339,6 @@ impl JsRegex {
                             matched,
                             max,
                         } => {
-                            budget.tick()?;
                             match self.match_deterministic(inner, chars, pos, caps, budget)? {
                                 Some(next) if next != pos => {
                                     pos = next;
@@ -1340,9 +1368,12 @@ impl JsRegex {
         }
     }
 
-    fn matches_simple_atom(&self, node: &Node, chars: &[char], pos: usize) -> bool {
+    fn matches_simple_atom(&self, mut node: &Node, chars: &[char], pos: usize) -> bool {
         if pos >= chars.len() {
             return false;
+        }
+        while let Node::NonCap(inner) = node {
+            node = inner;
         }
         match node {
             Node::Lit(target) => char_eq(chars[pos], *target, self.flags.ignore_case),
@@ -1351,7 +1382,6 @@ impl JsRegex {
             Node::Class { negated, items } => {
                 match_class(chars[pos], items, *negated, self.flags.ignore_case)
             }
-            Node::NonCap(inner) => self.matches_simple_atom(inner, chars, pos),
             _ => false,
         }
     }
@@ -1437,7 +1467,7 @@ enum Step<'a> {
 
 #[derive(Clone, Copy)]
 enum Cont<'a> {
-    Seq(&'a [Node], usize),
+    Seq(&'a SeqData, usize),
     EndGroup(usize),
     AssertEnd(usize),
     Repeat {
@@ -1541,7 +1571,10 @@ impl<'a> Parser<'a> {
         if items.len() == 1 {
             Ok(items.pop().unwrap())
         } else {
-            Ok(Node::Seq(items))
+            Ok(Node::Seq(SeqData {
+                nodes: items,
+                det: Vec::new(),
+            }))
         }
     }
 
@@ -1608,6 +1641,8 @@ impl<'a> Parser<'a> {
                             Ok(Node::Lookbehind {
                                 positive: true,
                                 inner: Box::new(inner),
+                                min_len: 0,
+                                max_len: Some(0),
                             })
                         }
                         Some('!') => {
@@ -1617,6 +1652,8 @@ impl<'a> Parser<'a> {
                             Ok(Node::Lookbehind {
                                 positive: false,
                                 inner: Box::new(inner),
+                                min_len: 0,
+                                max_len: Some(0),
                             })
                         }
                         _ => {
@@ -1924,6 +1961,8 @@ impl<'a> Parser<'a> {
             greedy,
             cap_start,
             cap_end,
+            simple_atom: false,
+            deterministic: false,
         })
     }
 
@@ -2013,47 +2052,154 @@ fn char_eq(a: char, b: char, icase: bool) -> bool {
         || a.to_lowercase().eq(b.to_lowercase())
 }
 
-fn is_simple_atom(node: &Node) -> bool {
-    match node {
-        Node::Lit(_) | Node::Surrogate | Node::Any | Node::Class { .. } => true,
-        Node::NonCap(inner) => is_simple_atom(inner),
-        _ => false,
-    }
+#[derive(Clone, Copy)]
+struct NodeMeta {
+    simple_atom: bool,
+    det_len: Option<Option<usize>>,
+    min_len: usize,
+    max_len: Option<usize>,
 }
 
-fn deterministic_len(mut node: &Node) -> Option<Option<usize>> {
-    while let Node::NonCap(inner) = node {
-        node = inner;
-    }
+fn analyze_node(node: &mut Node) -> NodeMeta {
     match node {
-        Node::Lit(_) | Node::Surrogate | Node::Any | Node::Class { .. } => Some(Some(1)),
-        Node::AnchorStart | Node::AnchorEnd | Node::WordBound | Node::NonWordBound => Some(Some(0)),
-        Node::BackRef(_) => Some(None),
-        Node::Seq(nodes) => {
-            let mut total: Option<usize> = Some(0);
-            for n in nodes {
-                let len = deterministic_len(n)?;
-                total = total.zip(len).and_then(|(a, b)| a.checked_add(b));
+        Node::Lit(_) | Node::Surrogate | Node::Any | Node::Class { .. } => NodeMeta {
+            simple_atom: true,
+            det_len: Some(Some(1)),
+            min_len: 1,
+            max_len: Some(1),
+        },
+        Node::AnchorStart | Node::AnchorEnd | Node::WordBound | Node::NonWordBound => NodeMeta {
+            simple_atom: false,
+            det_len: Some(Some(0)),
+            min_len: 0,
+            max_len: Some(0),
+        },
+        Node::BackRef(_) => NodeMeta {
+            simple_atom: false,
+            det_len: Some(None),
+            min_len: 0,
+            max_len: None,
+        },
+        Node::NonCap(inner) => analyze_node(inner),
+        Node::Seq(seq) => {
+            seq.det.clear();
+            seq.det.reserve(seq.nodes.len());
+            let mut det_total: Option<Option<usize>> = Some(Some(0));
+            let mut lo = 0usize;
+            let mut hi = Some(0usize);
+            for child in &mut seq.nodes {
+                let cm = analyze_node(child);
+                seq.det.push(cm.det_len.is_some());
+                det_total = match (det_total, cm.det_len) {
+                    (Some(a), Some(b)) => Some(a.zip(b).and_then(|(x, y)| x.checked_add(y))),
+                    _ => None,
+                };
+                lo = lo.saturating_add(cm.min_len);
+                hi = hi.zip(cm.max_len).and_then(|(a, b)| a.checked_add(b));
             }
-            Some(total)
+            NodeMeta {
+                simple_atom: false,
+                det_len: det_total,
+                min_len: lo,
+                max_len: hi,
+            }
         }
         Node::Alt(branches) => {
             if branches.is_empty() {
-                return Some(Some(0));
+                return NodeMeta {
+                    simple_atom: false,
+                    det_len: Some(Some(0)),
+                    min_len: 0,
+                    max_len: Some(0),
+                };
             }
-            let fixed = deterministic_len(&branches[0])??;
-            for b in &branches[1..] {
-                if deterministic_len(b)? != Some(fixed) {
-                    return None;
+            let mut fixed: Option<usize> = None;
+            let mut det_ok = true;
+            let mut min_lo = usize::MAX;
+            let mut max_hi = Some(0usize);
+            for (i, b) in branches.iter_mut().enumerate() {
+                let bm = analyze_node(b);
+                if det_ok {
+                    match bm.det_len {
+                        Some(Some(len)) => {
+                            if i == 0 {
+                                fixed = Some(len);
+                            } else if fixed != Some(len) {
+                                det_ok = false;
+                            }
+                        }
+                        _ => {
+                            det_ok = false;
+                        }
+                    }
                 }
+                min_lo = min_lo.min(bm.min_len);
+                max_hi = max_hi.zip(bm.max_len).map(|(a, c)| a.max(c));
             }
-            Some(Some(fixed))
+            NodeMeta {
+                simple_atom: false,
+                det_len: if det_ok { Some(fixed) } else { None },
+                min_len: min_lo,
+                max_len: max_hi,
+            }
         }
-        Node::NonCap(_) => unreachable!(),
-        Node::Group { .. }
-        | Node::Lookahead { .. }
-        | Node::Lookbehind { .. }
-        | Node::Repeat { .. } => None,
+        Node::Group { inner, .. } => {
+            let im = analyze_node(inner);
+            NodeMeta {
+                simple_atom: false,
+                det_len: None,
+                min_len: im.min_len,
+                max_len: im.max_len,
+            }
+        }
+        Node::Lookahead { inner, .. } => {
+            analyze_node(inner);
+            NodeMeta {
+                simple_atom: false,
+                det_len: None,
+                min_len: 0,
+                max_len: Some(0),
+            }
+        }
+        Node::Lookbehind {
+            inner,
+            min_len,
+            max_len,
+            ..
+        } => {
+            let im = analyze_node(inner);
+            *min_len = im.min_len;
+            *max_len = im.max_len;
+            NodeMeta {
+                simple_atom: false,
+                det_len: None,
+                min_len: 0,
+                max_len: Some(0),
+            }
+        }
+        Node::Repeat {
+            inner,
+            min,
+            max,
+            simple_atom,
+            deterministic,
+            ..
+        } => {
+            let im = analyze_node(inner);
+            *simple_atom = im.simple_atom;
+            *deterministic = im.det_len.is_some();
+            let lo = im.min_len.saturating_mul(*min);
+            let hi = match (im.max_len, *max) {
+                (Some(h), Some(m)) => h.checked_mul(m),
+                _ => None,
+            };
+            NodeMeta {
+                simple_atom: false,
+                det_len: None,
+                min_len: lo,
+                max_len: hi,
+            }
+        }
     }
 }
 
@@ -2071,49 +2217,6 @@ fn push_cp_range(start: u32, end: u32, items: &mut Vec<ClassItem>) {
         let lo = start.max(0xE000);
         if let (Some(lo_c), Some(hi_c)) = (char::from_u32(lo), char::from_u32(end)) {
             items.push(ClassItem::Range(lo_c, hi_c));
-        }
-    }
-}
-
-fn node_len_bounds(node: &Node) -> (usize, Option<usize>) {
-    match node {
-        Node::Lit(_) | Node::Surrogate | Node::Any | Node::Class { .. } => (1, Some(1)),
-        Node::AnchorStart
-        | Node::AnchorEnd
-        | Node::WordBound
-        | Node::NonWordBound
-        | Node::Lookahead { .. }
-        | Node::Lookbehind { .. } => (0, Some(0)),
-        Node::Seq(nodes) => nodes.iter().fold((0, Some(0)), |(lo, hi), n| {
-            let (nlo, nhi) = node_len_bounds(n);
-            (
-                lo.saturating_add(nlo),
-                hi.zip(nhi).and_then(|(a, b)| a.checked_add(b)),
-            )
-        }),
-        Node::Alt(branches) => {
-            if branches.is_empty() {
-                return (0, Some(0));
-            }
-            let mut min_lo = usize::MAX;
-            let mut max_hi = Some(0usize);
-            for b in branches {
-                let (blo, bhi) = node_len_bounds(b);
-                min_lo = min_lo.min(blo);
-                max_hi = max_hi.zip(bhi).map(|(a, c)| a.max(c));
-            }
-            (min_lo, max_hi)
-        }
-        Node::Group { inner, .. } | Node::NonCap(inner) => node_len_bounds(inner),
-        Node::BackRef(_) => (0, None),
-        Node::Repeat { inner, min, max, .. } => {
-            let (ilo, ihi) = node_len_bounds(inner);
-            let lo = ilo.saturating_mul(*min);
-            let hi = match (ihi, max) {
-                (Some(h), Some(m)) => h.checked_mul(*m),
-                _ => None,
-            };
-            (lo, hi)
         }
     }
 }
@@ -2929,5 +3032,28 @@ mod tests {
         let redos_in = format!("{}c", "a".repeat(30));
         let err = redos_re.exec_at(&redos_in, 0).unwrap_err();
         assert!(err.contains("step limit"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn pass8_regex_precomputed_metadata_and_metered_budget() {
+        let haystack = "a".repeat(50_000);
+
+        let det_pat = format!("a*(?:b{})", "a".repeat(50_000));
+        let det_re = JsRegex::compile(&det_pat, RegexFlags::default()).unwrap();
+        let det_err = det_re.exec_at(&haystack, 0).unwrap_err();
+        assert!(det_err.contains("step limit"), "unexpected error: {det_err}");
+
+        let lb_pat = format!("a*(?<=b{})", "a".repeat(50_000));
+        let lb_re = JsRegex::compile(&lb_pat, RegexFlags::default()).unwrap();
+        let lb_err = lb_re.exec_at(&haystack, 0).unwrap_err();
+        assert!(lb_err.contains("step limit"), "unexpected error: {lb_err}");
+
+        let empty_noncap_pat = format!(
+            "a*{}b",
+            format!("{}{}", "(?:".repeat(120), ")".repeat(120)).repeat(2_000)
+        );
+        let empty_re = JsRegex::compile(&empty_noncap_pat, RegexFlags::default()).unwrap();
+        let empty_err = empty_re.exec_at(&haystack, 0).unwrap_err();
+        assert!(empty_err.contains("step limit"), "unexpected error: {empty_err}");
     }
 }

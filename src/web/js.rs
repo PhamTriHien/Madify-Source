@@ -18,7 +18,7 @@ use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
 
 const MAX_STEPS: usize = 8_000_000;
-const MAX_DEPTH: usize = 256;
+const MAX_DEPTH: usize = 64;
 const MAX_MICROTASKS: usize = 50_000;
 const MAX_JSON_DEPTH: usize = 64;
 const WINDOW_NODE_ID: NodeId = NodeId(usize::MAX);
@@ -48,6 +48,21 @@ fn check_budget(ctx: &mut JsCtx) -> Result<(), JsErr> {
         return Err("script time limit exceeded".into());
     }
     Ok(())
+}
+
+#[inline]
+fn with_ctx_depth<T>(ctx: &mut JsCtx, f: impl FnOnce(&mut JsCtx) -> Result<T, JsErr>) -> Result<T, JsErr> {
+    if ctx.depth >= MAX_DEPTH {
+        return Err(JsErr::Throw(make_error_obj_with_proto(
+            ctx.protos.error_proto.clone(),
+            "RangeError",
+            "Maximum call stack size exceeded",
+        )));
+    }
+    ctx.depth += 1;
+    let res = f(ctx);
+    ctx.depth -= 1;
+    res
 }
 
 #[derive(Clone, Debug)]
@@ -270,6 +285,132 @@ pub struct JsProxy {
     pub target: JsVal,
     pub handler: Rc<RefCell<JsObject>>,
     pub revoked: bool,
+}
+
+fn drop_jsvals_iter(mut stack: Vec<JsVal>) {
+    while let Some(v) = stack.pop() {
+        match v {
+            JsVal::Arr(rc) => {
+                if let Ok(cell) = Rc::try_unwrap(rc) {
+                    let mut arr = cell.into_inner();
+                    stack.extend(arr.elems.drain(..));
+                    if let Some(mut m) = arr.props.take() {
+                        stack.extend(m.drain().map(|(_, v)| v));
+                    }
+                    if let Some(mut m) = arr.sym_props.take() {
+                        stack.extend(m.drain().map(|(_, v)| v));
+                    }
+                }
+            }
+            JsVal::Proxy(rc) => {
+                if let Ok(cell) = Rc::try_unwrap(rc) {
+                    let mut p = cell.into_inner();
+                    stack.push(std::mem::replace(&mut p.target, JsVal::Undef));
+                }
+            }
+            JsVal::Func(rc) => {
+                if let Ok(mut f) = Rc::try_unwrap(rc) {
+                    if let JsFunc::Bound { target, this_arg, args } = &mut f {
+                        stack.push(std::mem::replace(target, JsVal::Undef));
+                        stack.push(std::mem::replace(this_arg, JsVal::Undef));
+                        stack.extend(args.drain(..));
+                    }
+                }
+            }
+            JsVal::Promise(PromiseHandle(rc)) => {
+                if let Ok(cell) = Rc::try_unwrap(rc) {
+                    let mut inner = cell.into_inner();
+                    match &mut inner.state {
+                        PromiseState::Pending(reactions) => {
+                            for r in reactions.drain(..) {
+                                stack.push(JsVal::Promise(r.next));
+                                if let Some(ReactionTarget::Callback(cb)) = r.on_fulfill {
+                                    stack.push(cb);
+                                }
+                                if let Some(ReactionTarget::Callback(cb)) = r.on_reject {
+                                    stack.push(cb);
+                                }
+                            }
+                        }
+                        PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => {
+                            stack.push(std::mem::replace(v, JsVal::Undef));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Drop for JsArray {
+    fn drop(&mut self) {
+        if self.elems.is_empty() && self.props.is_none() && self.sym_props.is_none() {
+            return;
+        }
+        let mut stack = std::mem::take(&mut self.elems);
+        if let Some(mut m) = self.props.take() {
+            stack.extend(m.drain().map(|(_, v)| v));
+        }
+        if let Some(mut m) = self.sym_props.take() {
+            stack.extend(m.drain().map(|(_, v)| v));
+        }
+        drop_jsvals_iter(stack);
+    }
+}
+
+impl Drop for JsProxy {
+    fn drop(&mut self) {
+        if matches!(self.target, JsVal::Undef) {
+            return;
+        }
+        let t = std::mem::replace(&mut self.target, JsVal::Undef);
+        drop_jsvals_iter(vec![t]);
+    }
+}
+
+impl Drop for JsFunc {
+    fn drop(&mut self) {
+        if let JsFunc::Bound { target, this_arg, args } = self {
+            if matches!(target, JsVal::Undef) && matches!(this_arg, JsVal::Undef) && args.is_empty() {
+                return;
+            }
+            let mut stack = Vec::with_capacity(2 + args.len());
+            stack.push(std::mem::replace(target, JsVal::Undef));
+            stack.push(std::mem::replace(this_arg, JsVal::Undef));
+            stack.extend(args.drain(..));
+            drop_jsvals_iter(stack);
+        }
+    }
+}
+
+impl Drop for PromiseInner {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        match &mut self.state {
+            PromiseState::Pending(reactions) => {
+                if reactions.is_empty() {
+                    return;
+                }
+                for r in reactions.drain(..) {
+                    stack.push(JsVal::Promise(r.next));
+                    if let Some(ReactionTarget::Callback(cb)) = r.on_fulfill {
+                        stack.push(cb);
+                    }
+                    if let Some(ReactionTarget::Callback(cb)) = r.on_reject {
+                        stack.push(cb);
+                    }
+                }
+            }
+            PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => {
+                if matches!(v, JsVal::Undef) {
+                    return;
+                }
+                stack.push(std::mem::replace(v, JsVal::Undef));
+            }
+        }
+        drop_jsvals_iter(stack);
+    }
 }
 
 #[derive(Clone)]
@@ -794,9 +935,13 @@ impl JsVal {
     }
     pub fn to_str_val(&self) -> String {
         let mut seen = HashSet::new();
-        self.to_str_val_seen(&mut seen)
+        self.to_str_val_seen(&mut seen, 0)
     }
-    fn to_str_val_seen(&self, seen: &mut HashSet<usize>) -> String {
+    fn to_str_val_seen(&self, seen: &mut HashSet<usize>, depth: usize) -> String {
+        const MAX_STR_DEPTH: usize = 64;
+        if depth >= MAX_STR_DEPTH {
+            return String::new();
+        }
         match self {
             Self::Undef => "undefined".into(),
             Self::Null => "null".into(),
@@ -820,7 +965,7 @@ impl JsVal {
                 let elems = a.borrow().elems.clone();
                 let out = elems.iter().map(|v| match v {
                     Self::Undef | Self::Null => String::new(),
-                    x => x.to_str_val_seen(seen),
+                    x => x.to_str_val_seen(seen, depth + 1),
                 }).collect::<Vec<_>>().join(",");
                 seen.remove(&ptr);
                 out
@@ -844,7 +989,7 @@ impl JsVal {
                 let ptr = Rc::as_ptr(p) as usize;
                 if !seen.insert(ptr) { return String::new(); }
                 let t = p.borrow().target.clone();
-                let out = t.to_str_val_seen(seen);
+                let out = t.to_str_val_seen(seen, depth + 1);
                 seen.remove(&ptr);
                 out
             }
@@ -1525,100 +1670,127 @@ impl JsCtx {
         PromiseHandle(Rc::new(RefCell::new(PromiseInner { state: PromiseState::Pending(Vec::new()), handled: false })))
     }
     fn resolve_promise(&mut self, p: &PromiseHandle, val: JsVal) {
-        if let JsVal::Promise(inner) = val {
-            if Rc::ptr_eq(&p.0, &inner.0) {
-                self.reject_promise(p, make_error_obj("TypeError", "Chaining cycle detected"));
-                return;
-            }
-            let p1 = p.clone();
-            let p2 = p.clone();
-            self.promise_then_raw(
-                &inner,
-                Some(ReactionTarget::Callback(nf(move |c, _, a| { c.resolve_promise(&p1, a.into_iter().next().unwrap_or(JsVal::Undef)); Ok(JsVal::Undef) }))),
-                Some(ReactionTarget::Callback(nf(move |c, _, a| { c.reject_promise(&p2, a.into_iter().next().unwrap_or(JsVal::Undef)); Ok(JsVal::Undef) }))),
-                self.new_promise(),
-            );
-            return;
-        }
-        if matches!(val, JsVal::Obj(_) | JsVal::Func(_) | JsVal::Class(_) | JsVal::Proxy(_)) {
-            let then_res = get_prop(self, &val, "then");
-            match then_res {
-                Ok(then_fn) if matches!(then_fn, JsVal::Func(_) | JsVal::Class(_) | JsVal::Proxy(_)) => {
-                    let called = Rc::new(Cell::new(false));
-                    let c1 = called.clone();
-                    let p1 = p.clone();
-                    let res_cb = nf(move |c, _, a| {
-                        if c1.replace(true) { return Ok(JsVal::Undef); }
-                        c.resolve_promise(&p1, a.into_iter().next().unwrap_or(JsVal::Undef));
-                        Ok(JsVal::Undef)
-                    });
-                    let c2 = called.clone();
-                    let p2 = p.clone();
-                    let rej_cb = nf(move |c, _, a| {
-                        if c2.replace(true) { return Ok(JsVal::Undef); }
-                        c.reject_promise(&p2, a.into_iter().next().unwrap_or(JsVal::Undef));
-                        Ok(JsVal::Undef)
-                    });
-                    let p_err = p.clone();
-                    self.microtasks.push_back(Microtask::Call {
-                        func: nf(move |c, _, _| {
-                            if let Err(e) = call_val(c, &then_fn, val.clone(), vec![res_cb.clone(), rej_cb.clone()]) {
-                                if !called.replace(true) {
-                                    let err = e.to_js_with_proto(&c.protos.error_proto);
-                                    c.reject_promise(&p_err, err);
-                                }
-                            }
-                            Ok(JsVal::Undef)
-                        }),
-                        this: JsVal::Undef,
-                        args: Vec::new(),
-                        next: None,
-                    });
-                    return;
-                }
-                Err(e) => {
-                    let err = e.to_js_with_proto(&self.protos.error_proto);
-                    self.reject_promise(p, err);
-                    return;
-                }
-                _ => {}
-            }
-        }
-        let reactions = {
-            let mut g = p.0.borrow_mut();
-            match &mut g.state {
-                PromiseState::Pending(r) => {
-                    let old = std::mem::take(r);
-                    g.state = PromiseState::Fulfilled(val.clone());
-                    old
-                }
-                _ => return,
-            }
-        };
-        for r in reactions { self.enqueue_reaction(r, val.clone(), false); }
+        let mut queue = VecDeque::new();
+        queue.push_back((p.clone(), val, false));
+        self.drain_promise_settle_queue(queue);
     }
     fn reject_promise(&mut self, p: &PromiseHandle, reason: JsVal) {
-        let (reactions, track_unhandled) = {
-            let mut g = p.0.borrow_mut();
-            match &mut g.state {
-                PromiseState::Pending(r) => {
-                    let old = std::mem::take(r);
-                    g.state = PromiseState::Rejected(reason.clone());
-                    if !old.is_empty() {
-                        g.handled = true;
-                    }
-                    let track = old.is_empty() && !g.handled;
-                    (old, track)
-                }
-                _ => return,
-            }
-        };
-        if track_unhandled {
-            self.unhandled_rejections.push((p.clone(), reason.clone()));
-        }
-        for r in reactions { self.enqueue_reaction(r, reason.clone(), true); }
+        let mut queue = VecDeque::new();
+        queue.push_back((p.clone(), reason, true));
+        self.drain_promise_settle_queue(queue);
     }
-    fn enqueue_reaction(&mut self, r: PromiseReaction, val: JsVal, rejected: bool) {
+    fn drain_promise_settle_queue(&mut self, mut queue: VecDeque<(PromiseHandle, JsVal, bool)>) {
+        while let Some((p, val, rejected)) = queue.pop_front() {
+            if !rejected {
+                if !matches!(p.0.borrow().state, PromiseState::Pending(_)) {
+                    continue;
+                }
+                if let JsVal::Promise(inner) = val {
+                    if Rc::ptr_eq(&p.0, &inner.0) {
+                        let err = make_error_obj_with_proto(self.protos.error_proto.clone(), "TypeError", "Chaining cycle detected");
+                        queue.push_back((p, err, true));
+                        continue;
+                    }
+                    let p1 = p.clone();
+                    let p2 = p.clone();
+                    self.promise_then_raw(
+                        &inner,
+                        Some(ReactionTarget::Callback(nf(move |c, _, a| { c.resolve_promise(&p1, a.into_iter().next().unwrap_or(JsVal::Undef)); Ok(JsVal::Undef) }))),
+                        Some(ReactionTarget::Callback(nf(move |c, _, a| { c.reject_promise(&p2, a.into_iter().next().unwrap_or(JsVal::Undef)); Ok(JsVal::Undef) }))),
+                        self.new_promise(),
+                    );
+                    continue;
+                }
+                if matches!(val, JsVal::Obj(_) | JsVal::Func(_) | JsVal::Class(_) | JsVal::Proxy(_)) {
+                    let then_res = get_prop(self, &val, "then");
+                    match then_res {
+                        Ok(then_fn) if matches!(then_fn, JsVal::Func(_) | JsVal::Class(_) | JsVal::Proxy(_)) => {
+                            let called = Rc::new(Cell::new(false));
+                            let c1 = called.clone();
+                            let p1 = p.clone();
+                            let res_cb = nf(move |c, _, a| {
+                                if c1.replace(true) { return Ok(JsVal::Undef); }
+                                c.resolve_promise(&p1, a.into_iter().next().unwrap_or(JsVal::Undef));
+                                Ok(JsVal::Undef)
+                            });
+                            let c2 = called.clone();
+                            let p2 = p.clone();
+                            let rej_cb = nf(move |c, _, a| {
+                                if c2.replace(true) { return Ok(JsVal::Undef); }
+                                c.reject_promise(&p2, a.into_iter().next().unwrap_or(JsVal::Undef));
+                                Ok(JsVal::Undef)
+                            });
+                            let p_err = p.clone();
+                            self.microtasks.push_back(Microtask::Call {
+                                func: nf(move |c, _, _| {
+                                    if let Err(e) = call_val(c, &then_fn, val.clone(), vec![res_cb.clone(), rej_cb.clone()]) {
+                                        if !called.replace(true) {
+                                            let err = e.to_js_with_proto(&c.protos.error_proto);
+                                            c.reject_promise(&p_err, err);
+                                        }
+                                    }
+                                    Ok(JsVal::Undef)
+                                }),
+                                this: JsVal::Undef,
+                                args: Vec::new(),
+                                next: None,
+                            });
+                            continue;
+                        }
+                        Err(e) => {
+                            let err = e.to_js_with_proto(&self.protos.error_proto);
+                            queue.push_back((p, err, true));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                let reactions = {
+                    let mut g = p.0.borrow_mut();
+                    match &mut g.state {
+                        PromiseState::Pending(r) => {
+                            let old = std::mem::take(r);
+                            g.state = PromiseState::Fulfilled(val.clone());
+                            old
+                        }
+                        _ => continue,
+                    }
+                };
+                for r in reactions {
+                    self.enqueue_reaction_into(r, val.clone(), false, &mut queue);
+                }
+            } else {
+                let (reactions, track_unhandled) = {
+                    let mut g = p.0.borrow_mut();
+                    match &mut g.state {
+                        PromiseState::Pending(r) => {
+                            let old = std::mem::take(r);
+                            g.state = PromiseState::Rejected(val.clone());
+                            if !old.is_empty() {
+                                g.handled = true;
+                            }
+                            let track = old.is_empty() && !g.handled;
+                            (old, track)
+                        }
+                        _ => continue,
+                    }
+                };
+                if track_unhandled {
+                    self.unhandled_rejections.push((p, val.clone()));
+                }
+                for r in reactions {
+                    self.enqueue_reaction_into(r, val.clone(), true, &mut queue);
+                }
+            }
+        }
+    }
+    fn enqueue_reaction_into(
+        &mut self,
+        r: PromiseReaction,
+        val: JsVal,
+        rejected: bool,
+        queue: &mut VecDeque<(PromiseHandle, JsVal, bool)>,
+    ) {
         let target = if rejected { r.on_reject } else { r.on_fulfill };
         match target {
             Some(ReactionTarget::Callback(func)) => {
@@ -1630,8 +1802,15 @@ impl JsCtx {
                 }
             }
             None => {
-                if rejected { self.reject_promise(&r.next, val); } else { self.resolve_promise(&r.next, val); }
+                queue.push_back((r.next, val, rejected));
             }
+        }
+    }
+    fn enqueue_reaction(&mut self, r: PromiseReaction, val: JsVal, rejected: bool) {
+        let mut queue = VecDeque::new();
+        self.enqueue_reaction_into(r, val, rejected, &mut queue);
+        if !queue.is_empty() {
+            self.drain_promise_settle_queue(queue);
         }
     }
     fn promise_then_raw(&mut self, p: &PromiseHandle, on_fulfill: Option<ReactionTarget>, on_reject: Option<ReactionTarget>, next: PromiseHandle) {
@@ -6405,12 +6584,22 @@ fn make_port_obj(c: &mut JsCtx, ext_id: String, port_id: u64, name: String, send
 }
 
 fn object_to_string_tag(ctx: &mut JsCtx, v: &JsVal) -> String {
-    if let JsVal::Obj(o) = v {
-        if let Ok(JsVal::Str(tag)) = get_obj_prop_sym(ctx, o, SYM_TO_STRING_TAG, v.clone()) {
+    let mut cur = v.clone();
+    let mut seen = HashSet::new();
+    while let JsVal::Proxy(p) = &cur {
+        let ptr = Rc::as_ptr(p) as usize;
+        if !seen.insert(ptr) {
+            return "Object".into();
+        }
+        let next = p.borrow().target.clone();
+        cur = next;
+    }
+    if let JsVal::Obj(o) = &cur {
+        if let Ok(JsVal::Str(tag)) = get_obj_prop_sym(ctx, o, SYM_TO_STRING_TAG, cur.clone()) {
             return tag;
         }
     }
-    match v {
+    match &cur {
         JsVal::Undef => "Undefined".into(),
         JsVal::Null => "Null".into(),
         JsVal::Bool(_) => "Boolean".into(),
@@ -6425,10 +6614,7 @@ fn object_to_string_tag(ctx: &mut JsCtx, v: &JsVal) -> String {
         JsVal::Map(_) => "Map".into(),
         JsVal::Set(_) => "Set".into(),
         JsVal::Node(_) => "HTMLElement".into(),
-        JsVal::Proxy(p) => {
-            let t = p.borrow().target.clone();
-            object_to_string_tag(ctx, &t)
-        }
+        JsVal::Proxy(_) => "Object".into(),
         JsVal::Obj(o) => {
             let g = o.borrow();
             if g.props.contains_key("__madify_date_ms") { "Date".into() }
@@ -6504,36 +6690,54 @@ fn compile_function_ctor(ctx: &mut JsCtx, args: Vec<JsVal>) -> Result<JsVal, JsE
     let stmts = Parser::with_source(toks, &wrapped).parse_program().map_err(|e| JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "SyntaxError", &e)))?;
     let global = ctx.global.clone();
     match stmts.into_iter().next() {
-        Some(Stmt::Expr(Expr::Fn { name, params, body, is_async, is_arrow, is_gen, source })) => {
-            Ok(JsVal::Func(Rc::new(JsFunc::User {
-                name: name.unwrap_or_else(|| "anonymous".into()),
-                is_named_expr: false,
-                params,
-                body,
-                env: global,
-                is_async,
-                is_arrow,
-                is_gen,
-                bound_super: None,
-                source,
-                own: RefCell::new(None),
-                prototype: RefCell::new(None),
-            })))
-        }
+        Some(Stmt::Expr(mut expr)) => match &mut expr {
+            Expr::Fn { name, params, body, is_async, is_arrow, is_gen, source } => {
+                Ok(JsVal::Func(Rc::new(JsFunc::User {
+                    name: name.take().unwrap_or_else(|| "anonymous".into()),
+                    is_named_expr: false,
+                    params: std::mem::take(params),
+                    body: std::mem::take(body),
+                    env: global,
+                    is_async: *is_async,
+                    is_arrow: *is_arrow,
+                    is_gen: *is_gen,
+                    bound_super: None,
+                    source: std::mem::take(source),
+                    own: RefCell::new(None),
+                    prototype: RefCell::new(None),
+                })))
+            }
+            _ => Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "SyntaxError", "Invalid Function constructor"))),
+        },
         _ => Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "SyntaxError", "Invalid Function constructor"))),
     }
 }
 
+#[inline(never)]
+fn parse_eval_stmts(src: &str) -> Result<Vec<Stmt>, String> {
+    let tokens = lex_spanned_at(src, 0)?;
+    Parser::with_source(tokens, src).parse_program()
+}
+
 fn eval_code_in(ctx: &mut JsCtx, code_arg: JsVal, env: &EnvRef, this_val: JsVal, bs: Option<Rc<JsClass>>) -> Result<JsVal, JsErr> {
     let JsVal::Str(src) = code_arg else { return Ok(code_arg) };
-    let tokens = lex_spanned_at(&src, 0).map_err(|e| JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "SyntaxError", &e)))?;
-    let stmts = Parser::with_source(tokens, &src).parse_program().map_err(|e| JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "SyntaxError", &e)))?;
-    let eval_env = Scope::new(Some(env.clone()));
-    hoist_decls(&eval_env, &stmts, bs.clone());
-    match exec_block_with_this(ctx, &eval_env, &stmts, this_val, bs)? {
-        Flow::Return(v) | Flow::None(v) => Ok(v),
-        _ => Ok(JsVal::Undef),
+    if ctx.depth >= 32 {
+        return Err(JsErr::Throw(make_error_obj_with_proto(
+            ctx.protos.error_proto.clone(),
+            "RangeError",
+            "Maximum call stack size exceeded",
+        )));
     }
+    with_ctx_depth(ctx, |ctx| {
+        let stmts = parse_eval_stmts(&src)
+            .map_err(|e| JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "SyntaxError", &e)))?;
+        let eval_env = Scope::new(Some(env.clone()));
+        hoist_decls(&eval_env, &stmts, bs.clone());
+        match exec_block_with_this(ctx, &eval_env, &stmts, this_val, bs)? {
+            Flow::Return(v) | Flow::None(v) => Ok(v),
+            _ => Ok(JsVal::Undef),
+        }
+    })
 }
 
 fn install_core_protos(protos: &Intrinsics) {
@@ -7245,7 +7449,41 @@ fn install_core_protos(protos: &Intrinsics) {
             let pad: String = fill.chars().cycle().take(target - cur_len).collect();
             Ok(JsVal::Str(format!("{s}{pad}")))
         }));
-        set_non_enum(sp, "repeat", nf(|_, this, a| Ok(JsVal::Str(this.to_str_val().repeat(a.first().map_or(0, |v| v.to_num().max(0.0) as usize).min(1000))))));
+        set_non_enum(sp, "repeat", nf(|c, this, a| {
+            const MAX_REPEAT_BYTES: usize = 16 * 1024 * 1024;
+            let s = this.to_str_val();
+            let raw = a.first().map_or(0.0, JsVal::to_num);
+            if raw.is_nan() {
+                return Ok(JsVal::Str(String::new()));
+            }
+            let trunc = raw.trunc();
+            if trunc < 0.0 || raw.is_infinite() {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "RangeError",
+                    "Invalid count value",
+                )));
+            }
+            if trunc == 0.0 || s.is_empty() {
+                return Ok(JsVal::Str(String::new()));
+            }
+            if trunc > MAX_REPEAT_BYTES as f64 {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "RangeError",
+                    "Invalid count value",
+                )));
+            }
+            let count = trunc as usize;
+            match s.len().checked_mul(count) {
+                Some(bytes) if bytes <= MAX_REPEAT_BYTES => Ok(JsVal::Str(s.repeat(count))),
+                _ => Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "RangeError",
+                    "Invalid count value",
+                ))),
+            }
+        }));
         set_non_enum(sp, "match", nf(|c, this, a| {
             let owned = this.to_str_val();
             let re = match a.first() {
@@ -8713,9 +8951,15 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                     JsVal::Arr(ar) => {
                         let len = ar.borrow().elems.len();
                         for i in 0..len {
-                            let child = ar.borrow().elems[i].clone();
+                            let child = {
+                                let g = ar.borrow();
+                                if i < g.elems.len() { g.elems[i].clone() } else { JsVal::Undef }
+                            };
                             let nv = walk_revive(c, rev, val.clone(), &i.to_string(), child)?;
-                            ar.borrow_mut().elems[i] = nv;
+                            let mut g = ar.borrow_mut();
+                            if i < g.elems.len() {
+                                g.elems[i] = nv;
+                            }
                         }
                     }
                     _ => {}
@@ -8752,7 +8996,17 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 JsVal::Undef | JsVal::Func(_) | JsVal::Class(_) | JsVal::Symbol(_, _) => None,
                 JsVal::Null => Some(Value::Null),
                 JsVal::Bool(b) => Some(Value::Bool(b)),
-                JsVal::Num(n) => Some(serde_json::Number::from_f64(n).map(Value::Number).unwrap_or(Value::Null)),
+                JsVal::Num(n) => {
+                    if !n.is_finite() {
+                        Some(Value::Null)
+                    } else if n == 0.0 {
+                        Some(Value::Number(serde_json::Number::from(0i64)))
+                    } else if n.fract() == 0.0 && n >= -9_007_199_254_740_991.0 && n <= 9_007_199_254_740_991.0 {
+                        Some(Value::Number(serde_json::Number::from(n as i64)))
+                    } else {
+                        Some(serde_json::Number::from_f64(n).map(Value::Number).unwrap_or(Value::Null))
+                    }
+                }
                 JsVal::BigInt(n) => return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", &format!("Do not know how to serialize a BigInt ({n})")))),
                 JsVal::Str(s) => Some(Value::String(s)),
                 JsVal::Arr(ar) => {
@@ -13693,12 +13947,13 @@ fn build_subtle_crypto(ctx: &JsCtx) -> JsVal {
             let usages = parse_usages(a.get(2));
             let key_data = match alg_name.as_str() {
                 "HMAC" => {
+                    const MAX_HMAC_KEY_BITS: usize = 65_536;
                     let (hash_raw, len_bits) = match a.first() {
                         Some(JsVal::Obj(ao)) => {
                             let g = ao.borrow();
                             (
                                 algo_name_from_val(g.props.get("hash")),
-                                g.props.get("length").map(JsVal::to_num),
+                                g.props.get("length").filter(|v| !matches!(v, JsVal::Undef)).map(JsVal::to_num),
                             )
                         }
                         _ => (String::new(), None),
@@ -13706,10 +13961,15 @@ fn build_subtle_crypto(ctx: &JsCtx) -> JsVal {
                     let Some((h_norm, _, default_bytes)) = normalize_hash_name(&hash_raw) else {
                         return Ok(reject_err(c, "NotSupportedError", "HMAC generateKey requires a valid hash algorithm"));
                     };
-                    let byte_len = len_bits
-                        .filter(|&n| n.is_finite() && n >= 8.0)
-                        .map(|n| (n as usize) / 8)
-                        .unwrap_or(default_bytes);
+                    let byte_len = match len_bits {
+                        None => default_bytes,
+                        Some(n) => {
+                            if !n.is_finite() || n < 8.0 || n > MAX_HMAC_KEY_BITS as f64 {
+                                return Ok(reject_err(c, "OperationError", "HMAC key length must be between 8 and 65536 bits"));
+                            }
+                            (n as usize) / 8
+                        }
+                    };
                     let mut bytes = vec![0u8; byte_len];
                     if let Err(e) = os_random_bytes(&mut bytes) {
                         return Ok(reject_err(c, "OperationError", &e));
@@ -15117,7 +15377,12 @@ fn get_own_prop_desc(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<JsV
             let val_opt = if ks == "length" {
                 Some((JsVal::Num(g.elems.len() as f64), false))
             } else if let Ok(i) = ks.parse::<usize>() {
-                g.elems.get(i).cloned().map(|v| (v, true))
+                if ks == i.to_string() {
+                    g.elems.get(i).cloned().map(|v| (v, true))
+                        .or_else(|| g.get_prop(&ks).cloned().map(|v| (v, true)))
+                } else {
+                    g.get_prop(&ks).cloned().map(|v| (v, true))
+                }
             } else {
                 g.get_prop(&ks).cloned().map(|v| (v, true))
             };
@@ -15185,92 +15450,108 @@ fn proxy_check_trap(ctx: &mut JsCtx, p: &Rc<RefCell<JsProxy>>, name: &str) -> Re
 }
 
 fn proxy_get(ctx: &mut JsCtx, p: &Rc<RefCell<JsProxy>>, key: &JsVal, recv: JsVal) -> Result<JsVal, JsErr> {
-    let (target, trap) = proxy_check_trap(ctx, p, "get")?;
-    if let Some(tf) = trap {
-        let handler = JsVal::Obj(p.borrow().handler.clone());
-        call_val(ctx, &tf, handler, vec![target, key.clone(), recv])
-    } else {
-        get_prop_val(ctx, &target, key)
-    }
+    with_ctx_depth(ctx, |ctx| {
+        let (target, trap) = proxy_check_trap(ctx, p, "get")?;
+        if let Some(tf) = trap {
+            let handler = JsVal::Obj(p.borrow().handler.clone());
+            call_val(ctx, &tf, handler, vec![target, key.clone(), recv])
+        } else {
+            get_prop_val(ctx, &target, key)
+        }
+    })
 }
 
 fn proxy_set(ctx: &mut JsCtx, p: &Rc<RefCell<JsProxy>>, key: &JsVal, val: JsVal, recv: JsVal) -> Result<JsVal, JsErr> {
-    let (target, trap) = proxy_check_trap(ctx, p, "set")?;
-    if let Some(tf) = trap {
-        let handler = JsVal::Obj(p.borrow().handler.clone());
-        let ok = call_val(ctx, &tf, handler, vec![target, key.clone(), val, recv])?.is_truthy();
-        Ok(JsVal::Bool(ok))
-    } else {
-        set_prop_val(ctx, &target, key, val)?;
-        Ok(JsVal::Bool(true))
-    }
+    with_ctx_depth(ctx, |ctx| {
+        let (target, trap) = proxy_check_trap(ctx, p, "set")?;
+        if let Some(tf) = trap {
+            let handler = JsVal::Obj(p.borrow().handler.clone());
+            let ok = call_val(ctx, &tf, handler, vec![target, key.clone(), val, recv])?.is_truthy();
+            Ok(JsVal::Bool(ok))
+        } else {
+            set_prop_val(ctx, &target, key, val)?;
+            Ok(JsVal::Bool(true))
+        }
+    })
 }
 
 fn proxy_has(ctx: &mut JsCtx, p: &Rc<RefCell<JsProxy>>, key: &JsVal) -> Result<bool, JsErr> {
-    let (target, trap) = proxy_check_trap(ctx, p, "has")?;
-    if let Some(tf) = trap {
-        let handler = JsVal::Obj(p.borrow().handler.clone());
-        Ok(call_val(ctx, &tf, handler, vec![target, key.clone()])?.is_truthy())
-    } else {
-        has_prop_val(ctx, &target, key)
-    }
+    with_ctx_depth(ctx, |ctx| {
+        let (target, trap) = proxy_check_trap(ctx, p, "has")?;
+        if let Some(tf) = trap {
+            let handler = JsVal::Obj(p.borrow().handler.clone());
+            Ok(call_val(ctx, &tf, handler, vec![target, key.clone()])?.is_truthy())
+        } else {
+            has_prop_val(ctx, &target, key)
+        }
+    })
 }
 
 fn proxy_delete(ctx: &mut JsCtx, p: &Rc<RefCell<JsProxy>>, key: &JsVal) -> Result<bool, JsErr> {
-    let (target, trap) = proxy_check_trap(ctx, p, "deleteProperty")?;
-    if let Some(tf) = trap {
-        let handler = JsVal::Obj(p.borrow().handler.clone());
-        Ok(call_val(ctx, &tf, handler, vec![target, key.clone()])?.is_truthy())
-    } else {
-        delete_prop_val(ctx, &target, key)
-    }
+    with_ctx_depth(ctx, |ctx| {
+        let (target, trap) = proxy_check_trap(ctx, p, "deleteProperty")?;
+        if let Some(tf) = trap {
+            let handler = JsVal::Obj(p.borrow().handler.clone());
+            Ok(call_val(ctx, &tf, handler, vec![target, key.clone()])?.is_truthy())
+        } else {
+            delete_prop_val(ctx, &target, key)
+        }
+    })
 }
 
 fn proxy_own_keys(ctx: &mut JsCtx, p: &Rc<RefCell<JsProxy>>) -> Result<Vec<JsVal>, JsErr> {
-    let (target, trap) = proxy_check_trap(ctx, p, "ownKeys")?;
-    if let Some(tf) = trap {
-        let handler = JsVal::Obj(p.borrow().handler.clone());
-        let res = call_val(ctx, &tf, handler, vec![target])?;
-        iter_to_vec_ctx(ctx, &res)
-    } else {
-        own_keys_of(ctx, &target)
-    }
+    with_ctx_depth(ctx, |ctx| {
+        let (target, trap) = proxy_check_trap(ctx, p, "ownKeys")?;
+        if let Some(tf) = trap {
+            let handler = JsVal::Obj(p.borrow().handler.clone());
+            let res = call_val(ctx, &tf, handler, vec![target])?;
+            iter_to_vec_ctx(ctx, &res)
+        } else {
+            own_keys_of(ctx, &target)
+        }
+    })
 }
 
 fn proxy_get_own_desc(ctx: &mut JsCtx, p: &Rc<RefCell<JsProxy>>, key: &JsVal) -> Result<JsVal, JsErr> {
-    let (target, trap) = proxy_check_trap(ctx, p, "getOwnPropertyDescriptor")?;
-    if let Some(tf) = trap {
-        let handler = JsVal::Obj(p.borrow().handler.clone());
-        call_val(ctx, &tf, handler, vec![target, key.clone()])
-    } else {
-        get_own_prop_desc(ctx, &target, key)
-    }
+    with_ctx_depth(ctx, |ctx| {
+        let (target, trap) = proxy_check_trap(ctx, p, "getOwnPropertyDescriptor")?;
+        if let Some(tf) = trap {
+            let handler = JsVal::Obj(p.borrow().handler.clone());
+            call_val(ctx, &tf, handler, vec![target, key.clone()])
+        } else {
+            get_own_prop_desc(ctx, &target, key)
+        }
+    })
 }
 
 fn proxy_get_proto(ctx: &mut JsCtx, p: &Rc<RefCell<JsProxy>>) -> Result<JsVal, JsErr> {
-    let (target, trap) = proxy_check_trap(ctx, p, "getPrototypeOf")?;
-    if let Some(tf) = trap {
-        let handler = JsVal::Obj(p.borrow().handler.clone());
-        call_val(ctx, &tf, handler, vec![target])
-    } else {
-        Ok(proto_of_val(ctx, &target)?.map(JsVal::Obj).unwrap_or(JsVal::Null))
-    }
+    with_ctx_depth(ctx, |ctx| {
+        let (target, trap) = proxy_check_trap(ctx, p, "getPrototypeOf")?;
+        if let Some(tf) = trap {
+            let handler = JsVal::Obj(p.borrow().handler.clone());
+            call_val(ctx, &tf, handler, vec![target])
+        } else {
+            Ok(proto_of_val(ctx, &target)?.map(JsVal::Obj).unwrap_or(JsVal::Null))
+        }
+    })
 }
 
 fn proxy_set_proto(ctx: &mut JsCtx, p: &Rc<RefCell<JsProxy>>, proto_val: JsVal) -> Result<bool, JsErr> {
-    let (target, trap) = proxy_check_trap(ctx, p, "setPrototypeOf")?;
-    if let Some(tf) = trap {
-        let handler = JsVal::Obj(p.borrow().handler.clone());
-        Ok(call_val(ctx, &tf, handler, vec![target, proto_val])?.is_truthy())
-    } else if let JsVal::Obj(o) = target {
-        match proto_val {
-            JsVal::Obj(np) => Ok(set_proto_checked(&o, Some(np)).is_ok()),
-            JsVal::Null => { o.borrow_mut().proto = None; Ok(true) }
-            _ => Ok(false),
+    with_ctx_depth(ctx, |ctx| {
+        let (target, trap) = proxy_check_trap(ctx, p, "setPrototypeOf")?;
+        if let Some(tf) = trap {
+            let handler = JsVal::Obj(p.borrow().handler.clone());
+            Ok(call_val(ctx, &tf, handler, vec![target, proto_val])?.is_truthy())
+        } else if let JsVal::Obj(o) = target {
+            match proto_val {
+                JsVal::Obj(np) => Ok(set_proto_checked(&o, Some(np)).is_ok()),
+                JsVal::Null => { o.borrow_mut().proto = None; Ok(true) }
+                _ => Ok(false),
+            }
+        } else {
+            Ok(false)
         }
-    } else {
-        Ok(false)
-    }
+    })
 }
 
 fn typed_array_ctx_info(this: &JsVal, err_proto: &Rc<RefCell<JsObject>>) -> Result<(TypedArrayKind, Rc<RefCell<Vec<u8>>>, usize, usize, JsVal), JsErr> {
@@ -15730,63 +16011,70 @@ fn make_readable_controller(ctx: &JsCtx, state: Rc<RefCell<ReadableStreamState>>
 }
 
 fn readable_maybe_pull(ctx: &mut JsCtx, state: &Rc<RefCell<ReadableStreamState>>) {
-    let (pull_fn, source_this) = {
-        let mut g = state.borrow_mut();
-        if !matches!(g.status, StreamStatus::Open) || g.pull_fn.is_none() || g.pending_reads.is_empty() {
+    loop {
+        if check_budget(ctx).is_err() {
             return;
         }
-        if g.pulling {
-            g.pull_again = true;
-            return;
-        }
-        g.pulling = true;
-        g.pull_again = false;
-        (g.pull_fn.clone(), g.source_this.clone())
-    };
-    let Some(pf) = pull_fn else { return };
-    let ctrl = make_readable_controller(ctx, state.clone());
-    match call_val(ctx, &pf, source_this, vec![ctrl]) {
-        Ok(JsVal::Promise(p)) => {
-            let st_ok = state.clone();
-            let st_err = state.clone();
-            ctx.promise_then(
-                &p,
-                Some(nf(move |c, _, _| {
-                    let again = {
-                        let mut g = st_ok.borrow_mut();
-                        g.pulling = false;
-                        let a = g.pull_again && matches!(g.status, StreamStatus::Open);
-                        g.pull_again = false;
-                        a
-                    };
-                    if again {
-                        readable_maybe_pull(c, &st_ok);
-                    }
-                    Ok(JsVal::Undef)
-                })),
-                Some(nf(move |c, _, a| {
-                    st_err.borrow_mut().pulling = false;
-                    readable_error(c, &st_err, a.into_iter().next().unwrap_or(JsVal::Undef));
-                    Ok(JsVal::Undef)
-                })),
-            );
-        }
-        Ok(_) => {
-            let again = {
-                let mut g = state.borrow_mut();
-                g.pulling = false;
-                let a = g.pull_again && !g.pending_reads.is_empty() && g.queue.is_empty() && matches!(g.status, StreamStatus::Open);
-                g.pull_again = false;
-                a
-            };
-            if again {
-                readable_maybe_pull(ctx, state);
+        let (pull_fn, source_this) = {
+            let mut g = state.borrow_mut();
+            if !matches!(g.status, StreamStatus::Open) || g.pull_fn.is_none() || g.pending_reads.is_empty() {
+                return;
             }
-        }
-        Err(e) => {
-            state.borrow_mut().pulling = false;
-            let err = e.to_js_with_proto(&ctx.protos.error_proto);
-            readable_error(ctx, state, err);
+            if g.pulling {
+                g.pull_again = true;
+                return;
+            }
+            g.pulling = true;
+            g.pull_again = false;
+            (g.pull_fn.clone(), g.source_this.clone())
+        };
+        let Some(pf) = pull_fn else { return };
+        let ctrl = make_readable_controller(ctx, state.clone());
+        match call_val(ctx, &pf, source_this, vec![ctrl]) {
+            Ok(JsVal::Promise(p)) => {
+                let st_ok = state.clone();
+                let st_err = state.clone();
+                ctx.promise_then(
+                    &p,
+                    Some(nf(move |c, _, _| {
+                        let again = {
+                            let mut g = st_ok.borrow_mut();
+                            g.pulling = false;
+                            let a = g.pull_again && matches!(g.status, StreamStatus::Open);
+                            g.pull_again = false;
+                            a
+                        };
+                        if again {
+                            readable_maybe_pull(c, &st_ok);
+                        }
+                        Ok(JsVal::Undef)
+                    })),
+                    Some(nf(move |c, _, a| {
+                        st_err.borrow_mut().pulling = false;
+                        readable_error(c, &st_err, a.into_iter().next().unwrap_or(JsVal::Undef));
+                        Ok(JsVal::Undef)
+                    })),
+                );
+                return;
+            }
+            Ok(_) => {
+                let again = {
+                    let mut g = state.borrow_mut();
+                    g.pulling = false;
+                    let a = g.pull_again && !g.pending_reads.is_empty() && g.queue.is_empty() && matches!(g.status, StreamStatus::Open);
+                    g.pull_again = false;
+                    a
+                };
+                if !again {
+                    return;
+                }
+            }
+            Err(e) => {
+                state.borrow_mut().pulling = false;
+                let err = e.to_js_with_proto(&ctx.protos.error_proto);
+                readable_error(ctx, state, err);
+                return;
+            }
         }
     }
 }
@@ -17544,9 +17832,13 @@ fn read_ident_unicode_escape(chars: &[(usize, char)], i: &mut usize) -> Option<c
         *i += 1;
         let s = *i;
         while *i < chars.len() && chars[*i].1 != '}' { *i += 1; }
-        let h: String = chars[s..*i].iter().map(|&(_, c)| c).collect();
-        if *i < chars.len() { *i += 1; }
-        u32::from_str_radix(&h, 16).ok().and_then(char::from_u32)
+        if *i < chars.len() && chars[*i].1 == '}' {
+            let h: String = chars[s..*i].iter().map(|&(_, c)| c).collect();
+            *i += 1;
+            u32::from_str_radix(&h, 16).ok().and_then(char::from_u32)
+        } else {
+            None
+        }
     } else if *i + 4 <= chars.len() {
         let h: String = chars[*i..*i + 4].iter().map(|&(_, c)| c).collect();
         *i += 4;
@@ -17757,7 +18049,7 @@ fn lex_spanned_at_depth(src: &str, base: usize, template_depth: usize) -> Result
                     if let Some(esc) = read_ident_unicode_escape(&chars, &mut i) {
                         word.push(esc);
                     } else {
-                        break;
+                        return Err("SyntaxError: Invalid Unicode escape sequence".into());
                     }
                 } else {
                     break;
@@ -18135,7 +18427,7 @@ pub enum Stmt {
     Empty,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum Expr {
     Undef, Null, Bool(bool), Num(f64), BigInt(i128), Str(String),
     Regex(String, String),
@@ -18165,6 +18457,232 @@ pub enum Expr {
     Yield(Option<Box<Expr>>, bool),
     DynImport(Box<Expr>),
     ImportMeta,
+}
+
+fn drain_expr_children(expr: &mut Expr, stack: &mut Vec<Expr>) {
+    match expr {
+        Expr::Undef
+        | Expr::Null
+        | Expr::Bool(_)
+        | Expr::Num(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Regex(_, _)
+        | Expr::Ident(_)
+        | Expr::This
+        | Expr::Super
+        | Expr::NewTarget
+        | Expr::ImportMeta
+        | Expr::Fn { .. } => {}
+        Expr::Template(_, es) | Expr::Seq(es) => {
+            stack.extend(es.drain(..));
+        }
+        Expr::TaggedTemplate(tag, _, _, es) => {
+            if !matches!(tag.as_ref(), Expr::Undef) {
+                stack.push(std::mem::replace(tag.as_mut(), Expr::Undef));
+            }
+            stack.extend(es.drain(..));
+        }
+        Expr::Arr(elems) => {
+            for el in elems.drain(..) {
+                match el {
+                    ArrElem::Val(e) | ArrElem::Spread(e) => stack.push(e),
+                    ArrElem::Hole => {}
+                }
+            }
+        }
+        Expr::Obj(props) => {
+            for p in props.drain(..) {
+                match p {
+                    ObjProp::Prop(_, v) | ObjProp::Spread(v) => stack.push(v),
+                    ObjProp::Computed(k, v) => {
+                        stack.push(k);
+                        stack.push(v);
+                    }
+                    ObjProp::ComputedGetter(k, ..) | ObjProp::ComputedSetter(k, ..) => {
+                        stack.push(k);
+                    }
+                    ObjProp::Getter(..) | ObjProp::Setter(..) => {}
+                }
+            }
+        }
+        Expr::Class { super_expr, members, .. } => {
+            if let Some(se) = super_expr.take() {
+                stack.push(*se);
+            }
+            for m in members.iter_mut() {
+                if let Some(ck) = m.computed_key.take() {
+                    stack.push(ck);
+                }
+                if let Some(init) = m.init.take() {
+                    stack.push(init);
+                }
+            }
+        }
+        Expr::Member(b, _, _)
+        | Expr::PrivateMember(b, _, _)
+        | Expr::PrivateIn(_, b)
+        | Expr::Unary(_, b)
+        | Expr::PostInc(b, _)
+        | Expr::Await(b)
+        | Expr::DynImport(b) => {
+            if !matches!(b.as_ref(), Expr::Undef) {
+                stack.push(std::mem::replace(b.as_mut(), Expr::Undef));
+            }
+        }
+        Expr::Yield(ob, _) => {
+            if let Some(b) = ob.take() {
+                stack.push(*b);
+            }
+        }
+        Expr::Index(b, i, _) | Expr::Assign(_, b, i) | Expr::Binary(_, b, i) => {
+            if !matches!(b.as_ref(), Expr::Undef) {
+                stack.push(std::mem::replace(b.as_mut(), Expr::Undef));
+            }
+            if !matches!(i.as_ref(), Expr::Undef) {
+                stack.push(std::mem::replace(i.as_mut(), Expr::Undef));
+            }
+        }
+        Expr::Call(f, args, _) | Expr::New(f, args) => {
+            if !matches!(f.as_ref(), Expr::Undef) {
+                stack.push(std::mem::replace(f.as_mut(), Expr::Undef));
+            }
+            for a in args.drain(..) {
+                match a {
+                    CallArg::Val(e) | CallArg::Spread(e) => stack.push(e),
+                }
+            }
+        }
+        Expr::Cond(c, t, f) => {
+            if !matches!(c.as_ref(), Expr::Undef) {
+                stack.push(std::mem::replace(c.as_mut(), Expr::Undef));
+            }
+            if !matches!(t.as_ref(), Expr::Undef) {
+                stack.push(std::mem::replace(t.as_mut(), Expr::Undef));
+            }
+            if !matches!(f.as_ref(), Expr::Undef) {
+                stack.push(std::mem::replace(f.as_mut(), Expr::Undef));
+            }
+        }
+    }
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        drain_expr_children(self, &mut stack);
+        while let Some(mut cur) = stack.pop() {
+            drain_expr_children(&mut cur, &mut stack);
+        }
+    }
+}
+
+impl Clone for Expr {
+    fn clone(&self) -> Self {
+        enum CloneStep<'a> {
+            Binary(&'a str, &'a Expr),
+            Member(&'a str, bool),
+            PrivateMember(&'a str, bool),
+            Index(&'a Expr, bool),
+            Call(&'a [CallArg], bool),
+            TaggedTemplate(&'a [String], &'a [String], &'a [Expr]),
+            PostInc(bool),
+        }
+        let mut steps: Vec<CloneStep<'_>> = Vec::new();
+        let mut cur = self;
+        loop {
+            match cur {
+                Expr::Binary(op, l, r) => {
+                    steps.push(CloneStep::Binary(op.as_str(), r.as_ref()));
+                    cur = l.as_ref();
+                }
+                Expr::Member(b, p, opt) => {
+                    steps.push(CloneStep::Member(p.as_str(), *opt));
+                    cur = b.as_ref();
+                }
+                Expr::PrivateMember(b, p, opt) => {
+                    steps.push(CloneStep::PrivateMember(p.as_str(), *opt));
+                    cur = b.as_ref();
+                }
+                Expr::Index(b, i, opt) => {
+                    steps.push(CloneStep::Index(i.as_ref(), *opt));
+                    cur = b.as_ref();
+                }
+                Expr::Call(f, args, opt) => {
+                    steps.push(CloneStep::Call(args.as_slice(), *opt));
+                    cur = f.as_ref();
+                }
+                Expr::TaggedTemplate(tag, cooked, raw, es) => {
+                    steps.push(CloneStep::TaggedTemplate(cooked.as_slice(), raw.as_slice(), es.as_slice()));
+                    cur = tag.as_ref();
+                }
+                Expr::PostInc(b, inc) => {
+                    steps.push(CloneStep::PostInc(*inc));
+                    cur = b.as_ref();
+                }
+                _ => break,
+            }
+        }
+        let mut acc = match cur {
+            Expr::Undef => Expr::Undef,
+            Expr::Null => Expr::Null,
+            Expr::Bool(b) => Expr::Bool(*b),
+            Expr::Num(n) => Expr::Num(*n),
+            Expr::BigInt(n) => Expr::BigInt(*n),
+            Expr::Str(s) => Expr::Str(s.clone()),
+            Expr::Regex(p, f) => Expr::Regex(p.clone(), f.clone()),
+            Expr::Template(c, es) => Expr::Template(c.clone(), es.clone()),
+            Expr::Ident(s) => Expr::Ident(s.clone()),
+            Expr::This => Expr::This,
+            Expr::Super => Expr::Super,
+            Expr::NewTarget => Expr::NewTarget,
+            Expr::Arr(es) => Expr::Arr(es.clone()),
+            Expr::Obj(ps) => Expr::Obj(ps.clone()),
+            Expr::Fn { name, params, body, is_async, is_arrow, is_gen, source } => Expr::Fn {
+                name: name.clone(),
+                params: params.clone(),
+                body: body.clone(),
+                is_async: *is_async,
+                is_arrow: *is_arrow,
+                is_gen: *is_gen,
+                source: source.clone(),
+            },
+            Expr::Class { name, super_expr, members } => Expr::Class {
+                name: name.clone(),
+                super_expr: super_expr.clone(),
+                members: members.clone(),
+            },
+            Expr::PrivateIn(p, b) => Expr::PrivateIn(p.clone(), b.clone()),
+            Expr::New(f, args) => Expr::New(f.clone(), args.clone()),
+            Expr::Assign(op, l, r) => Expr::Assign(op.clone(), l.clone(), r.clone()),
+            Expr::Unary(op, b) => Expr::Unary(op.clone(), b.clone()),
+            Expr::Cond(c, t, f) => Expr::Cond(c.clone(), t.clone(), f.clone()),
+            Expr::Seq(es) => Expr::Seq(es.clone()),
+            Expr::Await(b) => Expr::Await(b.clone()),
+            Expr::Yield(ob, d) => Expr::Yield(ob.clone(), *d),
+            Expr::DynImport(b) => Expr::DynImport(b.clone()),
+            Expr::ImportMeta => Expr::ImportMeta,
+            Expr::Binary(..)
+            | Expr::Member(..)
+            | Expr::PrivateMember(..)
+            | Expr::Index(..)
+            | Expr::Call(..)
+            | Expr::TaggedTemplate(..)
+            | Expr::PostInc(..) => unreachable!(),
+        };
+        for step in steps.into_iter().rev() {
+            acc = match step {
+                CloneStep::Binary(op, r) => Expr::Binary(op.to_string(), Box::new(acc), Box::new(r.clone())),
+                CloneStep::Member(p, opt) => Expr::Member(Box::new(acc), p.to_string(), opt),
+                CloneStep::PrivateMember(p, opt) => Expr::PrivateMember(Box::new(acc), p.to_string(), opt),
+                CloneStep::Index(i, opt) => Expr::Index(Box::new(acc), Box::new(i.clone()), opt),
+                CloneStep::Call(args, opt) => Expr::Call(Box::new(acc), args.to_vec(), opt),
+                CloneStep::TaggedTemplate(cooked, raw, es) => Expr::TaggedTemplate(Box::new(acc), cooked.to_vec(), raw.to_vec(), es.to_vec()),
+                CloneStep::PostInc(inc) => Expr::PostInc(Box::new(acc), inc),
+            };
+        }
+        acc
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -18749,8 +19267,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, String> {
-        let mut left = self.parse_unary()?;
         let mut chain_len = 0usize;
+        self.parse_binary_inner(min_prec, &mut chain_len)
+    }
+
+    fn parse_binary_inner(&mut self, min_prec: u8, chain_len: &mut usize) -> Result<Expr, String> {
+        let mut left = self.parse_unary()?;
         loop {
             let (op, prec) = match self.peek() {
                 Tok::Op(s) => {
@@ -18766,15 +19288,15 @@ impl<'a> Parser<'a> {
                 _ => (String::new(), 0),
             };
             if prec == 0 || prec < min_prec { break; }
-            chain_len += 1;
-            if chain_len > MAX_EXPR_CHAIN {
+            *chain_len += 1;
+            if *chain_len > MAX_EXPR_CHAIN {
                 return Err("SyntaxError: Maximum expression chain length exceeded".into());
             }
             self.pos += 1;
             let right = if op == "**" {
-                self.with_depth(|this| this.parse_binary(prec))?
+                self.with_depth(|this| this.parse_binary_inner(prec, chain_len))?
             } else {
-                self.parse_binary(prec + 1)?
+                self.parse_binary_inner(prec + 1, chain_len)?
             };
             left = Expr::Binary(op, Box::new(left), Box::new(right));
         }
@@ -18826,7 +19348,12 @@ impl<'a> Parser<'a> {
                         return Err("expected 'target' after 'new.'".into());
                     }
                     let mut callee = self.parse_primary()?;
+                    let mut member_chain = 0usize;
                     while self.eat_punct('.') {
+                        member_chain += 1;
+                        if member_chain > MAX_EXPR_CHAIN {
+                            return Err("SyntaxError: Maximum postfix chain length exceeded".into());
+                        }
                         let name = self.expect_ident()?;
                         callee = Expr::Member(Box::new(callee), name, false);
                     }
@@ -19150,140 +19677,298 @@ impl<'a> Parser<'a> {
 // ---------- ASYNC / GENERATOR LOWERING & STEPPER ----------
 
 fn expr_has_suspend(e: &Expr, for_gen: bool) -> bool {
-    match e {
-        Expr::Await(_) => true,
-        Expr::Yield(_, _) => for_gen,
-        Expr::Fn { .. } | Expr::Class { .. } => false,
-        Expr::Template(_, es) => es.iter().any(|x| expr_has_suspend(x, for_gen)),
-        Expr::TaggedTemplate(tag, _, _, es) => expr_has_suspend(tag, for_gen) || es.iter().any(|x| expr_has_suspend(x, for_gen)),
-        Expr::Arr(es) => es.iter().any(|x| match x { ArrElem::Val(e) | ArrElem::Spread(e) => expr_has_suspend(e, for_gen), ArrElem::Hole => false }),
-        Expr::Obj(ps) => ps.iter().any(|p| match p {
-            ObjProp::Prop(_, e) | ObjProp::Spread(e) => expr_has_suspend(e, for_gen),
-            ObjProp::Computed(k, v) => expr_has_suspend(k, for_gen) || expr_has_suspend(v, for_gen),
-            ObjProp::Getter(_, _, _, _) | ObjProp::Setter(_, _, _, _) => false,
-            ObjProp::ComputedGetter(k, _, _, _) | ObjProp::ComputedSetter(k, _, _, _) => expr_has_suspend(k, for_gen),
-        }),
-        Expr::Member(b, _, _) | Expr::PrivateMember(b, _, _) | Expr::PrivateIn(_, b) | Expr::Unary(_, b) | Expr::PostInc(b, _) | Expr::DynImport(b) => expr_has_suspend(b, for_gen),
-        Expr::Index(b, i, _) => expr_has_suspend(b, for_gen) || expr_has_suspend(i, for_gen),
-        Expr::Call(f, args, _) | Expr::New(f, args) => expr_has_suspend(f, for_gen) || args.iter().any(|a| match a { CallArg::Val(x) | CallArg::Spread(x) => expr_has_suspend(x, for_gen) }),
-        Expr::Assign(_, l, r) | Expr::Binary(_, l, r) => expr_has_suspend(l, for_gen) || expr_has_suspend(r, for_gen),
-        Expr::Cond(c, t, f) => expr_has_suspend(c, for_gen) || expr_has_suspend(t, for_gen) || expr_has_suspend(f, for_gen),
-        Expr::Seq(es) => es.iter().any(|x| expr_has_suspend(x, for_gen)),
-        _ => false,
+    let mut stack = vec![e];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Expr::Await(_) => return true,
+            Expr::Yield(_, _) => {
+                if for_gen {
+                    return true;
+                }
+            }
+            Expr::Fn { .. } | Expr::Class { .. } => {}
+            Expr::Template(_, es) | Expr::Seq(es) => stack.extend(es.iter()),
+            Expr::TaggedTemplate(tag, _, _, es) => {
+                stack.push(tag.as_ref());
+                stack.extend(es.iter());
+            }
+            Expr::Arr(es) => {
+                for x in es {
+                    match x {
+                        ArrElem::Val(e) | ArrElem::Spread(e) => stack.push(e),
+                        ArrElem::Hole => {}
+                    }
+                }
+            }
+            Expr::Obj(ps) => {
+                for p in ps {
+                    match p {
+                        ObjProp::Prop(_, e) | ObjProp::Spread(e) => stack.push(e),
+                        ObjProp::Computed(k, v) => {
+                            stack.push(k);
+                            stack.push(v);
+                        }
+                        ObjProp::Getter(..) | ObjProp::Setter(..) => {}
+                        ObjProp::ComputedGetter(k, ..) | ObjProp::ComputedSetter(k, ..) => stack.push(k),
+                    }
+                }
+            }
+            Expr::Member(b, _, _)
+            | Expr::PrivateMember(b, _, _)
+            | Expr::PrivateIn(_, b)
+            | Expr::Unary(_, b)
+            | Expr::PostInc(b, _)
+            | Expr::DynImport(b) => stack.push(b.as_ref()),
+            Expr::Index(b, i, _) | Expr::Assign(_, b, i) | Expr::Binary(_, b, i) => {
+                stack.push(b.as_ref());
+                stack.push(i.as_ref());
+            }
+            Expr::Call(f, args, _) | Expr::New(f, args) => {
+                stack.push(f.as_ref());
+                for a in args {
+                    match a {
+                        CallArg::Val(x) | CallArg::Spread(x) => stack.push(x),
+                    }
+                }
+            }
+            Expr::Cond(c, t, f) => {
+                stack.push(c.as_ref());
+                stack.push(t.as_ref());
+                stack.push(f.as_ref());
+            }
+            _ => {}
+        }
     }
+    false
 }
 
-fn lower_expr(e: Expr, pre: &mut Vec<Stmt>, seq: &mut usize, for_gen: bool) -> Expr {
+fn lower_expr(mut e: Expr, pre: &mut Vec<Stmt>, seq: &mut usize, for_gen: bool) -> Expr {
     if !expr_has_suspend(&e, for_gen) { return e; }
-    match e {
-        Expr::Await(inner) => {
-            let li = lower_expr(*inner, pre, seq, for_gen);
-            let tmp = format!("__await_{}", *seq); *seq += 1;
-            pre.push(Stmt::AwaitAssign { target: tmp.clone(), expr: li });
-            Expr::Ident(tmp)
-        }
-        Expr::Yield(inner, delegate) if for_gen => {
-            let li = match inner { Some(x) => lower_expr(*x, pre, seq, for_gen), None => Expr::Undef };
-            let tmp = format!("__yield_{}", *seq); *seq += 1;
-            pre.push(Stmt::YieldAssign { target: tmp.clone(), expr: li, delegate });
-            Expr::Ident(tmp)
-        }
-        Expr::Binary(op, l, r) if matches!(op.as_str(), "&&" | "||" | "??") => {
-            let ll = lower_expr(*l, pre, seq, for_gen);
-            let tmp = format!("__await_{}", *seq); *seq += 1;
-            pre.push(Stmt::Decl { pat: Pattern::Ident(tmp.clone()), init: Some(ll), is_const: false, is_var: false });
-            let mut r_pre = Vec::new();
-            let rl = lower_expr(*r, &mut r_pre, seq, for_gen);
-            r_pre.push(Stmt::Expr(Expr::Assign("=".into(), Box::new(Expr::Ident(tmp.clone())), Box::new(rl))));
-            let cond = match op.as_str() {
-                "&&" => Expr::Ident(tmp.clone()),
-                "||" => Expr::Unary("!".into(), Box::new(Expr::Ident(tmp.clone()))),
-                _ => Expr::Binary("==".into(), Box::new(Expr::Ident(tmp.clone())), Box::new(Expr::Null)),
-            };
-            pre.push(Stmt::If(cond, Box::new(Stmt::Block(r_pre)), None));
-            Expr::Ident(tmp)
-        }
-        Expr::Binary(op, l, r) => {
-            let ll = lower_expr(*l, pre, seq, for_gen);
-            let rl = lower_expr(*r, pre, seq, for_gen);
-            Expr::Binary(op, Box::new(ll), Box::new(rl))
-        }
-        Expr::Cond(c, t, f) => {
-            let lc = lower_expr(*c, pre, seq, for_gen);
-            let tmp = format!("__await_{}", *seq); *seq += 1;
-            pre.push(Stmt::Decl { pat: Pattern::Ident(tmp.clone()), init: Some(Expr::Undef), is_const: false, is_var: false });
-            let mut tp = Vec::new(); let lt = lower_expr(*t, &mut tp, seq, for_gen);
-            tp.push(Stmt::Expr(Expr::Assign("=".into(), Box::new(Expr::Ident(tmp.clone())), Box::new(lt))));
-            let mut fp = Vec::new(); let lf = lower_expr(*f, &mut fp, seq, for_gen);
-            fp.push(Stmt::Expr(Expr::Assign("=".into(), Box::new(Expr::Ident(tmp.clone())), Box::new(lf))));
-            pre.push(Stmt::If(lc, Box::new(Stmt::Block(tp)), Some(Box::new(Stmt::Block(fp)))));
-            Expr::Ident(tmp)
-        }
-        Expr::Call(f, args, opt) => {
-            let lf = lower_expr(*f, pre, seq, for_gen);
-            let la = args.into_iter().map(|a| match a {
-                CallArg::Val(x) => CallArg::Val(lower_expr(x, pre, seq, for_gen)),
-                CallArg::Spread(x) => CallArg::Spread(lower_expr(x, pre, seq, for_gen)),
-            }).collect();
-            Expr::Call(Box::new(lf), la, opt)
-        }
-        Expr::New(f, args) => {
-            let lf = lower_expr(*f, pre, seq, for_gen);
-            let la = args.into_iter().map(|a| match a {
-                CallArg::Val(x) => CallArg::Val(lower_expr(x, pre, seq, for_gen)),
-                CallArg::Spread(x) => CallArg::Spread(lower_expr(x, pre, seq, for_gen)),
-            }).collect();
-            Expr::New(Box::new(lf), la)
-        }
-        Expr::Member(b, p, opt) => Expr::Member(Box::new(lower_expr(*b, pre, seq, for_gen)), p, opt),
-        Expr::PrivateMember(b, p, opt) => Expr::PrivateMember(Box::new(lower_expr(*b, pre, seq, for_gen)), p, opt),
-        Expr::PrivateIn(p, o) => Expr::PrivateIn(p, Box::new(lower_expr(*o, pre, seq, for_gen))),
-        Expr::Index(b, i, opt) => {
-            let lb = lower_expr(*b, pre, seq, for_gen);
-            let li = lower_expr(*i, pre, seq, for_gen);
-            Expr::Index(Box::new(lb), Box::new(li), opt)
-        }
-        Expr::Assign(op, l, r) => {
-            let ll = match *l {
-                Expr::Member(b, p, opt) => Expr::Member(Box::new(lower_expr(*b, pre, seq, for_gen)), p, opt),
-                Expr::PrivateMember(b, p, opt) => Expr::PrivateMember(Box::new(lower_expr(*b, pre, seq, for_gen)), p, opt),
-                Expr::Index(b, i, opt) => {
-                    let lb = lower_expr(*b, pre, seq, for_gen);
-                    let li = lower_expr(*i, pre, seq, for_gen);
-                    Expr::Index(Box::new(lb), Box::new(li), opt)
-                }
-                other => other,
-            };
-            let lr = lower_expr(*r, pre, seq, for_gen);
-            Expr::Assign(op, Box::new(ll), Box::new(lr))
-        }
-        Expr::Unary(op, b) => Expr::Unary(op, Box::new(lower_expr(*b, pre, seq, for_gen))),
-        Expr::Arr(es) => Expr::Arr(es.into_iter().map(|x| match x {
-            ArrElem::Val(v) => ArrElem::Val(lower_expr(v, pre, seq, for_gen)),
-            ArrElem::Spread(v) => ArrElem::Spread(lower_expr(v, pre, seq, for_gen)),
-            ArrElem::Hole => ArrElem::Hole,
-        }).collect()),
-        Expr::Obj(ps) => Expr::Obj(ps.into_iter().map(|p| match p {
-            ObjProp::Prop(k, v) => ObjProp::Prop(k, lower_expr(v, pre, seq, for_gen)),
-            ObjProp::Computed(k, v) => { let lk = lower_expr(k, pre, seq, for_gen); ObjProp::Computed(lk, lower_expr(v, pre, seq, for_gen)) }
-            ObjProp::Spread(v) => ObjProp::Spread(lower_expr(v, pre, seq, for_gen)),
-            ObjProp::ComputedGetter(k, p, b, s) => ObjProp::ComputedGetter(lower_expr(k, pre, seq, for_gen), p, b, s),
-            ObjProp::ComputedSetter(k, p, b, s) => ObjProp::ComputedSetter(lower_expr(k, pre, seq, for_gen), p, b, s),
-            other => other,
-        }).collect()),
-        Expr::Template(cooked, es) => {
-            let les = es.into_iter().map(|x| lower_expr(x, pre, seq, for_gen)).collect();
-            Expr::Template(cooked, les)
-        }
-        Expr::TaggedTemplate(tag, cooked, raw, es) => {
-            let lt = lower_expr(*tag, pre, seq, for_gen);
-            let les = es.into_iter().map(|x| lower_expr(x, pre, seq, for_gen)).collect();
-            Expr::TaggedTemplate(Box::new(lt), cooked, raw, les)
-        }
-        Expr::Seq(es) => Expr::Seq(es.into_iter().map(|x| lower_expr(x, pre, seq, for_gen)).collect()),
-        Expr::DynImport(s) => Expr::DynImport(Box::new(lower_expr(*s, pre, seq, for_gen))),
-        other => other,
+
+    enum LowerStep {
+        Binary(String, Expr),
+        Member(String, bool),
+        PrivateMember(String, bool),
+        Index(Expr, bool),
+        Call(Vec<CallArg>, bool),
+        TaggedTemplate(Vec<String>, Vec<String>, Vec<Expr>),
+        PostInc(bool),
     }
+
+    let mut steps: Vec<LowerStep> = Vec::new();
+    loop {
+        let next = match &mut e {
+            Expr::Binary(op, l, r) => {
+                let op = std::mem::take(op);
+                let rv = std::mem::replace(r.as_mut(), Expr::Undef);
+                let lv = std::mem::replace(l.as_mut(), Expr::Undef);
+                steps.push(LowerStep::Binary(op, rv));
+                Some(lv)
+            }
+            Expr::Member(b, p, opt) => {
+                let p = std::mem::take(p);
+                let opt = *opt;
+                let bv = std::mem::replace(b.as_mut(), Expr::Undef);
+                steps.push(LowerStep::Member(p, opt));
+                Some(bv)
+            }
+            Expr::PrivateMember(b, p, opt) => {
+                let p = std::mem::take(p);
+                let opt = *opt;
+                let bv = std::mem::replace(b.as_mut(), Expr::Undef);
+                steps.push(LowerStep::PrivateMember(p, opt));
+                Some(bv)
+            }
+            Expr::Index(b, i, opt) => {
+                let opt = *opt;
+                let iv = std::mem::replace(i.as_mut(), Expr::Undef);
+                let bv = std::mem::replace(b.as_mut(), Expr::Undef);
+                steps.push(LowerStep::Index(iv, opt));
+                Some(bv)
+            }
+            Expr::Call(f, args, opt) => {
+                let opt = *opt;
+                let av = std::mem::take(args);
+                let fv = std::mem::replace(f.as_mut(), Expr::Undef);
+                steps.push(LowerStep::Call(av, opt));
+                Some(fv)
+            }
+            Expr::TaggedTemplate(tag, cooked, raw, es) => {
+                let cv = std::mem::take(cooked);
+                let rv = std::mem::take(raw);
+                let ev = std::mem::take(es);
+                let tv = std::mem::replace(tag.as_mut(), Expr::Undef);
+                steps.push(LowerStep::TaggedTemplate(cv, rv, ev));
+                Some(tv)
+            }
+            Expr::PostInc(b, inc) => {
+                let inc = *inc;
+                let bv = std::mem::replace(b.as_mut(), Expr::Undef);
+                steps.push(LowerStep::PostInc(inc));
+                Some(bv)
+            }
+            _ => None,
+        };
+        match next {
+            Some(lv) => e = lv,
+            None => break,
+        }
+    }
+
+    let mut acc = if !steps.is_empty() {
+        lower_expr(e, pre, seq, for_gen)
+    } else {
+        match &mut e {
+            Expr::Await(inner) => {
+                let iv = std::mem::replace(inner.as_mut(), Expr::Undef);
+                let li = lower_expr(iv, pre, seq, for_gen);
+                let tmp = format!("__await_{}", *seq); *seq += 1;
+                pre.push(Stmt::AwaitAssign { target: tmp.clone(), expr: li });
+                Expr::Ident(tmp)
+            }
+            Expr::Yield(inner, delegate) if for_gen => {
+                let delegate = *delegate;
+                let li = match inner.take() {
+                    Some(x) => lower_expr(*x, pre, seq, for_gen),
+                    None => Expr::Undef,
+                };
+                let tmp = format!("__yield_{}", *seq); *seq += 1;
+                pre.push(Stmt::YieldAssign { target: tmp.clone(), expr: li, delegate });
+                Expr::Ident(tmp)
+            }
+            Expr::Cond(c, t, f) => {
+                let cv = std::mem::replace(c.as_mut(), Expr::Undef);
+                let tv = std::mem::replace(t.as_mut(), Expr::Undef);
+                let fv = std::mem::replace(f.as_mut(), Expr::Undef);
+                let lc = lower_expr(cv, pre, seq, for_gen);
+                let tmp = format!("__await_{}", *seq); *seq += 1;
+                pre.push(Stmt::Decl { pat: Pattern::Ident(tmp.clone()), init: Some(Expr::Undef), is_const: false, is_var: false });
+                let mut tp = Vec::new();
+                let lt = lower_expr(tv, &mut tp, seq, for_gen);
+                tp.push(Stmt::Expr(Expr::Assign("=".into(), Box::new(Expr::Ident(tmp.clone())), Box::new(lt))));
+                let mut fp = Vec::new();
+                let lf = lower_expr(fv, &mut fp, seq, for_gen);
+                fp.push(Stmt::Expr(Expr::Assign("=".into(), Box::new(Expr::Ident(tmp.clone())), Box::new(lf))));
+                pre.push(Stmt::If(lc, Box::new(Stmt::Block(tp)), Some(Box::new(Stmt::Block(fp)))));
+                Expr::Ident(tmp)
+            }
+            Expr::New(f, args) => {
+                let fv = std::mem::replace(f.as_mut(), Expr::Undef);
+                let av = std::mem::take(args);
+                let lf = lower_expr(fv, pre, seq, for_gen);
+                let la = av.into_iter().map(|a| match a {
+                    CallArg::Val(x) => CallArg::Val(lower_expr(x, pre, seq, for_gen)),
+                    CallArg::Spread(x) => CallArg::Spread(lower_expr(x, pre, seq, for_gen)),
+                }).collect();
+                Expr::New(Box::new(lf), la)
+            }
+            Expr::PrivateIn(p, o) => {
+                let p = std::mem::take(p);
+                let ov = std::mem::replace(o.as_mut(), Expr::Undef);
+                Expr::PrivateIn(p, Box::new(lower_expr(ov, pre, seq, for_gen)))
+            }
+            Expr::Assign(op, l, r) => {
+                let op = std::mem::take(op);
+                let lv = std::mem::replace(l.as_mut(), Expr::Undef);
+                let rv = std::mem::replace(r.as_mut(), Expr::Undef);
+                let ll = if matches!(lv, Expr::Member(..) | Expr::PrivateMember(..) | Expr::Index(..)) {
+                    lower_expr(lv, pre, seq, for_gen)
+                } else {
+                    lv
+                };
+                let lr = lower_expr(rv, pre, seq, for_gen);
+                Expr::Assign(op, Box::new(ll), Box::new(lr))
+            }
+            Expr::Unary(op, b) => {
+                let op = std::mem::take(op);
+                let bv = std::mem::replace(b.as_mut(), Expr::Undef);
+                Expr::Unary(op, Box::new(lower_expr(bv, pre, seq, for_gen)))
+            }
+            Expr::Arr(es) => {
+                let es = std::mem::take(es);
+                Expr::Arr(es.into_iter().map(|x| match x {
+                    ArrElem::Val(v) => ArrElem::Val(lower_expr(v, pre, seq, for_gen)),
+                    ArrElem::Spread(v) => ArrElem::Spread(lower_expr(v, pre, seq, for_gen)),
+                    ArrElem::Hole => ArrElem::Hole,
+                }).collect())
+            }
+            Expr::Obj(ps) => {
+                let ps = std::mem::take(ps);
+                Expr::Obj(ps.into_iter().map(|p| match p {
+                    ObjProp::Prop(k, v) => ObjProp::Prop(k, lower_expr(v, pre, seq, for_gen)),
+                    ObjProp::Computed(k, v) => {
+                        let lk = lower_expr(k, pre, seq, for_gen);
+                        ObjProp::Computed(lk, lower_expr(v, pre, seq, for_gen))
+                    }
+                    ObjProp::Spread(v) => ObjProp::Spread(lower_expr(v, pre, seq, for_gen)),
+                    ObjProp::ComputedGetter(k, p, b, s) => ObjProp::ComputedGetter(lower_expr(k, pre, seq, for_gen), p, b, s),
+                    ObjProp::ComputedSetter(k, p, b, s) => ObjProp::ComputedSetter(lower_expr(k, pre, seq, for_gen), p, b, s),
+                    other => other,
+                }).collect())
+            }
+            Expr::Template(cooked, es) => {
+                let cooked = std::mem::take(cooked);
+                let es = std::mem::take(es);
+                let les = es.into_iter().map(|x| lower_expr(x, pre, seq, for_gen)).collect();
+                Expr::Template(cooked, les)
+            }
+            Expr::Seq(es) => {
+                let es = std::mem::take(es);
+                Expr::Seq(es.into_iter().map(|x| lower_expr(x, pre, seq, for_gen)).collect())
+            }
+            Expr::DynImport(s) => {
+                let sv = std::mem::replace(s.as_mut(), Expr::Undef);
+                Expr::DynImport(Box::new(lower_expr(sv, pre, seq, for_gen)))
+            }
+            other => std::mem::replace(other, Expr::Undef),
+        }
+    };
+
+    for step in steps.into_iter().rev() {
+        acc = match step {
+            LowerStep::Binary(op, r) if matches!(op.as_str(), "&&" | "||" | "??") => {
+                if expr_has_suspend(&r, for_gen) {
+                    let tmp = format!("__await_{}", *seq); *seq += 1;
+                    pre.push(Stmt::Decl { pat: Pattern::Ident(tmp.clone()), init: Some(acc), is_const: false, is_var: false });
+                    let mut r_pre = Vec::new();
+                    let rl = lower_expr(r, &mut r_pre, seq, for_gen);
+                    r_pre.push(Stmt::Expr(Expr::Assign("=".into(), Box::new(Expr::Ident(tmp.clone())), Box::new(rl))));
+                    let cond = match op.as_str() {
+                        "&&" => Expr::Ident(tmp.clone()),
+                        "||" => Expr::Unary("!".into(), Box::new(Expr::Ident(tmp.clone()))),
+                        _ => Expr::Binary("==".into(), Box::new(Expr::Ident(tmp.clone())), Box::new(Expr::Null)),
+                    };
+                    pre.push(Stmt::If(cond, Box::new(Stmt::Block(r_pre)), None));
+                    Expr::Ident(tmp)
+                } else {
+                    Expr::Binary(op, Box::new(acc), Box::new(r))
+                }
+            }
+            LowerStep::Binary(op, r) => {
+                let rl = lower_expr(r, pre, seq, for_gen);
+                Expr::Binary(op, Box::new(acc), Box::new(rl))
+            }
+            LowerStep::Member(p, opt) => Expr::Member(Box::new(acc), p, opt),
+            LowerStep::PrivateMember(p, opt) => Expr::PrivateMember(Box::new(acc), p, opt),
+            LowerStep::Index(i, opt) => {
+                let li = lower_expr(i, pre, seq, for_gen);
+                Expr::Index(Box::new(acc), Box::new(li), opt)
+            }
+            LowerStep::Call(args, opt) => {
+                let la = args.into_iter().map(|a| match a {
+                    CallArg::Val(x) => CallArg::Val(lower_expr(x, pre, seq, for_gen)),
+                    CallArg::Spread(x) => CallArg::Spread(lower_expr(x, pre, seq, for_gen)),
+                }).collect();
+                Expr::Call(Box::new(acc), la, opt)
+            }
+            LowerStep::TaggedTemplate(cooked, raw, es) => {
+                let les = es.into_iter().map(|x| lower_expr(x, pre, seq, for_gen)).collect();
+                Expr::TaggedTemplate(Box::new(acc), cooked, raw, les)
+            }
+            LowerStep::PostInc(inc) => Expr::PostInc(Box::new(acc), inc),
+        };
+    }
+    acc
 }
 
 fn lower_stmt(s: Stmt, out: &mut Vec<Stmt>, seq: &mut usize, for_gen: bool) {
@@ -21876,51 +22561,70 @@ fn call_val(ctx: &mut JsCtx, callee: &JsVal, this_val: JsVal, args: Vec<JsVal>) 
     call_val_with_target(ctx, callee, this_val, args, JsVal::Undef)
 }
 
-fn construct_val(ctx: &mut JsCtx, cval: &JsVal, args: Vec<JsVal>) -> Result<JsVal, JsErr> {
-    match cval {
-        JsVal::Proxy(p) => {
-            let (target, trap) = proxy_check_trap(ctx, p, "construct")?;
-            if let Some(tf) = trap {
-                let handler = JsVal::Obj(p.borrow().handler.clone());
-                call_val(ctx, &tf, handler, vec![target, js_arr(args), cval.clone()])
-            } else {
-                construct_val(ctx, &target, args)
-            }
-        }
-        JsVal::Class(cls) => {
-            if cls.statics.borrow().props.contains_key("__madify_non_ctor") {
-                return Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "TypeError", "Value is not a constructor")));
-            }
-            if let Some(JsFunc::Native(_)) = cls.ctor.as_deref() {
-                return call_val_with_target(ctx, cval, JsVal::Undef, args, cval.clone());
-            }
-            let inst = JsVal::Obj(JsObject::with_proto(cls.prototype.clone()));
-            call_val_with_target(ctx, cval, inst, args, cval.clone())
-        }
-        JsVal::Func(f) => {
+fn construct_val(ctx: &mut JsCtx, cval: &JsVal, mut args: Vec<JsVal>) -> Result<JsVal, JsErr> {
+    with_ctx_depth(ctx, |ctx| {
+        let mut cur = cval.clone();
+        let mut bound_chunks: Vec<Vec<JsVal>> = Vec::new();
+        while let JsVal::Func(f) = &cur {
             if let JsFunc::Bound { target, args: bound_args, .. } = f.as_ref() {
-                let mut all = bound_args.clone();
-                all.extend(args);
-                return construct_val(ctx, target, all);
-            }
-            let proto = match f.as_ref() {
-                JsFunc::User { is_arrow: false, prototype, .. } => {
-                    let mut pg = prototype.borrow_mut();
-                    let p = pg.get_or_insert_with(|| {
-                        let o = JsObject::with_proto(ctx.protos.object_proto.clone());
-                        o.borrow_mut().ctor_fn_weak = Some(Rc::downgrade(f));
-                        o
-                    });
-                    p.clone()
+                check_budget(ctx)?;
+                if !bound_args.is_empty() {
+                    bound_chunks.push(bound_args.clone());
                 }
-                _ => ctx.protos.object_proto.clone(),
-            };
-            let inst = JsVal::Obj(JsObject::with_proto(proto));
-            let r = call_val_with_target(ctx, cval, inst.clone(), args, cval.clone())?;
-            Ok(if matches!(r, JsVal::Obj(_) | JsVal::Arr(_) | JsVal::Func(_) | JsVal::Class(_) | JsVal::Promise(_) | JsVal::RegExp(_) | JsVal::Map(_) | JsVal::Set(_) | JsVal::Proxy(_)) { r } else { inst })
+                cur = target.clone();
+            } else {
+                break;
+            }
         }
-        _ => Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "TypeError", "Value is not a constructor"))),
-    }
+        if !bound_chunks.is_empty() {
+            let total: usize = bound_chunks.iter().map(Vec::len).sum::<usize>() + args.len();
+            let mut all = Vec::with_capacity(total);
+            for chunk in bound_chunks.into_iter().rev() {
+                all.extend(chunk);
+            }
+            all.extend(args);
+            args = all;
+        }
+        match &cur {
+            JsVal::Proxy(p) => {
+                let (target, trap) = proxy_check_trap(ctx, p, "construct")?;
+                if let Some(tf) = trap {
+                    let handler = JsVal::Obj(p.borrow().handler.clone());
+                    call_val(ctx, &tf, handler, vec![target, js_arr(args), cur.clone()])
+                } else {
+                    construct_val(ctx, &target, args)
+                }
+            }
+            JsVal::Class(cls) => {
+                if cls.statics.borrow().props.contains_key("__madify_non_ctor") {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "TypeError", "Value is not a constructor")));
+                }
+                if let Some(JsFunc::Native(_)) = cls.ctor.as_deref() {
+                    return call_val_with_target(ctx, &cur, JsVal::Undef, args, cur.clone());
+                }
+                let inst = JsVal::Obj(JsObject::with_proto(cls.prototype.clone()));
+                call_val_with_target(ctx, &cur, inst, args, cur.clone())
+            }
+            JsVal::Func(f) => {
+                let proto = match f.as_ref() {
+                    JsFunc::User { is_arrow: false, prototype, .. } => {
+                        let mut pg = prototype.borrow_mut();
+                        let p = pg.get_or_insert_with(|| {
+                            let o = JsObject::with_proto(ctx.protos.object_proto.clone());
+                            o.borrow_mut().ctor_fn_weak = Some(Rc::downgrade(f));
+                            o
+                        });
+                        p.clone()
+                    }
+                    _ => ctx.protos.object_proto.clone(),
+                };
+                let inst = JsVal::Obj(JsObject::with_proto(proto));
+                let r = call_val_with_target(ctx, &cur, inst.clone(), args, cur.clone())?;
+                Ok(if matches!(r, JsVal::Obj(_) | JsVal::Arr(_) | JsVal::Func(_) | JsVal::Class(_) | JsVal::Promise(_) | JsVal::RegExp(_) | JsVal::Map(_) | JsVal::Set(_) | JsVal::Proxy(_)) { r } else { inst })
+            }
+            _ => Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "TypeError", "Value is not a constructor"))),
+        }
+    })
 }
 
 fn exec_block_with_this(ctx: &mut JsCtx, env: &EnvRef, stmts: &[Stmt], this_val: JsVal, bs: Option<Rc<JsClass>>) -> Result<Flow, JsErr> {
@@ -21971,28 +22675,6 @@ fn eval_expr(ctx: &mut JsCtx, env: &EnvRef, expr: &Expr, this_val: JsVal, bs: Op
                 }
             }
             Ok(JsVal::Str(s))
-        }
-        Expr::TaggedTemplate(tag, cooked, raw, exprs) => {
-            let (cv, recv) = match tag.as_ref() {
-                Expr::Member(base, prop, mopt) => {
-                    let b = eval_expr(ctx, env, base, this_val.clone(), bs.clone())?;
-                    if *mopt && matches!(b, JsVal::Null | JsVal::Undef) { return Ok(JsVal::Undef); }
-                    let f = get_prop(ctx, &b, prop)?;
-                    (f, b)
-                }
-                other => (eval_expr(ctx, env, other, this_val.clone(), bs.clone())?, JsVal::Undef),
-            };
-            let raw_arr = JsArray::from_vec(raw.iter().map(|s| JsVal::Str(s.clone())).collect());
-            raw_arr.borrow_mut().frozen = true;
-            let strs_arr = JsArray::from_vec(cooked.iter().map(|s| JsVal::Str(s.clone())).collect());
-            strs_arr.borrow_mut().set_prop("raw".into(), JsVal::Arr(raw_arr));
-            strs_arr.borrow_mut().frozen = true;
-            let mut args = Vec::with_capacity(1 + exprs.len());
-            args.push(JsVal::Arr(strs_arr));
-            for e in exprs {
-                args.push(eval_expr(ctx, env, e, this_val.clone(), bs.clone())?);
-            }
-            call_val(ctx, &cv, recv, args)
         }
         Expr::This => Ok(env.borrow().get("this").unwrap_or(this_val)),
         Expr::Super => Ok(bs.map(JsVal::Class).unwrap_or(JsVal::Undef)),
@@ -22110,29 +22792,12 @@ fn eval_expr(ctx: &mut JsCtx, env: &EnvRef, expr: &Expr, this_val: JsVal, bs: Op
             }
         }
         Expr::Yield(oe, _) => match oe { Some(e) => eval_expr(ctx, env, e, this_val, bs), None => Ok(JsVal::Undef) },
-        Expr::Member(..) | Expr::PrivateMember(..) | Expr::Index(..) | Expr::Call(..) if has_opt_chain(expr) => {
-            Ok(eval_opt_chain(ctx, env, expr, this_val, bs)?.map(|(v, _)| v).unwrap_or(JsVal::Undef))
-        }
-        Expr::Member(base, prop, opt) => {
-            let b = eval_expr(ctx, env, base, this_val.clone(), bs)?;
-            if *opt && matches!(b, JsVal::Null | JsVal::Undef) { return Ok(JsVal::Undef); }
-            if matches!(base.as_ref(), Expr::Super) {
-                if let JsVal::Class(sc) = b {
-                    let cur_this = env.borrow().get("this").unwrap_or(this_val);
-                    let target = if matches!(cur_this, JsVal::Class(_)) { &sc.statics } else { &sc.prototype };
-                    return get_obj_prop(ctx, target, prop, cur_this);
-                }
-            }
-            get_prop(ctx, &b, prop)
-        }
-        Expr::PrivateMember(base, prop, opt) => {
-            let b = eval_expr(ctx, env, base, this_val, bs)?;
-            if *opt && matches!(b, JsVal::Null | JsVal::Undef) { return Ok(JsVal::Undef); }
-            let Some(cid) = env.borrow().enclosing_class_id() else {
-                return Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "SyntaxError", "Private field must be declared in an enclosing class")));
-            };
-            private_get(ctx, &b, cid, prop)
-        }
+        Expr::Member(..)
+        | Expr::PrivateMember(..)
+        | Expr::Index(..)
+        | Expr::Call(..)
+        | Expr::TaggedTemplate(..)
+        | Expr::PostInc(..) => eval_postfix_chain(ctx, env, expr, this_val, bs),
         Expr::PrivateIn(prop, obj_expr) => {
             let ov = eval_expr(ctx, env, obj_expr, this_val, bs)?;
             let Some(cid) = env.borrow().enclosing_class_id() else {
@@ -22140,125 +22805,10 @@ fn eval_expr(ctx: &mut JsCtx, env: &EnvRef, expr: &Expr, this_val: JsVal, bs: Op
             };
             Ok(JsVal::Bool(private_in(ctx, &ov, cid, prop)))
         }
-        Expr::Index(base, idx, opt) => {
-            let b = eval_expr(ctx, env, base, this_val.clone(), bs.clone())?;
-            if *opt && matches!(b, JsVal::Null | JsVal::Undef) { return Ok(JsVal::Undef); }
-            let k = eval_expr(ctx, env, idx, this_val.clone(), bs)?;
-            if matches!(base.as_ref(), Expr::Super) {
-                if let JsVal::Class(sc) = b {
-                    let cur_this = env.borrow().get("this").unwrap_or(this_val);
-                    let target = if matches!(cur_this, JsVal::Class(_)) { &sc.statics } else { &sc.prototype };
-                    return if let JsVal::Symbol(sid, _) = &k {
-                        get_obj_prop_sym(ctx, target, *sid, cur_this)
-                    } else {
-                        get_obj_prop(ctx, target, &k.to_str_val(), cur_this)
-                    };
-                }
-            }
-            get_prop_val(ctx, &b, &k)
-        }
         Expr::New(callee, args_ast) => {
             let cval = eval_expr(ctx, env, callee, this_val.clone(), bs.clone())?;
             let args = eval_call_args(ctx, env, args_ast, this_val, bs)?;
             construct_val(ctx, &cval, args)
-        }
-        Expr::Call(callee, args_ast, opt) => {
-            if matches!(callee.as_ref(), Expr::Super) {
-                let args = eval_call_args(ctx, env, args_ast, this_val.clone(), bs.clone())?;
-                if let Some(sc) = bs {
-                    let cur_this = env.borrow().get("this").unwrap_or(this_val);
-                    let new_target = env.borrow().get("__madify_new_target").unwrap_or(JsVal::Undef);
-                    let res = call_val_with_target(ctx, &JsVal::Class(sc), cur_this.clone(), args, new_target)?;
-                    let effective_this = if matches!(res, JsVal::Obj(_)) {
-                        env.borrow_mut().define("this".into(), res.clone(), false);
-                        res.clone()
-                    } else {
-                        cur_this
-                    };
-                    let pending = env.borrow().get("__madify_pending_fields");
-                    if let Some(JsVal::Class(derived)) = pending {
-                        env.borrow_mut().vars.remove("__madify_pending_fields");
-                        init_class_fields(ctx, &derived, &effective_this)?;
-                    }
-                    return Ok(effective_this);
-                }
-                return Ok(JsVal::Undef);
-            }
-            if let Expr::Ident(name) = callee.as_ref() {
-                if name == "eval" {
-                    let ev_val = env.borrow().get("eval").unwrap_or(JsVal::Undef);
-                    let is_direct = matches!(&ev_val, JsVal::Func(f) if ctx.eval_fn.as_ref().is_some_and(|ef| Rc::ptr_eq(f, ef)));
-                    if is_direct {
-                        let args = eval_call_args(ctx, env, args_ast, this_val.clone(), bs.clone())?;
-                        let code = args.into_iter().next().unwrap_or(JsVal::Undef);
-                        return eval_code_in(ctx, code, env, this_val, bs);
-                    }
-                }
-            }
-            let (cv, recv) = match callee.as_ref() {
-                Expr::Member(base, prop, mopt) => {
-                    let b = eval_expr(ctx, env, base, this_val.clone(), bs.clone())?;
-                    if (*mopt || *opt) && matches!(b, JsVal::Null | JsVal::Undef) { return Ok(JsVal::Undef); }
-                    if matches!(base.as_ref(), Expr::Super) {
-                        let cur_this = env.borrow().get("this").unwrap_or(this_val.clone());
-                        let f = if let JsVal::Class(sc) = &b {
-                            let target = if matches!(cur_this, JsVal::Class(_)) { &sc.statics } else { &sc.prototype };
-                            get_obj_prop(ctx, target, prop, cur_this.clone())?
-                        } else { JsVal::Undef };
-                        (f, cur_this)
-                    } else {
-                        let f = get_prop(ctx, &b, prop)?;
-                        (f, b)
-                    }
-                }
-                Expr::PrivateMember(base, prop, mopt) => {
-                    let b = eval_expr(ctx, env, base, this_val.clone(), bs.clone())?;
-                    if (*mopt || *opt) && matches!(b, JsVal::Null | JsVal::Undef) { return Ok(JsVal::Undef); }
-                    let Some(cid) = env.borrow().enclosing_class_id() else {
-                        return Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "SyntaxError", "Private field must be declared in an enclosing class")));
-                    };
-                    let f = private_get(ctx, &b, cid, prop)?;
-                    (f, b)
-                }
-                Expr::Index(base, idx, mopt) => {
-                    let b = eval_expr(ctx, env, base, this_val.clone(), bs.clone())?;
-                    if (*mopt || *opt) && matches!(b, JsVal::Null | JsVal::Undef) { return Ok(JsVal::Undef); }
-                    let k = eval_expr(ctx, env, idx, this_val.clone(), bs.clone())?;
-                    if matches!(base.as_ref(), Expr::Super) {
-                        let cur_this = env.borrow().get("this").unwrap_or(this_val.clone());
-                        let f = if let JsVal::Class(sc) = &b {
-                            let target = if matches!(cur_this, JsVal::Class(_)) { &sc.statics } else { &sc.prototype };
-                            if let JsVal::Symbol(sid, _) = &k {
-                                get_obj_prop_sym(ctx, target, *sid, cur_this.clone())?
-                            } else {
-                                get_obj_prop(ctx, target, &k.to_str_val(), cur_this.clone())?
-                            }
-                        } else { JsVal::Undef };
-                        (f, cur_this)
-                    } else {
-                        let f = get_prop_val(ctx, &b, &k)?;
-                        (f, b)
-                    }
-                }
-                Expr::Ident(name) => read_ident_with_receiver(ctx, env, name)?,
-                other => {
-                    let f = eval_expr(ctx, env, other, this_val.clone(), bs.clone())?;
-                    (f, JsVal::Undef)
-                }
-            };
-            if *opt && matches!(cv, JsVal::Null | JsVal::Undef) { return Ok(JsVal::Undef); }
-            let args = eval_call_args(ctx, env, args_ast, this_val, bs)?;
-            call_val(ctx, &cv, recv, args)
-        }
-        Expr::PostInc(lhs, inc) => {
-            let old = eval_expr(ctx, env, lhs, this_val.clone(), bs.clone())?;
-            let new_v = match &old {
-                JsVal::BigInt(n) => JsVal::BigInt(if *inc { n.wrapping_add(1) } else { n.wrapping_sub(1) }),
-                _ => JsVal::Num(if *inc { old.to_num() + 1.0 } else { old.to_num() - 1.0 }),
-            };
-            let ret = match &old { JsVal::BigInt(_) => old, _ => JsVal::Num(old.to_num()) };
-            assign_target(ctx, env, lhs, new_v, this_val, bs)?;
-            Ok(ret)
         }
         Expr::Assign(op, lhs, rhs) => {
             if op == "=" {
@@ -22438,100 +22988,230 @@ fn rel_cmp(a: &JsVal, b: &JsVal, op: &str) -> bool {
     }
 }
 
-fn has_opt_chain(e: &Expr) -> bool {
-    match e {
-        Expr::Member(b, _, opt) | Expr::PrivateMember(b, _, opt) => *opt || has_opt_chain(b),
-        Expr::Index(b, _, opt) | Expr::Call(b, _, opt) => *opt || has_opt_chain(b),
-        _ => false,
-    }
-}
-
-fn eval_opt_chain(
+#[inline(never)]
+fn eval_postfix_chain(
     ctx: &mut JsCtx,
     env: &EnvRef,
-    e: &Expr,
+    expr: &Expr,
     this_val: JsVal,
     bs: Option<Rc<JsClass>>,
-) -> Result<Option<(JsVal, JsVal)>, JsErr> {
-    match e {
-        Expr::Member(base, prop, opt) => {
-            let b = if has_opt_chain(base) {
-                match eval_opt_chain(ctx, env, base, this_val.clone(), bs)? {
-                    Some((v, _)) => v,
-                    None => return Ok(None),
-                }
-            } else {
-                eval_expr(ctx, env, base, this_val.clone(), bs)?
-            };
-            if *opt && matches!(b, JsVal::Null | JsVal::Undef) { return Ok(None); }
-            let val = if matches!(base.as_ref(), Expr::Super) {
-                if let JsVal::Class(sc) = &b {
-                    let cur_this = env.borrow().get("this").unwrap_or(this_val);
-                    let target = if matches!(cur_this, JsVal::Class(_)) { &sc.statics } else { &sc.prototype };
-                    get_obj_prop(ctx, target, prop, cur_this)?
-                } else { JsVal::Undef }
-            } else {
-                get_prop(ctx, &b, prop)?
-            };
-            Ok(Some((val, b)))
-        }
-        Expr::PrivateMember(base, prop, opt) => {
-            let b = if has_opt_chain(base) {
-                match eval_opt_chain(ctx, env, base, this_val, bs)? {
-                    Some((v, _)) => v,
-                    None => return Ok(None),
-                }
-            } else {
-                eval_expr(ctx, env, base, this_val, bs)?
-            };
-            if *opt && matches!(b, JsVal::Null | JsVal::Undef) { return Ok(None); }
-            let Some(cid) = env.borrow().enclosing_class_id() else {
-                return Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "SyntaxError", "Private field must be declared in an enclosing class")));
-            };
-            let val = private_get(ctx, &b, cid, prop)?;
-            Ok(Some((val, b)))
-        }
-        Expr::Index(base, idx, opt) => {
-            let b = if has_opt_chain(base) {
-                match eval_opt_chain(ctx, env, base, this_val.clone(), bs.clone())? {
-                    Some((v, _)) => v,
-                    None => return Ok(None),
-                }
-            } else {
-                eval_expr(ctx, env, base, this_val.clone(), bs.clone())?
-            };
-            if *opt && matches!(b, JsVal::Null | JsVal::Undef) { return Ok(None); }
-            let k = eval_expr(ctx, env, idx, this_val, bs)?;
-            let val = get_prop_val(ctx, &b, &k)?;
-            Ok(Some((val, b)))
-        }
-        Expr::Call(callee, args_ast, opt) => {
-            let (cv, recv) = if has_opt_chain(callee) {
-                match eval_opt_chain(ctx, env, callee, this_val.clone(), bs.clone())? {
-                    Some(pair) => pair,
-                    None => return Ok(None),
-                }
-            } else {
-                match callee.as_ref() {
-                    Expr::Member(base, prop, _) => {
-                        let b = eval_expr(ctx, env, base, this_val.clone(), bs.clone())?;
-                        (get_prop(ctx, &b, prop)?, b)
-                    }
-                    Expr::Index(base, idx, _) => {
-                        let b = eval_expr(ctx, env, base, this_val.clone(), bs.clone())?;
-                        let k = eval_expr(ctx, env, idx, this_val.clone(), bs.clone())?;
-                        (get_prop_val(ctx, &b, &k)?, b)
-                    }
-                    other => (eval_expr(ctx, env, other, this_val.clone(), bs.clone())?, JsVal::Undef),
-                }
-            };
-            if *opt && matches!(cv, JsVal::Null | JsVal::Undef) { return Ok(None); }
-            let args = eval_call_args(ctx, env, args_ast, this_val, bs)?;
-            let ret = call_val(ctx, &cv, recv, args)?;
-            Ok(Some((ret, JsVal::Undef)))
-        }
-        other => Ok(Some((eval_expr(ctx, env, other, this_val, bs)?, JsVal::Undef))),
+) -> Result<JsVal, JsErr> {
+    #[derive(Clone, Copy)]
+    enum PostfixStep<'a> {
+        Member(&'a str, bool),
+        PrivateMember(&'a str, bool),
+        Index(&'a Expr, bool),
+        Call(&'a [CallArg], bool),
+        TaggedTemplate(&'a [String], &'a [String], &'a [Expr]),
+        PostInc(bool),
     }
+    let mut steps: Vec<PostfixStep<'_>> = Vec::new();
+    let mut base = expr;
+    loop {
+        match base {
+            Expr::Member(b, prop, opt) => {
+                steps.push(PostfixStep::Member(prop.as_str(), *opt));
+                base = b.as_ref();
+            }
+            Expr::PrivateMember(b, prop, opt) => {
+                steps.push(PostfixStep::PrivateMember(prop.as_str(), *opt));
+                base = b.as_ref();
+            }
+            Expr::Index(b, idx, opt) => {
+                steps.push(PostfixStep::Index(idx.as_ref(), *opt));
+                base = b.as_ref();
+            }
+            Expr::Call(f, args, opt) => {
+                steps.push(PostfixStep::Call(args.as_slice(), *opt));
+                base = f.as_ref();
+            }
+            Expr::TaggedTemplate(tag, cooked, raw, es) => {
+                steps.push(PostfixStep::TaggedTemplate(cooked.as_slice(), raw.as_slice(), es.as_slice()));
+                base = tag.as_ref();
+            }
+            Expr::PostInc(lhs, inc) => {
+                steps.push(PostfixStep::PostInc(*inc));
+                base = lhs.as_ref();
+            }
+            _ => break,
+        }
+    }
+    steps.reverse();
+
+    let mut start_idx = 0usize;
+    let mut cur: JsVal;
+    let mut recv: JsVal = JsVal::Undef;
+    let mut last_index_key: Option<JsVal> = None;
+
+    match (base, steps.first().copied()) {
+        (Expr::Super, Some(PostfixStep::Call(args_ast, false))) => {
+            let args = eval_call_args(ctx, env, args_ast, this_val.clone(), bs.clone())?;
+            cur = if let Some(sc) = bs.clone() {
+                let cur_this = env.borrow().get("this").unwrap_or_else(|| this_val.clone());
+                let new_target = env.borrow().get("__madify_new_target").unwrap_or(JsVal::Undef);
+                let res = call_val_with_target(ctx, &JsVal::Class(sc), cur_this.clone(), args, new_target)?;
+                let effective_this = if matches!(res, JsVal::Obj(_)) {
+                    env.borrow_mut().define("this".into(), res.clone(), false);
+                    res
+                } else {
+                    cur_this
+                };
+                let pending = env.borrow().get("__madify_pending_fields");
+                if let Some(JsVal::Class(derived)) = pending {
+                    env.borrow_mut().vars.remove("__madify_pending_fields");
+                    init_class_fields(ctx, &derived, &effective_this)?;
+                }
+                effective_this
+            } else {
+                JsVal::Undef
+            };
+            start_idx = 1;
+        }
+        (Expr::Ident(name), Some(PostfixStep::Call(args_ast, false))) if name == "eval" => {
+            let ev_val = env.borrow().get("eval").unwrap_or(JsVal::Undef);
+            let is_direct = matches!(&ev_val, JsVal::Func(f) if ctx.eval_fn.as_ref().is_some_and(|ef| Rc::ptr_eq(f, ef)));
+            if is_direct {
+                let args = eval_call_args(ctx, env, args_ast, this_val.clone(), bs.clone())?;
+                let code = args.into_iter().next().unwrap_or(JsVal::Undef);
+                cur = eval_code_in(ctx, code, env, this_val.clone(), bs.clone())?;
+                start_idx = 1;
+            } else {
+                let (cv, r) = read_ident_with_receiver(ctx, env, name)?;
+                cur = cv;
+                recv = r;
+            }
+        }
+        (Expr::Ident(name), Some(PostfixStep::Call(..))) => {
+            let (cv, r) = read_ident_with_receiver(ctx, env, name)?;
+            cur = cv;
+            recv = r;
+        }
+        _ => {
+            cur = eval_expr(ctx, env, base, this_val.clone(), bs.clone())?;
+        }
+    }
+
+    for i in start_idx..steps.len() {
+        check_budget(ctx)?;
+        match steps[i] {
+            PostfixStep::Member(prop, opt) => {
+                if opt && matches!(cur, JsVal::Null | JsVal::Undef) {
+                    return Ok(JsVal::Undef);
+                }
+                if i == 0 && matches!(base, Expr::Super) {
+                    let cur_this = env.borrow().get("this").unwrap_or_else(|| this_val.clone());
+                    let val = if let JsVal::Class(sc) = &cur {
+                        let target = if matches!(cur_this, JsVal::Class(_)) { &sc.statics } else { &sc.prototype };
+                        get_obj_prop(ctx, target, prop, cur_this.clone())?
+                    } else {
+                        JsVal::Undef
+                    };
+                    recv = cur_this;
+                    cur = val;
+                } else {
+                    let val = get_prop(ctx, &cur, prop)?;
+                    recv = cur;
+                    cur = val;
+                }
+                last_index_key = None;
+            }
+            PostfixStep::PrivateMember(prop, opt) => {
+                if opt && matches!(cur, JsVal::Null | JsVal::Undef) {
+                    return Ok(JsVal::Undef);
+                }
+                let Some(cid) = env.borrow().enclosing_class_id() else {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "SyntaxError", "Private field must be declared in an enclosing class")));
+                };
+                let val = private_get(ctx, &cur, cid, prop)?;
+                recv = cur;
+                cur = val;
+                last_index_key = None;
+            }
+            PostfixStep::Index(idx_expr, opt) => {
+                if opt && matches!(cur, JsVal::Null | JsVal::Undef) {
+                    return Ok(JsVal::Undef);
+                }
+                let k = eval_expr(ctx, env, idx_expr, this_val.clone(), bs.clone())?;
+                if i == 0 && matches!(base, Expr::Super) {
+                    let cur_this = env.borrow().get("this").unwrap_or_else(|| this_val.clone());
+                    let val = if let JsVal::Class(sc) = &cur {
+                        let target = if matches!(cur_this, JsVal::Class(_)) { &sc.statics } else { &sc.prototype };
+                        if let JsVal::Symbol(sid, _) = &k {
+                            get_obj_prop_sym(ctx, target, *sid, cur_this.clone())?
+                        } else {
+                            get_obj_prop(ctx, target, &k.to_str_val(), cur_this.clone())?
+                        }
+                    } else {
+                        JsVal::Undef
+                    };
+                    recv = cur_this;
+                    cur = val;
+                } else {
+                    let val = get_prop_val(ctx, &cur, &k)?;
+                    recv = cur;
+                    cur = val;
+                }
+                last_index_key = Some(k);
+            }
+            PostfixStep::Call(args_ast, opt) => {
+                if opt && matches!(cur, JsVal::Null | JsVal::Undef) {
+                    return Ok(JsVal::Undef);
+                }
+                let args = eval_call_args(ctx, env, args_ast, this_val.clone(), bs.clone())?;
+                cur = call_val(ctx, &cur, std::mem::replace(&mut recv, JsVal::Undef), args)?;
+                last_index_key = None;
+            }
+            PostfixStep::TaggedTemplate(cooked, raw, exprs) => {
+                let raw_arr = JsArray::from_vec(raw.iter().map(|s| JsVal::Str(s.clone())).collect());
+                raw_arr.borrow_mut().frozen = true;
+                let strs_arr = JsArray::from_vec(cooked.iter().map(|s| JsVal::Str(s.clone())).collect());
+                strs_arr.borrow_mut().set_prop("raw".into(), JsVal::Arr(raw_arr));
+                strs_arr.borrow_mut().frozen = true;
+                let mut args = Vec::with_capacity(1 + exprs.len());
+                args.push(JsVal::Arr(strs_arr));
+                for e in exprs {
+                    args.push(eval_expr(ctx, env, e, this_val.clone(), bs.clone())?);
+                }
+                cur = call_val(ctx, &cur, std::mem::replace(&mut recv, JsVal::Undef), args)?;
+                last_index_key = None;
+            }
+            PostfixStep::PostInc(inc) => {
+                let new_v = match &cur {
+                    JsVal::BigInt(n) => JsVal::BigInt(if inc { n.wrapping_add(1) } else { n.wrapping_sub(1) }),
+                    _ => JsVal::Num(if inc { cur.to_num() + 1.0 } else { cur.to_num() - 1.0 }),
+                };
+                let ret = match &cur {
+                    JsVal::BigInt(_) => cur.clone(),
+                    _ => JsVal::Num(cur.to_num()),
+                };
+                if i == 0 {
+                    assign_target(ctx, env, base, new_v, this_val.clone(), bs.clone())?;
+                } else {
+                    match steps[i - 1] {
+                        PostfixStep::Member(prop, _) => {
+                            set_prop(ctx, &recv, prop, new_v)?;
+                        }
+                        PostfixStep::PrivateMember(prop, _) => {
+                            let Some(cid) = env.borrow().enclosing_class_id() else {
+                                return Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "SyntaxError", "Private field must be declared in an enclosing class")));
+                            };
+                            private_set(ctx, &recv, cid, prop, new_v)?;
+                        }
+                        PostfixStep::Index(_, _) => {
+                            if let Some(k) = last_index_key.take() {
+                                set_prop_val(ctx, &recv, &k, new_v)?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                cur = ret;
+                recv = JsVal::Undef;
+                last_index_key = None;
+            }
+        }
+    }
+    Ok(cur)
 }
 
 fn delete_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<bool, JsErr> {
@@ -22580,10 +23260,12 @@ fn delete_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<bool,
             let mut g = a.borrow_mut();
             if g.frozen { return Ok(false); }
             if let Ok(idx) = prop.parse::<usize>() {
-                if idx < g.elems.len() { g.elems[idx] = JsVal::Undef; }
-            } else {
-                g.remove_prop(&prop);
+                if prop == idx.to_string() && idx < g.elems.len() {
+                    g.elems[idx] = JsVal::Undef;
+                    return Ok(true);
+                }
             }
+            g.remove_prop(&prop);
         }
         JsVal::Node(id) => {
             if let Some(m) = ctx.node_expandos.get_mut(id) { m.remove(&prop); }
@@ -22798,6 +23480,23 @@ fn private_in(ctx: &JsCtx, target: &JsVal, cls_id: u64, name: &str) -> bool {
 }
 
 fn check_instanceof(ctx: &mut JsCtx, inst: &JsVal, cls: &JsVal) -> Result<bool, JsErr> {
+    if ctx.depth >= MAX_DEPTH {
+        return Err(JsErr::Throw(make_error_obj_with_proto(
+            ctx.protos.error_proto.clone(),
+            "RangeError",
+            "Maximum call stack size exceeded",
+        )));
+    }
+    let mut cur_cls = cls.clone();
+    while let JsVal::Func(f) = &cur_cls {
+        if let JsFunc::Bound { target, .. } = f.as_ref() {
+            check_budget(ctx)?;
+            cur_cls = target.clone();
+        } else {
+            break;
+        }
+    }
+    let cls = &cur_cls;
     if let JsVal::Obj(o) = cls {
         let hi = get_obj_prop_sym(ctx, o, SYM_HAS_INSTANCE, cls.clone())?;
         if matches!(hi, JsVal::Func(_) | JsVal::Class(_)) {
@@ -22840,7 +23539,6 @@ fn check_instanceof(ctx: &mut JsCtx, inst: &JsVal, cls: &JsVal) -> Result<bool, 
                 let Some(p) = prototype.borrow().clone() else { return Ok(false) };
                 p
             }
-            JsFunc::Bound { target, .. } => return check_instanceof(ctx, inst, target),
             _ => return Ok(false),
         },
         _ => return Ok(false),
@@ -23398,7 +24096,9 @@ fn get_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str) -> Result<JsVal, JsErr>
         JsVal::Arr(arr) => {
             if prop == "length" { return Ok(JsVal::Num(arr.borrow().elems.len() as f64)); }
             if let Ok(idx) = prop.parse::<usize>() {
-                if let Some(v) = arr.borrow().elems.get(idx).cloned() { return Ok(v); }
+                if prop == idx.to_string() {
+                    if let Some(v) = arr.borrow().elems.get(idx).cloned() { return Ok(v); }
+                }
             }
             if let Some(v) = arr.borrow().get_prop(prop).cloned() { return Ok(v); }
             let ap = ctx.protos.array_proto.clone();
@@ -24827,23 +25527,36 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
             Ok(())
         }
         JsVal::Arr(a) => {
+            const MAX_ARRAY_LEN: usize = 1_000_000;
             let mut g = a.borrow_mut();
             if g.frozen { return Ok(()); }
             if prop == "length" {
                 let n = val.to_num();
-                if n.is_finite() && n >= 0.0 && n.fract() == 0.0 {
-                    let new_len = n as usize;
-                    if new_len < g.elems.len() { g.elems.truncate(new_len); }
-                    else if new_len > g.elems.len() { g.elems.resize(new_len, JsVal::Undef); }
+                if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 || n > MAX_ARRAY_LEN as f64 {
+                    drop(g);
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        ctx.protos.error_proto.clone(),
+                        "RangeError",
+                        "Invalid array length",
+                    )));
                 }
+                let new_len = n as usize;
+                if new_len < g.elems.len() { g.elems.truncate(new_len); }
+                else if new_len > g.elems.len() { g.elems.resize(new_len, JsVal::Undef); }
                 return Ok(());
             }
             if let Ok(idx) = prop.parse::<usize>() {
-                if idx >= g.elems.len() { g.elems.resize(idx + 1, JsVal::Undef); }
-                g.elems[idx] = val;
-            } else {
-                g.set_prop(prop.to_string(), val);
+                if idx < MAX_ARRAY_LEN && prop == idx.to_string() {
+                    if idx >= g.elems.len() {
+                        if let Some(new_len) = idx.checked_add(1) {
+                            g.elems.resize(new_len, JsVal::Undef);
+                        }
+                    }
+                    g.elems[idx] = val;
+                    return Ok(());
+                }
             }
+            g.set_prop(prop.to_string(), val);
             Ok(())
         }
         JsVal::RegExp(r) if prop == "lastIndex" => { r.borrow_mut().last_index = val.to_num().max(0.0) as usize; Ok(()) }
@@ -28637,5 +29350,266 @@ mod tests {
             res.to_str_val(),
             "TypeError|true|true|TypeError|true|true|x:1:y:1|TypeError|3:x,a,b"
         );
+    }
+
+    #[test]
+    fn pass8_p0_1_deep_ast_chains_eval_lower_drop() {
+        let mut js = JsEngine::new(None, "https://example.com/", None, None);
+
+        let member_chain = format!("const o = {{}}; o.a = o; o{} === o;", ".a".repeat(2000));
+        assert_eq!(js.eval(&member_chain).unwrap().to_str_val(), "true");
+
+        let opt_chain = format!("o{} === o;", "?.a".repeat(2000));
+        assert_eq!(js.eval(&opt_chain).unwrap().to_str_val(), "true");
+
+        let opt_short = format!("let hit = 0; const n = null; const v = n{}?.[++hit]; String(v) + ':' + hit;", "?.a".repeat(2000));
+        assert_eq!(js.eval(&opt_short).unwrap().to_str_val(), "undefined:0");
+
+        let call_chain = format!("function id() {{ return id; }} id{} === id;", "()".repeat(2000));
+        assert_eq!(js.eval(&call_chain).unwrap().to_str_val(), "true");
+
+        let postinc_chain = format!("let x = 1; x{};", " ++".repeat(2000));
+        assert_eq!(js.eval(&postinc_chain).unwrap().to_num(), 1.0);
+
+        let async_chain = format!(
+            "let asyncSum = 0; async function f() {{ return (await 1){}; }} f().then(v => {{ asyncSum = v; }});",
+            " + 1".repeat(2000),
+        );
+        js.eval(&async_chain).unwrap();
+        assert_eq!(js.eval("asyncSum").unwrap().to_num(), 2001.0);
+
+        let new_member_overflow = format!("new a{}();", ".b".repeat(2100));
+        let err_new = js.eval(&new_member_overflow).expect_err("deep new member chain must fail cleanly");
+        assert!(err_new.contains("SyntaxError"), "unexpected error: {err_new}");
+
+        let multi_tier_overflow = format!("1{};", " || 1 && 1 + 1 * 1".repeat(600));
+        let err_bin = js.eval(&multi_tier_overflow).expect_err("cumulative binary chain must fail cleanly");
+        assert!(err_bin.contains("SyntaxError"), "unexpected error: {err_bin}");
+    }
+
+    #[test]
+    fn pass8_p0_2_lexer_malformed_unicode_ident_escape() {
+        let mut js = JsEngine::new(None, "https://example.com/", None, None);
+
+        for bad in ["\\u", "\\uZZZZ", "\\u{}", "\\u{41", "\\u{110000}", "foo\\uZZZZ"] {
+            let err = js.eval(bad).expect_err("malformed unicode escape must fail cleanly");
+            assert!(err.contains("SyntaxError"), "unexpected error for {bad}: {err}");
+        }
+
+        let res = js.eval(
+            r#"
+            const errs = [];
+            for (const src of ["\\u", "\\uZZZZ", "\\u{}"]) {
+                try { eval(src); errs.push("ok"); } catch (e) { errs.push(e.name); }
+            }
+            const \u0061 = 40;
+            const \u{62} = 2;
+            errs.join("|") + "|" + (a + b);
+            "#,
+        ).unwrap();
+        assert_eq!(res.to_str_val(), "SyntaxError|SyntaxError|SyntaxError|42");
+    }
+
+    #[test]
+    fn pass8_p0_3_direct_eval_stack_overflow_guard() {
+        let mut js = JsEngine::new(None, "https://example.com/", None, None);
+        let res = js.eval(
+            r#"
+            let s = "eval(s)";
+            let caught = "";
+            try { eval(s); } catch (e) { caught = e.name + ":" + (e instanceof RangeError); }
+            caught + "|" + eval("20 + 22");
+            "#,
+        ).unwrap();
+        assert_eq!(res.to_str_val(), "RangeError:true|42");
+    }
+
+    #[test]
+    fn pass8_p0_4_readable_stream_sync_repull_iterative() {
+        let mut js = JsEngine::new(None, "https://example.com/", None, None);
+        js.eval(
+            r#"
+            let firstVal = 0;
+            let lastVal = 0;
+            let pulls = 0;
+            let release;
+            const gate = new Promise(res => { release = res; });
+            const stream = new ReadableStream({
+                pull(controller) {
+                    pulls++;
+                    const n = pulls;
+                    if (n === 1) {
+                        return gate.then(() => { controller.enqueue(n); });
+                    }
+                    controller.enqueue(n);
+                }
+            });
+            const reader = stream.getReader();
+            reader.read().then(r => { firstVal = r.value; });
+            for (let i = 1; i < 4999; i++) {
+                reader.read();
+            }
+            reader.read().then(r => { lastVal = r.value; });
+            release();
+            "#,
+        ).unwrap();
+        assert_eq!(
+            js.eval("pulls + '|' + firstVal + '|' + lastVal").unwrap().to_str_val(),
+            "5000|1|5000"
+        );
+    }
+
+    #[test]
+    fn pass8_p0_5_array_set_prop_length_and_large_index() {
+        let mut js = JsEngine::new(None, "https://example.com/", None, None);
+        let res = js.eval(
+            r#"
+            const a = [1, 2];
+            const errs = [];
+            for (const bad of [-1, NaN, Infinity, 1.5, 4294967296, 1000001]) {
+                try { a.length = bad; errs.push("ok"); } catch (e) { errs.push(e.name); }
+            }
+            const lenKept = a.length === 2;
+            a.length = 4;
+            const grown = a.length === 4 && a[3] === undefined;
+            a.length = 1;
+            const shrunk = a.length === 1 && a[0] === 1;
+
+            const b = [];
+            b["18446744073709551615"] = "max";
+            b[2000000] = "big";
+            const maxRoundTrip = b["18446744073709551615"] === "max" && ("18446744073709551615" in b);
+            const bigRoundTrip = b[2000000] === "big" && b.length === 0;
+            const descVal = Object.getOwnPropertyDescriptor(b, "18446744073709551615").value;
+            delete b["18446744073709551615"];
+            const deleted = b["18446744073709551615"] === undefined;
+
+            [errs.join(","), lenKept, grown, shrunk, maxRoundTrip, bigRoundTrip, descVal, deleted].join("|");
+            "#,
+        ).unwrap();
+        assert_eq!(
+            res.to_str_val(),
+            "RangeError,RangeError,RangeError,RangeError,RangeError,RangeError|true|true|true|true|true|max|true"
+        );
+    }
+
+    #[test]
+    fn pass8_p0_6_json_parse_reviver_shrink_array() {
+        let mut js = JsEngine::new(None, "https://example.com/", None, None);
+        let res = js.eval(
+            r#"
+            const shrunk = JSON.parse('[1,2]', function(k, v) {
+                if (k === '0') this.length = 0;
+                return v;
+            });
+            const removed = JSON.parse('[10,20,30]', function(k, v) {
+                if (k === '1') return undefined;
+                return v;
+            });
+            [Array.isArray(shrunk), shrunk.length, removed.length, removed[0], String(removed[1]), removed[2]].join("|");
+            "#,
+        ).unwrap();
+        assert_eq!(res.to_str_val(), "true|0|3|10|undefined|30");
+    }
+
+    #[test]
+    fn pass8_p0_7_crypto_hmac_and_string_repeat_limits() {
+        let mut js = JsEngine::new(None, "https://example.com/", None, None);
+        let repeat_res = js.eval(
+            r#"
+            const errs = [];
+            try { "a".repeat(1000).repeat(1000).repeat(1000); errs.push("ok"); } catch (e) { errs.push(e.name); }
+            try { "a".repeat(20000000); errs.push("ok"); } catch (e) { errs.push(e.name); }
+            try { "a".repeat(-1); errs.push("ok"); } catch (e) { errs.push(e.name); }
+            try { "a".repeat(Infinity); errs.push("ok"); } catch (e) { errs.push(e.name); }
+            [errs.join(","), "ab".repeat(3), "a".repeat(0), "".repeat(1000000)].join("|");
+            "#,
+        ).unwrap();
+        assert_eq!(repeat_res.to_str_val(), "RangeError,RangeError,RangeError,RangeError|ababab||");
+
+        js.eval(
+            r#"
+            let hmacOut = "";
+            (async () => {
+                let e1 = "", e2 = "", e3 = "";
+                try { await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256", length: 1e15 }, true, ["sign"]); } catch (e) { e1 = e.name; }
+                try { await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256", length: 65537 }, true, ["sign"]); } catch (e) { e2 = e.name; }
+                try { await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256", length: Infinity }, true, ["sign"]); } catch (e) { e3 = e.name; }
+                const key = await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256", length: 256 }, true, ["sign"]);
+                const raw = await crypto.subtle.exportKey("raw", key);
+                hmacOut = [e1, e2, e3, raw.byteLength].join("|");
+            })();
+            "#,
+        ).unwrap();
+        assert_eq!(js.eval("hmacOut").unwrap().to_str_val(), "OperationError|OperationError|OperationError|32");
+    }
+
+    #[test]
+    fn pass8_p0_8_runtime_recursion_chains_proxy_bound_promise_tostr() {
+        let mut js = JsEngine::new(None, "https://example.com/", None, None);
+
+        let proxy_res = js.eval(
+            r#"
+            let p = { x: 1 };
+            for (let i = 0; i < 5000; i++) p = new Proxy(p, {});
+            let pf = function() {};
+            for (let i = 0; i < 5000; i++) pf = new Proxy(pf, {});
+            const errs = [];
+            try { void p.x; errs.push("ok"); } catch (e) { errs.push(e.name); }
+            try { p.x = 2; errs.push("ok"); } catch (e) { errs.push(e.name); }
+            try { void ("x" in p); errs.push("ok"); } catch (e) { errs.push(e.name); }
+            try { delete p.x; errs.push("ok"); } catch (e) { errs.push(e.name); }
+            try { Object.keys(p); errs.push("ok"); } catch (e) { errs.push(e.name); }
+            try { Object.getOwnPropertyDescriptor(p, "x"); errs.push("ok"); } catch (e) { errs.push(e.name); }
+            try { new pf(); errs.push("ok"); } catch (e) { errs.push(e.name); }
+            const tag = Object.prototype.toString.call(p);
+            errs.join(",") + "|" + tag;
+            "#,
+        ).unwrap();
+        assert_eq!(
+            proxy_res.to_str_val(),
+            "RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError|[object Object]"
+        );
+
+        let bound_res = js.eval(
+            r#"
+            function C(a, b, c) { this.vals = a + "," + b + "," + c; }
+            let bf = C.bind(null, 1).bind(null, 2);
+            for (let i = 0; i < 5000; i++) bf = bf.bind(null);
+            const inst = new bf(3);
+            inst.vals + "|" + (inst instanceof bf) + "|" + (inst instanceof C);
+            "#,
+        ).unwrap();
+        assert_eq!(bound_res.to_str_val(), "1,2,3|true|true");
+
+        js.eval(
+            r#"
+            let resolveFn;
+            let p1 = new Promise(x => { resolveFn = x; });
+            for (let i = 0; i < 5000; i++) p1 = p1.then();
+            let resolvedVal = 0;
+            p1.then(v => { resolvedVal = v; });
+            resolveFn(1);
+
+            let rejectFn;
+            let p2 = new Promise((_, rej) => { rejectFn = rej; });
+            for (let i = 0; i < 5000; i++) p2 = p2.then();
+            let rejectedVal = "";
+            p2.catch(e => { rejectedVal = e; });
+            rejectFn("boom");
+            "#,
+        ).unwrap();
+        assert_eq!(js.eval("resolvedVal + '|' + rejectedVal").unwrap().to_str_val(), "1|boom");
+
+        let tostr_res = js.eval(
+            r#"
+            let a = [1];
+            for (let i = 0; i < 5000; i++) a = [a];
+            const deepStr = String(a);
+            const shallowStr = String([[1, [2]], 3]);
+            typeof deepStr + "|" + shallowStr;
+            "#,
+        ).unwrap();
+        assert_eq!(tostr_res.to_str_val(), "string|1,2,3");
     }
 }

@@ -1,5 +1,6 @@
 use crate::web::dom::{Document, NodeId, NodeKind};
 use crate::web::url::ParsedUrl;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 const MAX_CSS_DEPTH: usize = 64;
@@ -17,6 +18,15 @@ fn strip_suffix_ascii_ci<'a>(s: &'a str, sfx: &str) -> Option<&'a str> {
     let split = s.len().checked_sub(sfx.len())?;
     (s.is_char_boundary(split) && s[split..].eq_ignore_ascii_case(sfx))
         .then(|| &s[..split])
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1202,6 +1212,14 @@ fn split_pseudo_element(sel: &str) -> (&str, Option<PseudoKind>) {
     (s, None)
 }
 
+fn resolve_decl_val<'a>(val: &'a str, vars: &HashMap<String, String>) -> Option<Cow<'a, str>> {
+    if contains_ascii_ci(val.as_bytes(), b"var(") {
+        resolve_vars(val, vars, 0).map(Cow::Owned)
+    } else {
+        Some(Cow::Borrowed(val))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_decl_batch(
     st: &mut ComputedStyle,
@@ -1214,7 +1232,7 @@ fn apply_decl_batch(
     let mut probe_fs = st.font_size;
     for d in batch {
         if d.prop == "font-size" || d.prop == "font" {
-            let Some(resolved) = resolve_vars(&d.val, &st.vars, 0) else {
+            let Some(resolved) = resolve_decl_val(&d.val, &st.vars) else {
                 continue;
             };
             let vl = resolved.trim().to_ascii_lowercase();
@@ -1234,7 +1252,7 @@ fn apply_decl_batch(
     let elem_em = probe_fs;
     for d in batch {
         if !d.prop.starts_with("--") {
-            let Some(resolved) = resolve_vars(&d.val, &st.vars, 0) else {
+            let Some(resolved) = resolve_decl_val(&d.val, &st.vars) else {
                 continue;
             };
             let em = if d.prop == "font-size" || d.prop == "font" {
@@ -5241,5 +5259,55 @@ mod tests {
 
         let valid = format!("calc(1px{})", "+1px".repeat(20));
         assert_eq!(parse_calc_expr(&valid, 16.0, 16.0, 800.0, 600.0).unwrap().eval(0.0), 21.0);
+    }
+
+    #[test]
+    fn pass8_large_non_var_decl_allowed_while_var_billion_laughs_blocked() {
+        let data_url = format!("data:image/png;base64,{}", "A".repeat(20_480));
+        assert!(data_url.len() > MAX_CSS_VAR_LEN);
+
+        let mut css_src = format!(
+            "#sheet-bg {{ background-image: url(\"{data_url}\"); }}\n:root {{ --v0: 0123456789; "
+        );
+        for i in 1..=9 {
+            let prev = format!("var(--v{})", i - 1);
+            let rhs = vec![prev.as_str(); 10].join(" ");
+            css_src.push_str(&format!("--v{i}: {rhs}; "));
+        }
+        css_src.push_str(
+            "--ok: #123456; }\n#bl-lower { color: var(--v9, #ff0000); }\n#bl-upper { background-image: VAR(--v9, url(\"https://example.com/x.png\")); }\n#ok-var { color: var(--ok); }",
+        );
+        let sheet = parse_css(&css_src);
+
+        let mut doc = html::parse_html(
+            r#"<html><body><div id="sheet-bg"></div><div id="bl-lower"></div><div id="bl-upper"></div><div id="ok-var"></div></body></html>"#,
+        );
+        let body = doc.nodes.iter().position(|n| matches!(&n.kind, NodeKind::Element(e) if e.tag == "body")).unwrap();
+        let inline_bg = doc.create_element(
+            "div",
+            vec![("style".into(), format!("background-image: url(\"{data_url}\");"))],
+        );
+        doc.append_child(NodeId(body), inline_bg);
+
+        let styles = compute_styles(&doc, &[sheet], false, 800.0, 600.0, None, None);
+        assert_eq!(
+            styles[doc.get_element_by_id("sheet-bg").unwrap().0].background_image,
+            BackgroundImage::Url(data_url.clone())
+        );
+        assert_eq!(
+            styles[inline_bg.0].background_image,
+            BackgroundImage::Url(data_url)
+        );
+        let bl_lower_color = styles[doc.get_element_by_id("bl-lower").unwrap().0].color;
+        assert_eq!(bl_lower_color, styles[body].color);
+        assert_ne!(bl_lower_color, parse_color("#ff0000").unwrap());
+        assert_eq!(
+            styles[doc.get_element_by_id("bl-upper").unwrap().0].background_image,
+            BackgroundImage::None
+        );
+        assert_eq!(
+            styles[doc.get_element_by_id("ok-var").unwrap().0].color,
+            parse_color("#123456").unwrap()
+        );
     }
 }

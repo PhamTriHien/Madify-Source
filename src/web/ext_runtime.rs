@@ -1291,6 +1291,10 @@ impl ExtRuntime {
     }
 
     pub fn scripts_for_url(&self, url: &str, phase: &str) -> Vec<MatchedScript> {
+        self.scripts_for_url_in_frame(url, phase, false)
+    }
+
+    pub fn scripts_for_url_in_frame(&self, url: &str, phase: &str, is_subframe: bool) -> Vec<MatchedScript> {
         let g = match self.inner.lock() {
             Ok(g) => g,
             Err(_) => return Vec::new(),
@@ -1306,6 +1310,9 @@ impl ExtRuntime {
             let mut js_main = Vec::new();
             let mut ext_msgs: Option<HashMap<String, String>> = None;
             for rule in ext.content_scripts.iter().chain(ext.dynamic_scripts.iter()) {
+                if is_subframe && !rule.all_frames {
+                    continue;
+                }
                 let run_at = if rule.run_at.is_empty() { "document_idle" } else { rule.run_at.as_str() };
                 if run_at != phase || !matches_content_script(rule, url) {
                     continue;
@@ -1338,6 +1345,9 @@ impl ExtRuntime {
                 target_js.extend(rule.js_code.iter().cloned());
             }
             for rule in &ext.user_scripts {
+                if is_subframe && !rule.all_frames {
+                    continue;
+                }
                 let run_at = if rule.run_at.is_empty() { "document_idle" } else { rule.run_at.as_str() };
                 if run_at != phase
                     || !matches_url_rules(
@@ -6912,6 +6922,130 @@ mod tests {
             HostCmd::InjectScript { tab_id: 10, js, frame_ids: Some(ids), .. }
             if js == "3 + 4" && ids == &[7]
         ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pass8_scripts_for_url_in_frame_filters_all_frames() {
+        let tmp = std::env::temp_dir().join(format!("madify-p8-allframes-{}", std::process::id()));
+        let ext_dir = tmp.join("ext_af");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{
+                "manifest_version": 3,
+                "name": "AllFrames",
+                "version": "1.0",
+                "permissions": ["scripting", "userScripts"],
+                "content_scripts": [
+                    {
+                        "matches": ["https://frame.test/*"],
+                        "run_at": "document_start",
+                        "all_frames": true,
+                        "css": ["af.css"],
+                        "js": ["af_start.js"]
+                    },
+                    {
+                        "matches": ["https://frame.test/*"],
+                        "run_at": "document_start",
+                        "css": ["top.css"],
+                        "js": ["top_start.js"]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(ext_dir.join("af.css"), ".af { display: none; }").unwrap();
+        std::fs::write(ext_dir.join("top.css"), ".top { display: none; }").unwrap();
+        std::fs::write(ext_dir.join("af_start.js"), "globalThis.afStart = 1;").unwrap();
+        std::fs::write(ext_dir.join("top_start.js"), "globalThis.topStart = 1;").unwrap();
+        std::fs::write(ext_dir.join("dyn_af.js"), "globalThis.dynAf = 1;").unwrap();
+        std::fs::write(ext_dir.join("dyn_top.js"), "globalThis.dynTop = 1;").unwrap();
+
+        let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        rt.sync(&[("ext_af".into(), ext_dir, true, false)]);
+
+        rt.handle_rpc(
+            "ext_af",
+            "scripting.registerContentScripts",
+            json!([
+                {
+                    "id": "dyn_af",
+                    "matches": ["https://frame.test/*"],
+                    "runAt": "document_end",
+                    "allFrames": true,
+                    "world": "MAIN",
+                    "js": ["dyn_af.js"]
+                },
+                {
+                    "id": "dyn_top",
+                    "matches": ["https://frame.test/*"],
+                    "runAt": "document_end",
+                    "allFrames": false,
+                    "world": "ISOLATED",
+                    "js": ["dyn_top.js"]
+                }
+            ]),
+            &mut |_| {},
+        )
+        .unwrap();
+
+        rt.handle_rpc(
+            "ext_af",
+            "userScripts.register",
+            json!([
+                {
+                    "id": "us_af",
+                    "matches": ["https://frame.test/*"],
+                    "runAt": "document_idle",
+                    "allFrames": true,
+                    "world": "USER_SCRIPT",
+                    "worldId": "u_af",
+                    "js": [{"code": "globalThis.usAf = 1;"}]
+                },
+                {
+                    "id": "us_top",
+                    "matches": ["https://frame.test/*"],
+                    "runAt": "document_idle",
+                    "allFrames": false,
+                    "world": "USER_SCRIPT",
+                    "worldId": "u_top",
+                    "js": [{"code": "globalThis.usTop = 1;"}]
+                }
+            ]),
+            &mut |_| {},
+        )
+        .unwrap();
+
+        let top_start = rt.scripts_for_url("https://frame.test/p", "document_start");
+        assert_eq!(top_start.len(), 1);
+        assert_eq!(top_start[0].css.len(), 2);
+        assert_eq!(top_start[0].js.len(), 2);
+
+        let sub_start = rt.scripts_for_url_in_frame("https://frame.test/p", "document_start", true);
+        assert_eq!(sub_start.len(), 1);
+        assert_eq!(sub_start[0].world, "ISOLATED");
+        assert_eq!(sub_start[0].css, vec![".af { display: none; }"]);
+        assert_eq!(sub_start[0].js, vec!["globalThis.afStart = 1;"]);
+
+        let top_end = rt.scripts_for_url("https://frame.test/p", "document_end");
+        assert_eq!(top_end.len(), 2);
+
+        let sub_end = rt.scripts_for_url_in_frame("https://frame.test/p", "document_end", true);
+        assert_eq!(sub_end.len(), 1);
+        assert_eq!(sub_end[0].world, "MAIN");
+        assert_eq!(sub_end[0].js, vec!["globalThis.dynAf = 1;"]);
+
+        let top_idle = rt.scripts_for_url("https://frame.test/p", "document_idle");
+        assert_eq!(top_idle.len(), 2);
+
+        let sub_idle = rt.scripts_for_url_in_frame("https://frame.test/p", "document_idle", true);
+        assert_eq!(sub_idle.len(), 1);
+        assert_eq!(sub_idle[0].world, "USER_SCRIPT:u_af");
+        assert_eq!(sub_idle[0].js, vec!["globalThis.usAf = 1;"]);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
