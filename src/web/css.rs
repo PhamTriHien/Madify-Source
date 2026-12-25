@@ -1770,21 +1770,36 @@ fn insert_custom_var(
 fn resolve_vars(val: &str, vars: &HashMap<String, String>, depth: u8) -> Option<String> {
     let mut rem_bytes = MAX_CSS_VAR_LEN;
     let mut rem_steps = MAX_CSS_VAR_EXPANSIONS;
-    resolve_vars_inner(val, vars, depth, &mut rem_bytes, &mut rem_steps)
-        .ok()
-        .flatten()
+    let mut paren_closes: Option<HashMap<usize, usize>> = None;
+    resolve_vars_inner(
+        val,
+        0,
+        val.len(),
+        vars,
+        depth,
+        &mut rem_bytes,
+        &mut rem_steps,
+        &mut paren_closes,
+    )
+    .ok()
+    .flatten()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_vars_inner(
-    val: &str,
+    root: &str,
+    start: usize,
+    end_bound: usize,
     vars: &HashMap<String, String>,
     depth: u8,
     rem_bytes: &mut usize,
     rem_steps: &mut usize,
+    paren_closes: &mut Option<HashMap<usize, usize>>,
 ) -> Result<Option<String>, ()> {
     if depth >= 16 {
         return Ok(None);
     }
+    let val = &root[start..end_bound];
     if val.len() > MAX_CSS_VAR_LEN || *rem_steps == 0 {
         return Err(());
     }
@@ -1807,21 +1822,49 @@ fn resolve_vars_inner(
             && i + 4 <= bytes.len()
             && bytes[i..i + 4].eq_ignore_ascii_case(b"var(")
         {
-            if let Some(end) = find_matching_paren(&val[i + 4..]) {
-                let inner = &val[i + 4..i + 4 + end];
+            if let Some(end) =
+                lookup_matching_paren(root, start + i + 3, end_bound, paren_closes)
+            {
+                let inner_start = start + i + 4;
+                let inner = &root[inner_start..inner_start + end];
                 let (name, fallback) = split_first_top_level_comma(inner);
                 let mut replaced = match vars
                     .get(name.trim())
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty())
                 {
-                    Some(raw) => resolve_vars_inner(raw, vars, depth + 1, rem_bytes, rem_steps)?,
+                    Some(raw) => {
+                        let mut raw_parens: Option<HashMap<usize, usize>> = None;
+                        resolve_vars_inner(
+                            raw,
+                            0,
+                            raw.len(),
+                            vars,
+                            depth + 1,
+                            rem_bytes,
+                            rem_steps,
+                            &mut raw_parens,
+                        )?
+                    }
                     None => None,
                 };
                 if replaced.is_none() {
                     if let Some(fb) = fallback {
-                        replaced =
-                            resolve_vars_inner(fb.trim(), vars, depth + 1, rem_bytes, rem_steps)?;
+                        let fb_start = inner_start + name.len() + 1;
+                        let fb_trim_start = fb.trim_start();
+                        let lead = fb.len() - fb_trim_start.len();
+                        let fb_trimmed = fb_trim_start.trim_end();
+                        let trimmed_start = fb_start + lead;
+                        replaced = resolve_vars_inner(
+                            root,
+                            trimmed_start,
+                            trimmed_start + fb_trimmed.len(),
+                            vars,
+                            depth + 1,
+                            rem_bytes,
+                            rem_steps,
+                            paren_closes,
+                        )?;
                     }
                 }
                 let Some(rep) = replaced else {
@@ -5488,5 +5531,89 @@ mod tests {
             resolve_css_urls(&long_nested_url, &base),
             format!("{pad}{expected_nested}")
         );
+    }
+
+    #[test]
+    fn pass10_resolve_vars_unclosed_paren_linear_time() {
+        use std::time::{Duration, Instant};
+
+        let unclosed = "var(".repeat(4_096);
+        assert_eq!(unclosed.len(), MAX_CSS_VAR_LEN);
+        let with_close_in_limit = format!("{})", "var(".repeat(4_095));
+        assert!(with_close_in_limit.len() <= MAX_CSS_VAR_LEN);
+        let with_close = format!("{unclosed})");
+
+        let mut vars = HashMap::new();
+        vars.insert("--ok".to_string(), "16px".to_string());
+        vars.insert("--bad".to_string(), unclosed.clone());
+        vars.insert("--chain".to_string(), "var(--b, 16px)".to_string());
+
+        assert_eq!(resolve_vars(&unclosed, &vars, 0).as_deref(), Some(unclosed.as_str()));
+        assert_eq!(resolve_vars(&with_close_in_limit, &vars, 0), None);
+        assert_eq!(resolve_vars(&with_close, &vars, 0), None);
+        assert_eq!(resolve_vars("var(--bad)", &vars, 0).as_deref(), Some(unclosed.as_str()));
+        assert_eq!(resolve_vars("var(--chain)", &vars, 0).as_deref(), Some("16px"));
+        let tail_ok = format!("{}--ok)", "var(".repeat(4_094));
+        assert!(tail_ok.len() <= MAX_CSS_VAR_LEN);
+        assert_eq!(
+            resolve_vars(&tail_ok, &vars, 0),
+            Some(format!("{}16px", "var(".repeat(4_093)))
+        );
+
+        let empty_vars = HashMap::new();
+        assert_eq!(
+            resolve_vars("var(--a, var(--b, 16px))", &empty_vars, 0).as_deref(),
+            Some("16px")
+        );
+        assert_eq!(
+            resolve_vars("var(--a,  var(--b,  16px ) )", &empty_vars, 0).as_deref(),
+            Some("16px")
+        );
+
+        let mut html_src = String::from("<html><body>");
+        for i in 0..200 {
+            html_src.push_str(&format!("<div id=\"u{i}\" class=\"u\"></div>"));
+        }
+        html_src.push_str(
+            r#"<div id="nested-fb"></div><div id="nested-b"></div><div id="nested-a"></div><div id="nested-long"></div><div id="nested-utf8"></div></body></html>"#,
+        );
+        let doc = html::parse_html(&html_src);
+
+        let sheet_unclosed = parse_css(&format!("div.u {{ font-size: {unclosed}"));
+        let sheet_close_in_limit =
+            parse_css(&format!("div.u {{ font-size: {with_close_in_limit}"));
+        let sheet_close = parse_css(&format!("div.u {{ font-size: {with_close}"));
+        assert_eq!(sheet_unclosed.rules[0].1.decls[0].val, unclosed);
+        assert_eq!(sheet_close_in_limit.rules[0].1.decls[0].val, with_close_in_limit);
+        assert_eq!(sheet_close.rules[0].1.decls[0].val, with_close);
+
+        let long_name = "x".repeat(260);
+        let normal_sheet = parse_css(&format!(
+            "body {{ font-size: 12px; }}\n\
+             #nested-fb {{ font-size: var(--a, var(--b, 16px)); }}\n\
+             #nested-b {{ --b: 22px; font-size: var(--a, var(--b, 16px)); }}\n\
+             #nested-a {{ --a: 28px; --b: 22px; font-size: var(--a, var(--b, 16px)); }}\n\
+             #nested-long {{ font-size: var(--{long_name}, var(--b, 16px)); }}\n\
+             #nested-utf8 {{ font-size: var(--日本語, \u{3000}var(--b,  18px )\u{00A0}); }}"
+        ));
+
+        let started = Instant::now();
+        let styles_unclosed =
+            compute_styles(&doc, &[sheet_unclosed, normal_sheet], false, 800.0, 600.0, None, None);
+        let styles_close_in_limit =
+            compute_styles(&doc, &[sheet_close_in_limit], false, 800.0, 600.0, None, None);
+        let styles_close =
+            compute_styles(&doc, &[sheet_close], false, 800.0, 600.0, None, None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        assert_eq!(styles_unclosed[doc.get_element_by_id("u0").unwrap().0].font_size, 12.0);
+        assert_eq!(styles_unclosed[doc.get_element_by_id("u199").unwrap().0].font_size, 12.0);
+        assert_eq!(styles_close_in_limit[doc.get_element_by_id("u0").unwrap().0].font_size, 16.0);
+        assert_eq!(styles_close[doc.get_element_by_id("u0").unwrap().0].font_size, 16.0);
+        assert_eq!(styles_unclosed[doc.get_element_by_id("nested-fb").unwrap().0].font_size, 16.0);
+        assert_eq!(styles_unclosed[doc.get_element_by_id("nested-b").unwrap().0].font_size, 22.0);
+        assert_eq!(styles_unclosed[doc.get_element_by_id("nested-a").unwrap().0].font_size, 28.0);
+        assert_eq!(styles_unclosed[doc.get_element_by_id("nested-long").unwrap().0].font_size, 16.0);
+        assert_eq!(styles_unclosed[doc.get_element_by_id("nested-utf8").unwrap().0].font_size, 18.0);
     }
 }
