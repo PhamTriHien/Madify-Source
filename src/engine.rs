@@ -198,6 +198,8 @@ struct DeferredExtBatch {
     caller_wk: String,
     pages_only: bool,
     had_listener: bool,
+    had_deferred: bool,
+    target_tabs: Vec<u64>,
     msgs: Vec<OutExtMsg>,
 }
 
@@ -286,6 +288,7 @@ pub struct EngineEnv {
     next_script_token: Cell<u64>,
     next_reply_id: Cell<u64>,
     port_owners: RefCell<HashMap<u64, ((String, String), Option<u64>, bool)>>,
+    port_initiators: RefCell<HashMap<u64, ((String, String), Option<u64>, bool)>>,
     net_rx: RefCell<mpsc::Receiver<NetEvent>>,
     net_tx: mpsc::Sender<NetEvent>,
 }
@@ -913,7 +916,7 @@ fn notify_ext_pages_port_disconnect(
     caller_wk: &str,
 ) {
     let ext_prefix = format!("chrome-extension://{ext_id}/");
-    let mut any_busy = false;
+    let mut busy_tabs: Vec<u64> = Vec::new();
     PAGES.with(|map| {
         let entries: Vec<(isize, Rc<RefCell<PageState>>)> =
             map.borrow().iter().map(|(&k, p)| (k, p.clone())).collect();
@@ -930,19 +933,21 @@ fn notify_ext_pages_port_disconnect(
                     }
                 }
                 Err(_) => {
-                    let busy_ext = PAGE_META.with(|pm| {
-                        pm.borrow().get(&k).is_some_and(|(pt, pe)| {
-                            from_tab != Some(*pt) && pe.as_deref() == Some(ext_id)
+                    let busy_tid = PAGE_META.with(|pm| {
+                        pm.borrow().get(&k).and_then(|(pt, pe)| {
+                            (from_tab != Some(*pt) && pe.as_deref() == Some(ext_id)).then_some(*pt)
                         })
                     });
-                    if busy_ext {
-                        any_busy = true;
+                    if let Some(tid) = busy_tid {
+                        if !busy_tabs.contains(&tid) {
+                            busy_tabs.push(tid);
+                        }
                     }
                 }
             }
         }
     });
-    if any_busy {
+    if !busy_tabs.is_empty() {
         defer_ext_msg_ext(
             env,
             from_tab,
@@ -951,27 +956,147 @@ fn notify_ext_pages_port_disconnect(
             caller_wk,
             true,
             false,
+            false,
+            busy_tabs,
             OutExtMsg::PortDisconnect { ext_id: ext_id.to_string(), port_id, from_bg: false },
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn dispatch_port_disconnect_to_endpoint(
+    env: &Env,
+    port_id: u64,
+    endpoint: ((String, String), Option<u64>, bool),
+    from_tab: Option<u64>,
+    caller_js: Option<&mut JsEngine>,
+    caller_worlds: Option<&mut HashMap<(String, String), JsEngine>>,
+    caller_subframes: Option<&mut HashMap<NodeId, SubFrame>>,
+) -> Option<NodeId> {
+    let (wk, ot, is_page_js) = endpoint;
+    if let Some(tid) = ot {
+        if from_tab == Some(tid) {
+            if wk.1.starts_with("__SF__:") {
+                if let Some(sfs) = caller_subframes {
+                    return dispatch_subframe_port_disconnect(sfs, &wk.0, &wk.1, port_id);
+                }
+            } else if is_page_js {
+                if let Some(js) = caller_js {
+                    js.dispatch_port_disconnect(port_id);
+                    return None;
+                }
+            } else if let Some(ws) = caller_worlds {
+                if let Some(w) = ws.get_mut(&wk) {
+                    w.dispatch_port_disconnect(port_id);
+                }
+                return None;
+            }
+        }
+        let mut delivered = false;
+        let mut any_busy = false;
+        PAGES.with(|map| {
+            let entries: Vec<(isize, Rc<RefCell<PageState>>)> =
+                map.borrow().iter().map(|(&k, p)| (k, p.clone())).collect();
+            for (k, p) in entries {
+                match p.try_borrow_mut() {
+                    Ok(mut st) => {
+                        if st.tab_id == tid {
+                            if wk.1.starts_with("__SF__:") {
+                                if let Some(sf_nid) = dispatch_subframe_port_disconnect(
+                                    &mut st.subframes,
+                                    &wk.0,
+                                    &wk.1,
+                                    port_id,
+                                ) {
+                                    st.flush_subframe_messages(sf_nid);
+                                }
+                            } else if is_page_js {
+                                st.js.dispatch_port_disconnect(port_id);
+                            } else if let Some(w) = st.ext_worlds.get_mut(&wk) {
+                                w.dispatch_port_disconnect(port_id);
+                            }
+                            delivered = true;
+                            st.flush_js_all();
+                            if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                                st.relayout();
+                            }
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let matches_tid = PAGE_META.with(|pm| {
+                            pm.borrow().get(&k).is_none_or(|(pt, _)| *pt == tid)
+                        });
+                        if matches_tid {
+                            any_busy = true;
+                        }
+                    }
+                }
+            }
+        });
+        if !delivered && any_busy {
+            let ext_id = wk.0.clone();
+            env.port_owners.borrow_mut().insert(port_id, (wk, Some(tid), is_page_js));
+            defer_ext_msg_ext(
+                env,
+                None,
+                None,
+                false,
+                "ISOLATED",
+                false,
+                false,
+                false,
+                vec![tid],
+                OutExtMsg::PortDisconnect { ext_id, port_id, from_bg: true },
+            );
+        } else if delivered {
+            rearm_loop_timer(env);
+        }
+    } else if wk.1 == "__OFFSCREEN__" {
+        let _ = with_offscreen(env, &wk.0, |eng| eng.dispatch_port_disconnect(port_id));
+    } else {
+        let _ = with_bg(env, &wk.0, |bg| bg.dispatch_port_disconnect(port_id));
+    }
+    None
+}
+
 fn cleanup_tab_ext_state(env: &Env, tab_id: u64) {
     let dead_ports: Vec<(u64, String)> = {
         let mut po = env.port_owners.borrow_mut();
+        let mut pi = env.port_initiators.borrow_mut();
         let ids: Vec<(u64, String)> = po
             .iter()
             .filter_map(|(&pid, ((eid, _), tid, _))| (*tid == Some(tab_id)).then(|| (pid, eid.clone())))
             .collect();
         for (pid, _) in &ids {
             po.remove(pid);
+            pi.remove(pid);
         }
         ids
+    };
+    let dead_init_ports: Vec<(u64, ((String, String), Option<u64>, bool))> = {
+        let mut pi = env.port_initiators.borrow_mut();
+        let mut po = env.port_owners.borrow_mut();
+        let ids: Vec<u64> = pi
+            .iter()
+            .filter_map(|(&pid, (_, tid, _))| (*tid == Some(tab_id)).then_some(pid))
+            .collect();
+        let mut out = Vec::new();
+        for pid in ids {
+            pi.remove(&pid);
+            if let Some(receiver) = po.remove(&pid) {
+                out.push((pid, receiver));
+            }
+        }
+        out
     };
     for (pid, eid) in dead_ports {
         let _ = with_bg(env, &eid, |bg| bg.dispatch_port_disconnect(pid));
         let _ = with_offscreen(env, &eid, |eng| eng.dispatch_port_disconnect(pid));
         notify_ext_pages_port_disconnect(env, &eid, pid, Some(tab_id), "ISOLATED");
+    }
+    for (pid, receiver) in dead_init_ports {
+        dispatch_port_disconnect_to_endpoint(env, pid, receiver, None, None, None, None);
     }
     env.pending_async_replies.borrow_mut().retain(|_, (tid, _, _, _)| *tid != Some(tab_id));
     env.host_rpc_waiters.borrow_mut().retain(|_, t| !matches!(t, JsTarget::Page(tid) | JsTarget::ContentScript(tid, _) | JsTarget::SubFrame(tid, _) | JsTarget::SubFrameWorld(tid, _, _) if *tid == tab_id));
@@ -982,6 +1107,7 @@ fn cleanup_subframe_ext_state(env: &Env, tab_id: u64, node: NodeId, frame_id: i6
     let sf_prefix = format!("__SF__:{frame_id}:");
     let dead_ports: Vec<(u64, String)> = {
         let mut po = env.port_owners.borrow_mut();
+        let mut pi = env.port_initiators.borrow_mut();
         let ids: Vec<(u64, String)> = po
             .iter()
             .filter_map(|(&pid, ((eid, wk), tid, _))| {
@@ -990,8 +1116,27 @@ fn cleanup_subframe_ext_state(env: &Env, tab_id: u64, node: NodeId, frame_id: i6
             .collect();
         for (pid, _) in &ids {
             po.remove(pid);
+            pi.remove(pid);
         }
         ids
+    };
+    let dead_init_ports: Vec<(u64, ((String, String), Option<u64>, bool))> = {
+        let mut pi = env.port_initiators.borrow_mut();
+        let mut po = env.port_owners.borrow_mut();
+        let ids: Vec<u64> = pi
+            .iter()
+            .filter_map(|(&pid, ((_, wk), tid, _))| {
+                (*tid == Some(tab_id) && wk.starts_with(&sf_prefix)).then_some(pid)
+            })
+            .collect();
+        let mut out = Vec::new();
+        for pid in ids {
+            pi.remove(&pid);
+            if let Some(receiver) = po.remove(&pid) {
+                out.push((pid, receiver));
+            }
+        }
+        out
     };
     env.pending_async_replies
         .borrow_mut()
@@ -1008,6 +1153,9 @@ fn cleanup_subframe_ext_state(env: &Env, tab_id: u64, node: NodeId, frame_id: i6
         let _ = with_bg(env, &eid, |bg| bg.dispatch_port_disconnect(pid));
         let _ = with_offscreen(env, &eid, |eng| eng.dispatch_port_disconnect(pid));
         notify_ext_pages_port_disconnect(env, &eid, pid, Some(tab_id), &sf_wk);
+    }
+    for (pid, receiver) in dead_init_ports {
+        dispatch_port_disconnect_to_endpoint(env, pid, receiver, None, None, None, None);
     }
     cancel_pending_script_evals(env, Some(tab_id), Some(frame_id), None);
 }
@@ -1359,6 +1507,7 @@ pub fn create_env(dir: &Path, dns: &str, _grab: &str, _lean: bool, private: bool
         next_script_token: Cell::new(0x4000_0000_0000_0001),
         next_reply_id: Cell::new(1),
         port_owners: RefCell::new(HashMap::new()),
+        port_initiators: RefCell::new(HashMap::new()),
         net_rx: RefCell::new(net_rx),
         net_tx,
     });
@@ -6285,6 +6434,7 @@ pub fn close_offscreen_env(env: &Env, ext_id: &str, reply_id: u64) {
         .retain(|_, (tab, _, (eid, wk), _)| !(tab.is_none() && eid == ext_id && wk == "__OFFSCREEN__"));
     let dead_ports: Vec<u64> = {
         let mut po = env.port_owners.borrow_mut();
+        let mut pi = env.port_initiators.borrow_mut();
         let ids: Vec<u64> = po
             .iter()
             .filter_map(|(&pid, ((eid, wk), tid, _))| {
@@ -6293,14 +6443,36 @@ pub fn close_offscreen_env(env: &Env, ext_id: &str, reply_id: u64) {
             .collect();
         for &pid in &ids {
             po.remove(&pid);
+            pi.remove(&pid);
         }
         ids
+    };
+    let dead_init_ports: Vec<(u64, ((String, String), Option<u64>, bool))> = {
+        let mut pi = env.port_initiators.borrow_mut();
+        let mut po = env.port_owners.borrow_mut();
+        let ids: Vec<u64> = pi
+            .iter()
+            .filter_map(|(&pid, ((eid, wk), tid, _))| {
+                (tid.is_none() && eid == ext_id && wk == "__OFFSCREEN__").then_some(pid)
+            })
+            .collect();
+        let mut out = Vec::new();
+        for pid in ids {
+            pi.remove(&pid);
+            if let Some(receiver) = po.remove(&pid) {
+                out.push((pid, receiver));
+            }
+        }
+        out
     };
     if !dead_ports.is_empty() {
         for pid in dead_ports {
             let _ = with_bg(env, ext_id, |bg| bg.dispatch_port_disconnect(pid));
             notify_ext_pages_port_disconnect(env, ext_id, pid, None, "__OFFSCREEN__");
         }
+    }
+    for (pid, receiver) in dead_init_ports {
+        dispatch_port_disconnect_to_endpoint(env, pid, receiver, None, None, None, None);
     }
     if reply_id != 0 {
         resolve_host_rpc_reply_env(env, reply_id, Ok(Value::Null));
@@ -6675,7 +6847,7 @@ fn defer_ext_msg(
     caller_wk: &str,
     msg: OutExtMsg,
 ) {
-    defer_ext_msg_ext(env, from_tab, from_url, caller_is_page, caller_wk, false, false, msg);
+    defer_ext_msg_ext(env, from_tab, from_url, caller_is_page, caller_wk, false, false, false, Vec::new(), msg);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6687,6 +6859,8 @@ fn defer_ext_msg_ext(
     caller_wk: &str,
     pages_only: bool,
     had_listener: bool,
+    had_deferred: bool,
+    target_tabs: Vec<u64>,
     msg: OutExtMsg,
 ) {
     env.deferred_ext_msgs.borrow_mut().push_back(DeferredExtBatch {
@@ -6696,6 +6870,8 @@ fn defer_ext_msg_ext(
         caller_wk: caller_wk.to_string(),
         pages_only,
         had_listener,
+        had_deferred,
+        target_tabs,
         msgs: vec![msg],
     });
     wake_engine();
@@ -6784,53 +6960,96 @@ fn drain_deferred_ext_msgs_for_tab(
             caller_wk,
             pages_only,
             had_listener,
+            had_deferred,
+            target_tabs,
             msgs,
         } = item;
         for m in msgs {
-            let targets_active = match &m {
-                OutExtMsg::TabSend { tab_id, .. } | OutExtMsg::TabConnect { tab_id, .. } => *tab_id == active_tab_id,
-                OutExtMsg::RuntimeSend { ext_id, .. } | OutExtMsg::PortConnect { ext_id, .. } => {
-                    from_tab != Some(active_tab_id)
-                        && active_js.ctx.page_url.starts_with(&format!("chrome-extension://{ext_id}/"))
-                }
-                OutExtMsg::PortMessage { ext_id, port_id, from_bg, .. }
-                | OutExtMsg::PortDisconnect { ext_id, port_id, from_bg, .. } => {
-                    if *from_bg {
-                        env.port_owners.borrow().get(port_id).is_some_and(|(_, ot, _)| *ot == Some(active_tab_id))
-                    } else {
+            let targets_active = if !target_tabs.is_empty() {
+                target_tabs.contains(&active_tab_id)
+            } else {
+                match &m {
+                    OutExtMsg::TabSend { tab_id, .. } | OutExtMsg::TabConnect { tab_id, .. } => *tab_id == active_tab_id,
+                    OutExtMsg::RuntimeSend { ext_id, .. } | OutExtMsg::PortConnect { ext_id, .. } => {
                         from_tab != Some(active_tab_id)
-                            && (env.port_owners.borrow().get(port_id).is_some_and(|(_, ot, _)| *ot == Some(active_tab_id))
-                                || active_js.ctx.page_url.starts_with(&format!("chrome-extension://{ext_id}/")))
+                            && active_js.ctx.page_url.starts_with(&format!("chrome-extension://{ext_id}/"))
                     }
+                    OutExtMsg::PortMessage { ext_id, port_id, from_bg, .. }
+                    | OutExtMsg::PortDisconnect { ext_id, port_id, from_bg, .. } => {
+                        if *from_bg {
+                            env.port_owners.borrow().get(port_id).is_some_and(|(_, ot, _)| *ot == Some(active_tab_id))
+                        } else {
+                            from_tab != Some(active_tab_id)
+                                && (env.port_owners.borrow().get(port_id).is_some_and(|(_, ot, _)| *ot == Some(active_tab_id))
+                                    || active_js.ctx.page_url.starts_with(&format!("chrome-extension://{ext_id}/")))
+                        }
+                    }
+                    OutExtMsg::AsyncReply { reply_id, .. } => {
+                        env.pending_async_replies.borrow().get(reply_id).is_some_and(|(t, _, _, _)| *t == Some(active_tab_id))
+                    }
+                    _ => false,
                 }
-                OutExtMsg::AsyncReply { reply_id, .. } => {
-                    env.pending_async_replies.borrow().get(reply_id).is_some_and(|(t, _, _, _)| *t == Some(active_tab_id))
-                }
-                _ => false,
             };
             if targets_active {
                 delivered = true;
+                let remaining_tabs: Vec<u64> = target_tabs
+                    .iter()
+                    .copied()
+                    .filter(|&tid| tid != active_tab_id)
+                    .collect();
                 match m {
                     OutExtMsg::RuntimeSend { ext_id, message, reply, from_user_script } => {
                         let sender = sender_json(env, &ext_id, from_tab, from_url.as_deref(), Some(&caller_wk));
+                        let ext_prefix = format!("chrome-extension://{ext_id}/");
                         let rid = env.next_reply_id.get();
                         env.next_reply_id.set(rid.wrapping_add(1));
                         env.pending_async_replies.borrow_mut().insert(
                             rid,
-                            (from_tab, caller_is_page, (ext_id.clone(), caller_wk.clone()), reply),
+                            (from_tab, caller_is_page, (ext_id.clone(), caller_wk.clone()), reply.clone()),
                         );
-                        let mut agg_res = if had_listener {
+                        let mut agg_res = if had_deferred {
+                            RuntimeMsgResult::Deferred
+                        } else if had_listener {
                             RuntimeMsgResult::NoReply
                         } else {
                             RuntimeMsgResult::NoListeners
                         };
-                        let r = if from_user_script {
-                            active_js.dispatch_user_script_message(&message, &sender, rid)
+                        let mut this_rid_deferred = false;
+                        if from_tab != Some(active_tab_id) && active_js.ctx.page_url.starts_with(&ext_prefix) {
+                            let r = if from_user_script {
+                                active_js.dispatch_user_script_message(&message, &sender, rid)
+                            } else {
+                                active_js.dispatch_runtime_message(&message, &sender, rid)
+                            };
+                            if matches!(r, RuntimeMsgResult::Deferred) {
+                                this_rid_deferred = true;
+                            }
+                            merge_runtime_msg_res(&mut agg_res, r);
+                        }
+                        if !remaining_tabs.is_empty()
+                            && !matches!(agg_res, RuntimeMsgResult::Immediate(_) | RuntimeMsgResult::Rejected(_))
+                        {
+                            if !this_rid_deferred {
+                                env.pending_async_replies.borrow_mut().remove(&rid);
+                            }
+                            let next_had_listener = !matches!(agg_res, RuntimeMsgResult::NoListeners);
+                            let next_had_deferred = matches!(agg_res, RuntimeMsgResult::Deferred);
+                            remaining.push_back(DeferredExtBatch {
+                                from_tab,
+                                from_url: from_url.clone(),
+                                caller_is_page,
+                                caller_wk: caller_wk.clone(),
+                                pages_only: true,
+                                had_listener: next_had_listener,
+                                had_deferred: next_had_deferred,
+                                target_tabs: remaining_tabs,
+                                msgs: vec![OutExtMsg::RuntimeSend { ext_id, message, reply, from_user_script }],
+                            });
+                        } else if matches!(agg_res, RuntimeMsgResult::Deferred) {
+                            if !this_rid_deferred {
+                                env.pending_async_replies.borrow_mut().remove(&rid);
+                            }
                         } else {
-                            active_js.dispatch_runtime_message(&message, &sender, rid)
-                        };
-                        merge_runtime_msg_res(&mut agg_res, r);
-                        if !matches!(agg_res, RuntimeMsgResult::Deferred) {
                             let pending_opt = env.pending_async_replies.borrow_mut().remove(&rid);
                             if let Some((_, _, _, pending_reply)) = pending_opt {
                                 let reply_res = match agg_res {
@@ -6923,26 +7142,52 @@ fn drain_deferred_ext_msgs_for_tab(
                         if let Some(w) = active_worlds.get_mut(&iso_key) {
                             found = true;
                             env.port_owners.borrow_mut().insert(port_id, (iso_key.clone(), Some(tab_id), false));
+                            env.port_initiators.borrow_mut().insert(port_id, ((ext_id.clone(), caller_wk.clone()), from_tab, caller_is_page));
                             w.dispatch_port_connect(&ext_id, port_id, &name, &sender, false);
                         } else if active_js.ctx.page_url.starts_with(&ext_prefix) {
                             found = true;
                             env.port_owners.borrow_mut().insert(port_id, (iso_key.clone(), Some(tab_id), true));
+                            env.port_initiators.borrow_mut().insert(port_id, ((ext_id.clone(), caller_wk.clone()), from_tab, caller_is_page));
                             active_js.dispatch_port_connect(&ext_id, port_id, &name, &sender, false);
                         }
-                        if !found && from_tab.is_none() {
-                            if caller_wk == "__OFFSCREEN__" {
-                                let _ = with_offscreen(env, &ext_id, |eng| eng.dispatch_port_disconnect(port_id));
-                            } else {
-                                let _ = with_bg(env, &ext_id, |bg| bg.dispatch_port_disconnect(port_id));
+                        if !found {
+                            if let Some(sf_nid) = dispatch_port_disconnect_to_endpoint(
+                                env,
+                                port_id,
+                                ((ext_id, caller_wk.clone()), from_tab, caller_is_page),
+                                Some(active_tab_id),
+                                Some(&mut *active_js),
+                                Some(&mut *active_worlds),
+                                Some(&mut *active_subframes),
+                            ) {
+                                if !touched_sfs.contains(&sf_nid) {
+                                    touched_sfs.push(sf_nid);
+                                }
                             }
                         }
                     }
                     OutExtMsg::PortConnect { ext_id, port_id, name, from_user_script } => {
-                        let sender = sender_json(env, &ext_id, from_tab, from_url.as_deref(), Some(&caller_wk));
-                        if from_user_script {
-                            active_js.dispatch_user_script_port_connect(&ext_id, port_id, &name, &sender, true);
-                        } else {
-                            active_js.dispatch_port_connect(&ext_id, port_id, &name, &sender, true);
+                        let ext_prefix = format!("chrome-extension://{ext_id}/");
+                        if from_tab != Some(active_tab_id) && active_js.ctx.page_url.starts_with(&ext_prefix) {
+                            let sender = sender_json(env, &ext_id, from_tab, from_url.as_deref(), Some(&caller_wk));
+                            if from_user_script {
+                                active_js.dispatch_user_script_port_connect(&ext_id, port_id, &name, &sender, true);
+                            } else {
+                                active_js.dispatch_port_connect(&ext_id, port_id, &name, &sender, true);
+                            }
+                        }
+                        if !remaining_tabs.is_empty() {
+                            remaining.push_back(DeferredExtBatch {
+                                from_tab,
+                                from_url: from_url.clone(),
+                                caller_is_page,
+                                caller_wk: caller_wk.clone(),
+                                pages_only: true,
+                                had_listener,
+                                had_deferred,
+                                target_tabs: remaining_tabs,
+                                msgs: vec![OutExtMsg::PortConnect { ext_id, port_id, name, from_user_script }],
+                            });
                         }
                     }
                     OutExtMsg::PortMessage { ext_id, port_id, message, from_bg } => {
@@ -6998,10 +7243,24 @@ fn drain_deferred_ext_msgs_for_tab(
                                 active_js.dispatch_port_message(port_id, &message);
                             }
                         }
+                        if !remaining_tabs.is_empty() {
+                            remaining.push_back(DeferredExtBatch {
+                                from_tab,
+                                from_url: from_url.clone(),
+                                caller_is_page,
+                                caller_wk: caller_wk.clone(),
+                                pages_only,
+                                had_listener,
+                                had_deferred,
+                                target_tabs: remaining_tabs,
+                                msgs: vec![OutExtMsg::PortMessage { ext_id, port_id, message, from_bg }],
+                            });
+                        }
                     }
                     OutExtMsg::PortDisconnect { ext_id, port_id, from_bg } => {
                         if from_bg {
                             let owner = env.port_owners.borrow_mut().remove(&port_id);
+                            env.port_initiators.borrow_mut().remove(&port_id);
                             if let Some((wk, _, is_page)) = owner {
                                 if wk.1.starts_with("__SF__:") {
                                     if let Some(sf_nid) = dispatch_subframe_port_disconnect(
@@ -7022,7 +7281,18 @@ fn drain_deferred_ext_msgs_for_tab(
                             }
                         } else {
                             let mut sent = false;
-                            let owner = env.port_owners.borrow_mut().remove(&port_id);
+                            let owner = {
+                                let mut po = env.port_owners.borrow_mut();
+                                let matches_active = po.get(&port_id).is_some_and(|(_, ot, _)| *ot == Some(active_tab_id));
+                                if matches_active || remaining_tabs.is_empty() {
+                                    po.remove(&port_id)
+                                } else {
+                                    None
+                                }
+                            };
+                            if remaining_tabs.is_empty() {
+                                env.port_initiators.borrow_mut().remove(&port_id);
+                            }
                             if let Some((wk, ot, is_page)) = owner {
                                 if ot == Some(active_tab_id) {
                                     if wk.1.starts_with("__SF__:") {
@@ -7049,6 +7319,19 @@ fn drain_deferred_ext_msgs_for_tab(
                             if !sent && active_js.ctx.page_url.starts_with(&format!("chrome-extension://{ext_id}/")) {
                                 active_js.dispatch_port_disconnect(port_id);
                             }
+                            if !remaining_tabs.is_empty() {
+                                remaining.push_back(DeferredExtBatch {
+                                    from_tab,
+                                    from_url: from_url.clone(),
+                                    caller_is_page,
+                                    caller_wk: caller_wk.clone(),
+                                    pages_only,
+                                    had_listener,
+                                    had_deferred,
+                                    target_tabs: remaining_tabs,
+                                    msgs: vec![OutExtMsg::PortDisconnect { ext_id, port_id, from_bg }],
+                                });
+                            }
                         }
                     }
                     OutExtMsg::AsyncReply { reply_id, value } => {
@@ -7074,6 +7357,8 @@ fn drain_deferred_ext_msgs_for_tab(
                         caller_wk: caller_wk.clone(),
                         pages_only,
                         had_listener,
+                        had_deferred,
+                        target_tabs: target_tabs.clone(),
                         msgs: vec![other],
                     }),
                 }
@@ -7085,6 +7370,8 @@ fn drain_deferred_ext_msgs_for_tab(
                     caller_wk: caller_wk.clone(),
                     pages_only,
                     had_listener,
+                    had_deferred,
+                    target_tabs: target_tabs.clone(),
                     msgs: vec![m],
                 });
             }
@@ -7109,6 +7396,8 @@ fn drain_deferred_ext_msgs_global(env: &Env) {
             item.caller_is_page,
             item.pages_only,
             item.had_listener,
+            item.had_deferred,
+            &item.target_tabs,
             None,
             None,
             None,
@@ -7142,6 +7431,8 @@ fn route_ext_messages(
         from_page_js,
         false,
         false,
+        false,
+        &[],
         caller_js,
         caller_worlds,
         caller_subframes,
@@ -7158,6 +7449,8 @@ fn route_ext_messages_inner(
     from_page_js: bool,
     pages_only: bool,
     initial_had_listener: bool,
+    initial_had_deferred: bool,
+    target_tabs: &[u64],
     mut caller_js: Option<&mut JsEngine>,
     mut caller_worlds: Option<&mut HashMap<(String, String), JsEngine>>,
     mut caller_subframes: Option<&mut HashMap<NodeId, SubFrame>>,
@@ -7174,11 +7467,14 @@ fn route_ext_messages_inner(
                 env.pending_async_replies
                     .borrow_mut()
                     .insert(rid, (from_tab, from_page_js, (ext_id.clone(), caller_wk.clone()), reply.clone()));
-                let mut agg_res = if initial_had_listener {
+                let mut agg_res = if initial_had_deferred {
+                    RuntimeMsgResult::Deferred
+                } else if initial_had_listener {
                     RuntimeMsgResult::NoReply
                 } else {
                     RuntimeMsgResult::NoListeners
                 };
+                let mut this_rid_deferred = false;
                 if !pages_only {
                     if from_tab.is_some() || from_offscreen {
                         let r = with_bg(env, &ext_id, |bg| {
@@ -7189,6 +7485,9 @@ fn route_ext_messages_inner(
                             }
                         })
                         .unwrap_or(RuntimeMsgResult::NoListeners);
+                        if matches!(r, RuntimeMsgResult::Deferred) {
+                            this_rid_deferred = true;
+                        }
                         merge_runtime_msg_res(&mut agg_res, r);
                     }
                     if !from_offscreen
@@ -7202,11 +7501,14 @@ fn route_ext_messages_inner(
                             }
                         })
                         .unwrap_or(RuntimeMsgResult::NoListeners);
+                        if matches!(r, RuntimeMsgResult::Deferred) {
+                            this_rid_deferred = true;
+                        }
                         merge_runtime_msg_res(&mut agg_res, r);
                     }
                 }
 
-                let mut any_busy = false;
+                let mut busy_tabs: Vec<u64> = Vec::new();
                 if !matches!(agg_res, RuntimeMsgResult::Immediate(_) | RuntimeMsgResult::Rejected(_)) {
                     let ext_prefix = format!("chrome-extension://{ext_id}/");
                     PAGES.with(|map| {
@@ -7218,6 +7520,9 @@ fn route_ext_messages_inner(
                                     if from_tab == Some(st.tab_id) || !st.url.starts_with(&ext_prefix) {
                                         continue;
                                     }
+                                    if !target_tabs.is_empty() && !target_tabs.contains(&st.tab_id) {
+                                        continue;
+                                    }
                                     let r = if from_user_script {
                                         st.js.dispatch_user_script_message(&message, &sender, rid)
                                     } else {
@@ -7227,28 +7532,37 @@ fn route_ext_messages_inner(
                                     if st.doc.borrow().mutation_ver != st.last_dom_ver {
                                         st.relayout();
                                     }
+                                    if matches!(r, RuntimeMsgResult::Deferred) {
+                                        this_rid_deferred = true;
+                                    }
                                     merge_runtime_msg_res(&mut agg_res, r);
                                     if matches!(agg_res, RuntimeMsgResult::Immediate(_) | RuntimeMsgResult::Rejected(_)) {
                                         break;
                                     }
                                 }
                                 Err(_) => {
-                                    let busy_ext = PAGE_META.with(|pm| {
-                                        pm.borrow().get(&k).is_some_and(|(pt, pe)| {
-                                            from_tab != Some(*pt) && pe.as_deref() == Some(ext_id.as_str())
+                                    let busy_tid = PAGE_META.with(|pm| {
+                                        pm.borrow().get(&k).and_then(|(pt, pe)| {
+                                            (from_tab != Some(*pt)
+                                                && pe.as_deref() == Some(ext_id.as_str())
+                                                && (target_tabs.is_empty() || target_tabs.contains(pt)))
+                                            .then_some(*pt)
                                         })
                                     });
-                                    if busy_ext {
-                                        any_busy = true;
+                                    if let Some(tid) = busy_tid {
+                                        if !busy_tabs.contains(&tid) {
+                                            busy_tabs.push(tid);
+                                        }
                                     }
                                 }
                             }
                         }
                     });
                 }
-                if any_busy && !matches!(agg_res, RuntimeMsgResult::Immediate(_) | RuntimeMsgResult::Rejected(_)) {
+                if !busy_tabs.is_empty() && !matches!(agg_res, RuntimeMsgResult::Immediate(_) | RuntimeMsgResult::Rejected(_)) {
                     let had_l = !matches!(agg_res, RuntimeMsgResult::NoListeners);
-                    if !matches!(agg_res, RuntimeMsgResult::Deferred) {
+                    let had_d = matches!(agg_res, RuntimeMsgResult::Deferred);
+                    if !this_rid_deferred {
                         env.pending_async_replies.borrow_mut().remove(&rid);
                     }
                     defer_ext_msg_ext(
@@ -7259,11 +7573,17 @@ fn route_ext_messages_inner(
                         &caller_wk,
                         true,
                         had_l,
+                        had_d,
+                        busy_tabs,
                         OutExtMsg::RuntimeSend { ext_id, message, reply, from_user_script },
                     );
                     continue;
                 }
-                if !matches!(agg_res, RuntimeMsgResult::Deferred) {
+                if matches!(agg_res, RuntimeMsgResult::Deferred) {
+                    if !this_rid_deferred {
+                        env.pending_async_replies.borrow_mut().remove(&rid);
+                    }
+                } else {
                     let pending_opt = env.pending_async_replies.borrow_mut().remove(&rid);
                     if let Some((_, _, _, pending_reply)) = pending_opt {
                         let reply_res = match agg_res {
@@ -7415,6 +7735,7 @@ fn route_ext_messages_inner(
                         if let Some(w) = ws.get_mut(&iso_key) {
                             found = true;
                             env.port_owners.borrow_mut().insert(port_id, (iso_key.clone(), Some(tab_id), false));
+                            env.port_initiators.borrow_mut().insert(port_id, ((ext_id.clone(), caller_wk.clone()), from_tab, from_page_js));
                             w.dispatch_port_connect(&ext_id, port_id, &name, &sender, false);
                         }
                     }
@@ -7423,6 +7744,7 @@ fn route_ext_messages_inner(
                             if js.ctx.page_url.starts_with(&ext_prefix) {
                                 found = true;
                                 env.port_owners.borrow_mut().insert(port_id, (iso_key.clone(), Some(tab_id), true));
+                                env.port_initiators.borrow_mut().insert(port_id, ((ext_id.clone(), caller_wk.clone()), from_tab, from_page_js));
                                 js.dispatch_port_connect(&ext_id, port_id, &name, &sender, false);
                             }
                         }
@@ -7439,10 +7761,12 @@ fn route_ext_messages_inner(
                                     if let Some(w) = st.ext_worlds.get_mut(&iso_key) {
                                         found = true;
                                         env.port_owners.borrow_mut().insert(port_id, (iso_key.clone(), Some(tab_id), false));
+                                        env.port_initiators.borrow_mut().insert(port_id, ((ext_id.clone(), caller_wk.clone()), from_tab, from_page_js));
                                         w.dispatch_port_connect(&ext_id, port_id, &name, &sender, false);
                                     } else if st.url.starts_with(&ext_prefix) {
                                         found = true;
                                         env.port_owners.borrow_mut().insert(port_id, (iso_key.clone(), Some(tab_id), true));
+                                        env.port_initiators.borrow_mut().insert(port_id, ((ext_id.clone(), caller_wk.clone()), from_tab, from_page_js));
                                         st.js.dispatch_port_connect(&ext_id, port_id, &name, &sender, false);
                                     }
                                     if found {
@@ -7473,17 +7797,17 @@ fn route_ext_messages_inner(
                     continue;
                 }
                 if !found {
-                    if from_offscreen {
-                        let _ = with_offscreen(env, &ext_id, |eng| eng.dispatch_port_disconnect(port_id));
-                    } else if from_tab.is_none() {
-                        let _ = with_bg(env, &ext_id, |bg| bg.dispatch_port_disconnect(port_id));
-                    } else if from_page_js {
-                        if let Some(js) = caller_js.as_deref_mut() {
-                            js.dispatch_port_disconnect(port_id);
-                        }
-                    } else if let Some(ws) = caller_worlds.as_deref_mut() {
-                        if let Some(w) = ws.get_mut(&(ext_id, caller_wk.clone())) {
-                            w.dispatch_port_disconnect(port_id);
+                    if let Some(sf_nid) = dispatch_port_disconnect_to_endpoint(
+                        env,
+                        port_id,
+                        ((ext_id, caller_wk.clone()), from_tab, from_page_js),
+                        from_tab,
+                        caller_js.as_deref_mut(),
+                        caller_worlds.as_deref_mut(),
+                        caller_subframes.as_deref_mut(),
+                    ) {
+                        if !touched_sfs.contains(&sf_nid) {
+                            touched_sfs.push(sf_nid);
                         }
                     }
                 }
@@ -7585,7 +7909,7 @@ fn route_ext_messages_inner(
                     }
                 }
                 let ext_prefix = format!("chrome-extension://{ext_id}/");
-                let mut any_busy = false;
+                let mut busy_tabs: Vec<u64> = Vec::new();
                 PAGES.with(|map| {
                     let entries: Vec<(isize, Rc<RefCell<PageState>>)> =
                         map.borrow().iter().map(|(&k, p)| (k, p.clone())).collect();
@@ -7593,6 +7917,9 @@ fn route_ext_messages_inner(
                         match p.try_borrow_mut() {
                             Ok(mut st) => {
                                 if from_tab == Some(st.tab_id) || !st.url.starts_with(&ext_prefix) {
+                                    continue;
+                                }
+                                if !target_tabs.is_empty() && !target_tabs.contains(&st.tab_id) {
                                     continue;
                                 }
                                 if from_user_script {
@@ -7606,19 +7933,24 @@ fn route_ext_messages_inner(
                                 }
                             }
                             Err(_) => {
-                                let busy_ext = PAGE_META.with(|pm| {
-                                    pm.borrow().get(&k).is_some_and(|(pt, pe)| {
-                                        from_tab != Some(*pt) && pe.as_deref() == Some(ext_id.as_str())
+                                let busy_tid = PAGE_META.with(|pm| {
+                                    pm.borrow().get(&k).and_then(|(pt, pe)| {
+                                        (from_tab != Some(*pt)
+                                            && pe.as_deref() == Some(ext_id.as_str())
+                                            && (target_tabs.is_empty() || target_tabs.contains(pt)))
+                                        .then_some(*pt)
                                     })
                                 });
-                                if busy_ext {
-                                    any_busy = true;
+                                if let Some(tid) = busy_tid {
+                                    if !busy_tabs.contains(&tid) {
+                                        busy_tabs.push(tid);
+                                    }
                                 }
                             }
                         }
                     }
                 });
-                if any_busy {
+                if !busy_tabs.is_empty() {
                     defer_ext_msg_ext(
                         env,
                         from_tab,
@@ -7627,6 +7959,8 @@ fn route_ext_messages_inner(
                         &caller_wk,
                         true,
                         false,
+                        false,
+                        busy_tabs,
                         OutExtMsg::PortConnect { ext_id, port_id, name, from_user_script },
                     );
                 }
@@ -7715,7 +8049,7 @@ fn route_ext_messages_inner(
                         }
                     }
                     let ext_prefix = format!("chrome-extension://{ext_id}/");
-                    let mut any_busy = false;
+                    let mut busy_tabs: Vec<u64> = Vec::new();
                     PAGES.with(|map| {
                         let entries: Vec<(isize, Rc<RefCell<PageState>>)> =
                             map.borrow().iter().map(|(&k, p)| (k, p.clone())).collect();
@@ -7723,6 +8057,9 @@ fn route_ext_messages_inner(
                             match p.try_borrow_mut() {
                                 Ok(mut st) => {
                                     if from_tab == Some(st.tab_id) { continue; }
+                                    if !target_tabs.is_empty() && !target_tabs.contains(&st.tab_id) {
+                                        continue;
+                                    }
                                     let mut delivered = false;
                                     if let Some((ref wk, Some(ot), is_page)) = owner {
                                         if ot == st.tab_id {
@@ -7758,21 +8095,25 @@ fn route_ext_messages_inner(
                                     }
                                 }
                                 Err(_) => {
-                                    let busy_target = PAGE_META.with(|pm| {
-                                        pm.borrow().get(&k).is_some_and(|(pt, pe)| {
-                                            from_tab != Some(*pt)
+                                    let busy_tid = PAGE_META.with(|pm| {
+                                        pm.borrow().get(&k).and_then(|(pt, pe)| {
+                                            (from_tab != Some(*pt)
                                                 && (owner.as_ref().is_some_and(|(_, ot, _)| *ot == Some(*pt))
                                                     || pe.as_deref() == Some(ext_id.as_str()))
+                                                && (target_tabs.is_empty() || target_tabs.contains(pt)))
+                                            .then_some(*pt)
                                         })
                                     });
-                                    if busy_target {
-                                        any_busy = true;
+                                    if let Some(tid) = busy_tid {
+                                        if !busy_tabs.contains(&tid) {
+                                            busy_tabs.push(tid);
+                                        }
                                     }
                                 }
                             }
                         }
                     });
-                    if any_busy {
+                    if !busy_tabs.is_empty() {
                         defer_ext_msg_ext(
                             env,
                             from_tab,
@@ -7781,6 +8122,8 @@ fn route_ext_messages_inner(
                             &caller_wk,
                             true,
                             false,
+                            false,
+                            busy_tabs,
                             OutExtMsg::PortMessage { ext_id, port_id, message, from_bg },
                         );
                     }
@@ -7788,76 +8131,21 @@ fn route_ext_messages_inner(
             }
             OutExtMsg::PortDisconnect { ext_id, port_id, from_bg } => {
                 let owner = env.port_owners.borrow_mut().remove(&port_id);
+                env.port_initiators.borrow_mut().remove(&port_id);
                 if from_bg {
-                    if let Some((wk, ot, is_page_js)) = owner {
-                        if let Some(tid) = ot {
-                            if from_tab == Some(tid)
-                                && !wk.1.starts_with("__SF__:")
-                                && (caller_js.is_some() || caller_worlds.is_some())
-                            {
-                                if is_page_js {
-                                    if let Some(js) = caller_js.as_deref_mut() {
-                                        js.dispatch_port_disconnect(port_id);
-                                    }
-                                } else if let Some(ws) = caller_worlds.as_deref_mut() {
-                                    if let Some(w) = ws.get_mut(&wk) {
-                                        w.dispatch_port_disconnect(port_id);
-                                    }
-                                }
-                            } else {
-                                let mut delivered = false;
-                                let mut any_busy = false;
-                                PAGES.with(|map| {
-                                    let entries: Vec<(isize, Rc<RefCell<PageState>>)> =
-                                        map.borrow().iter().map(|(&k, p)| (k, p.clone())).collect();
-                                    for (k, p) in entries {
-                                        match p.try_borrow_mut() {
-                                            Ok(mut st) => {
-                                                if st.tab_id == tid {
-                                                    if wk.1.starts_with("__SF__:") {
-                                                        if let Some(sf_nid) = dispatch_subframe_port_disconnect(
-                                                            &mut st.subframes,
-                                                            &wk.0,
-                                                            &wk.1,
-                                                            port_id,
-                                                        ) {
-                                                            st.flush_subframe_messages(sf_nid);
-                                                        }
-                                                    } else if is_page_js {
-                                                        st.js.dispatch_port_disconnect(port_id);
-                                                    } else if let Some(w) = st.ext_worlds.get_mut(&wk) {
-                                                        w.dispatch_port_disconnect(port_id);
-                                                    }
-                                                    delivered = true;
-                                                    st.flush_js_all();
-                                                    if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                                                        st.relayout();
-                                                    }
-                                                    break;
-                                                }
-                                            }
-                                            Err(_) => {
-                                                let matches_tid = PAGE_META.with(|pm| {
-                                                    pm.borrow().get(&k).is_none_or(|(pt, _)| *pt == tid)
-                                                });
-                                                if matches_tid {
-                                                    any_busy = true;
-                                                }
-                                            }
-                                        }
-                                    }
-                                });
-                                if !delivered && any_busy {
-                                    env.port_owners.borrow_mut().insert(port_id, (wk, Some(tid), is_page_js));
-                                    defer_ext_msg(env, from_tab, from_url, from_page_js, &caller_wk, OutExtMsg::PortDisconnect { ext_id, port_id, from_bg });
-                                } else if delivered {
-                                    rearm_loop_timer(env);
-                                }
+                    if let Some(ep) = owner {
+                        if let Some(sf_nid) = dispatch_port_disconnect_to_endpoint(
+                            env,
+                            port_id,
+                            ep,
+                            from_tab,
+                            caller_js.as_deref_mut(),
+                            caller_worlds.as_deref_mut(),
+                            caller_subframes.as_deref_mut(),
+                        ) {
+                            if !touched_sfs.contains(&sf_nid) {
+                                touched_sfs.push(sf_nid);
                             }
-                        } else if wk.1 == "__OFFSCREEN__" {
-                            let _ = with_offscreen(env, &wk.0, |eng| eng.dispatch_port_disconnect(port_id));
-                        } else {
-                            let _ = with_bg(env, &wk.0, |bg| bg.dispatch_port_disconnect(port_id));
                         }
                     }
                 } else {
@@ -7870,7 +8158,7 @@ fn route_ext_messages_inner(
                         }
                     }
                     let ext_prefix = format!("chrome-extension://{ext_id}/");
-                    let mut any_busy = false;
+                    let mut busy_tabs: Vec<u64> = Vec::new();
                     PAGES.with(|map| {
                         let entries: Vec<(isize, Rc<RefCell<PageState>>)> =
                             map.borrow().iter().map(|(&k, p)| (k, p.clone())).collect();
@@ -7878,6 +8166,9 @@ fn route_ext_messages_inner(
                             match p.try_borrow_mut() {
                                 Ok(mut st) => {
                                     if from_tab == Some(st.tab_id) { continue; }
+                                    if !target_tabs.is_empty() && !target_tabs.contains(&st.tab_id) {
+                                        continue;
+                                    }
                                     let mut delivered = false;
                                     if let Some((ref wk, Some(ot), is_page)) = owner {
                                         if ot == st.tab_id {
@@ -7912,23 +8203,27 @@ fn route_ext_messages_inner(
                                     }
                                 }
                                 Err(_) => {
-                                    let busy_target = PAGE_META.with(|pm| {
-                                        pm.borrow().get(&k).is_some_and(|(pt, pe)| {
-                                            from_tab != Some(*pt)
+                                    let busy_tid = PAGE_META.with(|pm| {
+                                        pm.borrow().get(&k).and_then(|(pt, pe)| {
+                                            (from_tab != Some(*pt)
                                                 && (owner.as_ref().is_some_and(|(_, ot, _)| *ot == Some(*pt))
                                                     || pe.as_deref() == Some(ext_id.as_str()))
+                                                && (target_tabs.is_empty() || target_tabs.contains(pt)))
+                                            .then_some(*pt)
                                         })
                                     });
-                                    if busy_target {
-                                        any_busy = true;
+                                    if let Some(tid) = busy_tid {
+                                        if !busy_tabs.contains(&tid) {
+                                            busy_tabs.push(tid);
+                                        }
                                     }
                                 }
                             }
                         }
                     });
-                    if any_busy {
+                    if !busy_tabs.is_empty() {
                         if let Some(ow) = owner {
-                            if ow.1.is_some() && ow.1 != from_tab {
+                            if ow.1.is_some_and(|tid| busy_tabs.contains(&tid)) {
                                 env.port_owners.borrow_mut().insert(port_id, ow);
                             }
                         }
@@ -7940,6 +8235,8 @@ fn route_ext_messages_inner(
                             &caller_wk,
                             true,
                             false,
+                            false,
+                            busy_tabs,
                             OutExtMsg::PortDisconnect { ext_id, port_id, from_bg },
                         );
                     }
@@ -8260,6 +8557,7 @@ pub fn sync_exts_env(env: &Env, want: Vec<(String, PathBuf, bool, bool)>) {
     env.offscreen_modules.borrow_mut().retain(|id, _| enabled.contains(id));
     env.offscreen_ws_txs.borrow_mut().retain(|(eid, _), _| enabled.contains(eid));
     env.port_owners.borrow_mut().retain(|_, ((eid, _), _, _)| enabled.contains(eid));
+    env.port_initiators.borrow_mut().retain(|_, ((eid, _), _, _)| enabled.contains(eid));
     env.pending_async_replies.borrow_mut().retain(|_, (_, _, (eid, _), _)| enabled.contains(eid));
     env.host_rpc_waiters.borrow_mut().retain(|_, t| match t {
         JsTarget::Background(eid)
@@ -8319,6 +8617,7 @@ pub fn reload_ext_env(env: &Env, id: String, dir: &Path, on: bool, quiet: bool) 
         env.offscreen_modules.borrow_mut().remove(&id);
         env.offscreen_ws_txs.borrow_mut().retain(|(eid, _), _| eid != &id);
         env.port_owners.borrow_mut().retain(|_, ((eid, _), _, _)| eid != &id);
+        env.port_initiators.borrow_mut().retain(|_, ((eid, _), _, _)| eid != &id);
         env.pending_async_replies.borrow_mut().retain(|_, (_, _, (eid, _), _)| eid != &id);
         env.host_rpc_waiters.borrow_mut().retain(|_, t| match t {
             JsTarget::Background(eid)
@@ -8544,6 +8843,7 @@ pub fn shutdown() {
             env.script_eval_tokens.borrow_mut().clear();
             env.pending_async_replies.borrow_mut().clear();
             env.port_owners.borrow_mut().clear();
+            env.port_initiators.borrow_mut().clear();
         }
         *e.borrow_mut() = None;
     });
@@ -14876,6 +15176,7 @@ mod tests {
             next_script_token: Cell::new(0x4000_0000_0000_0001),
             next_reply_id: Cell::new(1),
             port_owners: RefCell::new(HashMap::new()),
+            port_initiators: RefCell::new(HashMap::new()),
             net_rx: RefCell::new(net_rx),
             net_tx,
         });
@@ -15041,6 +15342,7 @@ mod tests {
             next_script_token: Cell::new(0x4000_0000_0000_0001),
             next_reply_id: Cell::new(1),
             port_owners: RefCell::new(HashMap::new()),
+            port_initiators: RefCell::new(HashMap::new()),
             net_rx: RefCell::new(net_rx),
             net_tx,
         })
@@ -16489,6 +16791,572 @@ mod tests {
 
         PAGES.with(|m| { m.borrow_mut().remove(&hwnd_raw); });
         PAGE_META.with(|m| { m.borrow_mut().remove(&hwnd_raw); });
+        ACTIVE_ENV.with(|s| *s.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn pass9_targeted_deferred_ext_msgs_not_stolen_by_idle_ext_page() {
+        let tmp_root = std::env::temp_dir().join(format!("madify_p9_tgt_{}", std::process::id()));
+        let ext_dir = tmp_root.join("ext_p9_tgt");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"P9Tgt","version":"1.0","permissions":["offscreen"],"background":{"service_worker":"sw.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(ext_dir.join("sw.js"), "globalThis.swReady = true;").unwrap();
+        std::fs::write(
+            ext_dir.join("offscreen.html"),
+            "<html><body><script>chrome.runtime.connect({ name: 'off_port' });</script></body></html>",
+        )
+        .unwrap();
+
+        let env = make_test_env(&tmp_root);
+        ACTIVE_ENV.with(|s| *s.borrow_mut() = Some(env.clone()));
+        sync_exts_env(&env, vec![("ext_p9_tgt".into(), ext_dir, true, false)]);
+
+        let ext_e1 = make_test_page(
+            &env,
+            901,
+            901,
+            "chrome-extension://ext_p9_tgt/e1.html",
+            "<html><body><p>e1</p></body></html>",
+        );
+        let ext_e2 = make_test_page(
+            &env,
+            902,
+            902,
+            "chrome-extension://ext_p9_tgt/e2.html",
+            "<html><body><p>e2</p></body></html>",
+        );
+        let tab_a = make_test_page(
+            &env,
+            903,
+            903,
+            "https://a.test/",
+            r##"<html><body><iframe id="f1"></iframe></body></html>"##,
+        );
+        let tab_b = make_test_page(
+            &env,
+            904,
+            904,
+            "https://b.test/",
+            "<html><body><p>b</p></body></html>",
+        );
+        PAGES.with(|m| {
+            let mut map = m.borrow_mut();
+            map.insert(901, ext_e1.clone());
+            map.insert(902, ext_e2.clone());
+            map.insert(903, tab_a.clone());
+            map.insert(904, tab_b.clone());
+        });
+        PAGE_META.with(|m| {
+            let mut map = m.borrow_mut();
+            map.insert(901, (901, Some("ext_p9_tgt".into())));
+            map.insert(902, (902, Some("ext_p9_tgt".into())));
+            map.insert(903, (903, None));
+            map.insert(904, (904, None));
+        });
+
+        let ext_setup = r#"
+            globalThis.discPorts = [];
+            globalThis.msgHits = 0;
+            chrome.runtime.onConnect.addListener(p => {
+                p.onDisconnect.addListener(() => { globalThis.discPorts.push(p.name); });
+            });
+            chrome.runtime.onMessage.addListener((m, _s, send) => {
+                globalThis.msgHits++;
+                if (m && m.replyFrom === 'e2' && globalThis.isE2) {
+                    send({ from: 'e2' });
+                }
+            });
+        "#;
+        ext_e1.borrow_mut().js.eval(ext_setup).unwrap();
+        {
+            let mut st = ext_e2.borrow_mut();
+            st.js.eval("globalThis.isE2 = true;").unwrap();
+            st.js.eval(ext_setup).unwrap();
+        }
+
+        let f1 = {
+            let mut st = tab_a.borrow_mut();
+            let f1 = st.doc.borrow().get_element_by_id("f1").unwrap();
+            st.init_subframe(f1, "https://a.test/sub1".into(), "<p>1</p>".into());
+            {
+                let w = st.get_or_create_subframe_ext_world(f1, "ext_p9_tgt", "ISOLATED").unwrap();
+                w.eval("chrome.runtime.connect({ name: 'sf_port' });").unwrap();
+            }
+            st.flush_subframe_messages(f1);
+            f1
+        };
+        {
+            let mut st = tab_b.borrow_mut();
+            st.get_or_create_ext_world("ext_p9_tgt", "ISOLATED")
+                .eval("chrome.runtime.connect({ name: 'tab_port' });")
+                .unwrap();
+            st.flush_js_all();
+        }
+        create_offscreen_env(
+            &env,
+            "ext_p9_tgt".into(),
+            "chrome-extension://ext_p9_tgt/offscreen.html".into(),
+            0,
+        );
+
+        {
+            let _busy_e1 = ext_e1.borrow_mut();
+            tab_a
+                .borrow_mut()
+                .init_subframe(f1, "https://a.test/sub2".into(), "<p>2</p>".into());
+            cleanup_tab_ext_state(&env, 904);
+            close_offscreen_env(&env, "ext_p9_tgt", 0);
+            {
+                let mut st = tab_a.borrow_mut();
+                st.get_or_create_ext_world("ext_p9_tgt", "ISOLATED")
+                    .eval("chrome.runtime.sendMessage({ ping: 1 });")
+                    .unwrap();
+                st.flush_js_all();
+            }
+
+            {
+                let mut st2 = ext_e2.borrow_mut();
+                assert_eq!(
+                    st2.js.eval("globalThis.discPorts.slice().sort().join(',')").unwrap().to_str_val(),
+                    "off_port,sf_port,tab_port"
+                );
+                assert_eq!(st2.js.eval("globalThis.msgHits").unwrap().to_str_val(), "1");
+                st2.flush_js_all();
+                assert_eq!(st2.js.eval("globalThis.msgHits").unwrap().to_str_val(), "1");
+            }
+            let q = env.deferred_ext_msgs.borrow();
+            assert_eq!(q.len(), 4);
+            assert!(q.iter().all(|b| b.target_tabs == vec![901]));
+        }
+
+        drain_deferred_ext_msgs_global(&env);
+        assert!(env.deferred_ext_msgs.borrow().is_empty());
+        {
+            let mut st1 = ext_e1.borrow_mut();
+            assert_eq!(
+                st1.js.eval("globalThis.discPorts.slice().sort().join(',')").unwrap().to_str_val(),
+                "off_port,sf_port,tab_port"
+            );
+            assert_eq!(st1.js.eval("globalThis.msgHits").unwrap().to_str_val(), "1");
+        }
+        {
+            let mut st2 = ext_e2.borrow_mut();
+            assert_eq!(
+                st2.js.eval("globalThis.discPorts.slice().sort().join(',')").unwrap().to_str_val(),
+                "off_port,sf_port,tab_port"
+            );
+            assert_eq!(st2.js.eval("globalThis.msgHits").unwrap().to_str_val(), "1");
+        }
+
+        {
+            let mut g1 = ext_e1.borrow_mut();
+            let st1 = &mut *g1;
+            let mut g2 = ext_e2.borrow_mut();
+            let st2 = &mut *g2;
+            {
+                let mut st = tab_a.borrow_mut();
+                st.get_or_create_ext_world("ext_p9_tgt", "ISOLATED")
+                    .eval(
+                        r#"
+                        globalThis.twoBusyReply = 'pending';
+                        chrome.runtime.sendMessage({ replyFrom: 'e2' }).then(r => {
+                            globalThis.twoBusyReply = r ? String(r.from) : 'null';
+                        });
+                        "#,
+                    )
+                    .unwrap();
+                st.flush_js_all();
+            }
+            {
+                let q = env.deferred_ext_msgs.borrow();
+                assert_eq!(q.len(), 1);
+                let front = q.front().unwrap();
+                assert_eq!(front.target_tabs.len(), 2);
+                assert!(front.target_tabs.contains(&901) && front.target_tabs.contains(&902));
+            }
+            let (d1, _) = drain_deferred_ext_msgs_for_tab(
+                &env,
+                901,
+                &mut st1.js,
+                &mut st1.ext_worlds,
+                &mut st1.subframes,
+            );
+            assert!(d1);
+            {
+                let q = env.deferred_ext_msgs.borrow();
+                assert_eq!(q.len(), 1);
+                assert_eq!(q.front().unwrap().target_tabs, vec![902]);
+            }
+            {
+                let mut st = tab_a.borrow_mut();
+                let w = st.get_or_create_ext_world("ext_p9_tgt", "ISOLATED");
+                assert_eq!(w.eval("globalThis.twoBusyReply").unwrap().to_str_val(), "pending");
+            }
+            let (d2, _) = drain_deferred_ext_msgs_for_tab(
+                &env,
+                902,
+                &mut st2.js,
+                &mut st2.ext_worlds,
+                &mut st2.subframes,
+            );
+            assert!(d2);
+            assert!(env.deferred_ext_msgs.borrow().is_empty());
+        }
+        {
+            let mut st = tab_a.borrow_mut();
+            let w = st.get_or_create_ext_world("ext_p9_tgt", "ISOLATED");
+            assert_eq!(w.eval("globalThis.twoBusyReply").unwrap().to_str_val(), "e2");
+        }
+
+        PAGES.with(|m| {
+            let mut map = m.borrow_mut();
+            map.remove(&901);
+            map.remove(&902);
+            map.remove(&903);
+            map.remove(&904);
+        });
+        PAGE_META.with(|m| {
+            let mut map = m.borrow_mut();
+            map.remove(&901);
+            map.remove(&902);
+            map.remove(&903);
+            map.remove(&904);
+        });
+        ACTIVE_ENV.with(|s| *s.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn pass9_tabs_connect_tracks_initiator_and_disconnects_on_close_or_not_found() {
+        let tmp_root = std::env::temp_dir().join(format!("madify_p9_tc_{}", std::process::id()));
+        let ext_dir = tmp_root.join("ext_p9_tc");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"P9Tc","version":"1.0","permissions":["offscreen"],"background":{"service_worker":"sw.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(ext_dir.join("sw.js"), "globalThis.swReady = true;").unwrap();
+        std::fs::write(
+            ext_dir.join("offscreen.html"),
+            "<html><body><script>globalThis.offPort = chrome.tabs.connect(912, { name: 'from_off' });</script></body></html>",
+        )
+        .unwrap();
+
+        let env = make_test_env(&tmp_root);
+        ACTIVE_ENV.with(|s| *s.borrow_mut() = Some(env.clone()));
+        sync_exts_env(&env, vec![("ext_p9_tc".into(), ext_dir, true, false)]);
+
+        let popup = make_test_page(
+            &env,
+            911,
+            911,
+            "chrome-extension://ext_p9_tc/popup.html",
+            "<html><body><p>popup</p></body></html>",
+        );
+        let target_tab = make_test_page(
+            &env,
+            912,
+            912,
+            "https://target.test/",
+            "<html><body><p>target</p></body></html>",
+        );
+        let plain_tab = make_test_page(
+            &env,
+            913,
+            913,
+            "https://plain.test/",
+            "<html><body><p>plain</p></body></html>",
+        );
+        PAGES.with(|m| {
+            let mut map = m.borrow_mut();
+            map.insert(911, popup.clone());
+            map.insert(912, target_tab.clone());
+            map.insert(913, plain_tab.clone());
+        });
+        PAGE_META.with(|m| {
+            let mut map = m.borrow_mut();
+            map.insert(911, (911, Some("ext_p9_tc".into())));
+            map.insert(912, (912, None));
+            map.insert(913, (913, None));
+        });
+
+        {
+            let mut st = target_tab.borrow_mut();
+            st.get_or_create_ext_world("ext_p9_tc", "ISOLATED")
+                .eval(
+                    r#"
+                    globalThis.discNames = [];
+                    chrome.runtime.onConnect.addListener(p => {
+                        p.onDisconnect.addListener(() => { globalThis.discNames.push(p.name); });
+                    });
+                    "#,
+                )
+                .unwrap();
+        }
+
+        {
+            let mut st = popup.borrow_mut();
+            st.js.eval("globalThis.popPort = chrome.tabs.connect(912, { name: 'from_popup' });").unwrap();
+            st.flush_js_all();
+        }
+        assert_eq!(env.port_owners.borrow().len(), 1);
+        assert_eq!(env.port_initiators.borrow().len(), 1);
+
+        cleanup_tab_ext_state(&env, 911);
+        assert!(env.port_owners.borrow().is_empty());
+        assert!(env.port_initiators.borrow().is_empty());
+        {
+            let mut st = target_tab.borrow_mut();
+            let w = st.get_or_create_ext_world("ext_p9_tc", "ISOLATED");
+            assert_eq!(w.eval("globalThis.discNames.join(',')").unwrap().to_str_val(), "from_popup");
+        }
+
+        create_offscreen_env(
+            &env,
+            "ext_p9_tc".into(),
+            "chrome-extension://ext_p9_tc/offscreen.html".into(),
+            0,
+        );
+        assert_eq!(env.port_owners.borrow().len(), 1);
+        assert_eq!(env.port_initiators.borrow().len(), 1);
+
+        close_offscreen_env(&env, "ext_p9_tc", 0);
+        assert!(env.port_owners.borrow().is_empty());
+        assert!(env.port_initiators.borrow().is_empty());
+        {
+            let mut st = target_tab.borrow_mut();
+            let w = st.get_or_create_ext_world("ext_p9_tc", "ISOLATED");
+            assert_eq!(
+                w.eval("globalThis.discNames.join(',')").unwrap().to_str_val(),
+                "from_popup,from_off"
+            );
+        }
+
+        {
+            let mut guard = plain_tab.borrow_mut();
+            let st_plain = &mut *guard;
+            {
+                let mut st = popup.borrow_mut();
+                st.js
+                    .eval(
+                        r#"
+                        globalThis.nfTabDisc = false;
+                        const p1 = chrome.tabs.connect(913, { name: 'nf_tab' });
+                        p1.onDisconnect.addListener(() => { globalThis.nfTabDisc = true; });
+                        "#,
+                    )
+                    .unwrap();
+                st.flush_js_all();
+            }
+            assert_eq!(env.deferred_ext_msgs.borrow().len(), 1);
+            let (delivered, _) = drain_deferred_ext_msgs_for_tab(
+                &env,
+                913,
+                &mut st_plain.js,
+                &mut st_plain.ext_worlds,
+                &mut st_plain.subframes,
+            );
+            assert!(delivered);
+        }
+        assert_eq!(popup.borrow_mut().js.eval("globalThis.nfTabDisc").unwrap().to_str_val(), "true");
+        assert!(env.deferred_ext_msgs.borrow().is_empty());
+        assert!(env.port_owners.borrow().is_empty());
+        assert!(env.port_initiators.borrow().is_empty());
+
+        {
+            let _busy = plain_tab.borrow_mut();
+            let mut st = popup.borrow_mut();
+            st.js
+                .eval(
+                    r#"
+                    globalThis.nfGlobalDisc = false;
+                    const p2 = chrome.tabs.connect(913, { name: 'nf_global' });
+                    p2.onDisconnect.addListener(() => { globalThis.nfGlobalDisc = true; });
+                    "#,
+                )
+                .unwrap();
+            st.flush_js_all();
+            assert_eq!(env.deferred_ext_msgs.borrow().len(), 1);
+        }
+        drain_deferred_ext_msgs_global(&env);
+        assert_eq!(popup.borrow_mut().js.eval("globalThis.nfGlobalDisc").unwrap().to_str_val(), "true");
+        assert!(env.deferred_ext_msgs.borrow().is_empty());
+        assert!(env.port_owners.borrow().is_empty());
+        assert!(env.port_initiators.borrow().is_empty());
+
+        PAGES.with(|m| {
+            let mut map = m.borrow_mut();
+            map.remove(&911);
+            map.remove(&912);
+            map.remove(&913);
+        });
+        PAGE_META.with(|m| {
+            let mut map = m.borrow_mut();
+            map.remove(&911);
+            map.remove(&912);
+            map.remove(&913);
+        });
+        ACTIVE_ENV.with(|s| *s.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn pass9_deferred_runtime_send_preserves_bg_async_deferred_result() {
+        let tmp_root = std::env::temp_dir().join(format!("madify_p9_def_{}", std::process::id()));
+        let ext_dir = tmp_root.join("ext_p9_def");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"P9Def","version":"1.0","background":{"service_worker":"sw.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext_dir.join("sw.js"),
+            r#"
+            chrome.runtime.onMessage.addListener((m, _s, send) => {
+                if (m && m.ask === 'async_bg') {
+                    setTimeout(() => send({ ok: 42 }), 50);
+                    return true;
+                }
+            });
+            "#,
+        )
+        .unwrap();
+
+        let env = make_test_env(&tmp_root);
+        ACTIVE_ENV.with(|s| *s.borrow_mut() = Some(env.clone()));
+        sync_exts_env(&env, vec![("ext_p9_def".into(), ext_dir, true, false)]);
+
+        let ext_e1 = make_test_page(
+            &env,
+            921,
+            921,
+            "chrome-extension://ext_p9_def/panel.html",
+            "<html><body><p>panel</p></body></html>",
+        );
+        let caller_tab = make_test_page(
+            &env,
+            922,
+            922,
+            "https://caller.test/",
+            "<html><body><p>caller</p></body></html>",
+        );
+        PAGES.with(|m| {
+            let mut map = m.borrow_mut();
+            map.insert(921, ext_e1.clone());
+            map.insert(922, caller_tab.clone());
+        });
+        PAGE_META.with(|m| {
+            let mut map = m.borrow_mut();
+            map.insert(921, (921, Some("ext_p9_def".into())));
+            map.insert(922, (922, None));
+        });
+
+        {
+            let mut e1_guard = ext_e1.borrow_mut();
+            let st_e1 = &mut *e1_guard;
+            {
+                let mut st = caller_tab.borrow_mut();
+                st.get_or_create_ext_world("ext_p9_def", "ISOLATED")
+                    .eval(
+                        r#"
+                        globalThis.resA = 'pending';
+                        chrome.runtime.sendMessage({ ask: 'async_bg' }).then(r => {
+                            globalThis.resA = (r === null) ? 'null' : String(r && r.ok);
+                        });
+                        "#,
+                    )
+                    .unwrap();
+                st.flush_js_all();
+            }
+            {
+                let q = env.deferred_ext_msgs.borrow();
+                assert_eq!(q.len(), 1);
+                assert!(q.front().unwrap().had_deferred);
+            }
+            let (delivered, _) = drain_deferred_ext_msgs_for_tab(
+                &env,
+                921,
+                &mut st_e1.js,
+                &mut st_e1.ext_worlds,
+                &mut st_e1.subframes,
+            );
+            assert!(delivered);
+        }
+        assert!(env.deferred_ext_msgs.borrow().is_empty());
+        {
+            let mut st = caller_tab.borrow_mut();
+            let w = st.get_or_create_ext_world("ext_p9_def", "ISOLATED");
+            assert_eq!(w.eval("globalThis.resA").unwrap().to_str_val(), "pending");
+        }
+        let ticked_a = with_bg(&env, "ext_p9_def", |bg| {
+            bg.tick_timers(Instant::now() + Duration::from_millis(100))
+        })
+        .unwrap();
+        assert!(ticked_a);
+        {
+            let mut st = caller_tab.borrow_mut();
+            let w = st.get_or_create_ext_world("ext_p9_def", "ISOLATED");
+            assert_eq!(w.eval("globalThis.resA").unwrap().to_str_val(), "42");
+        }
+        assert!(env.pending_async_replies.borrow().is_empty());
+
+        {
+            let _busy = ext_e1.borrow_mut();
+            let mut st = caller_tab.borrow_mut();
+            st.get_or_create_ext_world("ext_p9_def", "ISOLATED")
+                .eval(
+                    r#"
+                    globalThis.resB = 'pending';
+                    chrome.runtime.sendMessage({ ask: 'async_bg' }).then(r => {
+                        globalThis.resB = (r === null) ? 'null' : String(r && r.ok);
+                    });
+                    "#,
+                )
+                .unwrap();
+            st.flush_js_all();
+            let q = env.deferred_ext_msgs.borrow();
+            assert_eq!(q.len(), 1);
+            assert!(q.front().unwrap().had_deferred);
+        }
+        drain_deferred_ext_msgs_global(&env);
+        assert!(env.deferred_ext_msgs.borrow().is_empty());
+        {
+            let mut st = caller_tab.borrow_mut();
+            let w = st.get_or_create_ext_world("ext_p9_def", "ISOLATED");
+            assert_eq!(w.eval("globalThis.resB").unwrap().to_str_val(), "pending");
+        }
+        let ticked_b = with_bg(&env, "ext_p9_def", |bg| {
+            bg.tick_timers(Instant::now() + Duration::from_millis(100))
+        })
+        .unwrap();
+        assert!(ticked_b);
+        {
+            let mut st = caller_tab.borrow_mut();
+            let w = st.get_or_create_ext_world("ext_p9_def", "ISOLATED");
+            assert_eq!(w.eval("globalThis.resB").unwrap().to_str_val(), "42");
+        }
+        assert!(env.pending_async_replies.borrow().is_empty());
+
+        PAGES.with(|m| {
+            let mut map = m.borrow_mut();
+            map.remove(&921);
+            map.remove(&922);
+        });
+        PAGE_META.with(|m| {
+            let mut map = m.borrow_mut();
+            map.remove(&921);
+            map.remove(&922);
+        });
         ACTIVE_ENV.with(|s| *s.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

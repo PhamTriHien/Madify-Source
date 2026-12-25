@@ -21,6 +21,7 @@ const MAX_STEPS: usize = 8_000_000;
 const MAX_DEPTH: usize = 64;
 const MAX_MICROTASKS: usize = 50_000;
 const MAX_JSON_DEPTH: usize = 64;
+const MAX_REPEAT_BYTES: usize = 16 * 1024 * 1024;
 const WINDOW_NODE_ID: NodeId = NodeId(usize::MAX);
 
 const SYM_ITERATOR: u64 = 1;
@@ -72,8 +73,8 @@ enum WeakKey {
     Func(Weak<JsFunc>),
     Class(Weak<JsClass>),
     RegExp(Weak<RefCell<JsRegExp>>),
-    Map(Weak<RefCell<Vec<(JsVal, JsVal)>>>),
-    Set(Weak<RefCell<Vec<JsVal>>>),
+    Map(Weak<RefCell<JsMap>>),
+    Set(Weak<RefCell<JsSet>>),
     Promise(Weak<RefCell<PromiseInner>>),
     Proxy(Weak<RefCell<JsProxy>>),
     Node(NodeId),
@@ -281,10 +282,150 @@ fn js_arr_empty() -> JsVal {
     JsVal::Arr(JsArray::from_vec(Vec::new()))
 }
 
+#[derive(Default)]
+pub struct JsMap(pub Vec<(JsVal, JsVal)>);
+
+impl std::ops::Deref for JsMap {
+    type Target = Vec<(JsVal, JsVal)>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for JsMap {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+#[derive(Default)]
+pub struct JsSet(pub Vec<JsVal>);
+
+impl std::ops::Deref for JsSet {
+    type Target = Vec<JsVal>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for JsSet {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 pub struct JsProxy {
     pub target: JsVal,
     pub handler: Rc<RefCell<JsObject>>,
     pub revoked: bool,
+}
+
+#[inline]
+fn push_if_nested(stack: &mut Vec<JsVal>, v: JsVal) {
+    match &v {
+        JsVal::Arr(rc) if Rc::strong_count(rc) == 1 => stack.push(v),
+        JsVal::Obj(rc) if Rc::strong_count(rc) == 1 => stack.push(v),
+        JsVal::Proxy(rc) if Rc::strong_count(rc) == 1 => stack.push(v),
+        JsVal::Func(rc) if Rc::strong_count(rc) == 1 => stack.push(v),
+        JsVal::Promise(PromiseHandle(rc)) if Rc::strong_count(rc) == 1 => stack.push(v),
+        JsVal::Map(rc) if Rc::strong_count(rc) == 1 => stack.push(v),
+        JsVal::Set(rc) if Rc::strong_count(rc) == 1 => stack.push(v),
+        _ => drop(v),
+    }
+}
+
+fn drain_js_object(obj: &mut JsObject, stack: &mut Vec<JsVal>) {
+    for (_, v) in obj.props.drain() {
+        push_if_nested(stack, v);
+    }
+    for (_, v) in obj.sym_props.drain() {
+        push_if_nested(stack, v);
+    }
+    for (_, f) in obj.getters.drain() {
+        if Rc::strong_count(&f) == 1 {
+            stack.push(JsVal::Func(f));
+        }
+    }
+    for (_, f) in obj.setters.drain() {
+        if Rc::strong_count(&f) == 1 {
+            stack.push(JsVal::Func(f));
+        }
+    }
+    if let Some(mut m) = obj.private_slots.take() {
+        for (_, v) in m.drain() {
+            push_if_nested(stack, v);
+        }
+    }
+    if let Some(wm) = obj.weak_map.take() {
+        if let Ok(cell) = Rc::try_unwrap(wm) {
+            for (_, v) in cell.into_inner() {
+                push_if_nested(stack, v);
+            }
+        }
+    }
+    if let Some(v) = obj.resp_body_stream.take() {
+        push_if_nested(stack, v);
+    }
+    if let Some(mut m) = obj.ev_listeners.take() {
+        for (_, list) in m.drain() {
+            for l in list {
+                push_if_nested(stack, l.cb);
+            }
+        }
+    }
+    if let Some(rs) = obj.readable_stream.take() {
+        if let Ok(cell) = Rc::try_unwrap(rs) {
+            let mut s = cell.into_inner();
+            if let StreamStatus::Errored(v) = std::mem::replace(&mut s.status, StreamStatus::Closed) {
+                push_if_nested(stack, v);
+            }
+            for v in s.queue.drain(..) {
+                push_if_nested(stack, v);
+            }
+            for p in s.pending_reads.drain(..) {
+                push_if_nested(stack, JsVal::Promise(p));
+            }
+            if let Some(p) = s.reader_closed.take() {
+                push_if_nested(stack, JsVal::Promise(p));
+            }
+            push_if_nested(stack, std::mem::replace(&mut s.source_this, JsVal::Undef));
+            if let Some(v) = s.pull_fn.take() {
+                push_if_nested(stack, v);
+            }
+            if let Some(v) = s.cancel_fn.take() {
+                push_if_nested(stack, v);
+            }
+        }
+    }
+    if let Some(ws) = obj.writable_stream.take() {
+        if let Ok(cell) = Rc::try_unwrap(ws) {
+            let mut s = cell.into_inner();
+            if let StreamStatus::Errored(v) = std::mem::replace(&mut s.status, StreamStatus::Closed) {
+                push_if_nested(stack, v);
+            }
+            if let Some(p) = s.writer_closed.take() {
+                push_if_nested(stack, JsVal::Promise(p));
+            }
+            push_if_nested(stack, std::mem::replace(&mut s.sink_this, JsVal::Undef));
+            if let Some(v) = s.write_fn.take() {
+                push_if_nested(stack, v);
+            }
+            if let Some(v) = s.close_fn.take() {
+                push_if_nested(stack, v);
+            }
+            if let Some(v) = s.abort_fn.take() {
+                push_if_nested(stack, v);
+            }
+            if let Some(p) = s.tail.take() {
+                push_if_nested(stack, JsVal::Promise(p));
+            }
+        }
+    }
+    if let Some(p) = obj.proto.take() {
+        if Rc::strong_count(&p) == 1 {
+            stack.push(JsVal::Obj(p));
+        }
+    }
 }
 
 fn drop_jsvals_iter(mut stack: Vec<JsVal>) {
@@ -293,27 +434,76 @@ fn drop_jsvals_iter(mut stack: Vec<JsVal>) {
             JsVal::Arr(rc) => {
                 if let Ok(cell) = Rc::try_unwrap(rc) {
                     let mut arr = cell.into_inner();
-                    stack.extend(arr.elems.drain(..));
+                    for el in arr.elems.drain(..) {
+                        push_if_nested(&mut stack, el);
+                    }
                     if let Some(mut m) = arr.props.take() {
-                        stack.extend(m.drain().map(|(_, v)| v));
+                        for (_, v) in m.drain() {
+                            push_if_nested(&mut stack, v);
+                        }
                     }
                     if let Some(mut m) = arr.sym_props.take() {
-                        stack.extend(m.drain().map(|(_, v)| v));
+                        for (_, v) in m.drain() {
+                            push_if_nested(&mut stack, v);
+                        }
                     }
+                }
+            }
+            JsVal::Obj(rc) => {
+                if let Ok(cell) = Rc::try_unwrap(rc) {
+                    let mut obj = cell.into_inner();
+                    drain_js_object(&mut obj, &mut stack);
                 }
             }
             JsVal::Proxy(rc) => {
                 if let Ok(cell) = Rc::try_unwrap(rc) {
                     let mut p = cell.into_inner();
-                    stack.push(std::mem::replace(&mut p.target, JsVal::Undef));
+                    if !matches!(p.target, JsVal::Undef) {
+                        push_if_nested(&mut stack, std::mem::replace(&mut p.target, JsVal::Undef));
+                    }
+                    if Rc::strong_count(&p.handler) == 1 {
+                        if let Ok(mut h) = p.handler.try_borrow_mut() {
+                            drain_js_object(&mut h, &mut stack);
+                        }
+                    }
+                }
+            }
+            JsVal::Map(rc) => {
+                if let Ok(cell) = Rc::try_unwrap(rc) {
+                    let mut map = cell.into_inner();
+                    for (k, v) in map.0.drain(..) {
+                        push_if_nested(&mut stack, k);
+                        push_if_nested(&mut stack, v);
+                    }
+                }
+            }
+            JsVal::Set(rc) => {
+                if let Ok(cell) = Rc::try_unwrap(rc) {
+                    let mut set = cell.into_inner();
+                    for el in set.0.drain(..) {
+                        push_if_nested(&mut stack, el);
+                    }
                 }
             }
             JsVal::Func(rc) => {
                 if let Ok(mut f) = Rc::try_unwrap(rc) {
-                    if let JsFunc::Bound { target, this_arg, args } = &mut f {
-                        stack.push(std::mem::replace(target, JsVal::Undef));
-                        stack.push(std::mem::replace(this_arg, JsVal::Undef));
-                        stack.extend(args.drain(..));
+                    match &mut f {
+                        JsFunc::Bound { target, this_arg, args } => {
+                            push_if_nested(&mut stack, std::mem::replace(target, JsVal::Undef));
+                            push_if_nested(&mut stack, std::mem::replace(this_arg, JsVal::Undef));
+                            for a in args.drain(..) {
+                                push_if_nested(&mut stack, a);
+                            }
+                        }
+                        JsFunc::User { own, prototype, .. } => {
+                            if let Some(o) = own.get_mut().take() {
+                                push_if_nested(&mut stack, JsVal::Obj(o));
+                            }
+                            if let Some(p) = prototype.get_mut().take() {
+                                push_if_nested(&mut stack, JsVal::Obj(p));
+                            }
+                        }
+                        JsFunc::Native(_) => {}
                     }
                 }
             }
@@ -323,17 +513,17 @@ fn drop_jsvals_iter(mut stack: Vec<JsVal>) {
                     match &mut inner.state {
                         PromiseState::Pending(reactions) => {
                             for r in reactions.drain(..) {
-                                stack.push(JsVal::Promise(r.next));
+                                push_if_nested(&mut stack, JsVal::Promise(r.next));
                                 if let Some(ReactionTarget::Callback(cb)) = r.on_fulfill {
-                                    stack.push(cb);
+                                    push_if_nested(&mut stack, cb);
                                 }
                                 if let Some(ReactionTarget::Callback(cb)) = r.on_reject {
-                                    stack.push(cb);
+                                    push_if_nested(&mut stack, cb);
                                 }
                             }
                         }
                         PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => {
-                            stack.push(std::mem::replace(v, JsVal::Undef));
+                            push_if_nested(&mut stack, std::mem::replace(v, JsVal::Undef));
                         }
                     }
                 }
@@ -348,38 +538,114 @@ impl Drop for JsArray {
         if self.elems.is_empty() && self.props.is_none() && self.sym_props.is_none() {
             return;
         }
-        let mut stack = std::mem::take(&mut self.elems);
+        let mut stack = Vec::new();
+        for el in self.elems.drain(..) {
+            push_if_nested(&mut stack, el);
+        }
         if let Some(mut m) = self.props.take() {
-            stack.extend(m.drain().map(|(_, v)| v));
+            for (_, v) in m.drain() {
+                push_if_nested(&mut stack, v);
+            }
         }
         if let Some(mut m) = self.sym_props.take() {
-            stack.extend(m.drain().map(|(_, v)| v));
+            for (_, v) in m.drain() {
+                push_if_nested(&mut stack, v);
+            }
         }
-        drop_jsvals_iter(stack);
+        if !stack.is_empty() {
+            drop_jsvals_iter(stack);
+        }
+    }
+}
+
+impl Drop for JsObject {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        drain_js_object(self, &mut stack);
+        if !stack.is_empty() {
+            drop_jsvals_iter(stack);
+        }
     }
 }
 
 impl Drop for JsProxy {
     fn drop(&mut self) {
-        if matches!(self.target, JsVal::Undef) {
+        let mut stack = Vec::new();
+        if !matches!(self.target, JsVal::Undef) {
+            push_if_nested(&mut stack, std::mem::replace(&mut self.target, JsVal::Undef));
+        }
+        if Rc::strong_count(&self.handler) == 1 {
+            if let Ok(mut h) = self.handler.try_borrow_mut() {
+                drain_js_object(&mut h, &mut stack);
+            }
+        }
+        if !stack.is_empty() {
+            drop_jsvals_iter(stack);
+        }
+    }
+}
+
+impl Drop for JsMap {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
             return;
         }
-        let t = std::mem::replace(&mut self.target, JsVal::Undef);
-        drop_jsvals_iter(vec![t]);
+        let mut stack = Vec::new();
+        for (k, v) in self.0.drain(..) {
+            push_if_nested(&mut stack, k);
+            push_if_nested(&mut stack, v);
+        }
+        if !stack.is_empty() {
+            drop_jsvals_iter(stack);
+        }
+    }
+}
+
+impl Drop for JsSet {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut stack = Vec::new();
+        for el in self.0.drain(..) {
+            push_if_nested(&mut stack, el);
+        }
+        if !stack.is_empty() {
+            drop_jsvals_iter(stack);
+        }
     }
 }
 
 impl Drop for JsFunc {
     fn drop(&mut self) {
-        if let JsFunc::Bound { target, this_arg, args } = self {
-            if matches!(target, JsVal::Undef) && matches!(this_arg, JsVal::Undef) && args.is_empty() {
-                return;
+        match self {
+            JsFunc::Bound { target, this_arg, args } => {
+                if matches!(target, JsVal::Undef) && matches!(this_arg, JsVal::Undef) && args.is_empty() {
+                    return;
+                }
+                let mut stack = Vec::new();
+                push_if_nested(&mut stack, std::mem::replace(target, JsVal::Undef));
+                push_if_nested(&mut stack, std::mem::replace(this_arg, JsVal::Undef));
+                for a in args.drain(..) {
+                    push_if_nested(&mut stack, a);
+                }
+                if !stack.is_empty() {
+                    drop_jsvals_iter(stack);
+                }
             }
-            let mut stack = Vec::with_capacity(2 + args.len());
-            stack.push(std::mem::replace(target, JsVal::Undef));
-            stack.push(std::mem::replace(this_arg, JsVal::Undef));
-            stack.extend(args.drain(..));
-            drop_jsvals_iter(stack);
+            JsFunc::User { own, prototype, .. } => {
+                let mut stack = Vec::new();
+                if let Some(o) = own.get_mut().take() {
+                    push_if_nested(&mut stack, JsVal::Obj(o));
+                }
+                if let Some(p) = prototype.get_mut().take() {
+                    push_if_nested(&mut stack, JsVal::Obj(p));
+                }
+                if !stack.is_empty() {
+                    drop_jsvals_iter(stack);
+                }
+            }
+            JsFunc::Native(_) => {}
         }
     }
 }
@@ -393,12 +659,12 @@ impl Drop for PromiseInner {
                     return;
                 }
                 for r in reactions.drain(..) {
-                    stack.push(JsVal::Promise(r.next));
+                    push_if_nested(&mut stack, JsVal::Promise(r.next));
                     if let Some(ReactionTarget::Callback(cb)) = r.on_fulfill {
-                        stack.push(cb);
+                        push_if_nested(&mut stack, cb);
                     }
                     if let Some(ReactionTarget::Callback(cb)) = r.on_reject {
-                        stack.push(cb);
+                        push_if_nested(&mut stack, cb);
                     }
                 }
             }
@@ -406,10 +672,12 @@ impl Drop for PromiseInner {
                 if matches!(v, JsVal::Undef) {
                     return;
                 }
-                stack.push(std::mem::replace(v, JsVal::Undef));
+                push_if_nested(&mut stack, std::mem::replace(v, JsVal::Undef));
             }
         }
-        drop_jsvals_iter(stack);
+        if !stack.is_empty() {
+            drop_jsvals_iter(stack);
+        }
     }
 }
 
@@ -589,8 +857,8 @@ pub enum JsVal {
     Class(Rc<JsClass>),
     Promise(PromiseHandle),
     RegExp(Rc<RefCell<JsRegExp>>),
-    Map(Rc<RefCell<Vec<(JsVal, JsVal)>>>),
-    Set(Rc<RefCell<Vec<JsVal>>>),
+    Map(Rc<RefCell<JsMap>>),
+    Set(Rc<RefCell<JsSet>>),
     Proxy(Rc<RefCell<JsProxy>>),
     Node(NodeId),
 }
@@ -800,7 +1068,9 @@ impl JsObject {
         Rc::new(RefCell::new(Self::default()))
     }
     pub fn with_proto(proto: Rc<RefCell<JsObject>>) -> Rc<RefCell<Self>> {
-        Rc::new(RefCell::new(Self { proto: Some(proto), ..Self::default() }))
+        let mut obj = Self::default();
+        obj.proto = Some(proto);
+        Rc::new(RefCell::new(obj))
     }
 }
 
@@ -934,66 +1204,133 @@ impl JsVal {
         }
     }
     pub fn to_str_val(&self) -> String {
-        let mut seen = HashSet::new();
-        self.to_str_val_seen(&mut seen, 0)
-    }
-    fn to_str_val_seen(&self, seen: &mut HashSet<usize>, depth: usize) -> String {
-        const MAX_STR_DEPTH: usize = 64;
-        if depth >= MAX_STR_DEPTH {
-            return String::new();
+        const MAX_TO_STR_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_TO_STR_VISITS: usize = 100_000;
+        if let Self::Str(s) = self {
+            return s.clone();
         }
-        match self {
-            Self::Undef => "undefined".into(),
-            Self::Null => "null".into(),
-            Self::Bool(b) => if *b { "true" } else { "false" }.into(),
-            Self::Num(n) => {
-                if n.is_nan() { "NaN".into() }
-                else if n.is_infinite() { if *n > 0.0 { "Infinity" } else { "-Infinity" }.into() }
-                else if *n == 0.0 { "0".into() }
-                else if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", *n as i64) }
-                else { format!("{n}") }
+        let mut seen = HashSet::new();
+        let mut out = String::new();
+        let mut rem_bytes = MAX_TO_STR_BYTES;
+        let mut rem_visits = MAX_TO_STR_VISITS;
+        self.to_str_val_seen(&mut seen, 0, &mut out, &mut rem_bytes, &mut rem_visits);
+        out
+    }
+    fn to_str_val_seen(
+        &self,
+        seen: &mut HashSet<usize>,
+        depth: usize,
+        out: &mut String,
+        rem_bytes: &mut usize,
+        rem_visits: &mut usize,
+    ) {
+        const MAX_STR_DEPTH: usize = 64;
+        if depth >= MAX_STR_DEPTH || *rem_visits == 0 || *rem_bytes == 0 {
+            return;
+        }
+        *rem_visits -= 1;
+        let push_bounded = |out: &mut String, rem_bytes: &mut usize, s: &str| {
+            if s.len() <= *rem_bytes {
+                out.push_str(s);
+                *rem_bytes -= s.len();
+            } else {
+                let mut cut = *rem_bytes;
+                while cut > 0 && !s.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                out.push_str(&s[..cut]);
+                *rem_bytes = 0;
             }
-            Self::BigInt(n) => format!("{n}"),
-            Self::Str(s) => s.clone(),
+        };
+        match self {
+            Self::Undef => push_bounded(out, rem_bytes, "undefined"),
+            Self::Null => push_bounded(out, rem_bytes, "null"),
+            Self::Bool(b) => push_bounded(out, rem_bytes, if *b { "true" } else { "false" }),
+            Self::Num(n) => {
+                if n.is_nan() {
+                    push_bounded(out, rem_bytes, "NaN");
+                } else if n.is_infinite() {
+                    push_bounded(out, rem_bytes, if *n > 0.0 { "Infinity" } else { "-Infinity" });
+                } else if *n == 0.0 {
+                    push_bounded(out, rem_bytes, "0");
+                } else if n.fract() == 0.0 && n.abs() < 1e15 {
+                    let s = format!("{}", *n as i64);
+                    push_bounded(out, rem_bytes, &s);
+                } else {
+                    let s = format!("{n}");
+                    push_bounded(out, rem_bytes, &s);
+                }
+            }
+            Self::BigInt(n) => {
+                let s = format!("{n}");
+                push_bounded(out, rem_bytes, &s);
+            }
+            Self::Str(s) => push_bounded(out, rem_bytes, s),
             Self::Symbol(_, desc) => match desc {
-                Some(d) => format!("Symbol({d})"),
-                None => "Symbol()".into(),
+                Some(d) => {
+                    let s = format!("Symbol({d})");
+                    push_bounded(out, rem_bytes, &s);
+                }
+                None => push_bounded(out, rem_bytes, "Symbol()"),
             },
             Self::Arr(a) => {
                 let ptr = Rc::as_ptr(a) as usize;
-                if !seen.insert(ptr) { return String::new(); }
+                if !seen.insert(ptr) {
+                    return;
+                }
                 let elems = a.borrow().elems.clone();
-                let out = elems.iter().map(|v| match v {
-                    Self::Undef | Self::Null => String::new(),
-                    x => x.to_str_val_seen(seen, depth + 1),
-                }).collect::<Vec<_>>().join(",");
+                for (i, v) in elems.iter().enumerate() {
+                    if *rem_visits == 0 || *rem_bytes == 0 {
+                        break;
+                    }
+                    if i > 0 {
+                        push_bounded(out, rem_bytes, ",");
+                        if *rem_bytes == 0 {
+                            break;
+                        }
+                    }
+                    match v {
+                        Self::Undef | Self::Null => {
+                            *rem_visits -= 1;
+                        }
+                        x => x.to_str_val_seen(seen, depth + 1, out, rem_bytes, rem_visits),
+                    }
+                }
                 seen.remove(&ptr);
-                out
             }
             Self::Obj(o) => {
                 let g = o.borrow();
                 if let Some(ref us) = g.url_state {
-                    return us.borrow().href();
+                    let s = us.borrow().href();
+                    push_bounded(out, rem_bytes, &s);
+                    return;
                 }
                 if let Some(ref sp) = g.url_sp_store {
-                    return serialize_url_sp(&sp.borrow());
+                    let s = serialize_url_sp(&sp.borrow());
+                    push_bounded(out, rem_bytes, &s);
+                    return;
                 }
-                "[object Object]".into()
+                push_bounded(out, rem_bytes, "[object Object]");
             }
-            Self::Func(_) | Self::Class(_) => "[Function]".into(),
-            Self::Promise(_) => "[object Promise]".into(),
-            Self::RegExp(r) => { let g = r.borrow(); format!("/{}/{}", g.inner.pattern, g.inner.flags.as_string()) }
-            Self::Map(_) => "[object Map]".into(),
-            Self::Set(_) => "[object Set]".into(),
+            Self::Func(_) | Self::Class(_) => push_bounded(out, rem_bytes, "[Function]"),
+            Self::Promise(_) => push_bounded(out, rem_bytes, "[object Promise]"),
+            Self::RegExp(r) => {
+                let g = r.borrow();
+                let s = format!("/{}/{}", g.inner.pattern, g.inner.flags.as_string());
+                push_bounded(out, rem_bytes, &s);
+            }
+            Self::Map(_) => push_bounded(out, rem_bytes, "[object Map]"),
+            Self::Set(_) => push_bounded(out, rem_bytes, "[object Set]"),
             Self::Proxy(p) => {
                 let ptr = Rc::as_ptr(p) as usize;
-                if !seen.insert(ptr) { return String::new(); }
+                if !seen.insert(ptr) {
+                    return;
+                }
                 let t = p.borrow().target.clone();
-                let out = t.to_str_val_seen(seen, depth + 1);
+                t.to_str_val_seen(seen, depth + 1, out, rem_bytes, rem_visits);
                 seen.remove(&ptr);
-                out
             }
-            Self::Node(_) => "[object HTMLElement]".into(),
+            Self::Node(_) => push_bounded(out, rem_bytes, "[object HTMLElement]"),
         }
     }
     pub fn type_of(&self) -> &'static str {
@@ -7450,7 +7787,6 @@ fn install_core_protos(protos: &Intrinsics) {
             Ok(JsVal::Str(format!("{s}{pad}")))
         }));
         set_non_enum(sp, "repeat", nf(|c, this, a| {
-            const MAX_REPEAT_BYTES: usize = 16 * 1024 * 1024;
             let s = this.to_str_val();
             let raw = a.first().map_or(0.0, JsVal::to_num);
             if raw.is_nan() {
@@ -7795,7 +8131,7 @@ fn install_core_protos(protos: &Intrinsics) {
         set_non_enum(mp, "forEach", nf(|c, this, a| {
             let JsVal::Map(mc) = &this else { return Ok(JsVal::Undef) };
             let Some(cb) = a.first() else { return Ok(JsVal::Undef) };
-            let snap = mc.borrow().clone();
+            let snap = mc.borrow().0.clone();
             for (k, v) in snap { call_val(c, cb, JsVal::Undef, vec![v, k, this.clone()])?; }
             Ok(JsVal::Undef)
         }));
@@ -7841,12 +8177,12 @@ fn install_core_protos(protos: &Intrinsics) {
         }));
         set_non_enum(sp, "values", nf(|c, this, _| {
             let JsVal::Set(sc) = this else { return Ok(make_array_iterator(c, Vec::new())) };
-            let out = sc.borrow().clone();
+            let out = sc.borrow().0.clone();
             Ok(make_array_iterator(c, out))
         }));
         set_non_enum(sp, "keys", nf(|c, this, _| {
             let JsVal::Set(sc) = this else { return Ok(make_array_iterator(c, Vec::new())) };
-            let out = sc.borrow().clone();
+            let out = sc.borrow().0.clone();
             Ok(make_array_iterator(c, out))
         }));
         set_non_enum(sp, "entries", nf(|c, this, _| {
@@ -7857,13 +8193,13 @@ fn install_core_protos(protos: &Intrinsics) {
         set_non_enum(sp, "forEach", nf(|c, this, a| {
             let JsVal::Set(sc) = &this else { return Ok(JsVal::Undef) };
             let Some(cb) = a.first() else { return Ok(JsVal::Undef) };
-            let snap = sc.borrow().clone();
+            let snap = sc.borrow().0.clone();
             for v in snap { call_val(c, cb, JsVal::Undef, vec![v.clone(), v, this.clone()])?; }
             Ok(JsVal::Undef)
         }));
         set_non_enum_sym(sp, SYM_ITERATOR, nf(|c, this, _| {
             let JsVal::Set(sc) = this else { return Ok(make_array_iterator(c, Vec::new())) };
-            let snap = sc.borrow().clone();
+            let snap = sc.borrow().0.clone();
             Ok(make_array_iterator(c, snap))
         }));
     }
@@ -8938,33 +9274,35 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             .map_err(|e| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "SyntaxError", &e.to_string())))?;
         if let Some(rev) = a.get(1).filter(|v| matches!(v, JsVal::Func(_) | JsVal::Class(_))) {
             fn walk_revive(c: &mut JsCtx, rev: &JsVal, holder: JsVal, key: &str, val: JsVal) -> Result<JsVal, JsErr> {
-                match &val {
-                    JsVal::Obj(o) => {
-                        let keys: Vec<String> = o.borrow().props.keys().cloned().collect();
-                        for k in keys {
-                            let child = o.borrow().props.get(&k).cloned().unwrap_or(JsVal::Undef);
-                            let nv = walk_revive(c, rev, val.clone(), &k, child)?;
-                            if matches!(nv, JsVal::Undef) { o.borrow_mut().props.remove(&k); }
-                            else { o.borrow_mut().props.insert(k, nv); }
-                        }
-                    }
-                    JsVal::Arr(ar) => {
-                        let len = ar.borrow().elems.len();
-                        for i in 0..len {
-                            let child = {
-                                let g = ar.borrow();
-                                if i < g.elems.len() { g.elems[i].clone() } else { JsVal::Undef }
-                            };
-                            let nv = walk_revive(c, rev, val.clone(), &i.to_string(), child)?;
-                            let mut g = ar.borrow_mut();
-                            if i < g.elems.len() {
-                                g.elems[i] = nv;
+                with_ctx_depth(c, |c| {
+                    match &val {
+                        JsVal::Obj(o) => {
+                            let keys: Vec<String> = o.borrow().props.keys().cloned().collect();
+                            for k in keys {
+                                let child = o.borrow().props.get(&k).cloned().unwrap_or(JsVal::Undef);
+                                let nv = walk_revive(c, rev, val.clone(), &k, child)?;
+                                if matches!(nv, JsVal::Undef) { o.borrow_mut().props.remove(&k); }
+                                else { o.borrow_mut().props.insert(k, nv); }
                             }
                         }
+                        JsVal::Arr(ar) => {
+                            let len = ar.borrow().elems.len();
+                            for i in 0..len {
+                                let child = {
+                                    let g = ar.borrow();
+                                    if i < g.elems.len() { g.elems[i].clone() } else { JsVal::Undef }
+                                };
+                                let nv = walk_revive(c, rev, val.clone(), &i.to_string(), child)?;
+                                let mut g = ar.borrow_mut();
+                                if i < g.elems.len() {
+                                    g.elems[i] = nv;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                }
-                call_val(c, rev, holder, vec![JsVal::Str(key.to_string()), val])
+                    call_val(c, rev, holder, vec![JsVal::Str(key.to_string()), val])
+                })
             }
             let root = make_obj_ctx(c);
             root.borrow_mut().props.insert(String::new(), parsed);
@@ -9950,7 +10288,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 entries.push((p.first().cloned().unwrap_or(JsVal::Undef), p.get(1).cloned().unwrap_or(JsVal::Undef)));
             }
         }
-        Ok(JsVal::Map(Rc::new(RefCell::new(entries))))
+        Ok(JsVal::Map(Rc::new(RefCell::new(JsMap(entries)))))
     });
     global.borrow_mut().define("Map".into(), JsVal::Class(map_cls), false);
 
@@ -9961,7 +10299,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 if !items.iter().any(|x| same_value_zero(x, &v)) { items.push(v); }
             }
         }
-        Ok(JsVal::Set(Rc::new(RefCell::new(items))))
+        Ok(JsVal::Set(Rc::new(RefCell::new(JsSet(items)))))
     });
     global.borrow_mut().define("Set".into(), JsVal::Class(set_cls), false);
 
@@ -13228,10 +13566,10 @@ fn structured_clone_val(
             if let Some(existing) = seen.get(&ptr) {
                 return Ok(existing.clone());
             }
-            let out = Rc::new(RefCell::new(Vec::new()));
+            let out = Rc::new(RefCell::new(JsMap(Vec::new())));
             let out_val = JsVal::Map(out.clone());
             seen.insert(ptr, out_val.clone());
-            let entries = m.borrow().clone();
+            let entries = m.borrow().0.clone();
             for (k, v) in &entries {
                 let ck = structured_clone_val(ctx, k, seen, bufs, depth + 1)?;
                 let cv = structured_clone_val(ctx, v, seen, bufs, depth + 1)?;
@@ -13244,10 +13582,10 @@ fn structured_clone_val(
             if let Some(existing) = seen.get(&ptr) {
                 return Ok(existing.clone());
             }
-            let out = Rc::new(RefCell::new(Vec::new()));
+            let out = Rc::new(RefCell::new(JsSet(Vec::new())));
             let out_val = JsVal::Set(out.clone());
             seen.insert(ptr, out_val.clone());
-            let items = s.borrow().clone();
+            let items = s.borrow().0.clone();
             for item in &items {
                 let ci = structured_clone_val(ctx, item, seen, bufs, depth + 1)?;
                 out.borrow_mut().push(ci);
@@ -17694,7 +18032,7 @@ fn iter_to_vec_ctx(ctx: &mut JsCtx, v: &JsVal) -> Result<Vec<JsVal>, JsErr> {
             Ok(a.borrow().elems.clone())
         }
         JsVal::Str(s) => Ok(s.chars().map(|c| JsVal::Str(c.to_string())).collect()),
-        JsVal::Set(s) => Ok(s.borrow().clone()),
+        JsVal::Set(s) => Ok(s.borrow().0.clone()),
         JsVal::Map(m) => Ok(m.borrow().iter().map(|(k, val)| js_arr(vec![k.clone(), val.clone()])).collect()),
         JsVal::Obj(o) => {
             let iter_fn = get_obj_prop_sym(ctx, o, SYM_ITERATOR, v.clone())?;
@@ -17755,7 +18093,7 @@ fn iter_to_vec(v: &JsVal) -> Vec<JsVal> {
     match v {
         JsVal::Arr(a) => a.borrow().elems.clone(),
         JsVal::Str(s) => s.chars().map(|c| JsVal::Str(c.to_string())).collect(),
-        JsVal::Set(s) => s.borrow().clone(),
+        JsVal::Set(s) => s.borrow().0.clone(),
         JsVal::Map(m) => m.borrow().iter().map(|(k, val)| js_arr(vec![k.clone(), val.clone()])).collect(),
         JsVal::Obj(o) => {
             let g = o.borrow();
@@ -22463,7 +22801,14 @@ fn init_class_fields(ctx: &mut JsCtx, cls: &JsClass, this_val: &JsVal) -> Result
 
 fn call_val_with_target(ctx: &mut JsCtx, callee: &JsVal, this_val: JsVal, args: Vec<JsVal>, new_target: JsVal) -> Result<JsVal, JsErr> {
     ctx.depth += 1;
-    if ctx.depth > MAX_DEPTH { ctx.depth -= 1; return Err("call stack exceeded".into()); }
+    if ctx.depth > MAX_DEPTH {
+        ctx.depth -= 1;
+        return Err(JsErr::Throw(make_error_obj_with_proto(
+            ctx.protos.error_proto.clone(),
+            "RangeError",
+            "Maximum call stack size exceeded",
+        )));
+    }
     let res = match callee {
         JsVal::Proxy(p) => {
             let (target, trap) = match proxy_check_trap(ctx, p, "apply") {
@@ -24024,28 +24369,82 @@ fn get_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str) -> Result<JsVal, JsErr>
                 }
             }
             match prop {
-                "length" => {
-                    let n = match f.as_ref() {
-                        JsFunc::User { params, .. } => params.iter().take_while(|p| !p.rest && p.default.is_none()).count(),
-                        JsFunc::Bound { target, args, .. } => {
-                            let base = get_prop(ctx, target, "length").map(|v| v.to_num().max(0.0) as usize).unwrap_or(0);
-                            base.saturating_sub(args.len())
+                "length" => match f.as_ref() {
+                    JsFunc::User { params, .. } => Ok(JsVal::Num(params.iter().take_while(|p| !p.rest && p.default.is_none()).count() as f64)),
+                    JsFunc::Bound { target, args, .. } => {
+                        let mut cur = target.clone();
+                        let mut bound_args_total = args.len();
+                        while let JsVal::Func(inner) = &cur {
+                            if let JsFunc::Bound { target: next_target, args: next_args, .. } = inner.as_ref() {
+                                check_budget(ctx)?;
+                                bound_args_total = bound_args_total.saturating_add(next_args.len());
+                                cur = next_target.clone();
+                            } else {
+                                break;
+                            }
                         }
-                        JsFunc::Native(_) => 0,
-                    };
-                    Ok(JsVal::Num(n as f64))
-                }
-                "name" => {
-                    let n = match f.as_ref() {
-                        JsFunc::User { name, .. } => name.clone(),
-                        JsFunc::Bound { target, .. } => {
-                            let base = get_prop(ctx, target, "name").map(|v| v.to_str_val()).unwrap_or_default();
-                            format!("bound {base}")
+                        let raw = with_ctx_depth(ctx, |ctx| get_prop(ctx, &cur, "length"))?;
+                        let base = match raw {
+                            JsVal::Num(n) if n.is_nan() => 0.0,
+                            JsVal::Num(n) if n.is_infinite() => if n > 0.0 { f64::INFINITY } else { 0.0 },
+                            JsVal::Num(n) => n.trunc(),
+                            _ => 0.0,
+                        };
+                        let len = if base.is_infinite() {
+                            f64::INFINITY
+                        } else {
+                            (base - bound_args_total as f64).max(0.0)
+                        };
+                        Ok(JsVal::Num(len))
+                    }
+                    JsFunc::Native(_) => Ok(JsVal::Num(0.0)),
+                },
+                "name" => match f.as_ref() {
+                    JsFunc::User { name, .. } => Ok(JsVal::Str(name.clone())),
+                    JsFunc::Bound { target, .. } => {
+                        let mut cur = target.clone();
+                        let mut bound_count: usize = 1;
+                        while let JsVal::Func(inner) = &cur {
+                            if let JsFunc::Bound { target: next_target, .. } = inner.as_ref() {
+                                check_budget(ctx)?;
+                                bound_count = bound_count.saturating_add(1);
+                                if bound_count.checked_mul(6).map_or(true, |b| b > MAX_REPEAT_BYTES) {
+                                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                                        ctx.protos.error_proto.clone(),
+                                        "RangeError",
+                                        "Invalid bound function name length",
+                                    )));
+                                }
+                                cur = next_target.clone();
+                            } else {
+                                break;
+                            }
                         }
-                        JsFunc::Native(_) => String::new(),
-                    };
-                    Ok(JsVal::Str(n))
-                }
+                        let base_val = with_ctx_depth(ctx, |ctx| get_prop(ctx, &cur, "name"))?;
+                        let base_name = match base_val {
+                            JsVal::Str(s) => s,
+                            _ => String::new(),
+                        };
+                        let Some(total_bytes) = bound_count
+                            .checked_mul(6)
+                            .and_then(|p| p.checked_add(base_name.len()))
+                            .filter(|&b| b <= MAX_REPEAT_BYTES)
+                        else {
+                            return Err(JsErr::Throw(make_error_obj_with_proto(
+                                ctx.protos.error_proto.clone(),
+                                "RangeError",
+                                "Invalid bound function name length",
+                            )));
+                        };
+                        let mut out = String::with_capacity(total_bytes);
+                        for _ in 0..bound_count {
+                            out.push_str("bound ");
+                        }
+                        out.push_str(&base_name);
+                        Ok(JsVal::Str(out))
+                    }
+                    JsFunc::Native(_) => Ok(JsVal::Str(String::new())),
+                },
                 _ => {
                     let fp = ctx.protos.function_proto.clone();
                     get_obj_prop(ctx, &fp, prop, target.clone())
@@ -29611,5 +30010,155 @@ mod tests {
             "#,
         ).unwrap();
         assert_eq!(tostr_res.to_str_val(), "string|1,2,3");
+    }
+
+    #[test]
+    fn pass9_p0_1_bound_func_length_and_name_chain() {
+        let mut js = JsEngine::new(None, "https://example.com/", None, None);
+
+        let chain_res = js.eval(
+            r#"
+            function C(a, b, c) {}
+            let bf = C;
+            for (let i = 0; i < 5000; i++) bf = bf.bind(null);
+            const lenKeep = bf.length;
+            const nameOk = bf.name === "bound ".repeat(5000) + "C";
+
+            let bf2 = C.bind(null, 1).bind(null, 2);
+            for (let i = 0; i < 5000; i++) bf2 = bf2.bind(null);
+            const lenSub = bf2.length;
+
+            [lenKeep, nameOk, lenSub].join("|");
+            "#,
+        ).unwrap();
+        assert_eq!(chain_res.to_str_val(), "3|true|1");
+
+        let floor_res = js.eval(
+            r#"
+            let bf0 = C;
+            for (let i = 0; i < 5000; i++) bf0 = bf0.bind(null, i);
+            bf0.length;
+            "#,
+        ).unwrap();
+        assert_eq!(floor_res.to_num(), 0.0);
+
+        let guard_res = js.eval(
+            r#"
+            const hugeTarget = new Proxy(function() {}, {
+                get(t, k) {
+                    if (k === "name") return "x".repeat(16 * 1024 * 1024);
+                    return t[k];
+                }
+            });
+            let hugeNameErr = "";
+            try {
+                void Function.prototype.bind.call(hugeTarget, null).name;
+            } catch (e) {
+                hugeNameErr = e.name + ":" + (e instanceof RangeError);
+            }
+
+            let pbf;
+            const cyclicTarget = new Proxy(function() {}, {
+                get(t, k) {
+                    if (k === "length" || k === "name") return pbf[k];
+                    return t[k];
+                }
+            });
+            pbf = Function.prototype.bind.call(cyclicTarget, null);
+            let cycLenErr = "";
+            let cycNameErr = "";
+            try { void pbf.length; } catch (e) { cycLenErr = e.name + ":" + (e instanceof RangeError); }
+            try { void pbf.name; } catch (e) { cycNameErr = e.name + ":" + (e instanceof RangeError); }
+
+            [hugeNameErr, cycLenErr, cycNameErr].join("|");
+            "#,
+        ).unwrap();
+        assert_eq!(guard_res.to_str_val(), "RangeError:true|RangeError:true|RangeError:true");
+    }
+
+    #[test]
+    fn pass9_p0_2_json_parse_reviver_cycle_depth_guard() {
+        let mut js = JsEngine::new(None, "https://example.com/", None, None);
+        let res = js.eval(
+            r#"
+            let arrErr = "";
+            try {
+                JSON.parse('[0,1]', function(k, v) {
+                    if (k === '0') this[1] = this;
+                    return v;
+                });
+            } catch (e) {
+                arrErr = e.name + ":" + (e instanceof RangeError);
+            }
+
+            let objErr = "";
+            try {
+                JSON.parse('{"a":1,"b":2}', function(k, v) {
+                    if (k === 'a') this.b = this;
+                    if (k === 'b') this.a = this;
+                    return v;
+                });
+            } catch (e) {
+                objErr = e.name + ":" + (e instanceof RangeError);
+            }
+
+            const ok = JSON.parse('{"x":[1,2,3]}', function(k, v) {
+                return typeof v === "number" ? v * 2 : v;
+            });
+            [arrErr, objErr, ok.x.join(",")].join("|");
+            "#,
+        ).unwrap();
+        assert_eq!(res.to_str_val(), "RangeError:true|RangeError:true|2,4,6");
+    }
+
+    #[test]
+    fn pass9_p0_3_iterative_drop_object_proxy_handler_map_set() {
+        let mut js = JsEngine::new(None, "https://example.com/", None, None);
+        for script in [
+            "let p = {}; for (let i = 0; i < 20000; i++) p = new Proxy({}, { next: p }); p = null; 'ok';",
+            "let ph = {}; for (let i = 0; i < 20000; i++) { const h = { next: ph }; ph = new Proxy(h, h); } ph = null; 'ok';",
+            "let a = []; for (let i = 0; i < 20000; i++) a = [{ x: a }]; a = null; 'ok';",
+            "let o = {}; for (let i = 0; i < 20000; i++) o = { next: o }; o = null; 'ok';",
+            "let pr = null; for (let i = 0; i < 20000; i++) pr = Object.create(pr); pr = null; 'ok';",
+            "let m = new Map(); for (let i = 0; i < 20000; i++) m = new Map([[1, m]]); m = null; 'ok';",
+            "let s = new Set(); for (let i = 0; i < 20000; i++) s = new Set([s]); s = null; 'ok';",
+        ] {
+            assert_eq!(js.eval(script).unwrap().to_str_val(), "ok");
+        }
+        js.eval("var kept = {}; for (let i = 0; i < 20000; i++) kept = { next: kept };").unwrap();
+        drop(js);
+    }
+
+    #[test]
+    fn pass9_p0_4_to_str_val_dag_blowup() {
+        let mut js = JsEngine::new(None, "https://example.com/", None, None);
+        let res = js.eval(
+            r#"
+            let a = [1];
+            for (let i = 0; i < 30; i++) a = [a, a];
+            const s1 = String(a);
+
+            let big = ["x".repeat(1024 * 1024)];
+            for (let i = 0; i < 30; i++) big = [big, big];
+            const s2 = String(big);
+
+            let p = [1];
+            for (let i = 0; i < 30; i++) p = new Proxy([p, p], {});
+            const s3 = String(p);
+
+            const cyc = [1];
+            cyc.push(cyc);
+
+            const normal = String([[1, [2, null, undefined]], 3]);
+            [
+                typeof s1 === "string" && s1.length > 0 && s1.length <= 4 * 1024 * 1024,
+                typeof s2 === "string" && s2.length === 4 * 1024 * 1024,
+                typeof s3 === "string" && s3.length > 0 && s3.length <= 4 * 1024 * 1024,
+                String(cyc),
+                normal,
+            ].join("|");
+            "#,
+        ).unwrap();
+        assert_eq!(res.to_str_val(), "true|true|true|1,|1,2,,,3");
     }
 }

@@ -404,10 +404,19 @@ impl JsRegex {
     }
 
     fn exec_chars_at(&self, chars: &[char], start_char: usize) -> Result<Option<RegexMatch>, String> {
+        let mut budget = ExecBudget::new();
+        self.exec_chars_at_with_budget(chars, start_char, &mut budget)
+    }
+
+    fn exec_chars_at_with_budget(
+        &self,
+        chars: &[char],
+        start_char: usize,
+        budget: &mut ExecBudget,
+    ) -> Result<Option<RegexMatch>, String> {
         if start_char > chars.len() {
             return Ok(None);
         }
-        let mut budget = ExecBudget::new();
         let max_start = if self.flags.sticky {
             start_char
         } else {
@@ -423,7 +432,7 @@ impl JsRegex {
                 start,
                 &mut caps,
                 None,
-                &mut budget,
+                budget,
                 &mut matched_end,
             )?;
             debug_assert_eq!(budget.rec_depth, 0);
@@ -454,9 +463,10 @@ impl JsRegex {
     pub fn find_all(&self, input: &str) -> Result<Vec<RegexMatch>, String> {
         let chars: Vec<char> = input.chars().collect();
         let mut out = Vec::new();
+        let mut budget = ExecBudget::new();
         let mut pos = 0usize;
         while pos <= chars.len() {
-            match self.exec_chars_at(&chars, pos)? {
+            match self.exec_chars_at_with_budget(&chars, pos, &mut budget)? {
                 Some(m) => {
                     let next = if m.end == m.start { m.end + 1 } else { m.end };
                     out.push(m);
@@ -474,10 +484,11 @@ impl JsRegex {
     {
         let chars: Vec<char> = input.chars().collect();
         let mut out = String::new();
+        let mut budget = ExecBudget::new();
         let mut cursor = 0usize;
         let mut search_pos = 0usize;
         while search_pos <= chars.len() {
-            match self.exec_chars_at(&chars, search_pos)? {
+            match self.exec_chars_at_with_budget(&chars, search_pos, &mut budget)? {
                 Some(m) => {
                     for &c in &chars[cursor..m.start] {
                         out.push(c);
@@ -505,13 +516,14 @@ impl JsRegex {
         }
         let chars: Vec<char> = input.chars().collect();
         let mut out: Vec<Option<String>> = Vec::new();
+        let mut budget = ExecBudget::new();
         let mut last_end = 0usize;
         let mut pos = 0usize;
         while pos <= chars.len() {
             if out.len() >= max_len {
                 return Ok(out);
             }
-            match self.exec_chars_at(&chars, pos)? {
+            match self.exec_chars_at_with_budget(&chars, pos, &mut budget)? {
                 Some(m) => {
                     if m.start == last_end && m.end == last_end && m.end < chars.len() {
                         pos += 1;
@@ -602,7 +614,7 @@ impl JsRegex {
             Node::Class { negated, items } => {
                 budget.tick()?;
                 if pos < chars.len()
-                    && match_class(chars[pos], items, *negated, self.flags.ignore_case)
+                    && match_class(chars[pos], items, *negated, self.flags.ignore_case, budget)?
                 {
                     Ok(Some(pos + 1))
                 } else {
@@ -619,6 +631,7 @@ impl JsRegex {
                     return Ok(None);
                 }
                 for i in 0..len {
+                    budget.tick()?;
                     if !char_eq(chars[pos + i], chars[s + i], self.flags.ignore_case) {
                         return Ok(None);
                     }
@@ -795,7 +808,8 @@ impl JsRegex {
                                     items,
                                     *negated,
                                     self.flags.ignore_case,
-                                )
+                                    budget,
+                                )?
                             {
                                 pos += 1;
                                 state = Step::Cont;
@@ -922,17 +936,25 @@ impl JsRegex {
                         Node::BackRef(idx) => match caps.get(*idx).copied() {
                             Some(Some((s, e))) => {
                                 let len = e - s;
-                                if pos + len <= chars.len()
-                                    && (0..len).all(|i| {
-                                        char_eq(
+                                if pos + len <= chars.len() {
+                                    let mut matched = true;
+                                    for i in 0..len {
+                                        budget.tick()?;
+                                        if !char_eq(
                                             chars[pos + i],
                                             chars[s + i],
                                             self.flags.ignore_case,
-                                        )
-                                    })
-                                {
-                                    pos += len;
-                                    state = Step::Cont;
+                                        ) {
+                                            matched = false;
+                                            break;
+                                        }
+                                    }
+                                    if matched {
+                                        pos += len;
+                                        state = Step::Cont;
+                                    } else {
+                                        state = Step::Backtrack;
+                                    }
                                 } else {
                                     state = Step::Backtrack;
                                 }
@@ -957,7 +979,7 @@ impl JsRegex {
                                 let mut ok = true;
                                 while matched < *min {
                                     budget.tick()?;
-                                    if !self.matches_simple_atom(inner, chars, cur) {
+                                    if !self.matches_simple_atom(inner, chars, cur, budget)? {
                                         ok = false;
                                         break;
                                     }
@@ -970,7 +992,7 @@ impl JsRegex {
                                     let min_pos = cur;
                                     while max.is_none_or(|m| matched < m) && cur < chars.len() {
                                         budget.tick()?;
-                                        if self.matches_simple_atom(inner, chars, cur) {
+                                        if self.matches_simple_atom(inner, chars, cur, budget)? {
                                             cur += 1;
                                             matched += 1;
                                         } else {
@@ -993,7 +1015,7 @@ impl JsRegex {
                                 } else {
                                     if max.is_none_or(|m| matched < m)
                                         && cur < chars.len()
-                                        && self.matches_simple_atom(inner, chars, cur)
+                                        && self.matches_simple_atom(inner, chars, cur, budget)?
                                     {
                                         choices.push(Choice {
                                             pos: cur + 1,
@@ -1319,7 +1341,7 @@ impl JsRegex {
                         } => {
                             if max.is_none_or(|m| matched < m)
                                 && pos < chars.len()
-                                && self.matches_simple_atom(inner, chars, pos)
+                                && self.matches_simple_atom(inner, chars, pos, budget)?
                             {
                                 choices.push(Choice {
                                     pos: pos + 1,
@@ -1368,21 +1390,28 @@ impl JsRegex {
         }
     }
 
-    fn matches_simple_atom(&self, mut node: &Node, chars: &[char], pos: usize) -> bool {
+    fn matches_simple_atom(
+        &self,
+        mut node: &Node,
+        chars: &[char],
+        pos: usize,
+        budget: &mut ExecBudget,
+    ) -> Result<bool, String> {
         if pos >= chars.len() {
-            return false;
+            return Ok(false);
         }
         while let Node::NonCap(inner) = node {
+            budget.tick()?;
             node = inner;
         }
         match node {
-            Node::Lit(target) => char_eq(chars[pos], *target, self.flags.ignore_case),
-            Node::Surrogate => false,
-            Node::Any => self.flags.dot_all || !is_line_terminator(chars[pos]),
+            Node::Lit(target) => Ok(char_eq(chars[pos], *target, self.flags.ignore_case)),
+            Node::Surrogate => Ok(false),
+            Node::Any => Ok(self.flags.dot_all || !is_line_terminator(chars[pos])),
             Node::Class { negated, items } => {
-                match_class(chars[pos], items, *negated, self.flags.ignore_case)
+                match_class(chars[pos], items, *negated, self.flags.ignore_case, budget)
             }
-            _ => false,
+            _ => Ok(false),
         }
     }
 }
@@ -2627,9 +2656,18 @@ const SCRIPT_COMMON: &[(u32, u32)] = &[
     (0xFF70, 0xFF70), (0xFFE0, 0xFFEE), (0x1F000, 0x1FAFF),
 ];
 
-fn match_class(ch: char, items: &[ClassItem], negated: bool, icase: bool) -> bool {
+fn match_class(
+    ch: char,
+    items: &[ClassItem],
+    negated: bool,
+    icase: bool,
+    budget: &mut ExecBudget,
+) -> Result<bool, String> {
     let mut hit = false;
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 && (idx & 3) == 0 {
+            budget.tick()?;
+        }
         let ok = match *item {
             ClassItem::Single(t) => char_eq(ch, t, icase),
             ClassItem::Surrogate => false,
@@ -2663,7 +2701,7 @@ fn match_class(ch: char, items: &[ClassItem], negated: bool, icase: bool) -> boo
             break;
         }
     }
-    if negated { !hit } else { hit }
+    Ok(if negated { !hit } else { hit })
 }
 
 #[cfg(test)]
@@ -3055,5 +3093,51 @@ mod tests {
         let empty_re = JsRegex::compile(&empty_noncap_pat, RegexFlags::default()).unwrap();
         let empty_err = empty_re.exec_at(&haystack, 0).unwrap_err();
         assert!(empty_err.contains("step limit"), "unexpected error: {empty_err}");
+    }
+
+    #[test]
+    fn pass9_backref_comparison_loops_metered() {
+        let icase = RegexFlags::parse("i").unwrap();
+
+        let det_re = JsRegex::compile(r"^(.{50000}).{0,20000}\1b$", icase).unwrap();
+        let det_input = format!("{}{}", "É".repeat(50_000), "é".repeat(70_000));
+        let det_err = det_re.exec_at(&det_input, 0).unwrap_err();
+        assert!(det_err.contains("step limit"), "unexpected error: {det_err}");
+
+        let vm_re = JsRegex::compile(r"^(.{50000})(?:(?=\1)){20000}b$", icase).unwrap();
+        let vm_input = format!("{}{}", "É".repeat(50_000), "é".repeat(50_000));
+        let vm_err = vm_re.exec_at(&vm_input, 0).unwrap_err();
+        assert!(vm_err.contains("step limit"), "unexpected error: {vm_err}");
+    }
+
+    #[test]
+    fn pass9_large_char_class_scan_metered() {
+        let icase = RegexFlags::parse("i").unwrap();
+        let pat = format!("[^{}]+", "É".repeat(50_000));
+        let re = JsRegex::compile(&pat, icase).unwrap();
+        let input = "ü".repeat(50_000);
+        let err = re.exec_at(&input, 0).unwrap_err();
+        assert!(err.contains("step limit"), "unexpected error: {err}");
+
+        let small_re = JsRegex::compile(r"[^É]+", icase).unwrap();
+        assert_eq!(
+            small_re.exec_at("üüÉ", 0).unwrap().unwrap().groups[0].as_deref(),
+            Some("üü")
+        );
+    }
+
+    #[test]
+    fn pass9_global_methods_share_exec_budget() {
+        let re = JsRegex::compile(r"a*b|a", RegexFlags::parse("g").unwrap()).unwrap();
+        let input = "a".repeat(38_000);
+
+        let find_err = re.find_all(&input).unwrap_err();
+        assert!(find_err.contains("step limit"), "unexpected find_all error: {find_err}");
+
+        let rep_err = re.replace_with(&input, true, |_| "x".into()).unwrap_err();
+        assert!(rep_err.contains("step limit"), "unexpected replace_with error: {rep_err}");
+
+        let split_err = re.split(&input, None).unwrap_err();
+        assert!(split_err.contains("step limit"), "unexpected split error: {split_err}");
     }
 }

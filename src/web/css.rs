@@ -852,6 +852,7 @@ fn resolve_css_urls(val: &str, base: &ParsedUrl) -> String {
     if !b.windows(4).any(|w| w.eq_ignore_ascii_case(b"url(")) {
         return val.to_string();
     }
+    let mut paren_closes: Option<HashMap<usize, usize>> = None;
     let mut out = String::with_capacity(val.len());
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
@@ -875,7 +876,7 @@ fn resolve_css_urls(val: &str, base: &ParsedUrl) -> String {
         let prev_ident =
             i > 0 && (b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'-' | b'_'));
         if !prev_ident && i + 4 <= b.len() && b[i..i + 4].eq_ignore_ascii_case(b"url(") {
-            if let Some(end) = find_matching_paren(&val[i + 4..]) {
+            if let Some(end) = lookup_matching_paren(val, i + 3, val.len(), &mut paren_closes) {
                 let inner = val[i + 4..i + 4 + end].trim();
                 let raw = unquote(inner).trim();
                 if !is_unresolvable_css_url(raw) {
@@ -1123,6 +1124,65 @@ fn find_matching_paren(s: &str) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+fn compute_paren_closes(s: &str) -> HashMap<usize, usize> {
+    let b = s.as_bytes();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut closes: HashMap<usize, usize> = HashMap::new();
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i = (i + 2).min(b.len());
+            continue;
+        }
+        if let Some(q) = quote {
+            if b[i] == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b[i] {
+            b'"' | b'\'' => quote = Some(b[i]),
+            b'(' => stack.push(i),
+            b')' => {
+                if let Some(open) = stack.pop() {
+                    closes.insert(open, i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    closes
+}
+
+fn lookup_matching_paren(
+    root: &str,
+    open_idx: usize,
+    end_bound: usize,
+    paren_closes: &mut Option<HashMap<usize, usize>>,
+) -> Option<usize> {
+    let content_start = open_idx + 1;
+    if root.len() > 256 || paren_closes.is_some() {
+        let closes = paren_closes.get_or_insert_with(|| compute_paren_closes(root));
+        if closes.is_empty() {
+            return None;
+        }
+        closes
+            .get(&open_idx)
+            .copied()
+            .filter(|&c| c >= content_start && c < end_bound)
+            .map(|c| c - content_start)
+    } else {
+        let found = find_matching_paren(&root[content_start..end_bound]);
+        if found.is_none() {
+            *paren_closes = Some(compute_paren_closes(root));
+        }
+        found
+    }
 }
 
 fn unquote(s: &str) -> &str {
@@ -1634,20 +1694,46 @@ fn apply_presentational_attrs(doc: &Document, id: NodeId, st: &mut ComputedStyle
 }
 
 fn var_refs_name(val: &str, name: &str, depth: usize) -> bool {
+    let mut paren_closes: Option<HashMap<usize, usize>> = None;
+    var_refs_name_inner(val, 0, val.len(), name, depth, &mut paren_closes)
+}
+
+fn var_refs_name_inner(
+    root: &str,
+    start: usize,
+    end_bound: usize,
+    name: &str,
+    depth: usize,
+    paren_closes: &mut Option<HashMap<usize, usize>>,
+) -> bool {
     if depth >= 16 {
         return false;
     }
+    let val = &root[start..end_bound];
     let bytes = val.as_bytes();
     let mut i = 0usize;
     while i + 4 <= bytes.len() {
         let prev_is_ident = i > 0
             && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'-' | b'_'));
         if !prev_is_ident && bytes[i..i + 4].eq_ignore_ascii_case(b"var(") {
-            if let Some(end) = find_matching_paren(&val[i + 4..]) {
-                let inner = &val[i + 4..i + 4 + end];
+            if let Some(end) =
+                lookup_matching_paren(root, start + i + 3, end_bound, paren_closes)
+            {
+                let inner_start = start + i + 4;
+                let inner = &root[inner_start..inner_start + end];
                 let (vname, fallback) = split_first_top_level_comma(inner);
                 if vname.trim() == name
-                    || fallback.is_some_and(|fb| var_refs_name(fb, name, depth + 1))
+                    || fallback.is_some_and(|fb| {
+                        let fb_start = inner_start + vname.len() + 1;
+                        var_refs_name_inner(
+                            root,
+                            fb_start,
+                            fb_start + fb.len(),
+                            name,
+                            depth + 1,
+                            paren_closes,
+                        )
+                    })
                 {
                     return true;
                 }
@@ -1667,13 +1753,16 @@ fn insert_custom_var(
     prop: &str,
     val: &str,
 ) {
+    if val.len() > MAX_CSS_VAR_LEN {
+        return;
+    }
     if var_refs_name(val, prop, 0) {
         if let Some(resolved) = resolve_vars(val, parent_vars, 0) {
             if resolved.len() <= MAX_CSS_VAR_LEN {
                 vars.insert(prop.to_string(), resolved);
             }
         }
-    } else if val.len() <= MAX_CSS_VAR_LEN {
+    } else {
         vars.insert(prop.to_string(), val.to_string());
     }
 }
@@ -5308,6 +5397,96 @@ mod tests {
         assert_eq!(
             styles[doc.get_element_by_id("ok-var").unwrap().0].color,
             parse_color("#123456").unwrap()
+        );
+    }
+
+    #[test]
+    fn pass9_unclosed_paren_var_and_url_linear_time() {
+        let base_str = "https://example.com/assets/css/app.css";
+        let base = ParsedUrl::parse(base_str).unwrap();
+
+        let var_unclosed = "var(".repeat(50_000);
+        let var_one_close = format!("{var_unclosed})");
+        let var_tail_hit = format!("{var_unclosed}--target)");
+        assert!(!var_refs_name(&var_unclosed, "--a", 0));
+        assert!(!var_refs_name(&var_one_close, "--a", 0));
+        assert!(var_refs_name(&var_tail_hit, "--target", 0));
+        assert!(!var_refs_name(&var_tail_hit, "--other", 0));
+
+        let url_unclosed = "url(".repeat(50_000);
+        let url_one_close = format!("{url_unclosed})");
+        let url_tail_rel = format!("{url_unclosed}../img/pic.png)");
+        assert_eq!(resolve_css_urls(&url_unclosed, &base), url_unclosed);
+        assert_eq!(resolve_css_urls(&url_one_close, &base), url_one_close);
+        assert!(
+            resolve_css_urls(&url_tail_rel, &base)
+                .ends_with(r#"url("https://example.com/assets/img/pic.png")"#)
+        );
+
+        let doc = html::parse_html(
+            r#"<html><body>
+                <div id="v1"></div><div id="v2"></div><div id="v3"></div>
+                <div id="u1"></div><div id="u2"></div>
+                <div id="parent-v"><div id="child-v"></div><div id="child-long"></div></div>
+                <div id="nested-url"></div>
+            </body></html>"#,
+        );
+        let var_in_limit = "var(".repeat(3_000);
+        let long_nested_var = format!("var(--{}, var(--a))", "x".repeat(260));
+        let sheets = vec![
+            parse_css_with_base(&format!("#v1 {{ --a: {var_unclosed} }}"), Some(base_str.into())),
+            parse_css_with_base(&format!("#v2 {{ --a: {var_one_close} }}"), Some(base_str.into())),
+            parse_css_with_base(&format!("#v3 {{ --a: {var_in_limit} }}"), Some(base_str.into())),
+            parse_css_with_base(
+                &format!("#u1 {{ background-image: {url_unclosed} }}"),
+                Some(base_str.into()),
+            ),
+            parse_css_with_base(
+                &format!("#u2 {{ background-image: {url_one_close} }}"),
+                Some(base_str.into()),
+            ),
+            parse_css_with_base(
+                &format!(
+                    r#"
+                    #parent-v {{ --a: #112233; --b: #445566; }}
+                    #child-v {{ --a: var(--missing, var(--a)); color: var(--a); background-color: var(--undef, var(--b)); }}
+                    #child-long {{ --a: {long_nested_var}; color: var(--a); }}
+                    #nested-url {{ background-image: url(../img/hero.png); }}
+                    "#
+                ),
+                Some(base_str.into()),
+            ),
+        ];
+
+        let styles = compute_styles(&doc, &sheets, false, 800.0, 600.0, None, None);
+        assert!(!styles[doc.get_element_by_id("v1").unwrap().0].vars.contains_key("--a"));
+        assert!(!styles[doc.get_element_by_id("v2").unwrap().0].vars.contains_key("--a"));
+        assert!(styles[doc.get_element_by_id("v3").unwrap().0].vars.contains_key("--a"));
+        assert_eq!(
+            styles[doc.get_element_by_id("child-v").unwrap().0].color,
+            parse_color("#112233").unwrap()
+        );
+        assert_eq!(
+            styles[doc.get_element_by_id("child-v").unwrap().0].background,
+            parse_color("#445566").unwrap()
+        );
+        assert_eq!(
+            styles[doc.get_element_by_id("child-long").unwrap().0].color,
+            parse_color("#112233").unwrap()
+        );
+        assert_eq!(
+            styles[doc.get_element_by_id("nested-url").unwrap().0].background_image,
+            BackgroundImage::Url("https://example.com/assets/img/hero.png".into())
+        );
+
+        let nested_url_expr = r#"image-set(url(../img/a.png) 1x, url("../img/b)2.png") 2x, url('../img/c)3.png') 3x)"#;
+        let expected_nested = r#"image-set(url("https://example.com/assets/img/a.png") 1x, url("https://example.com/assets/img/b)2.png") 2x, url("https://example.com/assets/img/c)3.png") 3x)"#;
+        assert_eq!(resolve_css_urls(nested_url_expr, &base), expected_nested);
+        let pad = " ".repeat(260);
+        let long_nested_url = format!("{pad}{nested_url_expr}");
+        assert_eq!(
+            resolve_css_urls(&long_nested_url, &base),
+            format!("{pad}{expected_nested}")
         );
     }
 }
