@@ -927,6 +927,52 @@ impl Document {
         None
     }
 
+    pub fn meta_refresh(&self) -> Option<(u64, Option<String>)> {
+        for id in self.iter_elements(self.root) {
+            let Some(e) = self.elem(id) else { continue };
+            if e.tag != "meta" {
+                continue;
+            }
+            if !e
+                .get_attr("http-equiv")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("refresh"))
+            {
+                continue;
+            }
+            let Some(content) = e.get_attr("content").map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let (delay_raw, rest_opt) = match content.split_once(';') {
+                Some((d, r)) => (d.trim(), Some(r.trim())),
+                None => (content, None),
+            };
+            let Ok(delay) = delay_raw.parse::<u64>() else {
+                continue;
+            };
+            let target_url = rest_opt.and_then(|rest| {
+                if rest.is_empty() {
+                    return None;
+                }
+                let after = if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("url=")) {
+                    rest[4..].trim()
+                } else {
+                    rest
+                };
+                let unquoted = if (after.starts_with('"') && after.ends_with('"') && after.len() >= 2)
+                    || (after.starts_with('\'') && after.ends_with('\'') && after.len() >= 2)
+                {
+                    &after[1..after.len() - 1]
+                } else {
+                    after
+                };
+                let cleaned = unquoted.trim();
+                (!cleaned.is_empty()).then(|| cleaned.to_string())
+            });
+            return Some((delay, target_url));
+        }
+        None
+    }
+
     pub fn set_title(&mut self, text: &str) {
         if let Some(id) = self.find_first_tag("title") {
             self.set_text_content(id, text);
@@ -1250,6 +1296,29 @@ impl Document {
             .find(|&n| self.elem(n).and_then(ElemData::id) == Some(id_str))
     }
 
+    pub fn find_anchor(&self, fragment: &str) -> Option<NodeId> {
+        let frag = fragment.strip_prefix('#').unwrap_or(fragment);
+        if frag.is_empty() {
+            return None;
+        }
+        let find = |needle: &str| {
+            self.get_element_by_id(needle).or_else(|| {
+                self.iter_elements(self.root).into_iter().find(|&id| {
+                    self.elem(id)
+                        .is_some_and(|e| e.tag == "a" && e.get_attr("name") == Some(needle))
+                })
+            })
+        };
+        find(frag).or_else(|| {
+            let decoded = crate::web::url::percent_decode(frag);
+            if decoded != frag && !decoded.is_empty() {
+                find(&decoded)
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn query_selector(&self, scope: NodeId, selector: &str) -> Option<NodeId> {
         self.query_selector_all(scope, selector).into_iter().next()
     }
@@ -1272,7 +1341,7 @@ impl Document {
             }
             if groups
                 .iter()
-                .any(|chain| self.matches_chain_with_scope(id, chain, None, None, Some(scope)))
+                .any(|chain| self.matches_chain_with_scope(id, chain, None, None, None, Some(scope)))
             {
                 out.push(id);
             }
@@ -1281,7 +1350,7 @@ impl Document {
     }
 
     pub fn matches_selector(&self, id: NodeId, selector: &str) -> bool {
-        self.matches_selector_with_state(id, selector, None, None)
+        self.matches_selector_with_state(id, selector, None, None, None)
     }
 
     pub fn matches_selector_with_state(
@@ -1290,10 +1359,11 @@ impl Document {
         selector: &str,
         hovered: Option<NodeId>,
         focused: Option<NodeId>,
+        active: Option<NodeId>,
     ) -> bool {
         split_selector_list(selector).into_iter().any(|g| {
             let chain = parse_selector_chain(g.trim());
-            !chain.is_empty() && self.matches_chain_with_scope(id, &chain, hovered, focused, None)
+            !chain.is_empty() && self.matches_chain_with_scope(id, &chain, hovered, focused, active, None)
         })
     }
 
@@ -1303,11 +1373,13 @@ impl Document {
         chain: &[(Option<char>, SimpleCompound)],
         hovered: Option<NodeId>,
         focused: Option<NodeId>,
+        active: Option<NodeId>,
         scope: Option<NodeId>,
     ) -> bool {
-        self.matches_chain_at(id, chain, chain.len(), hovered, focused, scope)
+        self.matches_chain_at(id, chain, chain.len(), hovered, focused, active, scope)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn matches_chain_at(
         &self,
         id: NodeId,
@@ -1315,13 +1387,14 @@ impl Document {
         len: usize,
         hovered: Option<NodeId>,
         focused: Option<NodeId>,
+        active: Option<NodeId>,
         scope: Option<NodeId>,
     ) -> bool {
         if len == 0 {
             return false;
         }
         let (comb, comp) = &chain[len - 1];
-        if !self.matches_compound(id, comp, hovered, focused, scope) {
+        if !self.matches_compound(id, comp, hovered, focused, active, scope) {
             return false;
         }
         if len == 1 {
@@ -1330,14 +1403,14 @@ impl Document {
         match comb.unwrap_or(' ') {
             '>' => self.nodes[id.0]
                 .parent
-                .is_some_and(|p| self.matches_chain_at(p, chain, len - 1, hovered, focused, scope)),
+                .is_some_and(|p| self.matches_chain_at(p, chain, len - 1, hovered, focused, active, scope)),
             '+' => self
                 .prev_element_sibling(id)
-                .is_some_and(|prev| self.matches_chain_at(prev, chain, len - 1, hovered, focused, scope)),
+                .is_some_and(|prev| self.matches_chain_at(prev, chain, len - 1, hovered, focused, active, scope)),
             '~' => {
                 let mut cur = self.prev_element_sibling(id);
                 while let Some(prev) = cur {
-                    if self.matches_chain_at(prev, chain, len - 1, hovered, focused, scope) {
+                    if self.matches_chain_at(prev, chain, len - 1, hovered, focused, active, scope) {
                         return true;
                     }
                     cur = self.prev_element_sibling(prev);
@@ -1347,7 +1420,7 @@ impl Document {
             _ => {
                 let mut cur = self.nodes[id.0].parent;
                 while let Some(anc) = cur {
-                    if self.matches_chain_at(anc, chain, len - 1, hovered, focused, scope) {
+                    if self.matches_chain_at(anc, chain, len - 1, hovered, focused, active, scope) {
                         return true;
                     }
                     cur = self.nodes[anc.0].parent;
@@ -1363,6 +1436,7 @@ impl Document {
         comp: &SimpleCompound,
         hovered: Option<NodeId>,
         focused: Option<NodeId>,
+        active: Option<NodeId>,
         scope: Option<NodeId>,
     ) -> bool {
         let Some(e) = self.elem(id) else { return false };
@@ -1430,7 +1504,7 @@ impl Document {
             }
         }
         for pseudo in &comp.pseudos {
-            if !self.matches_pseudo(id, pseudo, hovered, focused, scope) {
+            if !self.matches_pseudo(id, pseudo, hovered, focused, active, scope) {
                 return false;
             }
         }
@@ -1462,6 +1536,7 @@ impl Document {
         pseudo: &str,
         hovered: Option<NodeId>,
         focused: Option<NodeId>,
+        active: Option<NodeId>,
         scope: Option<NodeId>,
     ) -> bool {
         if pseudo.starts_with(':') {
@@ -1482,7 +1557,7 @@ impl Document {
             "root" => self.document_element() == Some(id),
             "scope" => scope.map_or_else(|| self.document_element() == Some(id), |s| s == id),
             "hover" => hovered.is_some_and(|h| h == id || self.is_ancestor(id, h)),
-            "active" => false,
+            "active" => active.is_some_and(|a| a == id || self.is_ancestor(id, a)),
             "focus" => focused == Some(id),
             "focus-within" => focused.is_some_and(|f| f == id || self.is_ancestor(id, f)),
             "focus-visible" => focused == Some(id),
@@ -1492,7 +1567,7 @@ impl Document {
                 };
                 !split_selector_list(inner).into_iter().any(|s| {
                     let t = s.trim();
-                    !t.is_empty() && self.matches_selector_with_state(id, t, hovered, focused)
+                    !t.is_empty() && self.matches_selector_with_state(id, t, hovered, focused, active)
                 })
             }
             "is" | "where" => {
@@ -1501,7 +1576,7 @@ impl Document {
                 };
                 split_selector_list(inner).into_iter().any(|s| {
                     let t = s.trim();
-                    !t.is_empty() && self.matches_selector_with_state(id, t, hovered, focused)
+                    !t.is_empty() && self.matches_selector_with_state(id, t, hovered, focused, active)
                 })
             }
             "has" => {
@@ -1521,7 +1596,7 @@ impl Document {
                     if rel.starts_with('+') || rel.starts_with('~') {
                         let mut cur = self.next_element_sibling(id);
                         while let Some(sib) = cur {
-                            if self.matches_chain_with_scope(sib, &chain, hovered, focused, Some(id)) {
+                            if self.matches_chain_with_scope(sib, &chain, hovered, focused, active, Some(id)) {
                                 return true;
                             }
                             if rel.starts_with('+') {
@@ -1533,7 +1608,7 @@ impl Document {
                     } else {
                         self.iter_elements(id).into_iter().any(|cand| {
                             cand != id
-                                && self.matches_chain_with_scope(cand, &chain, hovered, focused, Some(id))
+                                && self.matches_chain_with_scope(cand, &chain, hovered, focused, active, Some(id))
                         })
                     }
                 })
@@ -1652,15 +1727,30 @@ impl Document {
                     }
                 }
                 "select" => {
-                    let mut picked = None;
-                    for oid in self.iter_elements(id) {
-                        if let Some(oe) = self.elem(oid).filter(|o| o.tag == "option") {
-                            if oe.get_attr("selected").is_some() {
-                                picked = Some(oe.get_attr("value").map(String::from).unwrap_or_else(|| self.text_content(oid)));
+                    let mut picked = if e.value.is_empty() {
+                        None
+                    } else {
+                        Some(e.value.clone())
+                    };
+                    let mut first_enabled = None;
+                    if picked.is_none() {
+                        for oid in self.iter_elements(id) {
+                            if let Some(oe) = self.elem(oid).filter(|o| o.tag == "option") {
+                                let opt_val = || {
+                                    oe.get_attr("value")
+                                        .map(String::from)
+                                        .unwrap_or_else(|| self.text_content(oid).trim().to_string())
+                                };
+                                if oe.get_attr("selected").is_some() {
+                                    picked = Some(opt_val());
+                                }
+                                if first_enabled.is_none() && oe.get_attr("disabled").is_none() {
+                                    first_enabled = Some(opt_val());
+                                }
                             }
                         }
                     }
-                    if let Some(v) = picked {
+                    if let Some(v) = picked.or(first_enabled) {
                         out.push((name.to_string(), v));
                     }
                 }
@@ -2293,10 +2383,10 @@ mod tests {
         assert!(!doc.matches_selector(p1, "p::before"));
         assert!(!doc.matches_selector(p1, "p:before"));
         assert!(!doc.matches_selector(p1, "p:unknown-pseudo"));
-        assert!(doc.matches_selector_with_state(wrap, "div:hover", Some(lnk), None));
-        assert!(doc.matches_selector_with_state(p1, "p:hover", Some(lnk), None));
-        assert!(doc.matches_selector_with_state(txt, "input:focus", None, Some(txt)));
-        assert!(!doc.matches_selector_with_state(p2, "div:hover", Some(lnk), None));
+        assert!(doc.matches_selector_with_state(wrap, "div:hover", Some(lnk), None, None));
+        assert!(doc.matches_selector_with_state(p1, "p:hover", Some(lnk), None, None));
+        assert!(doc.matches_selector_with_state(txt, "input:focus", None, Some(txt), None));
+        assert!(!doc.matches_selector_with_state(p2, "div:hover", Some(lnk), None, None));
     }
 
     #[test]
@@ -2434,9 +2524,9 @@ mod tests {
         assert!(doc.matches_selector(scope_host, "div:has(> span)"));
         assert!(!doc.matches_selector(scope_host, "div:has(> em)"));
         assert!(doc.matches_selector(tw, "div:has(p)"));
-        assert!(doc.matches_selector_with_state(tw, "div:focus-within", None, Some(second_p)));
-        assert!(doc.matches_selector_with_state(second_p, "p:focus-visible", None, Some(second_p)));
-        assert!(!doc.matches_selector_with_state(tw, "div:active", None, Some(second_p)));
+        assert!(doc.matches_selector_with_state(tw, "div:focus-within", None, Some(second_p), None));
+        assert!(doc.matches_selector_with_state(second_p, "p:focus-visible", None, Some(second_p), None));
+        assert!(!doc.matches_selector_with_state(tw, "div:active", None, Some(second_p), None));
 
         let texts: Vec<String> = doc
             .collect_text_nodes()
@@ -2488,5 +2578,59 @@ mod tests {
         d2.set_text_content(inner_style, ".inner{color:red}");
         d2.append_child(sr, inner_style);
         assert_eq!(d2.shadow_styles(sr), vec![".inner{color:red}"]);
+    }
+
+    #[test]
+    fn wave1b_active_select_default_meta_refresh_and_find_anchor() {
+        let doc = html::parse_html(
+            r#"<html><head>
+              <meta HTTP-EQUIV="Refresh" content="7; URL='https://example.com/next?a=1'">
+            </head><body>
+              <div id="outer"><p id="inner">Hit</p><span id="sib">Other</span></div>
+              <a name="legacy-sec">Legacy</a>
+              <div id="café">Encoded</div>
+              <form id="f">
+                <select name="s1">
+                  <option disabled value="skip">Skip</option>
+                  <option>  First Label  </option>
+                  <option value="two">Two</option>
+                </select>
+                <select name="s2">
+                  <option value="a">A</option>
+                  <option selected value="b">B</option>
+                </select>
+              </form>
+            </body></html>"#,
+        );
+        let outer = doc.get_element_by_id("outer").unwrap();
+        let inner = doc.get_element_by_id("inner").unwrap();
+        let sib = doc.get_element_by_id("sib").unwrap();
+        assert!(doc.matches_selector_with_state(inner, "p:active", None, None, Some(inner)));
+        assert!(doc.matches_selector_with_state(outer, "div:active", None, None, Some(inner)));
+        assert!(!doc.matches_selector_with_state(sib, "span:active", None, None, Some(inner)));
+        assert!(!doc.matches_selector_with_state(outer, "div:active", None, None, None));
+
+        let form = doc.get_element_by_id("f").unwrap();
+        assert_eq!(
+            doc.collect_form_data(form, None),
+            vec![("s1".into(), "First Label".into()), ("s2".into(), "b".into())]
+        );
+
+        assert_eq!(
+            doc.meta_refresh(),
+            Some((7, Some("https://example.com/next?a=1".into())))
+        );
+        let delay_only = html::parse_html(r#"<html><head><meta http-equiv="refresh" content="5"></head></html>"#);
+        assert_eq!(delay_only.meta_refresh(), Some((5, None)));
+        let semi_only = html::parse_html(r#"<html><head><meta http-equiv="refresh" content="0;"></head></html>"#);
+        assert_eq!(semi_only.meta_refresh(), Some((0, None)));
+        let dquoted = html::parse_html(r#"<html><head><meta http-equiv="refresh" content="3; url=&quot;https://ex.org/&quot;"></head></html>"#);
+        assert_eq!(dquoted.meta_refresh(), Some((3, Some("https://ex.org/".into()))));
+
+        assert_eq!(doc.find_anchor("outer"), Some(outer));
+        assert_eq!(doc.find_anchor("#outer"), Some(outer));
+        assert_eq!(doc.find_anchor("legacy-sec"), doc.query_selector(doc.root, r#"a[name="legacy-sec"]"#));
+        assert_eq!(doc.find_anchor("caf%C3%A9"), doc.get_element_by_id("café"));
+        assert_eq!(doc.find_anchor("missing"), None);
     }
 }

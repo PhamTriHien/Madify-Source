@@ -30,6 +30,7 @@ const SYM_TO_PRIMITIVE: u64 = 6;
 
 static PRNG_SEQ: AtomicU64 = AtomicU64::new(1);
 static PORT_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_HOST_RPC_ID: AtomicU64 = AtomicU64::new(1);
 static CLASS_SEQ: AtomicU64 = AtomicU64::new(1);
 static SYM_SEQ: AtomicU64 = AtomicU64::new(100);
 
@@ -863,9 +864,10 @@ pub enum RuntimeMsgResult {
 }
 
 pub enum OutExtMsg {
-    RuntimeSend { ext_id: String, message: Value, reply: PromiseHandle },
+    RuntimeSend { ext_id: String, message: Value, reply: PromiseHandle, from_user_script: bool },
     TabSend { ext_id: String, tab_id: u64, message: Value, reply: PromiseHandle },
-    PortConnect { ext_id: String, port_id: u64, name: String },
+    TabConnect { ext_id: String, tab_id: u64, name: String, port_id: u64 },
+    PortConnect { ext_id: String, port_id: u64, name: String, from_user_script: bool },
     PortMessage { ext_id: String, port_id: u64, message: Value, from_bg: bool },
     PortDisconnect { ext_id: String, port_id: u64, from_bg: bool },
     AsyncReply { reply_id: u64, value: Value },
@@ -958,6 +960,12 @@ pub enum OutAction {
     HistoryGo(i32),
     OpenTab(String),
     CloseTab,
+    Navigate { url: String, replace: bool },
+    Reload,
+    HashChange(String),
+    Focus(Option<NodeId>),
+    ScrollIntoView(NodeId),
+    SubmitForm(NodeId),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -973,6 +981,7 @@ pub struct LayoutBridge {
     pub dpr: f32,
     pub dark: bool,
     pub pending_scroll: Option<(f32, f32)>,
+    pub focused_node: Option<NodeId>,
 }
 
 #[derive(Debug, Clone)]
@@ -1007,6 +1016,7 @@ pub enum OutMediaCmd {
     RequestFullscreen(NodeId),
     ExitFullscreen,
     RequestPip(NodeId),
+    Reload(NodeId, String),
 }
 
 #[derive(Clone, Debug)]
@@ -1088,6 +1098,10 @@ pub struct JsCtx {
     pub global: EnvRef,
     pub ext: Option<Arc<ExtRuntime>>,
     pub ext_id: Option<String>,
+    pub caller_tab_id: Option<u64>,
+    pub pending_host_rpcs: HashMap<u64, PromiseHandle>,
+    pub canvas_dirty: bool,
+    pub is_user_script_world: bool,
     pub jar: Option<Arc<CookieJar>>,
     pub local_storage: Arc<OriginStorage>,
     pub host_cmds: Vec<HostCmd>,
@@ -1155,6 +1169,7 @@ impl JsCtx {
         self.node_expandos.clear();
         self.ext_listeners.clear();
         self.ext_ports.clear();
+        self.pending_host_rpcs.clear();
         self.mutation_observers.clear();
         self.intersection_observers.clear();
         self.resize_observers.clear();
@@ -1317,6 +1332,10 @@ impl JsEngine {
             global: global.clone(),
             ext: ext.clone(),
             ext_id: ext_id.map(String::from),
+            caller_tab_id: None,
+            pending_host_rpcs: HashMap::new(),
+            canvas_dirty: false,
+            is_user_script_world: false,
             jar: None,
             local_storage: OriginStorage::new(None),
             host_cmds: Vec::new(),
@@ -1384,6 +1403,19 @@ impl JsEngine {
     pub fn set_cookie_jar(&mut self, jar: Arc<CookieJar>) { self.ctx.jar = Some(jar); }
     pub fn set_local_storage(&mut self, store: Arc<OriginStorage>) { self.ctx.local_storage = store; }
     pub fn set_layout_bridge(&mut self, bridge: Rc<RefCell<LayoutBridge>>) { self.ctx.layout_bridge = Some(bridge); }
+    pub fn new_user_script_world(doc: Option<Rc<RefCell<Document>>>, url: &str, ext_id: &str, allow_messaging: bool) -> Self {
+        let mut engine = Self::new(doc, url, None, Some(ext_id));
+        engine.ctx.is_user_script_world = true;
+        if allow_messaging {
+            build_user_script_messaging_api(&engine.global, ext_id);
+        }
+        engine
+    }
+    pub fn set_caller_tab_id(&mut self, id: Option<u64>) { self.ctx.caller_tab_id = id; }
+    pub fn set_adblock(&mut self, on: bool) { self.ctx.adblock = on; }
+    pub fn set_url(&mut self, url: &str) { self.ctx.page_url = url.to_string(); }
+    pub fn take_canvas_dirty(&mut self) -> bool { std::mem::take(&mut self.ctx.canvas_dirty) }
+    pub fn resolve_blob_url(&self, url: &str) -> Option<(Vec<u8>, String)> { resolve_blob_url_from_ctx(&self.ctx, url) }
     pub fn set_media_states(&mut self, m: Rc<RefCell<HashMap<NodeId, MediaStateSnapshot>>>) { self.ctx.media_states = m; }
 
     pub fn eval(&mut self, source: &str) -> Result<JsVal, String> {
@@ -1496,31 +1528,7 @@ impl JsEngine {
     }
 
     pub fn drain_microtasks(&mut self) {
-        let prev_dl = self.ctx.deadline;
-        if prev_dl.is_none() {
-            self.ctx.deadline = Some(Instant::now() + Duration::from_millis(350));
-        }
-        for _ in 0..MAX_MICROTASKS {
-            if self.ctx.deadline.is_some_and(|d| Instant::now() >= d) { break; }
-            let Some(task) = self.ctx.microtasks.pop_front() else { break };
-            self.ctx.steps = 0;
-            self.ctx.depth = 0;
-            match task {
-                Microtask::Call { func, this, args, next } => {
-                    let res = call_val(&mut self.ctx, &func, this, args);
-                    if let Some(np) = next {
-                        match res {
-                            Ok(v) => self.ctx.resolve_promise(&np, v),
-                            Err(e) => self.ctx.reject_promise(&np, e.to_js_with_proto(&self.ctx.protos.error_proto)),
-                        }
-                    }
-                }
-                Microtask::ResumeAsync { task, val, rejected } => {
-                    step_async(&mut self.ctx, task, Some((val, rejected)));
-                }
-            }
-        }
-        self.ctx.deadline = prev_dl;
+        drain_microtasks_ctx(&mut self.ctx);
     }
 
     pub fn tick_timers(&mut self, now: Instant) -> bool {
@@ -1742,6 +1750,28 @@ impl JsEngine {
         self.ctx.deadline = prev_dl;
     }
 
+    pub fn resolve_host_rpc(&mut self, reply_id: u64, res: Result<Value, String>) {
+        let Some(p) = self.ctx.pending_host_rpcs.remove(&reply_id) else { return };
+        self.ctx.steps = 0;
+        self.ctx.depth = 0;
+        let prev_dl = self.ctx.deadline;
+        if prev_dl.is_none() { self.ctx.deadline = Some(Instant::now() + Duration::from_millis(350)); }
+        match res {
+            Ok(v) => {
+                let jv = JsVal::from_json_with_protos(&v, &self.ctx.protos);
+                self.ctx.resolve_promise(&p, jv);
+            }
+            Err(e) => {
+                self.ctx.last_error = Some(e.clone());
+                let err = make_error_obj_with_proto(self.ctx.protos.error_proto.clone(), "Error", &e);
+                self.ctx.reject_promise(&p, err);
+            }
+        }
+        self.drain_microtasks();
+        self.flush_mutations();
+        self.ctx.deadline = prev_dl;
+    }
+
     pub fn resolve_ext_reply(&mut self, p: PromiseHandle, res: Result<Value, String>) {
         self.ctx.steps = 0;
         let prev_dl = self.ctx.deadline;
@@ -1763,7 +1793,15 @@ impl JsEngine {
 
     pub fn dispatch_ext_event(&mut self, event: &str, args: Vec<Value>) {
         let list = self.ctx.ext_listeners.get(event).cloned().unwrap_or_default();
-        if list.is_empty() { return; }
+        let area_list = if event == "storage.onChanged" {
+            args.get(1)
+                .and_then(Value::as_str)
+                .and_then(|area| self.ctx.ext_listeners.get(&format!("storage.{area}.onChanged")).cloned())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if list.is_empty() && area_list.is_empty() { return; }
         let prev_dl = self.ctx.deadline;
         if prev_dl.is_none() { self.ctx.deadline = Some(Instant::now() + Duration::from_millis(350)); }
         let js_args: Vec<JsVal> = args.iter().map(|v| JsVal::from_json_with_protos(v, &self.ctx.protos)).collect();
@@ -1771,6 +1809,14 @@ impl JsEngine {
             self.ctx.steps = 0;
             let _ = call_val(&mut self.ctx, &cb, JsVal::Undef, js_args.clone());
             self.drain_microtasks();
+        }
+        if !area_list.is_empty() {
+            let ch_v = js_args.first().cloned().unwrap_or(JsVal::Undef);
+            for cb in area_list {
+                self.ctx.steps = 0;
+                let _ = call_val(&mut self.ctx, &cb, JsVal::Undef, vec![ch_v.clone()]);
+                self.drain_microtasks();
+            }
         }
         self.ctx.deadline = prev_dl;
     }
@@ -1824,7 +1870,15 @@ impl JsEngine {
     }
 
     pub fn dispatch_runtime_message(&mut self, message: &Value, sender: &Value, reply_id: u64) -> RuntimeMsgResult {
-        let list = self.ctx.ext_listeners.get("runtime.onMessage").cloned().unwrap_or_default();
+        self.dispatch_runtime_msg_event("runtime.onMessage", message, sender, reply_id)
+    }
+
+    pub fn dispatch_user_script_message(&mut self, message: &Value, sender: &Value, reply_id: u64) -> RuntimeMsgResult {
+        self.dispatch_runtime_msg_event("runtime.onUserScriptMessage", message, sender, reply_id)
+    }
+
+    fn dispatch_runtime_msg_event(&mut self, event: &str, message: &Value, sender: &Value, reply_id: u64) -> RuntimeMsgResult {
+        let list = self.ctx.ext_listeners.get(event).cloned().unwrap_or_default();
         if list.is_empty() { return RuntimeMsgResult::NoReply; }
         let prev_dl = self.ctx.deadline;
         if prev_dl.is_none() { self.ctx.deadline = Some(Instant::now() + Duration::from_millis(350)); }
@@ -1875,13 +1929,24 @@ impl JsEngine {
     }
 
     pub fn dispatch_port_connect(&mut self, ext_id: &str, port_id: u64, name: &str, sender: &Value) {
+        self.dispatch_port_connect_event("runtime.onConnect", ext_id, port_id, name, sender);
+    }
+
+    pub fn dispatch_user_script_port_connect(&mut self, ext_id: &str, port_id: u64, name: &str, sender: &Value) {
+        self.dispatch_port_connect_event("runtime.onUserScriptConnect", ext_id, port_id, name, sender);
+    }
+
+    fn dispatch_port_connect_event(&mut self, event: &str, ext_id: &str, port_id: u64, name: &str, sender: &Value) {
+        let prev_dl = self.ctx.deadline;
+        if prev_dl.is_none() { self.ctx.deadline = Some(Instant::now() + Duration::from_millis(350)); }
         let port = make_port_obj(&mut self.ctx, ext_id.to_string(), port_id, name.to_string(), Some(sender.clone()));
-        let list = self.ctx.ext_listeners.get("runtime.onConnect").cloned().unwrap_or_default();
+        let list = self.ctx.ext_listeners.get(event).cloned().unwrap_or_default();
         for cb in list {
             self.ctx.steps = 0;
             let _ = call_val(&mut self.ctx, &cb, JsVal::Undef, vec![port.clone()]);
             self.drain_microtasks();
         }
+        self.ctx.deadline = prev_dl;
     }
 
     pub fn dispatch_port_message(&mut self, port_id: u64, message: &Value) {
@@ -1889,23 +1954,29 @@ impl JsEngine {
         let key = format!("port.{port_id}.onMessage");
         let list = self.ctx.ext_listeners.get(&key).cloned().unwrap_or_default();
         if list.is_empty() { return; }
-        let msg_v = JsVal::from_json(message);
+        let prev_dl = self.ctx.deadline;
+        if prev_dl.is_none() { self.ctx.deadline = Some(Instant::now() + Duration::from_millis(350)); }
+        let msg_v = JsVal::from_json_with_protos(message, &self.ctx.protos);
         for cb in list {
             self.ctx.steps = 0;
             let _ = call_val(&mut self.ctx, &cb, JsVal::Undef, vec![msg_v.clone(), port.clone()]);
             self.drain_microtasks();
         }
+        self.ctx.deadline = prev_dl;
     }
 
     pub fn dispatch_port_disconnect(&mut self, port_id: u64) {
         let Some(port) = self.ctx.ext_ports.remove(&port_id) else { return };
         self.ctx.ext_listeners.remove(&format!("port.{port_id}.onMessage"));
         let list = self.ctx.ext_listeners.remove(&format!("port.{port_id}.onDisconnect")).unwrap_or_default();
+        let prev_dl = self.ctx.deadline;
+        if prev_dl.is_none() { self.ctx.deadline = Some(Instant::now() + Duration::from_millis(350)); }
         for cb in list {
             self.ctx.steps = 0;
             let _ = call_val(&mut self.ctx, &cb, JsVal::Undef, vec![port.clone()]);
             self.drain_microtasks();
         }
+        self.ctx.deadline = prev_dl;
     }
 
     pub fn dispatch_event(&mut self, node: NodeId, event: &str) {
@@ -2027,6 +2098,80 @@ pub fn extract_module_imports(source: &str) -> Result<Vec<String>, String> {
         }
     }
     Ok(out)
+}
+
+fn drain_microtasks_ctx(ctx: &mut JsCtx) {
+    let prev_dl = ctx.deadline;
+    if prev_dl.is_none() {
+        ctx.deadline = Some(Instant::now() + Duration::from_millis(350));
+    }
+    for _ in 0..MAX_MICROTASKS {
+        if ctx.deadline.is_some_and(|d| Instant::now() >= d) { break; }
+        let Some(task) = ctx.microtasks.pop_front() else { break };
+        ctx.steps = 0;
+        ctx.depth = 0;
+        match task {
+            Microtask::Call { func, this, args, next } => {
+                let res = call_val(ctx, &func, this, args);
+                if let Some(np) = next {
+                    match res {
+                        Ok(v) => ctx.resolve_promise(&np, v),
+                        Err(e) => ctx.reject_promise(&np, e.to_js_with_proto(&ctx.protos.error_proto)),
+                    }
+                }
+            }
+            Microtask::ResumeAsync { task, val, rejected } => {
+                step_async(ctx, task, Some((val, rejected)));
+            }
+        }
+    }
+    ctx.deadline = prev_dl;
+}
+
+fn is_callable(v: &JsVal) -> bool {
+    matches!(v, JsVal::Func(_) | JsVal::Class(_) | JsVal::Proxy(_))
+}
+
+fn resolve_blob_url_from_ctx(ctx: &JsCtx, url: &str) -> Option<(Vec<u8>, String)> {
+    let key = url.split('#').next().unwrap_or(url);
+    let obj = match ctx.blob_urls.get(key)? {
+        JsVal::Obj(o) => o,
+        _ => return None,
+    };
+    let g = obj.borrow();
+    let buf = g.buffer.as_ref()?.borrow();
+    let bytes = match g.byte_view {
+        Some((off, len)) => {
+            let s = off.min(buf.len());
+            let e = off.saturating_add(len).min(buf.len());
+            buf[s..e].to_vec()
+        }
+        None => buf.clone(),
+    };
+    let mime = g.props.get("type")
+        .map(JsVal::to_str_val)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "application/octet-stream".into());
+    Some((bytes, mime))
+}
+
+fn blob_http_response(url: String, bytes: Vec<u8>, mime: String) -> HttpResponse {
+    let len = bytes.len();
+    HttpResponse {
+        final_url: url,
+        status: 200,
+        status_text: "OK".into(),
+        headers: vec![
+            ("content-type".into(), mime.clone()),
+            ("content-length".into(), len.to_string()),
+        ],
+        content_type: mime,
+        content_disposition: String::new(),
+        content_length: Some(len as u64),
+        content_range: String::new(),
+        redirected: false,
+        body: bytes,
+    }
 }
 
 fn make_response_obj(resp: HttpResponse, protos: &Intrinsics) -> JsVal {
@@ -2607,7 +2752,57 @@ fn inline_handler_for(ctx: &JsCtx, nid: NodeId, doc_root: Option<NodeId>, win_va
     } else {
         ctx.node_expandos.get(&nid).and_then(|m| m.get(on_prop)).cloned()
     };
-    raw.filter(|v| matches!(v, JsVal::Func(_) | JsVal::Class(_)))
+    raw.filter(is_callable)
+}
+
+fn has_inline_handler(ctx: &JsCtx, nid: NodeId, doc_root: Option<NodeId>, win_val: &JsVal, doc_val: &JsVal, on_prop: &str) -> bool {
+    if inline_handler_for(ctx, nid, doc_root, win_val, doc_val, on_prop).is_some() {
+        return true;
+    }
+    if nid == WINDOW_NODE_ID || doc_root == Some(nid) {
+        return false;
+    }
+    ctx.doc.as_ref().is_some_and(|d| {
+        d.borrow().get_attr(nid, on_prop).is_some_and(|s| !s.trim().is_empty())
+    })
+}
+
+fn invoke_inline_handler(
+    ctx: &mut JsCtx,
+    nid: NodeId,
+    doc_root: Option<NodeId>,
+    win_val: &JsVal,
+    doc_val: &JsVal,
+    on_prop: &str,
+    this_val: &JsVal,
+    ev: &Rc<RefCell<JsObject>>,
+) {
+    let fn_val = if let Some(cb) = inline_handler_for(ctx, nid, doc_root, win_val, doc_val, on_prop) {
+        Some(cb)
+    } else if nid == WINDOW_NODE_ID || doc_root == Some(nid) {
+        None
+    } else {
+        let code = ctx.doc.as_ref().and_then(|d| d.borrow().get_attr(nid, on_prop).map(String::from));
+        code.filter(|s| !s.trim().is_empty()).and_then(|src| {
+            let wrapped = format!("(function(event){{\n{src}\n}})");
+            let toks = lex_spanned_at(&wrapped, 0).ok()?;
+            let stmts = Parser::with_source(toks, &wrapped).parse_program().ok()?;
+            let g_env = ctx.global.clone();
+            match exec_block(ctx, &g_env, &stmts, None).ok()? {
+                Flow::Return(v) | Flow::None(v) => Some(v),
+                _ => None,
+            }
+        }).filter(is_callable)
+    };
+    if let Some(cb) = fn_val {
+        let res = call_val(ctx, &cb, this_val.clone(), vec![JsVal::Obj(ev.clone())]);
+        if matches!(res, Ok(JsVal::Bool(false))) {
+            let mut eg = ev.borrow_mut();
+            if eg.props.get("cancelable").map_or(true, JsVal::is_truthy) {
+                eg.props.insert("defaultPrevented".into(), JsVal::Bool(true));
+            }
+        }
+    }
 }
 
 fn dispatch_node_event_obj(ctx: &mut JsCtx, target: NodeId, ev: &Rc<RefCell<JsObject>>) {
@@ -2698,9 +2893,7 @@ fn dispatch_node_event_obj(ctx: &mut JsCtx, target: NodeId, ev: &Rc<RefCell<JsOb
         }
         ev.borrow_mut().props.insert("eventPhase".into(), JsVal::Num(2.0));
         ev.borrow_mut().props.insert("currentTarget".into(), target_val.clone());
-        if let Some(cb) = inline_handler_for(ctx, target, doc_root, &win_val, &doc_val, &on_prop) {
-            let _ = call_val(ctx, &cb, target_val.clone(), vec![JsVal::Obj(ev.clone())]);
-        }
+        invoke_inline_handler(ctx, target, doc_root, &win_val, &doc_val, &on_prop, &target_val, ev);
         if !ev.borrow().props.get("__madify_stop_immediate").is_some_and(JsVal::is_truthy) && !t_list.is_empty() {
             invoke_listener_list(ctx, &t_list, &target_val, ev, &mut passive_flag, Some(&key), None);
         }
@@ -2717,13 +2910,13 @@ fn dispatch_node_event_obj(ctx: &mut JsCtx, target: NodeId, ev: &Rc<RefCell<JsOb
             if let Some(list) = ctx.listeners.get_mut(&key) {
                 list.retain(|e| !(!e.capture && e.once));
             }
-            let inline_cb = inline_handler_for(ctx, nid, doc_root, &win_val, &doc_val, &on_prop);
-            if inline_cb.is_some() || !bub_list.is_empty() {
+            let has_inline = has_inline_handler(ctx, nid, doc_root, &win_val, &doc_val, &on_prop);
+            if has_inline || !bub_list.is_empty() {
                 ev.borrow_mut().props.insert("eventPhase".into(), JsVal::Num(3.0));
                 let ct = node_to_val(nid);
                 ev.borrow_mut().props.insert("currentTarget".into(), ct.clone());
-                if let Some(cb) = inline_cb {
-                    let _ = call_val(ctx, &cb, ct.clone(), vec![JsVal::Obj(ev.clone())]);
+                if has_inline {
+                    invoke_inline_handler(ctx, nid, doc_root, &win_val, &doc_val, &on_prop, &ct, ev);
                 }
                 if !ev.borrow().props.get("__madify_stop_immediate").is_some_and(JsVal::is_truthy) && !bub_list.is_empty() {
                     invoke_listener_list(ctx, &bub_list, &ct, ev, &mut passive_flag, Some(&key), None);
@@ -3931,7 +4124,7 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
                 let mut db = d.borrow_mut();
                 let buf = ensure_canvas_buf(&mut db, id);
                 canvas_fill_subpaths(buf, &[poly], st.fill_color, st.global_alpha);
-                db.mutation_ver = db.mutation_ver.wrapping_add(1);
+                c.canvas_dirty = true;
             }
             Ok(JsVal::Undef)
         }));
@@ -3952,7 +4145,7 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
                 for i in 0..4 {
                     canvas_draw_line(buf, pts[i].0, pts[i].1, pts[(i + 1) % 4].0, pts[(i + 1) % 4].1, st.stroke_color, st.global_alpha, st.line_width);
                 }
-                db.mutation_ver = db.mutation_ver.wrapping_add(1);
+                c.canvas_dirty = true;
             }
             Ok(JsVal::Undef)
         }));
@@ -3975,7 +4168,7 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
                         buf.pixels[row + px as usize] = 0;
                     }
                 }
-                db.mutation_ver = db.mutation_ver.wrapping_add(1);
+                c.canvas_dirty = true;
             }
             Ok(JsVal::Undef)
         }));
@@ -4112,7 +4305,7 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
                 let mut db = d.borrow_mut();
                 let buf = ensure_canvas_buf(&mut db, id);
                 canvas_fill_subpaths(buf, &subpaths, st.fill_color, st.global_alpha);
-                db.mutation_ver = db.mutation_ver.wrapping_add(1);
+                c.canvas_dirty = true;
             }
             Ok(JsVal::Undef)
         }));
@@ -4129,10 +4322,11 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
                         canvas_draw_line(buf, win[0].0, win[0].1, win[1].0, win[1].1, st.stroke_color, st.global_alpha, st.line_width);
                     }
                 }
-                db.mutation_ver = db.mutation_ver.wrapping_add(1);
+                c.canvas_dirty = true;
             }
             Ok(JsVal::Undef)
         }));
+        let s_di = sync_state.clone(); let w_di = w_o.clone();
         let s_ft = sync_state; let w_ft = w_o;
         g.props.insert("fillText".into(), nf(move |c, _, a| {
             let Some(obj) = w_ft.upgrade() else { return Ok(JsVal::Undef) };
@@ -4164,7 +4358,7 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
                     }
                     pen_x += (6 * scale) as f64;
                 }
-                db.mutation_ver = db.mutation_ver.wrapping_add(1);
+                c.canvas_dirty = true;
             }
             Ok(JsVal::Undef)
         }));
@@ -4295,8 +4489,76 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
                         }
                     }
                 }
-                db.mutation_ver = db.mutation_ver.wrapping_add(1);
+                c.canvas_dirty = true;
             }
+            Ok(JsVal::Undef)
+        }));
+        g.props.insert("drawImage".into(), nf(move |c, _, a| {
+            let Some(obj) = w_di.upgrade() else { return Ok(JsVal::Undef) };
+            let Some(JsVal::Node(src_id)) = a.first() else { return Ok(JsVal::Undef) };
+            let src_id = *src_id;
+            let st = s_di(&obj);
+            let dx = a.get(1).map_or(0.0, JsVal::to_num);
+            let dy = a.get(2).map_or(0.0, JsVal::to_num);
+            let Some(d) = &c.doc else { return Ok(JsVal::Undef) };
+            let (src_w, src_h, src_pixels) = {
+                let db = d.borrow();
+                let Some(src) = db.canvases.get(&src_id) else { return Ok(JsVal::Undef) };
+                (src.width, src.height, src.pixels.clone())
+            };
+            let dw = a.get(3).map_or(src_w as f64, JsVal::to_num);
+            let dh = a.get(4).map_or(src_h as f64, JsVal::to_num);
+            if src_w == 0 || src_h == 0 || !dw.is_finite() || !dh.is_finite() || dw <= 0.0 || dh <= 0.0 {
+                return Ok(JsVal::Undef);
+            }
+            let m = st.transform;
+            let det = m[0] * m[3] - m[1] * m[2];
+            if det.abs() <= 1e-12 { return Ok(JsVal::Undef); }
+            let corners = [
+                canvas_tx(m, dx, dy),
+                canvas_tx(m, dx + dw, dy),
+                canvas_tx(m, dx + dw, dy + dh),
+                canvas_tx(m, dx, dy + dh),
+            ];
+            let min_x = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min).floor() as i32;
+            let max_x = corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max).ceil() as i32;
+            let min_y = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min).floor() as i32;
+            let max_y = corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max).ceil() as i32;
+            let alpha = st.global_alpha.clamp(0.0, 1.0);
+            let mut db = d.borrow_mut();
+            let buf = ensure_canvas_buf(&mut db, id);
+            let dst_w = buf.width as usize;
+            let dst_h = buf.height as i32;
+            for ty in min_y.max(0)..max_y.min(dst_h) {
+                for tx in min_x.max(0)..max_x.min(buf.width as i32) {
+                    let rx = tx as f64 + 0.5 - m[4];
+                    let ry = ty as f64 + 0.5 - m[5];
+                    let lx = (m[3] * rx - m[2] * ry) / det;
+                    let ly = (-m[1] * rx + m[0] * ry) / det;
+                    if lx >= dx && lx < dx + dw && ly >= dy && ly < dy + dh {
+                        let sx = (((lx - dx) / dw) * src_w as f64).floor().clamp(0.0, (src_w - 1) as f64) as usize;
+                        let sy = (((ly - dy) / dh) * src_h as f64).floor().clamp(0.0, (src_h - 1) as f64) as usize;
+                        let px = src_pixels[sy * src_w as usize + sx];
+                        let sa = (((px >> 24) & 0xFF) as f64 / 255.0) * alpha;
+                        if sa <= 0.0 { continue; }
+                        let sr = (((px >> 16) & 0xFF) as f64 / 255.0) * alpha;
+                        let sg = (((px >> 8) & 0xFF) as f64 / 255.0) * alpha;
+                        let sb = ((px & 0xFF) as f64 / 255.0) * alpha;
+                        let d_idx = ty as usize * dst_w + tx as usize;
+                        let dst = buf.pixels[d_idx];
+                        let inv = 1.0 - sa;
+                        let oa = (sa + (((dst >> 24) & 0xFF) as f64 / 255.0) * inv).clamp(0.0, 1.0);
+                        let or = (sr + (((dst >> 16) & 0xFF) as f64 / 255.0) * inv).clamp(0.0, 1.0);
+                        let og = (sg + (((dst >> 8) & 0xFF) as f64 / 255.0) * inv).clamp(0.0, 1.0);
+                        let ob = (sb + ((dst & 0xFF) as f64 / 255.0) * inv).clamp(0.0, 1.0);
+                        buf.pixels[d_idx] = (((oa * 255.0).round() as u32) << 24)
+                            | (((or * 255.0).round() as u32) << 16)
+                            | (((og * 255.0).round() as u32) << 8)
+                            | ((ob * 255.0).round() as u32);
+                    }
+                }
+            }
+            c.canvas_dirty = true;
             Ok(JsVal::Undef)
         }));
         let s_mt2 = state;
@@ -4318,7 +4580,7 @@ fn make_port_obj(c: &mut JsCtx, ext_id: String, port_id: u64, name: String, send
         let mut p = port.borrow_mut();
         p.props.insert("name".into(), JsVal::Str(name));
         if let Some(s) = sender {
-            p.props.insert("sender".into(), JsVal::from_json(&s));
+            p.props.insert("sender".into(), JsVal::from_json_with_protos(&s, &c.protos));
         }
         let ep = ext_id.clone();
         p.props.insert("postMessage".into(), nf(move |ctx, _, ma| {
@@ -5938,7 +6200,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         }
         let platform = if cfg!(target_os = "windows") { "Win32" } else if cfg!(target_os = "macos") { "MacIntel" } else { "Linux x86_64" };
         let mut np = nav.borrow_mut();
-        np.props.insert("userAgent".into(), JsVal::Str(format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Madify/{}", env!("CARGO_PKG_VERSION"))));
+        np.props.insert("userAgent".into(), JsVal::Str(net::DEFAULT_UA.into()));
         np.props.insert("language".into(), JsVal::Str(lang));
         np.props.insert("languages".into(), js_arr(langs));
         np.props.insert("platform".into(), JsVal::Str(platform.into()));
@@ -5969,11 +6231,18 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         np.props.insert("clipboard".into(), JsVal::Obj(clip));
         let uad = make_obj_ctx(ctx);
         {
-            let b = make_obj_ctx(ctx);
-            b.borrow_mut().props.insert("brand".into(), JsVal::Str("Madify".into()));
-            b.borrow_mut().props.insert("version".into(), JsVal::Str(env!("CARGO_PKG_VERSION").into()));
+            let mk_brand = |name: &str, ver: &str| {
+                let b = make_obj_ctx(ctx);
+                b.borrow_mut().props.insert("brand".into(), JsVal::Str(name.into()));
+                b.borrow_mut().props.insert("version".into(), JsVal::Str(ver.into()));
+                JsVal::Obj(b)
+            };
             let mut ug = uad.borrow_mut();
-            ug.props.insert("brands".into(), js_arr(vec![JsVal::Obj(b)]));
+            ug.props.insert("brands".into(), js_arr(vec![
+                mk_brand("Chromium", "134"),
+                mk_brand("Google Chrome", "134"),
+                mk_brand("Madify", env!("CARGO_PKG_VERSION")),
+            ]));
             ug.props.insert("mobile".into(), JsVal::Bool(false));
             ug.props.insert("platform".into(), JsVal::Str(if cfg!(target_os = "windows") { "Windows" } else if cfg!(target_os = "macos") { "macOS" } else { "Linux" }.into()));
             ug.props.insert("getHighEntropyValues".into(), nf(|c, _, _| {
@@ -7081,7 +7350,8 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         let Some(cb) = a.first().cloned() else { return Ok(JsVal::Num(0.0)) };
         let id = c.next_timer_id;
         c.next_timer_id += 1;
-        c.timers.insert(id, JsTimer { due: Instant::now() + Duration::from_millis(16), interval_ms: None, cb, args: vec![JsVal::Num(now_ms() as f64)] });
+        let ts = c.start_instant.elapsed().as_secs_f64() * 1000.0;
+        c.timers.insert(id, JsTimer { due: Instant::now() + Duration::from_millis(16), interval_ms: None, cb, args: vec![JsVal::Num(ts)] });
         Ok(JsVal::Num(id as f64))
     }), false);
     global.borrow_mut().define("requestIdleCallback".into(), nf(|c, _, a| {
@@ -8434,6 +8704,20 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 return Ok(JsVal::Promise(p));
             }
         }
+        if resolved.starts_with("blob:") {
+            let p = c.new_promise();
+            match resolve_blob_url_from_ctx(c, &resolved) {
+                Some((bytes, mime)) => {
+                    let obj = make_response_obj(blob_http_response(resolved, bytes, mime), &c.protos);
+                    c.resolve_promise(&p, obj);
+                }
+                None => {
+                    let e = make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Failed to fetch blob URL (not found or revoked)");
+                    c.reject_promise(&p, e);
+                }
+            }
+            return Ok(JsVal::Promise(p));
+        }
         let id = c.next_fetch_id;
         c.next_fetch_id += 1;
         let p = c.new_promise();
@@ -8552,6 +8836,14 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                     Some(bytes)
                 } else { None }
             } else { None };
+            if url.starts_with("blob:") {
+                let res = match resolve_blob_url_from_ctx(c, &url) {
+                    Some((bytes, mime)) => Ok(blob_http_response(url, bytes, mime)),
+                    None => Err(NetErr { code: 0 }),
+                };
+                apply_xhr_response(c, &o, res);
+                return Ok(JsVal::Undef);
+            }
             let credentials = if with_creds { CredentialsMode::Include } else { CredentialsMode::SameOrigin };
             if is_async {
                 let id = c.next_fetch_id;
@@ -8571,7 +8863,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 let req = HttpRequest { method, url, body, headers, redirect: RedirectMode::Follow, credentials };
                 let jar = c.jar.clone().unwrap_or_else(|| CookieJar::new(None));
                 let initiator = ParsedUrl::parse(&c.page_url).map(|u| u.origin());
-                let res = net::fetch(&req, &jar, c.ext.as_deref(), c.adblock, initiator.as_deref(), "xmlhttprequest", &|| {});
+                let res = net::fetch(&req, &jar, c.ext.as_deref(), c.adblock, initiator.as_deref(), "xmlhttprequest", &|| { net::record_blocked(); });
                 apply_xhr_response(c, &o, res);
             }
             Ok(JsVal::Undef)
@@ -8834,10 +9126,16 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         };
         c.out_actions.push(OutAction::OpenTab(resolved));
         let stub = JsObject::with_proto(c.protos.object_proto.clone());
+        let stub_weak = Rc::downgrade(&stub);
         {
             let mut sg = stub.borrow_mut();
             sg.props.insert("closed".into(), JsVal::Bool(false));
-            sg.props.insert("close".into(), nf(|ctx, _, _| { ctx.out_actions.push(OutAction::CloseTab); Ok(JsVal::Undef) }));
+            sg.props.insert("close".into(), nf(move |_, _, _| {
+                if let Some(o) = stub_weak.upgrade() {
+                    o.borrow_mut().props.insert("closed".into(), JsVal::Bool(true));
+                }
+                Ok(JsVal::Undef)
+            }));
         }
         Ok(JsVal::Obj(stub))
     }), false);
@@ -9002,16 +9300,37 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 .map(|u| u.path)
                 .unwrap_or_else(|| resolved.trim_start_matches("chrome-extension://").split_once('/').map(|(_, r)| r).unwrap_or(&resolved).to_string());
             let decoded = percent_decode(raw_path.trim_start_matches('/'));
-            if let Some((bytes, _)) = rt.read_file(&eid, &decoded) {
-                if let Ok(code) = String::from_utf8(bytes) {
-                    if let Ok(toks) = lex_spanned_at(&code, 0) {
-                        if let Ok(stmts) = Parser::with_source(toks, &code).parse_program() {
-                            hoist_decls(&g_env, &stmts, None);
-                            let _ = exec_block(c, &g_env, &stmts, None);
-                        }
-                    }
-                }
-            }
+            let Some((bytes, _)) = rt.read_file(&eid, &decoded) else {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "Error",
+                    &format!("importScripts: failed to load '{decoded}'"),
+                )));
+            };
+            let code = String::from_utf8(bytes).map_err(|_| {
+                JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "Error",
+                    &format!("importScripts: invalid UTF-8 in '{decoded}'"),
+                ))
+            })?;
+            let toks = lex_spanned_at(&code, 0).map_err(|e| {
+                JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "SyntaxError",
+                    &format!("importScripts('{decoded}'): {e}"),
+                ))
+            })?;
+            let stmts = Parser::with_source(toks, &code).parse_program().map_err(|e| {
+                JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "SyntaxError",
+                    &format!("importScripts('{decoded}'): {e}"),
+                ))
+            })?;
+            hoist_decls(&g_env, &stmts, None);
+            exec_block(c, &g_env, &stmts, None)?;
+            drain_microtasks_ctx(c);
         }
         Ok(JsVal::Undef)
     }), false);
@@ -9043,11 +9362,66 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         lp.getters.insert("pathname".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Str(ParsedUrl::parse(&c.page_url).map(|p| p.path).unwrap_or_default()))
         }))));
+        lp.setters.insert("pathname".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, a| {
+            if let Some(v) = a.first() {
+                let raw = v.to_str_val();
+                let path = if raw.starts_with('/') { raw } else { format!("/{raw}") };
+                let next = if let Some(p) = ParsedUrl::parse(&c.page_url) {
+                    let mut s = format!("{}{}", p.origin(), path);
+                    if let Some(q) = p.query.as_deref().filter(|s| !s.is_empty()) {
+                        s.push('?');
+                        s.push_str(q);
+                    }
+                    if let Some(f) = p.fragment.as_deref().filter(|s| !s.is_empty()) {
+                        s.push('#');
+                        s.push_str(f);
+                    }
+                    s
+                } else {
+                    path
+                };
+                c.out_actions.push(OutAction::Navigate { url: next, replace: false });
+            }
+            Ok(JsVal::Undef)
+        }))));
         lp.getters.insert("search".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Str(ParsedUrl::parse(&c.page_url).and_then(|p| p.query).filter(|s| !s.is_empty()).map(|q| format!("?{q}")).unwrap_or_default()))
         }))));
+        lp.setters.insert("search".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, a| {
+            if let Some(v) = a.first() {
+                let raw = v.to_str_val();
+                let q = raw.strip_prefix('?').unwrap_or(&raw);
+                let next = if let Some(p) = ParsedUrl::parse(&c.page_url) {
+                    let mut s = format!("{}{}", p.origin(), p.path);
+                    if !q.is_empty() {
+                        s.push('?');
+                        s.push_str(q);
+                    }
+                    if let Some(f) = p.fragment.as_deref().filter(|s| !s.is_empty()) {
+                        s.push('#');
+                        s.push_str(f);
+                    }
+                    s
+                } else {
+                    raw
+                };
+                c.out_actions.push(OutAction::Navigate { url: next, replace: false });
+            }
+            Ok(JsVal::Undef)
+        }))));
         lp.getters.insert("hash".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Str(ParsedUrl::parse(&c.page_url).and_then(|p| p.fragment).filter(|s| !s.is_empty()).map(|f| format!("#{f}")).unwrap_or_default()))
+        }))));
+        lp.setters.insert("hash".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, a| {
+            if let Some(v) = a.first() {
+                let raw = v.to_str_val();
+                let frag = raw.strip_prefix('#').unwrap_or(&raw);
+                let base = c.page_url.split('#').next().unwrap_or(&c.page_url);
+                let next = if frag.is_empty() { base.to_string() } else { format!("{base}#{frag}") };
+                c.page_url = next.clone();
+                c.out_actions.push(OutAction::HashChange(next));
+            }
+            Ok(JsVal::Undef)
         }))));
         lp.getters.insert("origin".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Str(ParsedUrl::parse(&c.page_url).map(|p| p.origin()).unwrap_or_default()))
@@ -9062,11 +9436,15 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         lp.props.insert("replace".into(), nf(|c, _, a| {
             if let Some(u) = a.first() {
                 let raw = u.to_str_val();
-                c.nav_request = Some(ParsedUrl::parse(&c.page_url).and_then(|b| b.resolve(&raw)).map(|p| p.raw).unwrap_or(raw));
+                let target = ParsedUrl::parse(&c.page_url).and_then(|b| b.resolve(&raw)).map(|p| p.raw).unwrap_or(raw);
+                c.out_actions.push(OutAction::Navigate { url: target, replace: true });
             }
             Ok(JsVal::Undef)
         }));
-        lp.props.insert("reload".into(), nf(|c, _, _| { c.nav_request = Some(c.page_url.clone()); Ok(JsVal::Undef) }));
+        lp.props.insert("reload".into(), nf(|c, _, _| {
+            c.out_actions.push(OutAction::Reload);
+            Ok(JsVal::Undef)
+        }));
         lp.props.insert("toString".into(), nf(|c, _, _| Ok(JsVal::Str(c.page_url.clone()))));
     }
     global.borrow_mut().define("location".into(), JsVal::Obj(loc.clone()), false);
@@ -9088,6 +9466,9 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             dp.props.insert("nodeName".into(), JsVal::Str("#document".into()));
             dp.props.insert("currentScript".into(), JsVal::Null);
             dp.getters.insert("activeElement".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+                if let Some(nid) = c.layout_bridge.as_ref().and_then(|b| b.borrow().focused_node) {
+                    return Ok(JsVal::Node(nid));
+                }
                 Ok(c.doc.as_ref().and_then(|d| d.borrow().body()).map(JsVal::Node).unwrap_or(JsVal::Null))
             }))));
             dp.getters.insert("scrollingElement".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
@@ -9214,6 +9595,108 @@ fn make_event_obj(event_name: &str) -> JsVal {
     JsVal::Obj(o)
 }
 
+fn is_deferred_rpc(method: &str) -> bool {
+    matches!(
+        method,
+        "tabs.create"
+            | "tabs.update"
+            | "scripting.executeScript"
+            | "downloads.download"
+            | "bookmarks.create"
+            | "bookmarks.remove"
+            | "tabs.captureVisibleTab"
+    )
+}
+
+fn is_extension_id_str(s: &str, self_ext_id: &str) -> bool {
+    if !self_ext_id.is_empty() && s == self_ext_id {
+        return true;
+    }
+    s.len() == 32 && s.bytes().all(|b| (b'a'..=b'p').contains(&b))
+}
+
+fn wire_promise_callback(c: &mut JsCtx, p: &PromiseHandle, cb: JsVal) {
+    let cb_ok = cb.clone();
+    let on_ok = nf(move |ctx, _, args| {
+        ctx.last_error = None;
+        let v = args.into_iter().next().unwrap_or(JsVal::Undef);
+        let _ = call_val(ctx, &cb_ok, JsVal::Undef, vec![v]);
+        ctx.last_error = None;
+        Ok(JsVal::Undef)
+    });
+    let cb_err = cb;
+    let on_err = nf(move |ctx, _, args| {
+        let msg = args.first().map(|v| {
+            if let JsVal::Obj(o) = v {
+                o.borrow().props.get("message").map(JsVal::to_str_val).unwrap_or_else(|| v.to_str_val())
+            } else {
+                v.to_str_val()
+            }
+        }).unwrap_or_default();
+        ctx.last_error = Some(msg);
+        let _ = call_val(ctx, &cb_err, JsVal::Undef, vec![JsVal::Undef]);
+        ctx.last_error = None;
+        Ok(JsVal::Undef)
+    });
+    c.promise_then(p, Some(on_ok), Some(on_err));
+}
+
+fn make_runtime_send_message_fn(ext_id: String, from_user_script: bool) -> JsVal {
+    nf(move |c, _, mut a| {
+        let cb = if a.last().is_some_and(is_callable) { a.pop() } else { None };
+        let msg = if a.len() >= 2
+            && !is_callable(&a[1])
+            && matches!(&a[0], JsVal::Str(s) if is_extension_id_str(s, &ext_id))
+        {
+            a[1].to_json()
+        } else {
+            a.first().map(JsVal::to_json).unwrap_or(Value::Null)
+        };
+        let p = c.new_promise();
+        if let Some(f) = cb {
+            wire_promise_callback(c, &p, f);
+        }
+        c.out_ext_msgs.push(OutExtMsg::RuntimeSend {
+            ext_id: ext_id.clone(),
+            message: msg,
+            reply: p.clone(),
+            from_user_script,
+        });
+        Ok(JsVal::Promise(p))
+    })
+}
+
+fn make_runtime_connect_fn(ext_id: String, from_user_script: bool) -> JsVal {
+    nf(move |c, _, a| {
+        let name = a.first().and_then(|v| if let JsVal::Obj(o) = v { o.borrow().props.get("name").map(JsVal::to_str_val) } else { None }).unwrap_or_default();
+        let port_id = PORT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let port = make_port_obj(c, ext_id.clone(), port_id, name.clone(), None);
+        c.out_ext_msgs.push(OutExtMsg::PortConnect {
+            ext_id: ext_id.clone(),
+            port_id,
+            name,
+            from_user_script,
+        });
+        Ok(port)
+    })
+}
+
+fn build_user_script_messaging_api(global: &EnvRef, ext_id: &str) {
+    let chrome = make_obj();
+    let runtime = make_obj();
+    let eid_s = ext_id.to_string();
+    {
+        let mut r = runtime.borrow_mut();
+        r.props.insert("sendMessage".into(), make_runtime_send_message_fn(eid_s.clone(), true));
+        r.props.insert("connect".into(), make_runtime_connect_fn(eid_s, true));
+        r.getters.insert("lastError".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+            Ok(c.last_error.as_ref().map(|m| make_error_obj("Error", m)).unwrap_or(JsVal::Null))
+        }))));
+    }
+    chrome.borrow_mut().props.insert("runtime".into(), JsVal::Obj(runtime));
+    global.borrow_mut().define("chrome".into(), JsVal::Obj(chrome), false);
+}
+
 fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
     global.borrow_mut().define("__madify_native_ext__".into(), JsVal::Bool(true), false);
     if let Some(JsVal::Obj(w)) = global.borrow().get("window") {
@@ -9224,23 +9707,40 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
 
     let mk_rpc = |rt: Arc<ExtRuntime>, eid: String, method: &'static str, pack: fn(Vec<JsVal>) -> Value| -> JsVal {
         nf(move |c, _, mut args| {
-            let cb = if args.last().is_some_and(|v| matches!(v, JsVal::Func(_))) { args.pop() } else { None };
+            let cb = if args.last().is_some_and(is_callable) { args.pop() } else { None };
             let payload = pack(args);
+            let rid = if is_deferred_rpc(method) {
+                NEXT_HOST_RPC_ID.fetch_add(1, Ordering::Relaxed)
+            } else {
+                0
+            };
             let mut emitted = Vec::new();
-            let res = rt.handle_rpc(&eid, method, payload, &mut |cmd| emitted.push(cmd));
+            let res = rt.handle_rpc_with_reply(&eid, method, payload, c.caller_tab_id, rid, &mut |cmd| emitted.push(cmd));
             c.host_cmds.extend(emitted);
             let p = c.new_promise();
             match res {
-                Ok(v) => {
+                Ok(Some(v)) => {
                     c.last_error = None;
-                    let jv = JsVal::from_json(&v);
-                    if let Some(f) = cb { let _ = call_val(c, &f, JsVal::Undef, vec![jv.clone()]); }
+                    let jv = JsVal::from_json_with_protos(&v, &c.protos);
+                    if let Some(f) = cb {
+                        let _ = call_val(c, &f, JsVal::Undef, vec![jv.clone()]);
+                        c.last_error = None;
+                    }
                     c.resolve_promise(&p, jv);
+                }
+                Ok(None) => {
+                    c.pending_host_rpcs.insert(rid, p.clone());
+                    if let Some(f) = cb {
+                        wire_promise_callback(c, &p, f);
+                    }
                 }
                 Err(e) => {
                     c.last_error = Some(e.clone());
-                    if let Some(f) = cb { let _ = call_val(c, &f, JsVal::Undef, vec![JsVal::Undef]); }
-                    c.reject_promise(&p, make_error_obj("Error", &e));
+                    if let Some(f) = cb {
+                        let _ = call_val(c, &f, JsVal::Undef, vec![JsVal::Undef]);
+                        c.last_error = None;
+                    }
+                    c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "Error", &e));
                 }
             }
             Ok(JsVal::Promise(p))
@@ -9256,34 +9756,18 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
         let mut r = runtime.borrow_mut();
         r.props.insert("id".into(), JsVal::Str(eid_s.clone()));
         let rt1 = rt.clone(); let e1 = eid_s.clone();
-        r.props.insert("getManifest".into(), nf(move |_, _, _| Ok(rt1.meta(&e1).map(|m| JsVal::from_json(&m.manifest)).unwrap_or(JsVal::Null))));
+        r.props.insert("getManifest".into(), nf(move |c, _, _| {
+            Ok(rt1.meta(&e1).map(|m| JsVal::from_json_with_protos(&m.manifest, &c.protos)).unwrap_or(JsVal::Null))
+        }));
         let e2 = eid_s.clone();
         r.props.insert("getURL".into(), nf(move |_, _, a| {
             let p = a.first().map(JsVal::to_str_val).unwrap_or_default();
             Ok(JsVal::Str(format!("chrome-extension://{e2}/{}", p.trim_start_matches('/'))))
         }));
         r.props.insert("openOptionsPage".into(), mk_rpc(rt.clone(), eid_s.clone(), "runtime.openOptionsPage", empty_o));
-        let e3 = eid_s.clone();
-        r.props.insert("sendMessage".into(), nf(move |c, _, mut a| {
-            let cb = if a.last().is_some_and(|v| matches!(v, JsVal::Func(_))) { a.pop() } else { None };
-            let msg = if a.len() >= 2 { a[1].to_json() } else { a.first().map(JsVal::to_json).unwrap_or(Value::Null) };
-            let p = c.new_promise();
-            if let Some(f) = cb {
-                let p_c = p.clone();
-                c.promise_then(&p_c, Some(f), None);
-            }
-            c.out_ext_msgs.push(OutExtMsg::RuntimeSend { ext_id: e3.clone(), message: msg, reply: p.clone() });
-            Ok(JsVal::Promise(p))
-        }));
-        let e4 = eid_s.clone();
-        r.props.insert("connect".into(), nf(move |c, _, a| {
-            let name = a.first().and_then(|v| if let JsVal::Obj(o) = v { o.borrow().props.get("name").map(JsVal::to_str_val) } else { None }).unwrap_or_default();
-            let port_id = PORT_SEQ.fetch_add(1, Ordering::Relaxed);
-            let port = make_port_obj(c, e4.clone(), port_id, name.clone(), None);
-            c.out_ext_msgs.push(OutExtMsg::PortConnect { ext_id: e4.clone(), port_id, name });
-            Ok(port)
-        }));
-        for ev in ["onMessage", "onConnect", "onInstalled", "onStartup"] {
+        r.props.insert("sendMessage".into(), make_runtime_send_message_fn(eid_s.clone(), false));
+        r.props.insert("connect".into(), make_runtime_connect_fn(eid_s.clone(), false));
+        for ev in ["onMessage", "onConnect", "onUserScriptMessage", "onUserScriptConnect", "onInstalled", "onStartup"] {
             r.props.insert(ev.into(), make_event_obj(&format!("runtime.{ev}")));
         }
         r.getters.insert("lastError".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
@@ -9305,7 +9789,7 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
         ] {
             let rt_c = rt.clone(); let eid_c = eid_s.clone(); let area_s = area.to_string();
             ao.borrow_mut().props.insert(js_name.into(), nf(move |c, _, mut a| {
-                let cb = if a.last().is_some_and(|v| matches!(v, JsVal::Func(_))) { a.pop() } else { None };
+                let cb = if a.last().is_some_and(is_callable) { a.pop() } else { None };
                 let payload = match js_name {
                     "get" | "getBytesInUse" => json!({ "area": area_s, "keys": a.first().map(JsVal::to_json).unwrap_or(Value::Null) }),
                     "set" => json!({ "area": area_s, "items": a.first().map(JsVal::to_json).unwrap_or(json!({})) }),
@@ -9319,19 +9803,26 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
                 match res {
                     Ok(v) => {
                         c.last_error = None;
-                        let jv = JsVal::from_json(&v);
-                        if let Some(f) = cb { let _ = call_val(c, &f, JsVal::Undef, vec![jv.clone()]); }
+                        let jv = JsVal::from_json_with_protos(&v, &c.protos);
+                        if let Some(f) = cb {
+                            let _ = call_val(c, &f, JsVal::Undef, vec![jv.clone()]);
+                            c.last_error = None;
+                        }
                         c.resolve_promise(&p, jv);
                     }
                     Err(e) => {
                         c.last_error = Some(e.clone());
-                        if let Some(f) = cb { let _ = call_val(c, &f, JsVal::Undef, vec![JsVal::Undef]); }
-                        c.reject_promise(&p, make_error_obj("Error", &e));
+                        if let Some(f) = cb {
+                            let _ = call_val(c, &f, JsVal::Undef, vec![JsVal::Undef]);
+                            c.last_error = None;
+                        }
+                        c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "Error", &e));
                     }
                 }
                 Ok(JsVal::Promise(p))
             }));
         }
+        ao.borrow_mut().props.insert("onChanged".into(), make_event_obj(&format!("storage.{area}.onChanged")));
         storage.borrow_mut().props.insert(area.into(), JsVal::Obj(ao));
     }
     storage.borrow_mut().props.insert("onChanged".into(), make_event_obj("storage.onChanged"));
@@ -9354,15 +9845,34 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
     tabs.borrow_mut().props.insert("reload".into(), mk_rpc(rt.clone(), eid_s.clone(), "tabs.reload", id0));
     tabs.borrow_mut().props.insert("goBack".into(), mk_rpc(rt.clone(), eid_s.clone(), "tabs.goBack", id0));
     tabs.borrow_mut().props.insert("goForward".into(), mk_rpc(rt.clone(), eid_s.clone(), "tabs.goForward", id0));
+    tabs.borrow_mut().props.insert("captureVisibleTab".into(), mk_rpc(rt.clone(), eid_s.clone(), "tabs.captureVisibleTab", |a| {
+        match (a.first(), a.get(1)) {
+            (Some(JsVal::Obj(o)), _) => json!({ "options": JsVal::Obj(o.clone()).to_json() }),
+            (Some(w), Some(JsVal::Obj(o))) => json!({ "windowId": w.to_json(), "options": JsVal::Obj(o.clone()).to_json() }),
+            (Some(w), _) => json!({ "windowId": w.to_json() }),
+            _ => json!({}),
+        }
+    }));
     let et = eid_s.clone();
     tabs.borrow_mut().props.insert("sendMessage".into(), nf(move |c, _, mut a| {
-        let cb = if a.last().is_some_and(|v| matches!(v, JsVal::Func(_))) { a.pop() } else { None };
+        let cb = if a.last().is_some_and(is_callable) { a.pop() } else { None };
         let tab_id = a.first().map(JsVal::to_num).unwrap_or(0.0) as u64;
         let msg = a.get(1).map(JsVal::to_json).unwrap_or(Value::Null);
         let p = c.new_promise();
-        if let Some(f) = cb { let pc = p.clone(); c.promise_then(&pc, Some(f), None); }
+        if let Some(f) = cb {
+            wire_promise_callback(c, &p, f);
+        }
         c.out_ext_msgs.push(OutExtMsg::TabSend { ext_id: et.clone(), tab_id, message: msg, reply: p.clone() });
         Ok(JsVal::Promise(p))
+    }));
+    let etc = eid_s.clone();
+    tabs.borrow_mut().props.insert("connect".into(), nf(move |c, _, a| {
+        let tab_id = a.first().map(JsVal::to_num).unwrap_or(0.0) as u64;
+        let name = a.get(1).and_then(|v| if let JsVal::Obj(o) = v { o.borrow().props.get("name").map(JsVal::to_str_val) } else { None }).unwrap_or_default();
+        let port_id = PORT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let port = make_port_obj(c, etc.clone(), port_id, name.clone(), None);
+        c.out_ext_msgs.push(OutExtMsg::TabConnect { ext_id: etc.clone(), tab_id, name, port_id });
+        Ok(port)
     }));
     for ev in ["onUpdated", "onActivated", "onCreated", "onRemoved"] {
         tabs.borrow_mut().props.insert(ev.into(), make_event_obj(&format!("tabs.{ev}")));
@@ -9453,6 +9963,7 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
         act.borrow_mut().props.insert(m.into(), mk_rpc(rt.clone(), eid_s.clone(), rn, obj0));
     }
     act.borrow_mut().props.insert("onClicked".into(), make_event_obj("action.onClicked"));
+    chrome.borrow_mut().props.insert("browserAction".into(), JsVal::Obj(act.clone()));
     chrome.borrow_mut().props.insert("action".into(), JsVal::Obj(act));
 
     // alarms
@@ -9479,6 +9990,7 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
     for (m, rn) in [("get", "cookies.get"), ("getAll", "cookies.getAll"), ("set", "cookies.set"), ("remove", "cookies.remove")] {
         cookies.borrow_mut().props.insert(m.into(), mk_rpc(rt.clone(), eid_s.clone(), rn, obj0));
     }
+    cookies.borrow_mut().props.insert("onChanged".into(), make_event_obj("cookies.onChanged"));
     chrome.borrow_mut().props.insert("cookies".into(), JsVal::Obj(cookies));
 
     let dl = make_obj();
@@ -15187,6 +15699,42 @@ fn norm_idx(i: i64, len: i64) -> usize {
     if i < 0 { (len + i).max(0) as usize } else { i.min(len) as usize }
 }
 
+fn media_effective_src(db: &Document, id: NodeId) -> String {
+    if let Some(s) = db.get_attr(id, "src").filter(|s| !s.is_empty()) {
+        return s.to_string();
+    }
+    for cid in db.iter_elements(id) {
+        if db.elem(cid).is_some_and(|e| e.tag == "source") {
+            if let Some(s) = db.get_attr(cid, "src").filter(|s| !s.is_empty()) {
+                return s.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn select_options(db: &Document, id: NodeId) -> Vec<NodeId> {
+    db.iter_elements(id)
+        .into_iter()
+        .filter(|&oid| db.elem(oid).is_some_and(|e| e.tag == "option"))
+        .collect()
+}
+
+fn option_effective_value(db: &Document, oid: NodeId) -> String {
+    db.get_attr(oid, "value")
+        .map(String::from)
+        .unwrap_or_else(|| db.text_content(oid).trim().to_string())
+}
+
+fn media_can_play_type(mime: &str) -> &'static str {
+    let m = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match m.as_str() {
+        "video/mp4" | "video/webm" | "audio/mpeg" | "audio/mp4" | "audio/ogg" | "audio/wav" | "audio/webm" => "probably",
+        s if s.starts_with("video/") || s.starts_with("audio/") => "maybe",
+        _ => "",
+    }
+}
+
 fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
     let doc = ctx.doc.as_ref().ok_or("no document")?;
     let tag_lower = doc.borrow().elem(id).map(|e| e.tag.clone());
@@ -15221,6 +15769,118 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
             _ => {}
         }
     }
+    if tag_lower.as_deref() == Some("form") {
+        match prop {
+            "submit" => return Ok(nf(move |c, _, _| {
+                c.out_actions.push(OutAction::SubmitForm(id));
+                Ok(JsVal::Undef)
+            })),
+            "requestSubmit" => return Ok(nf(move |c, _, a| {
+                let ev = JsObject::with_proto(c.protos.event_proto.clone());
+                {
+                    let mut ep = ev.borrow_mut();
+                    ep.props.insert("type".into(), JsVal::Str("submit".into()));
+                    ep.props.insert("bubbles".into(), JsVal::Bool(true));
+                    ep.props.insert("cancelable".into(), JsVal::Bool(true));
+                    ep.props.insert("defaultPrevented".into(), JsVal::Bool(false));
+                    ep.props.insert("eventPhase".into(), JsVal::Num(0.0));
+                    if let Some(sub) = a.first().filter(|v| !matches!(v, JsVal::Undef | JsVal::Null)) {
+                        ep.props.insert("submitter".into(), sub.clone());
+                    }
+                }
+                dispatch_node_event_obj(c, id, &ev);
+                if !c.ev_prevent {
+                    c.out_actions.push(OutAction::SubmitForm(id));
+                }
+                Ok(JsVal::Undef)
+            })),
+            "reset" => return Ok(nf(move |c, _, _| {
+                if let Some(d) = &c.doc {
+                    let mut db = d.borrow_mut();
+                    let elems = db.iter_elements(id);
+                    let mut resets: Vec<(NodeId, String, Option<bool>)> = Vec::new();
+                    for eid in elems {
+                        let Some(tag) = db.elem(eid).map(|e| e.tag.clone()) else { continue };
+                        match tag.as_str() {
+                            "input" => {
+                                let val = db.get_attr(eid, "value").unwrap_or("").to_string();
+                                let chk = db.get_attr(eid, "checked").is_some();
+                                resets.push((eid, val, Some(chk)));
+                            }
+                            "textarea" => {
+                                let val = db.text_content(eid);
+                                resets.push((eid, val, None));
+                            }
+                            "select" => {
+                                let opts = select_options(&db, eid);
+                                let mut picked = None;
+                                let mut first_enabled = None;
+                                for oid in opts {
+                                    let is_sel = db.get_attr(oid, "selected").is_some();
+                                    let is_dis = db.get_attr(oid, "disabled").is_some();
+                                    if is_sel { picked = Some(option_effective_value(&db, oid)); }
+                                    if first_enabled.is_none() && !is_dis { first_enabled = Some(option_effective_value(&db, oid)); }
+                                }
+                                resets.push((eid, picked.or(first_enabled).unwrap_or_default(), None));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !resets.is_empty() {
+                        for (eid, val, chk) in resets {
+                            if let Some(e) = db.elem_mut(eid) {
+                                e.value = val;
+                                if let Some(b) = chk { e.checked = b; }
+                            }
+                        }
+                        db.mutation_ver = db.mutation_ver.wrapping_add(1);
+                    }
+                }
+                Ok(JsVal::Undef)
+            })),
+            _ => {}
+        }
+    }
+    if tag_lower.as_deref() == Some("label") {
+        match prop {
+            "htmlFor" => return Ok(JsVal::Str(doc.borrow().get_attr(id, "for").unwrap_or("").into())),
+            "control" => {
+                let db = doc.borrow();
+                if let Some(for_id) = db.get_attr(id, "for").filter(|s| !s.is_empty()) {
+                    return Ok(db.get_element_by_id(for_id).map(JsVal::Node).unwrap_or(JsVal::Null));
+                }
+                let ctrl = db.iter_elements(id).into_iter().find(|&cid| {
+                    cid != id && db.elem(cid).is_some_and(|e| matches!(e.tag.as_str(), "input" | "textarea" | "select" | "button"))
+                });
+                return Ok(ctrl.map(JsVal::Node).unwrap_or(JsVal::Null));
+            }
+            _ => {}
+        }
+    }
+    if tag_lower.as_deref() == Some("select") {
+        match prop {
+            "options" => {
+                let opts = select_options(&doc.borrow(), id).into_iter().map(JsVal::Node).collect();
+                return Ok(js_arr(opts));
+            }
+            "selectedIndex" => {
+                let db = doc.borrow();
+                let opts = select_options(&db, id);
+                let cur_val = db.elem(id).map(|e| e.value.as_str()).unwrap_or("");
+                let idx = if !cur_val.is_empty() {
+                    opts.iter().position(|&oid| option_effective_value(&db, oid) == cur_val).map(|i| i as i32).unwrap_or(-1)
+                } else if let Some(i) = opts.iter().rposition(|&oid| db.get_attr(oid, "selected").is_some()) {
+                    i as i32
+                } else if !opts.is_empty() {
+                    0
+                } else {
+                    -1
+                };
+                return Ok(JsVal::Num(idx as f64));
+            }
+            _ => {}
+        }
+    }
     if matches!(tag_lower.as_deref(), Some("video" | "audio")) {
         let snap = ctx.media_states.borrow().get(&id).cloned().unwrap_or(MediaStateSnapshot {
             paused: true,
@@ -15238,9 +15898,25 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
             "playbackRate" => return Ok(JsVal::Num(snap.playback_rate as f64)),
             "videoWidth" => return Ok(JsVal::Num(snap.video_width as f64)),
             "videoHeight" => return Ok(JsVal::Num(snap.video_height as f64)),
-            "currentSrc" => return Ok(JsVal::Str(doc.borrow().get_attr(id, "src").unwrap_or("").into())),
+            "currentSrc" => return Ok(JsVal::Str(media_effective_src(&doc.borrow(), id))),
+            "readyState" => {
+                let src_present = !media_effective_src(&doc.borrow(), id).is_empty();
+                let rs = if snap.duration > 0.0 { 4.0 } else if src_present { 1.0 } else { 0.0 };
+                return Ok(JsVal::Num(rs));
+            }
+            "networkState" => {
+                let src_present = !media_effective_src(&doc.borrow(), id).is_empty();
+                return Ok(JsVal::Num(if src_present { 1.0 } else { 0.0 }));
+            }
+            "loop" | "autoplay" | "controls" => {
+                return Ok(JsVal::Bool(doc.borrow().get_attr(id, prop).is_some()));
+            }
+            "canPlayType" => return Ok(nf(|_, _, a| {
+                let mime = a.first().map(JsVal::to_str_val).unwrap_or_default();
+                Ok(JsVal::Str(media_can_play_type(&mime).into()))
+            })),
             "play" => return Ok(nf(move |c, _, _| {
-                let src = c.doc.as_ref().and_then(|d| d.borrow().get_attr(id, "src").map(String::from)).unwrap_or_default();
+                let src = c.doc.as_ref().map(|d| media_effective_src(&d.borrow(), id)).unwrap_or_default();
                 {
                     let mut ms = c.media_states.borrow_mut();
                     let entry = ms.entry(id).or_insert_with(|| MediaStateSnapshot { volume: 1.0, playback_rate: 1.0, ..Default::default() });
@@ -15257,11 +15933,14 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
                 Ok(JsVal::Undef)
             })),
             "load" => return Ok(nf(move |c, _, _| {
-                let mut ms = c.media_states.borrow_mut();
-                let entry = ms.entry(id).or_insert_with(|| MediaStateSnapshot { paused: true, volume: 1.0, playback_rate: 1.0, ..Default::default() });
-                entry.current_time = 0.0;
-                entry.ended = false;
-                c.out_media_cmds.push(OutMediaCmd::Seek(id, 0.0));
+                let src = c.doc.as_ref().map(|d| media_effective_src(&d.borrow(), id)).unwrap_or_default();
+                {
+                    let mut ms = c.media_states.borrow_mut();
+                    let entry = ms.entry(id).or_insert_with(|| MediaStateSnapshot { paused: true, volume: 1.0, playback_rate: 1.0, ..Default::default() });
+                    entry.current_time = 0.0;
+                    entry.ended = false;
+                }
+                c.out_media_cmds.push(OutMediaCmd::Reload(id, src));
                 Ok(JsVal::Undef)
             })),
             "requestPictureInPicture" => return Ok(nf(move |c, _, _| {
@@ -15579,7 +16258,23 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
             d.borrow_mut().remove_node(temp);
             Ok(JsVal::Undef)
         }),
-        "focus" | "blur" | "scrollIntoView" => nf(|_, _, _| Ok(JsVal::Undef)),
+        "focus" => nf(move |c, _, _| {
+            if let Some(b) = &c.layout_bridge { b.borrow_mut().focused_node = Some(id); }
+            c.out_actions.push(OutAction::Focus(Some(id)));
+            Ok(JsVal::Undef)
+        }),
+        "blur" => nf(move |c, _, _| {
+            if let Some(b) = &c.layout_bridge {
+                let mut br = b.borrow_mut();
+                if br.focused_node == Some(id) { br.focused_node = None; }
+            }
+            c.out_actions.push(OutAction::Focus(None));
+            Ok(JsVal::Undef)
+        }),
+        "scrollIntoView" => nf(move |c, _, _| {
+            c.out_actions.push(OutAction::ScrollIntoView(id));
+            Ok(JsVal::Undef)
+        }),
         "children" => js_arr(doc.borrow().element_children_of(id).into_iter().map(JsVal::Node).collect()),
         "childNodes" => js_arr(doc.borrow().children_of(id).into_iter().map(JsVal::Node).collect()),
         "firstChild" => doc.borrow().children_of(id).first().copied().map(JsVal::Node).unwrap_or(JsVal::Null),
@@ -15955,8 +16650,45 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                         ctx.out_media_cmds.push(OutMediaCmd::SetRate(*id, r));
                         return Ok(());
                     }
+                    "loop" | "autoplay" | "controls" => {
+                        if let Some(d) = &ctx.doc {
+                            if val.is_truthy() { d.borrow_mut().set_attr(*id, prop, ""); } else { d.borrow_mut().remove_attr(*id, prop); }
+                        }
+                        return Ok(());
+                    }
+                    "src" => {
+                        let vs = val.to_str_val();
+                        let old = ctx.doc.as_ref().and_then(|d| d.borrow().get_attr(*id, "src").map(String::from));
+                        if let Some(d) = &ctx.doc { d.borrow_mut().set_attr(*id, "src", &vs); }
+                        ctx.out_media_cmds.push(OutMediaCmd::Reload(*id, vs.clone()));
+                        notify_custom_elem_attr_changed(ctx, *id, "src", old, Some(vs));
+                        return Ok(());
+                    }
                     _ => {}
                 }
+            }
+            if tag_lower.as_deref() == Some("label") && prop == "htmlFor" {
+                if let Some(d) = &ctx.doc {
+                    d.borrow_mut().set_attr(*id, "for", &val.to_str_val());
+                }
+                return Ok(());
+            }
+            if tag_lower.as_deref() == Some("select") && prop == "selectedIndex" {
+                if let Some(d) = &ctx.doc {
+                    let idx = val.to_num() as isize;
+                    let mut db = d.borrow_mut();
+                    let opts = select_options(&db, *id);
+                    let next_val = if idx >= 0 && (idx as usize) < opts.len() {
+                        option_effective_value(&db, opts[idx as usize])
+                    } else {
+                        String::new()
+                    };
+                    if let Some(e) = db.elem_mut(*id) {
+                        e.value = next_val;
+                        db.mutation_ver = db.mutation_ver.wrapping_add(1);
+                    }
+                }
+                return Ok(());
             }
             match prop {
                 "textContent" | "innerText" => {
@@ -15986,7 +16718,7 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                     }
                 }
                 "innerHTML" => { if let Some(d) = &ctx.doc { d.borrow_mut().set_inner_html(*id, &val.to_str_val()); } }
-                "value" => { if let Some(d) = &ctx.doc { if let Some(e) = d.borrow_mut().elem_mut(*id) { e.value = val.to_str_val(); } } }
+                "value" => { if let Some(d) = &ctx.doc { let mut db = d.borrow_mut(); if let Some(e) = db.elem_mut(*id) { e.value = val.to_str_val(); db.mutation_ver = db.mutation_ver.wrapping_add(1); } } }
                 "checked" => {
                     if let Some(d) = &ctx.doc {
                         let b = val.is_truthy();
@@ -16823,7 +17555,9 @@ mod tests {
         ).unwrap();
         assert_eq!(js.eval("asyncOut").unwrap().to_str_val(), "one:2:42");
 
+        js.ctx.deadline = Some(Instant::now() + Duration::from_secs(15));
         let count = js.eval("let n = 0; for (let i = 0; i < 320000; i++) { n += 1; } n;").unwrap();
+        js.ctx.deadline = None;
         assert_eq!(count.to_num(), 320000.0);
     }
 
@@ -16980,6 +17714,7 @@ mod tests {
             dpr: 2.0,
             dark: true,
             pending_scroll: None,
+            focused_node: None,
         }));
 
         let mut js = JsEngine::new(Some(doc), "https://example.com/", None, None);
@@ -17523,5 +18258,211 @@ mod tests {
         js.eval("let mediaOut = ''; box.addEventListener('play', () => { mediaOut = 'play'; });").unwrap();
         js.dispatch_media_event(box_id, "play");
         assert_eq!(js.eval("mediaOut").unwrap().to_str_val(), "play");
+    }
+
+    #[test]
+    fn wave2_blob_nav_forms_ext_canvas_raf_and_user_script_world() {
+        let doc = Rc::new(RefCell::new(html::parse_html(
+            r#"<html><body>
+                <form id="f_block" onsubmit="return false"><input id="inp" value="orig"><textarea id="ta">init</textarea></form>
+                <form id="f_ok"><label id="lbl" for="sel">Pick</label><select id="sel"><option value="a">A</option><option value="b" selected>B</option></select></form>
+                <video id="vid"><source src="https://cdn.example/v.mp4"></video>
+                <canvas id="c_src" width="4" height="4"></canvas>
+                <canvas id="c_dst" width="8" height="8"></canvas>
+            </body></html>"#,
+        )));
+        let mut js = JsEngine::new(Some(doc.clone()), "https://app.example/dir?q=1#old", None, None);
+        let bridge = Rc::new(RefCell::new(LayoutBridge::default()));
+        js.set_layout_bridge(bridge.clone());
+
+        // Blob fetch + XHR roundtrip and revoked rejection
+        let blob_setup = js.eval(
+            r#"
+            const b = new Blob(["hello-blob"], { type: "text/plain" });
+            const bUrl = URL.createObjectURL(b);
+            let fTxt = "";
+            let fMime = "";
+            fetch(bUrl).then(async r => {
+                fTxt = await r.text();
+                fMime = r.headers.get("content-type");
+            });
+            const xhr = new XMLHttpRequest();
+            const xStates = [];
+            xhr.addEventListener("readystatechange", () => xStates.push(xhr.readyState));
+            xhr.open("GET", bUrl, true);
+            xhr.send();
+            const xOut = xhr.status + ":" + xhr.responseText + ":" + xStates.join(",");
+            URL.revokeObjectURL(bUrl);
+            let revErr = "";
+            fetch(bUrl).catch(e => { revErr = e.name; });
+            const xhr2 = new XMLHttpRequest();
+            xhr2.open("GET", bUrl, true);
+            xhr2.send();
+            const revXhrStatus = xhr2.status;
+            const revXhrRs = xhr2.readyState;
+            [bUrl.startsWith("blob:"), xOut, revXhrStatus, revXhrRs].join("|");
+            "#,
+        ).unwrap();
+        assert_eq!(blob_setup.to_str_val(), "true|200:hello-blob:1,2,3,4|0|4");
+        assert_eq!(js.eval("fTxt + '|' + fMime + '|' + revErr").unwrap().to_str_val(), "hello-blob|text/plain|TypeError");
+        assert!(js.ctx.pending_fetches.is_empty());
+
+        // Navigation, location hash/pathname/search/replace/reload, window.open().close() must NOT CloseTab
+        js.ctx.out_actions.clear();
+        let popup_closed = js.eval(
+            r##"
+            location.hash = "#sec2";
+            const hNow = location.hash;
+            location.pathname = "/next";
+            location.search = "?k=2";
+            location.replace("/repl");
+            location.reload();
+            const w = window.open("/pop");
+            const cBefore = w.closed;
+            w.close();
+            hNow + "|" + cBefore + "|" + w.closed;
+            "##,
+        ).unwrap();
+        assert_eq!(popup_closed.to_str_val(), "#sec2|false|true");
+        assert!(js.ctx.out_actions.iter().any(|a| matches!(a, OutAction::HashChange(u) if u == "https://app.example/dir?q=1#sec2")));
+        assert!(js.ctx.out_actions.iter().any(|a| matches!(a, OutAction::Navigate { url, replace: false } if url == "https://app.example/next?q=1#sec2")));
+        assert!(js.ctx.out_actions.iter().any(|a| matches!(a, OutAction::Navigate { url, replace: false } if url == "https://app.example/dir?k=2#sec2")));
+        assert!(js.ctx.out_actions.iter().any(|a| matches!(a, OutAction::Navigate { url, replace: true } if url == "https://app.example/repl")));
+        assert!(js.ctx.out_actions.iter().any(|a| matches!(a, OutAction::Reload)));
+        assert!(!js.ctx.out_actions.iter().any(|a| matches!(a, OutAction::CloseTab)));
+
+        // Forms (onsubmit return false blocks requestSubmit; reset, label, select, focus/blur/scrollIntoView)
+        js.ctx.out_actions.clear();
+        let form_out = js.eval(
+            r#"
+            const fb = document.getElementById("f_block");
+            const fo = document.getElementById("f_ok");
+            const inp = document.getElementById("inp");
+            const ta = document.getElementById("ta");
+            const lbl = document.getElementById("lbl");
+            const sel = document.getElementById("sel");
+            inp.value = "changed";
+            ta.value = "edited";
+            fb.requestSubmit();
+            fb.reset();
+            const afterReset = inp.value + ":" + ta.value;
+            const lblOk = lbl.htmlFor === "sel" && lbl.control === sel;
+            const si0 = sel.selectedIndex;
+            const optLen = sel.options.length;
+            sel.selectedIndex = 0;
+            const si1 = sel.selectedIndex;
+            inp.focus();
+            const ae1 = document.activeElement === inp;
+            inp.scrollIntoView();
+            inp.blur();
+            const ae2 = document.activeElement === document.body;
+            fo.requestSubmit();
+            [afterReset, lblOk, si0, optLen, si1, ae1, ae2].join("|");
+            "#,
+        ).unwrap();
+        assert_eq!(form_out.to_str_val(), "orig:init|true|1|2|0|true|true");
+        let f_block_id = doc.borrow().get_element_by_id("f_block").unwrap();
+        let f_ok_id = doc.borrow().get_element_by_id("f_ok").unwrap();
+        assert!(!js.ctx.out_actions.iter().any(|a| matches!(a, OutAction::SubmitForm(id) if *id == f_block_id)));
+        assert!(js.ctx.out_actions.iter().any(|a| matches!(a, OutAction::SubmitForm(id) if *id == f_ok_id)));
+        assert!(js.ctx.out_actions.iter().any(|a| matches!(a, OutAction::Focus(Some(_)))));
+        assert!(js.ctx.out_actions.iter().any(|a| matches!(a, OutAction::Focus(None))));
+        assert!(js.ctx.out_actions.iter().any(|a| matches!(a, OutAction::ScrollIntoView(_))));
+
+        // Media currentSrc, canPlayType, Reload on load() and src=
+        let media_out = js.eval(
+            r#"
+            const v = document.getElementById("vid");
+            const c1 = v.currentSrc;
+            const p1 = v.canPlayType("video/mp4");
+            v.load();
+            v.src = "https://cdn.example/v2.mp4";
+            c1 + "|" + p1 + "|" + v.readyState + "|" + v.networkState;
+            "#,
+        ).unwrap();
+        assert_eq!(media_out.to_str_val(), "https://cdn.example/v.mp4|probably|1|1");
+        let reload_count = js.ctx.out_media_cmds.iter().filter(|c| matches!(c, OutMediaCmd::Reload(_, _))).count();
+        assert_eq!(reload_count, 2);
+
+        // UA & client hints
+        let ua_out = js.eval("navigator.userAgent.includes('Chrome/134') + '|' + navigator.userAgentData.brands.map(b => b.brand + ':' + b.version).join(',')").unwrap();
+        assert!(ua_out.to_str_val().starts_with("true|Chromium:134,Google Chrome:134,Madify:"));
+
+        // Canvas drawImage copies pixels and sets canvas_dirty without bumping mutation_ver
+        let ver_before = doc.borrow().mutation_ver;
+        let _ = js.take_canvas_dirty();
+        let px_out = js.eval(
+            r##"
+            const sCtx = document.getElementById("c_src").getContext("2d");
+            sCtx.fillStyle = "#00ff00";
+            sCtx.fillRect(0, 0, 4, 4);
+            const dCtx = document.getElementById("c_dst").getContext("2d");
+            dCtx.drawImage(document.getElementById("c_src"), 2, 2);
+            const p = dCtx.getImageData(3, 3, 1, 1).data;
+            p[0] + "," + p[1] + "," + p[2] + "," + p[3];
+            "##,
+        ).unwrap();
+        assert_eq!(px_out.to_str_val(), "0,255,0,255");
+        assert!(js.take_canvas_dirty());
+        assert!(!js.take_canvas_dirty());
+        assert_eq!(doc.borrow().mutation_ver, ver_before);
+
+        // requestAnimationFrame monotonic timestamp near performance.now()
+        js.eval("let rafTs = -1; const pNow = performance.now(); requestAnimationFrame(t => { rafTs = t; });").unwrap();
+        js.tick_timers(Instant::now() + Duration::from_millis(32));
+        let raf_ts = js.eval("rafTs").unwrap().to_num();
+        let p_now = js.eval("pNow").unwrap().to_num();
+        assert!(raf_ts >= p_now && raf_ts < 1_000_000.0, "unexpected rafTs={raf_ts} pNow={p_now}");
+
+        // Extension APIs: sendMessage arg parsing, Object.prototype on manifest/storage, userScript world
+        let tmp = std::env::temp_dir().join(format!("madify-w2-js-{}", std::process::id()));
+        let ext_dir = tmp.join("ext_w2");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join("manifest.json"), r#"{"manifest_version":3,"name":"W2","version":"1.0","permissions":["storage","tabs","cookies"]}"#).unwrap();
+        let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        rt.sync(&[("ext_w2".into(), ext_dir, true, false)]);
+
+        let mut ext_js = JsEngine::new(None, "chrome-extension://ext_w2/bg.js", Some(rt), Some("ext_w2"));
+        ext_js.set_caller_tab_id(Some(7));
+        let proto_out = ext_js.eval(
+            r#"
+            const m = chrome.runtime.getManifest();
+            let sHas = false;
+            chrome.storage.local.set({ k: 1 });
+            chrome.storage.local.get(["k"], res => { sHas = res.hasOwnProperty("k") && res.k === 1; });
+            chrome.runtime.sendMessage({ kind: "opts" }, { includeTlsChannelId: true }, () => {});
+            chrome.runtime.sendMessage({ kind: "cb" }, () => {});
+            chrome.runtime.sendMessage("abcdefghijklmnopabcdefghijklmnop", { kind: "ext" }, () => {});
+            const hasApis = Boolean(chrome.browserAction && chrome.tabs.connect && chrome.tabs.captureVisibleTab && chrome.storage.local.onChanged && chrome.cookies.onChanged && chrome.runtime.onUserScriptMessage && chrome.runtime.onUserScriptConnect);
+            let areaChanged = "";
+            chrome.storage.local.onChanged.addListener(ch => { areaChanged = String(ch.k.newValue); });
+            m.hasOwnProperty("name") + "|" + sHas + "|" + hasApis;
+            "#,
+        ).unwrap();
+        assert_eq!(proto_out.to_str_val(), "true|true|true");
+        let sent_msgs: Vec<String> = ext_js.ctx.out_ext_msgs.iter().filter_map(|m| match m {
+            OutExtMsg::RuntimeSend { message, from_user_script: false, .. } => message["kind"].as_str().map(String::from),
+            _ => None,
+        }).collect();
+        assert_eq!(sent_msgs, vec!["opts", "cb", "ext"]);
+        ext_js.dispatch_ext_event("storage.onChanged", vec![json!({ "k": { "newValue": 9 } }), json!("local")]);
+        assert_eq!(ext_js.eval("areaChanged").unwrap().to_str_val(), "9");
+
+        let mut us_no = JsEngine::new_user_script_world(None, "https://example.com/", "ext_w2", false);
+        assert_eq!(us_no.eval("typeof chrome").unwrap().to_str_val(), "undefined");
+
+        let mut us_yes = JsEngine::new_user_script_world(None, "https://example.com/", "ext_w2", true);
+        let us_check = us_yes.eval(
+            r#"
+            chrome.runtime.sendMessage({ from: "us" });
+            chrome.runtime.connect({ name: "us-port" });
+            [typeof chrome.tabs, typeof chrome.cookies, typeof chrome.storage].join(",");
+            "#,
+        ).unwrap();
+        assert_eq!(us_check.to_str_val(), "undefined,undefined,undefined");
+        assert!(us_yes.ctx.out_ext_msgs.iter().any(|m| matches!(m, OutExtMsg::RuntimeSend { from_user_script: true, .. })));
+        assert!(us_yes.ctx.out_ext_msgs.iter().any(|m| matches!(m, OutExtMsg::PortConnect { from_user_script: true, .. })));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

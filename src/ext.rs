@@ -424,20 +424,39 @@ impl App {
     }
 
     fn open_ext(&mut self, id: &str) {
-        let Some(e) = self.exts.iter().find(|e| e.id == id && !e.gone) else { return };
+        let Some((on, info_click, info_popup, info_options)) = self
+            .exts
+            .iter()
+            .find(|e| e.id == id && !e.gone)
+            .map(|e| (e.on, e.info.click, e.info.popup.clone(), e.info.options.clone()))
+        else {
+            return;
+        };
+        if !on {
+            return self.open_page(Page::Extensions);
+        }
+        if self.env.is_some() && !self.ext_synced {
+            self.sync_exts();
+            if self.tabs.iter().any(|t| t.burn.is_none() && t.view.is_some()) {
+                self.ext_synced = true;
+            }
+        }
         let tid = self.tabs.get(self.active).map_or(0, |t| t.id);
         let rt_popup = engine::ext_popup(id, Some(tid));
-        let click = rt_popup.is_none() && e.info.click;
+        let click = match &rt_popup {
+            Some(p) => p.is_empty(),
+            None => info_click,
+        };
         if click {
-            if !e.on {
+            if self.env.is_none() {
                 return self.open_page(Page::Extensions);
             }
             engine::dispatch_action_click(id, tid);
             return;
         }
-        let popup_path = rt_popup.unwrap_or_else(|| e.info.popup.clone());
-        let page = if popup_path.is_empty() { e.info.options.clone() } else { popup_path.clone() };
-        if page.is_empty() || !e.on {
+        let popup_path = rt_popup.unwrap_or(info_popup);
+        let page = if popup_path.is_empty() { info_options } else { popup_path.clone() };
+        if page.is_empty() {
             return self.open_page(Page::Extensions);
         }
         let url = format!("chrome-extension://{id}/{page}");

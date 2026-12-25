@@ -11,6 +11,7 @@ use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 enum State { Run, Paused, Done, Stopped }
 
 pub struct Dl {
+    pub(super) id: u64,
     tab: u64,
     op: Option<DlOp>,
     job: Option<Arc<crate::media::Job>>,
@@ -30,7 +31,7 @@ pub struct Dl {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct Saved { path: PathBuf, host: String, size: i64 }
+struct Saved { #[serde(default)] id: u64, path: PathBuf, host: String, size: i64 }
 
 /// Jeda sesudah byte terakhir sebelum berkas yang utuh dianggap selesai.
 const SETTLE: Duration = Duration::from_secs(2);
@@ -219,8 +220,16 @@ impl App {
             return;
         }
         for d in load::<Vec<Saved>>(&self.dir, "unduhan.json").unwrap_or_default() {
+            let id = if d.id != 0 {
+                self.next_dl_id = self.next_dl_id.max(d.id + 1);
+                d.id
+            } else {
+                let id = self.next_dl_id;
+                self.next_dl_id += 1;
+                id
+            };
             self.dls.push(Dl {
-                tab: 0, op: None, job: None, keep: true, path: d.path, host: d.host, got: d.size, total: d.size, state: State::Done, why: "",
+                id, tab: 0, op: None, job: None, keep: true, path: d.path, host: d.host, got: d.size, total: d.size, state: State::Done, why: "",
                 marks: VecDeque::new(), speed: 0.0, active: Duration::ZERO, last: Instant::now(),
             });
         }
@@ -228,32 +237,52 @@ impl App {
 
     fn save_dls(&mut self) {
         let v: Vec<Saved> = self.dls.iter().filter(|d| d.keep && d.state == State::Done)
-            .map(|d| Saved { path: d.path.clone(), host: d.host.clone(), size: d.got }).collect();
+            .map(|d| Saved { id: d.id, path: d.path.clone(), host: d.host.clone(), size: d.got }).collect();
         let v = &v[v.len().saturating_sub(100)..];
         if !self.private {
             Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "unduhan.json", v);
         }
     }
 
-    pub(super) fn dl_new(&mut self, tab: u64, op: DlOp) {
+    pub(super) fn dl_new(&mut self, tab: u64, op: DlOp) -> u64 {
+        let id = self.next_dl_id;
+        self.next_dl_id += 1;
         let i = self.index(tab);
         let keep = !self.private && i.is_none_or(|i| self.tabs[i].burn.is_none());
         let mut d = Dl {
+            id,
             tab,
             host: host_of(&engine::dl_url(&op)).into(), op: Some(op), job: None, keep, path: PathBuf::new(), got: 0, total: 0, state: State::Run,
             why: "", marks: VecDeque::new(), speed: 0.0, active: Duration::ZERO, last: Instant::now(),
         };
-        d.poll();
+        let done = d.poll();
+        let instant_end = matches!(d.state, State::Stopped | State::Done);
+        let finished_done = d.state == State::Done;
+        if done {
+            d.op = None;
+        }
         self.dls.push(d);
+        if instant_end {
+            if let Some(ti) = self.index(tab) {
+                self.tabs[ti].downloads = (self.tabs[ti].downloads - 1).max(0);
+            }
+            if finished_done {
+                self.save_dls();
+            }
+        }
         if let Some(env) = &self.env {
             env.ext.sync_downloads(self.dl_snaps());
         }
+        id
     }
 
     pub(super) fn dl_media(&mut self, item: crate::media::MediaItem) {
         let keep = !self.private && self.tabs[self.active].burn.is_none();
         let job = crate::media::start_download(item);
+        let id = self.next_dl_id;
+        self.next_dl_id += 1;
         let mut d = Dl {
+            id,
             tab: 0,
             host: job.host.clone(),
             op: None,
@@ -311,15 +340,14 @@ impl App {
     pub(super) fn dl_snaps(&self) -> Vec<serde_json::Value> {
         self.dls
             .iter()
-            .enumerate()
-            .map(|(i, d)| {
+            .map(|d| {
                 let state = match d.state {
                     State::Run | State::Paused => "in_progress",
                     State::Done => "complete",
                     State::Stopped => "interrupted",
                 };
                 serde_json::json!({
-                    "id": i as u64,
+                    "id": d.id,
                     "url": d.op.as_ref().map(engine::dl_url).unwrap_or_default(),
                     "filename": d.path.to_string_lossy(),
                     "state": state,
@@ -334,13 +362,19 @@ impl App {
             .collect()
     }
 
-    pub(super) fn dl_set_paused(&mut self, i: usize, paused: bool) {
-        let Some(d) = self.dls.get(i) else { return };
-        if paused && d.state == State::Run {
+    pub(super) fn dl_set_paused_by_id(&mut self, id: u64, paused: bool) {
+        let Some(i) = self.dls.iter().position(|d| d.id == id) else { return };
+        let state = self.dls[i].state;
+        if paused && state == State::Run {
             self.dl_act(i, 1);
-        } else if !paused && matches!(d.state, State::Paused | State::Stopped) {
+        } else if !paused && matches!(state, State::Paused | State::Stopped) {
             self.dl_act(i, 1);
         }
+    }
+
+    pub(super) fn dl_cancel_by_id(&mut self, id: u64) {
+        let Some(i) = self.dls.iter().position(|d| d.id == id) else { return };
+        self.dl_act(i, 2);
     }
 
     pub fn dl_cancel_all(&mut self) {

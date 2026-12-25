@@ -3,11 +3,11 @@ use crate::web::ext_runtime::{DnrHeaderOp, DnrVerdict, ExtRuntime};
 use crate::web::url::{percent_decode, ParsedUrl};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{s, w, HSTRING, PCWSTR};
@@ -42,7 +42,10 @@ const MAX_REDIRECTS: usize = 10;
 const WS_BUF_BYTES: usize = 16 * 1024;
 const WS_MAX_MSG_BYTES: usize = 16 * 1024 * 1024;
 
-pub const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Madify/1.2.0";
+pub const DEFAULT_UA: &str = concat!(
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Madify/",
+    env!("CARGO_PKG_VERSION"),
+);
 
 struct SessionHandle(*mut core::ffi::c_void);
 unsafe impl Send for SessionHandle {}
@@ -270,11 +273,26 @@ impl CookieJar {
         let Some(pair) = raw.split(';').next() else { return };
         let Some((name, _)) = pair.split_once('=') else { return };
         let name = name.trim();
+        let req_path = if parsed.path.is_empty() { "/" } else { &parsed.path };
+        let mut target_path = default_cookie_path(&parsed.path);
+        for attr in raw.split(';').skip(1) {
+            if let Some((k, v)) = attr.trim().split_once('=') {
+                let vv = v.trim();
+                if k.trim().eq_ignore_ascii_case("path") && vv.starts_with('/') {
+                    target_path = vv.to_string();
+                }
+            }
+        }
         if let Ok(mut g) = self.cookies.lock() {
             if self.evict_expired(&mut g, now_epoch_secs()) {
                 self.save_locked(&g);
             }
-            if g.iter().any(|c| cookie_domain_matches(&parsed.host, c) && c.name == name && c.http_only) {
+            if g.iter().any(|c| {
+                cookie_domain_matches(&parsed.host, c)
+                    && c.name == name
+                    && c.http_only
+                    && (path_matches(req_path, &c.path) || path_matches(&target_path, &c.path))
+            }) {
                 return;
             }
         }
@@ -663,6 +681,50 @@ fn apply_header_ops(headers: &mut Vec<(String, String)>, ops: &[DnrHeaderOp]) {
     }
 }
 
+fn collect_removed_headers(ops: &[DnrHeaderOp]) -> HashSet<String> {
+    let mut removed = HashSet::new();
+    for op in ops {
+        let name = op.header.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        match op.operation.to_ascii_lowercase().as_str() {
+            "remove" => {
+                removed.insert(name);
+            }
+            "set" | "append" => {
+                removed.remove(&name);
+            }
+            _ => {}
+        }
+    }
+    removed
+}
+
+fn should_inject_default(name: &str, extra_headers: &[(String, String)], removed_req: &HashSet<String>) -> bool {
+    !removed_req.contains(name) && !extra_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+}
+
+fn apply_resp_header_ops(resp: &mut HttpResponse, ops: &[DnrHeaderOp]) {
+    if ops.is_empty() {
+        return;
+    }
+    apply_header_ops(&mut resp.headers, ops);
+    let touches = |name: &str| ops.iter().any(|op| op.header.trim().eq_ignore_ascii_case(name));
+    if touches("content-type") {
+        resp.content_type = header_value(&resp.headers, "content-type").unwrap_or_default();
+    }
+    if touches("content-disposition") {
+        resp.content_disposition = header_value(&resp.headers, "content-disposition").unwrap_or_default();
+    }
+    if touches("content-length") {
+        resp.content_length = header_value(&resp.headers, "content-length").and_then(|s| s.parse::<u64>().ok());
+    }
+    if touches("content-range") {
+        resp.content_range = header_value(&resp.headers, "content-range").unwrap_or_default();
+    }
+}
+
 const DNS_APP_SETTINGS_VERSION1: u32 = 1;
 const DNS_APP_SETTINGS_EXCLUSIVE_SERVERS: u64 = 1;
 const DNS_CUSTOM_SERVER_TYPE_DOH: u32 = 2;
@@ -919,9 +981,10 @@ fn resolve_doh_wire(doh_url: &str, host: &str, jar: &CookieJar) -> Result<DohAns
         ("Content-Type".to_string(), "application/dns-message".to_string()),
         ("Accept".to_string(), "application/dns-message".to_string()),
     ];
+    let empty_removed = HashSet::new();
     let query_qtype = |qtype: u16| -> Result<DohAnswer, NetErr> {
         let wire = build_dns_query(host, qtype).ok_or(NetErr { code: ERR_DNS })?;
-        let (resp, _) = winhttp_once(&parsed, "POST", Some(&wire), &hdrs, &[], jar, false, false, None, Some(6_000))?;
+        let (resp, _) = winhttp_once(&parsed, "POST", Some(&wire), &hdrs, &empty_removed, &[], jar, false, false, None, Some(6_000))?;
         if resp.status != 200 {
             return Err(NetErr { code: ERR_DNS });
         }
@@ -960,10 +1023,41 @@ fn resolve_doh_cached(doh_url: &str, host: &str, jar: &CookieJar) -> Result<DohA
 }
 
 static NET_ADBLOCK: AtomicBool = AtomicBool::new(true);
+static NET_BLOCKED_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[allow(dead_code)]
 pub fn set_adblock(on: bool) {
     NET_ADBLOCK.store(on, Ordering::Relaxed);
+}
+
+pub fn record_blocked() {
+    NET_BLOCKED_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+#[allow(dead_code)]
+pub fn blocked_total() -> u64 {
+    NET_BLOCKED_COUNT.load(Ordering::Relaxed)
+}
+
+fn doh_fallback_target(parsed: &ParsedUrl, jar: &CookieJar) -> Result<Option<String>, NetErr> {
+    let doh_fallback = doh_state().lock().ok().and_then(|st| {
+        (!st.template.is_empty() && !st.os_doh_active).then(|| st.template.clone())
+    });
+    let Some(doh_url) = doh_fallback else {
+        return Ok(None);
+    };
+    let bare_host = parsed.host.trim_matches(|c| c == '[' || c == ']');
+    let is_local = bare_host.eq_ignore_ascii_case("localhost") || bare_host.parse::<IpAddr>().is_ok();
+    let same_doh_host = ParsedUrl::parse(&doh_url)
+        .is_some_and(|du| du.host.eq_ignore_ascii_case(&parsed.host));
+    if is_local || same_doh_host {
+        return Ok(None);
+    }
+    let ans = resolve_doh_cached(&doh_url, &parsed.host, jar)?;
+    if ans.blocked || ans.ips.is_empty() {
+        return Err(NetErr { code: ERR_DNS });
+    }
+    Ok((parsed.scheme == "http" || parsed.scheme == "ws").then(|| ans.ips[0].to_string()))
 }
 
 const HTTP_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -1224,6 +1318,24 @@ pub fn fetch(
         let parsed = ParsedUrl::parse(&cur_url).ok_or(NetErr { code: ERR_CONNECT })?;
 
         match parsed.scheme.as_str() {
+            "about" => {
+                let target = parsed.path.trim().to_ascii_lowercase();
+                if target == "blank" || target == "srcdoc" {
+                    return Ok(HttpResponse {
+                        final_url: cur_url,
+                        status: 200,
+                        status_text: "OK".into(),
+                        headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+                        content_type: "text/html; charset=utf-8".into(),
+                        content_disposition: String::new(),
+                        content_length: Some(0),
+                        content_range: String::new(),
+                        redirected,
+                        body: Vec::new(),
+                    });
+                }
+                return Err(NetErr { code: 404 });
+            }
             "data" => {
                 let (mime, bytes) = parsed.decode_data().ok_or(NetErr { code: ERR_CONNECT })?;
                 return Ok(HttpResponse {
@@ -1260,7 +1372,12 @@ pub fn fetch(
                 let ext_rt = ext.ok_or(NetErr { code: 404 })?;
                 let ext_id = &parsed.host;
                 let rel = percent_decode(parsed.path.trim_start_matches('/'));
-                let (bytes, mime) = ext_rt.read_file(ext_id, &rel).ok_or(NetErr { code: 404 })?;
+                let (raw_bytes, mime) = ext_rt.read_file(ext_id, &rel).ok_or(NetErr { code: 404 })?;
+                let bytes = if mime == "text/css" || rel.to_ascii_lowercase().ends_with(".css") {
+                    ext_rt.localize_css(ext_id, &String::from_utf8_lossy(&raw_bytes)).into_bytes()
+                } else {
+                    raw_bytes
+                };
                 return Ok(HttpResponse {
                     final_url: cur_url,
                     status: 200,
@@ -1279,6 +1396,7 @@ pub fn fetch(
         }
 
         let mut req_headers = req.headers.clone();
+        let mut removed_req: HashSet<String> = HashSet::new();
         let mut resp_header_ops: Vec<DnrHeaderOp> = Vec::new();
         if let Some(ext_rt) = ext {
             let decision = ext_rt.evaluate_dnr(&cur_url, initiator, resource_type);
@@ -1301,6 +1419,7 @@ pub fn fetch(
                 }
             }
             if !decision.req_headers.is_empty() {
+                removed_req = collect_removed_headers(&decision.req_headers);
                 apply_header_ops(&mut req_headers, &decision.req_headers);
             }
             resp_header_ops = decision.resp_headers;
@@ -1327,6 +1446,7 @@ pub fn fetch(
                 Some(CacheLookup::Fresh(mut cached)) => {
                     cached.final_url = parsed.raw;
                     cached.redirected = redirected;
+                    apply_resp_header_ops(&mut cached, &resp_header_ops);
                     return Ok(cached);
                 }
                 Some(CacheLookup::Stale { etag, last_modified }) => {
@@ -1349,31 +1469,14 @@ pub fn fetch(
             }
         }
 
-        let doh_fallback = doh_state().lock().ok().and_then(|st| {
-            (!st.template.is_empty() && !st.os_doh_active).then(|| st.template.clone())
-        });
-        let mut connect_ip: Option<String> = None;
-        if let Some(doh_url) = doh_fallback {
-            let bare_host = parsed.host.trim_matches(|c| c == '[' || c == ']');
-            let is_local = bare_host.eq_ignore_ascii_case("localhost") || bare_host.parse::<IpAddr>().is_ok();
-            let same_doh_host = ParsedUrl::parse(&doh_url)
-                .is_some_and(|du| du.host.eq_ignore_ascii_case(&parsed.host));
-            if !is_local && !same_doh_host {
-                let ans = resolve_doh_cached(&doh_url, &parsed.host, jar)?;
-                if ans.blocked || ans.ips.is_empty() {
-                    return Err(NetErr { code: ERR_DNS });
-                }
-                if parsed.scheme == "http" {
-                    connect_ip = Some(ans.ips[0].to_string());
-                }
-            }
-        }
+        let connect_ip = doh_fallback_target(&parsed, jar)?;
 
         match winhttp_once(
             &parsed,
             &method,
             body.as_deref(),
             &req_headers,
+            &removed_req,
             &resp_header_ops,
             jar,
             send_creds,
@@ -1381,8 +1484,11 @@ pub fn fetch(
             connect_ip.as_deref(),
             None,
         ) {
-            Ok((resp, Some(loc))) => match req.redirect {
-                RedirectMode::Manual => return Ok(resp),
+            Ok((mut resp, Some(loc))) => match req.redirect {
+                RedirectMode::Manual => {
+                    apply_resp_header_ops(&mut resp, &resp_header_ops);
+                    return Ok(resp);
+                }
                 RedirectMode::Error => return Err(NetErr { code: ERR_CONNECT }),
                 RedirectMode::Follow => {
                     let next = parsed.resolve(&loc).ok_or(NetErr { code: ERR_CONNECT })?;
@@ -1394,7 +1500,7 @@ pub fn fetch(
                     }
                 }
             },
-            Ok((resp, None)) => {
+            Ok((mut resp, None)) => {
                 if use_cache {
                     if sent_conditional && resp.status == 304 {
                         if let Some(mut cached) = http_cache()
@@ -1404,6 +1510,7 @@ pub fn fetch(
                         {
                             cached.final_url = parsed.raw;
                             cached.redirected = redirected;
+                            apply_resp_header_ops(&mut cached, &resp_header_ops);
                             return Ok(cached);
                         }
                     } else if resp.status == 200 {
@@ -1412,6 +1519,7 @@ pub fn fetch(
                         }
                     }
                 }
+                apply_resp_header_ops(&mut resp, &resp_header_ops);
                 return Ok(resp);
             }
             Err(e) => return Err(e),
@@ -1426,6 +1534,7 @@ fn winhttp_once(
     method: &str,
     body: Option<&[u8]>,
     extra_headers: &[(String, String)],
+    removed_req: &HashSet<String>,
     dnr_resp_ops: &[DnrHeaderOp],
     jar: &CookieJar,
     send_creds: bool,
@@ -1477,14 +1586,14 @@ fn winhttp_once(
         }
         if send_creds {
             let cookie_hdr = jar.header_for(url);
-            if !cookie_hdr.is_empty() && !has_header("cookie") {
+            if !cookie_hdr.is_empty() && should_inject_default("cookie", extra_headers, removed_req) {
                 hdr_block.push_str(&format!("Cookie: {cookie_hdr}\r\n"));
             }
         }
-        if !has_header("accept") {
+        if should_inject_default("accept", extra_headers, removed_req) {
             hdr_block.push_str("Accept: text/html,application/xhtml+xml,*/*;q=0.8\r\n");
         }
-        if !has_header("accept-language") {
+        if should_inject_default("accept-language", extra_headers, removed_req) {
             let code = crate::lang::code();
             if code.is_empty() {
                 hdr_block.push_str("Accept-Language: en-US,en;q=0.9\r\n");
@@ -1492,13 +1601,13 @@ fn winhttp_once(
                 hdr_block.push_str(&format!("Accept-Language: {code},en;q=0.9\r\n"));
             }
         }
-        if !has_header("sec-ch-ua") {
-            hdr_block.push_str("Sec-CH-UA: \"Chromium\";v=\"134\", \"Not:A-Brand\";v=\"24\", \"Madify\";v=\"1\"\r\n");
+        if should_inject_default("sec-ch-ua", extra_headers, removed_req) {
+            hdr_block.push_str("Sec-CH-UA: \"Chromium\";v=\"134\", \"Google Chrome\";v=\"134\", \"Madify\";v=\"1\"\r\n");
         }
-        if !has_header("sec-ch-ua-mobile") {
+        if should_inject_default("sec-ch-ua-mobile", extra_headers, removed_req) {
             hdr_block.push_str("Sec-CH-UA-Mobile: ?0\r\n");
         }
-        if !has_header("sec-ch-ua-platform") {
+        if should_inject_default("sec-ch-ua-platform", extra_headers, removed_req) {
             hdr_block.push_str("Sec-CH-UA-Platform: \"Windows\"\r\n");
         }
         for (k, v) in extra_headers {
@@ -1529,10 +1638,14 @@ fn winhttp_once(
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(200);
         let raw_hdrs = query_header(req, WINHTTP_QUERY_RAW_HEADERS_CRLF).unwrap_or_default();
-        let (status_text, mut headers) = parse_raw_headers(&raw_hdrs);
-        if !dnr_resp_ops.is_empty() {
-            apply_header_ops(&mut headers, dnr_resp_ops);
-        }
+        let (status_text, headers) = parse_raw_headers(&raw_hdrs);
+        let eff_headers = if dnr_resp_ops.is_empty() {
+            None
+        } else {
+            let mut cloned = headers.clone();
+            apply_header_ops(&mut cloned, dnr_resp_ops);
+            Some(cloned)
+        };
 
         let content_type = headers
             .iter()
@@ -1560,9 +1673,8 @@ fn winhttp_once(
             .unwrap_or_default();
 
         if send_creds {
-            let set_cookies: Vec<String> = if !dnr_resp_ops.is_empty() {
-                headers
-                    .iter()
+            let set_cookies: Vec<String> = if let Some(ref eff) = eff_headers {
+                eff.iter()
                     .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
                     .map(|(_, v)| v.clone())
                     .collect()
@@ -1575,7 +1687,8 @@ fn winhttp_once(
         }
 
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            let loc = headers
+            let loc_hdrs = eff_headers.as_deref().unwrap_or(&headers);
+            let loc = loc_hdrs
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("location"))
                 .map(|(_, v)| v.clone())
@@ -1754,6 +1867,7 @@ pub fn spawn_websocket(
         }
     };
     if NET_ADBLOCK.load(Ordering::Relaxed) && is_blocked(&parsed.raw) {
+        record_blocked();
         on_event(WsEvent::Error("WebSocket blocked".into()));
         let (tx, _rx) = mpsc::channel();
         return tx;
@@ -1779,8 +1893,17 @@ pub fn spawn_websocket(
                 return;
             }
         };
+        let empty_jar = CookieJar::default();
+        let connect_ip = match doh_fallback_target(&parsed, &empty_jar) {
+            Ok(ip) => ip,
+            Err(e) => {
+                emit_ws(&cb, WsEvent::Error(format!("WebSocket DNS failed: {}", e.code)));
+                return;
+            }
+        };
+        let target_host = connect_ip.as_deref().unwrap_or(parsed.host.as_str());
         let (ws_handle, selected_proto) = unsafe {
-            let conn = WinHttpConnect(session, &HSTRING::from(parsed.host.as_str()), port, 0);
+            let conn = WinHttpConnect(session, &HSTRING::from(target_host), port, 0);
             if conn.is_null() {
                 let code = windows::Win32::Foundation::GetLastError().0;
                 emit_ws(&cb, WsEvent::Error(format!("WebSocket connect failed: {code}")));
@@ -1814,6 +1937,14 @@ pub fn spawn_websocket(
                 return;
             }
             let mut hdrs = String::new();
+            if connect_ip.is_some() {
+                let default_port = if is_secure { 443 } else { 80 };
+                if port == default_port {
+                    hdrs.push_str(&format!("Host: {}\r\n", parsed.host));
+                } else {
+                    hdrs.push_str(&format!("Host: {}:{port}\r\n", parsed.host));
+                }
+            }
             if let Some(o) = &origin_hdr {
                 hdrs.push_str(&format!("Origin: {o}\r\n"));
             }
@@ -2154,6 +2285,9 @@ impl DlOp {
             .filter(|s| !s.is_empty())
             .map(sanitize_name)
             .unwrap_or_else(|| {
+                if url.trim_start().to_ascii_lowercase().starts_with("data:") {
+                    return "download.bin".into();
+                }
                 url.split(['?', '#'])
                     .next()
                     .unwrap_or(url)
@@ -2179,6 +2313,40 @@ impl DlOp {
             referer,
         });
         spawn_dl(dl.clone(), false);
+        Self(dl)
+    }
+
+    #[allow(dead_code)]
+    pub fn start_bytes(url: &str, suggested: Option<&str>, bytes: Vec<u8>) -> Self {
+        let fname = suggested
+            .filter(|s| !s.is_empty())
+            .map(sanitize_name)
+            .unwrap_or_else(|| "download.bin".into());
+        let dest = unique_path(&downloads_dir(), &fname);
+        let len = bytes.len() as i64;
+        let dl = Arc::new(NativeDl {
+            url: url.to_string(),
+            path: Mutex::new(dest),
+            got: AtomicI64::new(0),
+            total: AtomicI64::new(len),
+            state: AtomicU8::new(DL_RUN),
+            why: Mutex::new(""),
+            paused: AtomicBool::new(false),
+            canceled: AtomicBool::new(false),
+            can_resume: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            jar: None,
+            referer: None,
+        });
+        match write_bytes_dl(&dl, &bytes, "") {
+            Ok(()) => dl.state.store(DL_DONE, Ordering::Release),
+            Err(why) => {
+                if let Ok(mut w) = dl.why.lock() {
+                    *w = why;
+                }
+                dl.state.store(DL_STOPPED, Ordering::Release);
+            }
+        }
         Self(dl)
     }
 
@@ -2305,11 +2473,70 @@ fn resolve_resume_offset(
     }
 }
 
+fn finalize_dl_file(dl: &NativeDl, part_path: &Path, dst: PathBuf, source_host: &str) -> Result<(), &'static str> {
+    write_zone_identifier(part_path, source_host);
+    let final_dst = if dst.exists() {
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        let fname = dst
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download.bin");
+        let fresh = unique_path(parent, fname);
+        if let Ok(mut p) = dl.path.lock() {
+            *p = fresh.clone();
+        }
+        fresh
+    } else {
+        dst
+    };
+    std::fs::rename(part_path, &final_dst).map_err(|_| "Berkas gagal ditulis")
+}
+
+fn write_bytes_dl(dl: &NativeDl, bytes: &[u8], source_host: &str) -> Result<(), &'static str> {
+    let dst = dl.path.lock().map_err(|_| "Berkas gagal ditulis")?.clone();
+    let part_path = crdownload_path(&dst);
+    let mut file = std::fs::File::create(&part_path).map_err(|_| "Berkas gagal ditulis")?;
+    file.write_all(bytes).map_err(|_| "Berkas gagal ditulis")?;
+    file.flush().map_err(|_| "Berkas gagal ditulis")?;
+    drop(file);
+    let len = bytes.len() as i64;
+    dl.got.store(len, Ordering::Relaxed);
+    dl.total.store(len, Ordering::Relaxed);
+    finalize_dl_file(dl, &part_path, dst, source_host)
+}
+
 fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
     let parsed = ParsedUrl::parse(&dl.url).ok_or("Alamat tidak valid")?;
+    match parsed.scheme.as_str() {
+        "data" => {
+            dl.can_resume.store(false, Ordering::Relaxed);
+            let (_, bytes) = parsed.decode_data().ok_or("Alamat tidak valid")?;
+            return write_bytes_dl(dl, &bytes, "");
+        }
+        "file" => {
+            dl.can_resume.store(false, Ordering::Relaxed);
+            let src = parsed.to_file_path().ok_or("Alamat tidak valid")?;
+            let dst = dl.path.lock().map_err(|_| "Berkas gagal ditulis")?.clone();
+            let part_path = crdownload_path(&dst);
+            let copied = std::fs::copy(&src, &part_path).map_err(|_| "Berkas gagal ditulis")?;
+            let len = copied.min(i64::MAX as u64) as i64;
+            dl.got.store(len, Ordering::Relaxed);
+            dl.total.store(len, Ordering::Relaxed);
+            return finalize_dl_file(dl, &part_path, dst, "");
+        }
+        "http" | "https" => {}
+        _ => {
+            dl.can_resume.store(false, Ordering::Relaxed);
+            return Err("Alamat tidak valid");
+        }
+    }
+    let empty_jar = CookieJar::default();
+    let jar_ref = dl.jar.as_deref().unwrap_or(&empty_jar);
+    let connect_ip = doh_fallback_target(&parsed, jar_ref).map_err(|_| "Alamat ini tidak ditemukan")?;
+    let target_host = connect_ip.as_deref().unwrap_or(parsed.host.as_str());
     unsafe {
         let session = shared_session().map_err(|_| "Koneksi terputus")?;
-        let conn = WinHttpConnect(session, &HSTRING::from(parsed.host.as_str()), parsed.effective_port(), 0);
+        let conn = WinHttpConnect(session, &HSTRING::from(target_host), parsed.effective_port(), 0);
         if conn.is_null() {
             return Err("Koneksi terputus");
         }
@@ -2322,6 +2549,15 @@ fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
         let _req = HttpHandle(req);
         let _ = WinHttpSetTimeouts(req, 15_000, 15_000, 15_000, 30_000);
         let mut hdrs = String::new();
+        if connect_ip.is_some() {
+            let port = parsed.effective_port();
+            let default_port = if parsed.scheme == "https" { 443 } else { 80 };
+            if port == default_port {
+                hdrs.push_str(&format!("Host: {}\r\n", parsed.host));
+            } else {
+                hdrs.push_str(&format!("Host: {}:{port}\r\n", parsed.host));
+            }
+        }
         let initial_dst = dl.path.lock().map_err(|_| "Berkas gagal ditulis")?.clone();
         let initial_part = crdownload_path(&initial_dst);
         let offset = if resume {
@@ -2442,23 +2678,7 @@ fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
         }
         file.flush().map_err(|_| "Berkas gagal ditulis")?;
         drop(file);
-        write_zone_identifier(&part_path, &parsed.host);
-        let final_dst = if dst.exists() {
-            let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-            let fname = dst
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("download.bin");
-            let fresh = unique_path(parent, fname);
-            if let Ok(mut p) = dl.path.lock() {
-                *p = fresh.clone();
-            }
-            fresh
-        } else {
-            dst
-        };
-        std::fs::rename(&part_path, &final_dst).map_err(|_| "Berkas gagal ditulis")?;
-        Ok(())
+        finalize_dl_file(dl, &part_path, dst, &parsed.host)
     }
 }
 
@@ -2948,5 +3168,108 @@ mod tests {
         assert!(tx.send(WsOut::Text("ping".into())).is_err());
         let errs = seen.lock().unwrap();
         assert_eq!(errs.as_slice(), ["WebSocket blocked"]);
+    }
+
+    #[test]
+    fn fetch_supports_about_blank_and_srcdoc() {
+        let jar = CookieJar::new(None);
+        for url in ["about:blank", "about:srcdoc", "ABOUT:BLANK#top"] {
+            let resp = fetch(&HttpRequest::get(url), &jar, None, false, None, "main_frame", &|| {}).unwrap();
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.content_type, "text/html; charset=utf-8");
+            assert!(resp.body.is_empty());
+        }
+        assert_eq!(fetch(&HttpRequest::get("about:unknown"), &jar, None, false, None, "main_frame", &|| {}).unwrap_err().code, 404);
+    }
+
+    #[test]
+    fn dnr_remove_blocks_winhttp_default_injection() {
+        let ops = vec![
+            DnrHeaderOp { header: "Cookie".into(), operation: "remove".into(), value: None },
+            DnrHeaderOp { header: "Accept-Language".into(), operation: "remove".into(), value: None },
+            DnrHeaderOp { header: "Sec-CH-UA".into(), operation: "remove".into(), value: None },
+            DnrHeaderOp { header: "Accept".into(), operation: "remove".into(), value: None },
+            DnrHeaderOp { header: "Accept".into(), operation: "set".into(), value: Some("application/json".into()) },
+        ];
+        let removed = collect_removed_headers(&ops);
+        let mut req_headers = vec![("Cookie".into(), "sid=1".into())];
+        apply_header_ops(&mut req_headers, &ops);
+        assert!(!should_inject_default("cookie", &req_headers, &removed));
+        assert!(!should_inject_default("accept-language", &req_headers, &removed));
+        assert!(!should_inject_default("sec-ch-ua", &req_headers, &removed));
+        assert!(!should_inject_default("accept", &req_headers, &removed));
+        assert!(should_inject_default("sec-ch-ua-platform", &req_headers, &removed));
+    }
+
+    #[test]
+    fn dnr_resp_headers_apply_on_cache_hit_without_polluting_cache() {
+        let now = Instant::now();
+        let mut cache = HttpCache::new(4096);
+        let url = "https://example.com/cached.txt";
+        let raw = make_resp(url, 200, vec![("cache-control", "max-age=60"), ("content-type", "text/plain")], b"ok");
+        cache.store(url, &raw, now);
+
+        let ops = vec![
+            DnrHeaderOp { header: "X-Frame-Options".into(), operation: "set".into(), value: Some("DENY".into()) },
+            DnrHeaderOp { header: "Content-Type".into(), operation: "set".into(), value: Some("text/html".into()) },
+        ];
+        let CacheLookup::Fresh(mut hit) = cache.lookup(url, now + Duration::from_secs(5)) else {
+            panic!("expected fresh cache hit");
+        };
+        apply_resp_header_ops(&mut hit, &ops);
+        assert_eq!(hit.content_type, "text/html");
+        assert_eq!(header_value(&hit.headers, "x-frame-options").as_deref(), Some("DENY"));
+
+        let CacheLookup::Fresh(raw_again) = cache.lookup(url, now + Duration::from_secs(6)) else {
+            panic!("expected unmutated fresh cache hit");
+        };
+        assert_eq!(raw_again.content_type, "text/plain");
+        assert_eq!(header_value(&raw_again.headers, "x-frame-options"), None);
+    }
+
+    #[test]
+    fn cookie_jar_http_only_is_path_scoped_for_document_writes() {
+        let jar = CookieJar::new(None);
+        let admin = ParsedUrl::parse("https://example.com/admin/panel").unwrap();
+        jar.ingest_set_cookie(&admin, "sid=secret; Path=/admin; HttpOnly");
+        jar.set_from_document("https://example.com/", "sid=public");
+        let root_hdr = jar.header_for(&ParsedUrl::parse("https://example.com/").unwrap());
+        assert!(root_hdr.contains("sid=public"));
+        jar.set_from_document("https://example.com/", "sid=hijack; Path=/admin");
+        jar.set_from_document("https://example.com/admin/settings", "sid=hijack2");
+        let admin_hdr = jar.header_for(&admin);
+        assert!(admin_hdr.contains("sid=secret"));
+        assert!(!admin_hdr.contains("hijack"));
+    }
+
+    #[test]
+    fn dl_start_bytes_and_data_url_download() {
+        let unique = format!("madify-bytes-{}.txt", std::process::id());
+        let op = DlOp::start_bytes("blob:https://example.com/1", Some(&unique), b"hello bytes".to_vec());
+        let (path, got, total, state, why) = op.snapshot();
+        assert_eq!(state, DL_STATE_DONE, "why={why}");
+        assert_eq!((got, total), (11, 11));
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello bytes");
+        let _ = std::fs::remove_file(&path);
+
+        let data_name = format!("madify-data-{}.txt", std::process::id());
+        let data_op = DlOp::start("data:text/plain;base64,SGVsbG8h", Some(&data_name), None, None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && data_op.snapshot().3 == DL_RUN {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (dpath, dgot, dtotal, dstate, dwhy) = data_op.snapshot();
+        assert_eq!(dstate, DL_STATE_DONE, "why={dwhy}");
+        assert_eq!((dgot, dtotal), (6, 6));
+        assert_eq!(std::fs::read(&dpath).unwrap(), b"Hello!");
+        let _ = std::fs::remove_file(&dpath);
+    }
+
+    #[test]
+    fn blocked_counter_increments_on_ws_block() {
+        set_adblock(true);
+        let before = blocked_total();
+        let _ = spawn_websocket("wss://doubleclick.net/pixel", &[], None, None, Box::new(|_| {}));
+        assert!(blocked_total() > before);
     }
 }

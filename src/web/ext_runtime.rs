@@ -26,8 +26,8 @@ pub struct TabSnap {
 
 #[derive(Clone, Debug)]
 pub enum HostCmd {
-    TabCreate { url: String, active: bool },
-    TabUpdate { tab_id: Option<u64>, url: Option<String>, active: Option<bool>, pinned: Option<bool>, muted: Option<bool> },
+    TabCreate { url: String, active: bool, reply_id: u64 },
+    TabUpdate { tab_id: Option<u64>, url: Option<String>, active: Option<bool>, pinned: Option<bool>, muted: Option<bool>, reply_id: u64 },
     TabRemove { tab_ids: Vec<u64> },
     TabReload { tab_id: Option<u64> },
     TabBack { tab_id: Option<u64> },
@@ -36,14 +36,15 @@ pub enum HostCmd {
     OpenOptions { ext_id: String },
     ActionClicked { ext_id: String },
     ActionUpdated,
-    Download { url: String, filename: Option<String> },
-    InjectScript { ext_id: String, tab_id: u64, js: String, world: String },
+    Download { url: String, filename: Option<String>, reply_id: u64 },
+    InjectScript { ext_id: String, tab_id: u64, js: String, world: String, reply_id: u64 },
     InjectCss { ext_id: String, tab_id: u64, css: String },
-    RemoveCss { ext_id: String, tab_id: u64 },
+    RemoveCss { ext_id: String, tab_id: u64, css_key: Option<String> },
     StorageChanged { ext_id: String, area: String, changes: Value },
     Notify { title: String, message: String },
-    BookmarkCreate { title: String, url: String },
-    BookmarkRemove { id: String },
+    BookmarkCreate { title: String, url: String, folder: String, reply_id: u64 },
+    BookmarkRemove { id: String, reply_id: u64 },
+    CaptureVisibleTab { tab_id: Option<u64>, format: String, reply_id: u64 },
     HistoryDeleteUrl { url: String },
     HistoryDeleteAll,
     DownloadAct { id: u64, act: u8 },
@@ -248,6 +249,7 @@ struct LoadedExt {
     popup_page: String,
     service_worker: String,
     service_worker_module: bool,
+    bg_scripts: Vec<String>,
     permissions: Vec<String>,
     optional_granted: HashSet<String>,
     content_scripts: Vec<ContentScriptRule>,
@@ -349,16 +351,17 @@ impl ExtRuntime {
             .unwrap_or(Value::Null)
     }
 
-    pub fn sync(&self, want: &[(String, PathBuf, bool, bool)]) -> (Vec<(String, String)>, Vec<String>) {
+    pub fn sync(&self, want: &[(String, PathBuf, bool, bool)]) -> (Vec<(String, Vec<String>)>, Vec<String>, Vec<(String, String)>) {
         let mut g = match self.inner.lock() {
             Ok(g) => g,
-            Err(_) => return (Vec::new(), Vec::new()),
+            Err(_) => return (Vec::new(), Vec::new(), Vec::new()),
         };
         let first_sync = !g.initialized;
         g.initialized = true;
         let data_dir = g.data_dir.clone();
         let locale = g.locale.clone();
         let mut added = Vec::new();
+        let mut failed = Vec::new();
         for (id, dir, on, gone) in want {
             if *gone {
                 g.exts.remove(id);
@@ -368,20 +371,50 @@ impl ExtRuntime {
                 ext.on = *on;
                 continue;
             }
-            if let Ok(ext) = load_ext_from_dir(id, dir, &data_dir, &locale, *on) {
-                g.exts.insert(id.clone(), ext);
-                if !first_sync {
-                    added.push(id.clone());
+            match load_ext_from_dir(id, dir, &data_dir, &locale, *on) {
+                Ok(ext) => {
+                    g.exts.insert(id.clone(), ext);
+                    if !first_sync {
+                        added.push(id.clone());
+                    }
                 }
+                Err(e) => failed.push((id.clone(), e)),
             }
         }
         let bg = g
             .exts
             .values()
-            .filter(|e| e.on && !e.service_worker.is_empty())
-            .map(|e| (e.id.clone(), e.service_worker.clone()))
+            .filter(|e| e.on)
+            .filter_map(|e| {
+                let scripts = bg_entries_for(e);
+                (!scripts.is_empty()).then(|| (e.id.clone(), scripts))
+            })
             .collect();
-        (bg, added)
+        (bg, added, failed)
+    }
+
+    pub fn bg_entry_scripts(&self, id: &str) -> Vec<String> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.exts.get(id).map(bg_entries_for))
+            .unwrap_or_default()
+    }
+
+    pub fn ext_ids_enabled(&self) -> HashSet<String> {
+        self.inner
+            .lock()
+            .map(|g| g.exts.values().filter(|e| e.on).map(|e| e.id.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn user_script_world_config(&self, ext_id: &str, world_id: &str) -> (String, bool) {
+        let Ok(g) = self.inner.lock() else { return (String::new(), false) };
+        let Some(ext) = g.exts.get(ext_id) else { return (String::new(), false) };
+        let Some(cfg) = ext.user_script_worlds.get(world_id) else { return (String::new(), false) };
+        let csp = cfg["csp"].as_str().unwrap_or("").to_string();
+        let messaging = cfg["messaging"].as_bool().unwrap_or(false);
+        (csp, messaging)
     }
 
     pub fn reload_one(&self, id: &str, dir: &Path, on: bool) -> Result<Option<String>, String> {
@@ -420,7 +453,7 @@ impl ExtRuntime {
             .unwrap_or_default()
     }
 
-    pub fn badge_for(&self, ext_id: &str, tab_id: Option<u64>) -> Option<(String, u32)> {
+    pub fn badge_for(&self, ext_id: &str, tab_id: Option<u64>) -> Option<(String, u32, u32)> {
         let g = self.inner.lock().ok()?;
         let e = g.exts.get(ext_id)?;
         let txt = tab_id
@@ -432,7 +465,18 @@ impl ExtRuntime {
         let col = tab_id
             .and_then(|id| e.action.tab_badge_color.get(&id).copied())
             .unwrap_or(if e.action.badge_color != 0 { e.action.badge_color } else { 0xffe0_3e3e });
-        Some((txt.clone(), col))
+        let text_col_s = tab_id
+            .and_then(|id| e.action.tab_badge_text_color.get(&id))
+            .map(String::as_str)
+            .unwrap_or(e.action.badge_text_color.as_str());
+        let text_col = if text_col_s.is_empty() {
+            0xffff_ffff
+        } else {
+            crate::web::css::parse_color(text_col_s)
+                .map(|c| c.argb())
+                .unwrap_or(0xffff_ffff)
+        };
+        Some((txt.clone(), col, text_col))
     }
 
     pub fn popup_for(&self, ext_id: &str, tab_id: Option<u64>) -> Option<String> {
@@ -442,7 +486,7 @@ impl ExtRuntime {
             .and_then(|id| e.action.tab_popup.get(&id))
             .map(String::as_str)
             .unwrap_or(e.popup_page.as_str());
-        (!p.is_empty()).then(|| p.to_string())
+        Some(p.to_string())
     }
 
     pub fn clear_tab_action_state(&self, tab_id: u64) {
@@ -579,12 +623,14 @@ impl ExtRuntime {
             Ok(g) => g,
             Err(_) => return Vec::new(),
         };
+        let locale = g.locale.clone();
         let mut out = Vec::new();
         for ext in g.exts.values().filter(|e| e.on) {
             let mut css_iso = Vec::new();
             let mut js_iso = Vec::new();
             let mut js_user = Vec::new();
             let mut js_main = Vec::new();
+            let mut ext_msgs: Option<HashMap<String, String>> = None;
             for rule in ext.content_scripts.iter().chain(ext.dynamic_scripts.iter()) {
                 let run_at = if rule.run_at.is_empty() { "document_idle" } else { rule.run_at.as_str() };
                 if run_at != phase || !matches_content_script(rule, url) {
@@ -593,7 +639,13 @@ impl ExtRuntime {
                 for rel in &rule.css {
                     if let Some(bytes) = read_ext_file(&ext.dir, rel) {
                         if let Ok(text) = String::from_utf8(bytes) {
-                            css_iso.push(text);
+                            let localized = if text.contains("__MSG_") {
+                                let msgs = ext_msgs.get_or_insert_with(|| locales_to_msgs(&ext.locales, &ext.id, &locale));
+                                localize_text_with_msgs(&ext.id, &locale, msgs, &text)
+                            } else {
+                                text
+                            };
+                            css_iso.push(localized);
                         }
                     }
                 }
@@ -731,7 +783,17 @@ impl ExtRuntime {
     pub fn i18n_message(&self, ext_id: &str, key: &str, subs: &[String]) -> String {
         let Ok(g) = self.inner.lock() else { return String::new() };
         let Some(ext) = g.exts.get(ext_id) else { return String::new() };
-        resolve_i18n_msg(&ext.locales, key, subs).unwrap_or_default()
+        resolve_i18n_msg_ctx(&ext.locales, ext_id, &g.locale, key, subs).unwrap_or_default()
+    }
+
+    pub fn localize_css(&self, ext_id: &str, css: &str) -> String {
+        if !css.contains("__MSG_") {
+            return css.to_string();
+        }
+        let Ok(g) = self.inner.lock() else { return css.to_string() };
+        let Some(ext) = g.exts.get(ext_id) else { return css.to_string() };
+        let msgs = locales_to_msgs(&ext.locales, ext_id, &g.locale);
+        localize_text_with_msgs(ext_id, &g.locale, &msgs, css)
     }
 
     pub fn handle_rpc(
@@ -741,13 +803,26 @@ impl ExtRuntime {
         args: Value,
         emit_host: &mut dyn FnMut(HostCmd),
     ) -> Result<Value, String> {
+        self.handle_rpc_with_reply(ext_id, method, args, None, 0, emit_host)
+            .map(|o| o.unwrap_or(Value::Null))
+    }
+
+    pub fn handle_rpc_with_reply(
+        &self,
+        ext_id: &str,
+        method: &str,
+        args: Value,
+        caller_tab_id: Option<u64>,
+        reply_id: u64,
+        emit_host: &mut dyn FnMut(HostCmd),
+    ) -> Result<Option<Value>, String> {
         for api in UNSUPPORTED_APIS {
             if method.starts_with(&format!("{api}.")) {
                 return Err(format!("501 NOT_IMPLEMENTED: chrome.{method} is not supported on Madify Engine"));
             }
         }
         if let Some(rest) = method.strip_prefix("cookies.") {
-            return self.handle_cookies(rest, args);
+            return self.handle_cookies(rest, args).map(Some);
         }
 
         let mut g = self.inner.lock().map_err(|_| "extension runtime lock poisoned".to_string())?;
@@ -755,7 +830,7 @@ impl ExtRuntime {
             return Err(format!("extension {ext_id} not loaded"));
         }
 
-        match method {
+        let out: Result<Value, String> = match method {
             "runtime.openOptionsPage" => {
                 emit_host(HostCmd::OpenOptions { ext_id: ext_id.into() });
                 Ok(Value::Null)
@@ -876,11 +951,30 @@ impl ExtRuntime {
                 let id = args["tabId"].as_u64().or_else(|| args.as_u64()).unwrap_or(0);
                 g.tabs.iter().find(|t| t.id == id).map(tab_to_json).ok_or_else(|| "tab not found".into())
             }
-            "tabs.getCurrent" => Ok(g.tabs.iter().find(|t| t.active).map(tab_to_json).unwrap_or(Value::Null)),
+            "tabs.getCurrent" => Ok(match caller_tab_id {
+                Some(tid) if tid != u64::MAX => g.tabs.iter().find(|t| t.id == tid).map(tab_to_json).unwrap_or(Value::Null),
+                _ => Value::Null,
+            }),
+            "tabs.captureVisibleTab" => {
+                let tab_id = args["tabId"].as_u64();
+                let fmt_raw = args["format"]
+                    .as_str()
+                    .or_else(|| args["options"]["format"].as_str())
+                    .unwrap_or("png");
+                let format = if fmt_raw.eq_ignore_ascii_case("jpeg") || fmt_raw.eq_ignore_ascii_case("jpg") {
+                    "jpeg".to_string()
+                } else {
+                    "png".to_string()
+                };
+                emit_host(HostCmd::CaptureVisibleTab { tab_id, format, reply_id });
+                if reply_id != 0 { return Ok(None); }
+                Ok(Value::Null)
+            }
             "tabs.create" => {
                 let url = args["url"].as_str().unwrap_or("madify://home").to_string();
                 let active = args["active"].as_bool().unwrap_or(true);
-                emit_host(HostCmd::TabCreate { url: url.clone(), active });
+                emit_host(HostCmd::TabCreate { url: url.clone(), active, reply_id });
+                if reply_id != 0 { return Ok(None); }
                 Ok(json!({ "url": url, "active": active }))
             }
             "tabs.update" => {
@@ -889,7 +983,8 @@ impl ExtRuntime {
                 let active = args["active"].as_bool();
                 let pinned = args["pinned"].as_bool();
                 let muted = args["muted"].as_bool();
-                emit_host(HostCmd::TabUpdate { tab_id, url, active, pinned, muted });
+                emit_host(HostCmd::TabUpdate { tab_id, url, active, pinned, muted, reply_id });
+                if reply_id != 0 { return Ok(None); }
                 Ok(tab_id
                     .and_then(|id| g.tabs.iter().find(|t| t.id == id))
                     .or_else(|| g.tabs.iter().find(|t| t.active))
@@ -958,7 +1053,9 @@ impl ExtRuntime {
                     tab_id,
                     js,
                     world,
+                    reply_id,
                 });
+                if reply_id != 0 { return Ok(None); }
                 Ok(json!([]))
             }
             "scripting.insertCSS" => {
@@ -978,7 +1075,8 @@ impl ExtRuntime {
             }
             "scripting.removeCSS" => {
                 let tab_id = args["target"]["tabId"].as_u64().unwrap_or(0);
-                emit_host(HostCmd::RemoveCss { ext_id: ext_id.into(), tab_id });
+                let css_key = css_injection_key(args["css"].as_str(), args["files"].as_array().map(Vec::as_slice));
+                emit_host(HostCmd::RemoveCss { ext_id: ext_id.into(), tab_id, css_key: Some(css_key) });
                 Ok(Value::Null)
             }
             "scripting.registerContentScripts" => {
@@ -1346,7 +1444,8 @@ impl ExtRuntime {
                 let Some(url) = args["url"].as_str().map(String::from) else {
                     return Err("url required".into());
                 };
-                emit_host(HostCmd::Download { url, filename: args["filename"].as_str().map(String::from) });
+                emit_host(HostCmd::Download { url, filename: args["filename"].as_str().map(String::from), reply_id });
+                if reply_id != 0 { return Ok(None); }
                 Ok(json!(1))
             }
             "downloads.search" => {
@@ -1389,6 +1488,8 @@ impl ExtRuntime {
                     .or_else(|| args["parentId"].as_str().and_then(|p| p.strip_prefix("folder:")))
                     .unwrap_or("")
                     .to_string();
+                emit_host(HostCmd::BookmarkCreate { title: title.clone(), url: url.clone(), folder: folder.clone(), reply_id });
+                if reply_id != 0 { return Ok(None); }
                 let next_id = g
                     .bookmarks
                     .iter()
@@ -1407,7 +1508,6 @@ impl ExtRuntime {
                     "folder": folder,
                     "index": index,
                 }));
-                emit_host(HostCmd::BookmarkCreate { title: title.clone(), url: url.clone() });
                 let mut node = json!({
                     "id": id,
                     "parentId": parent_id,
@@ -1424,12 +1524,16 @@ impl ExtRuntime {
                 if id.is_empty() {
                     return Err("id required".into());
                 }
+                if reply_id != 0 {
+                    emit_host(HostCmd::BookmarkRemove { id, reply_id });
+                    return Ok(None);
+                }
                 let before = g.bookmarks.len();
                 g.bookmarks.retain(|b| b["id"].as_str() != Some(id.as_str()));
                 if g.bookmarks.len() == before {
                     return Err(format!("Can't find bookmark for id {id}"));
                 }
-                emit_host(HostCmd::BookmarkRemove { id });
+                emit_host(HostCmd::BookmarkRemove { id, reply_id: 0 });
                 Ok(Value::Null)
             }
             "history.search" => {
@@ -1510,7 +1614,8 @@ impl ExtRuntime {
                 Ok(Value::Object(out))
             }
             _ => Err(format!("501 NOT_IMPLEMENTED: chrome.{method} is not implemented on Madify Engine")),
-        }
+        };
+        out.map(Some)
     }
 
     fn handle_cookies(&self, sub: &str, args: Value) -> Result<Value, String> {
@@ -1582,14 +1687,120 @@ fn parse_badge_color(v: &Value) -> u32 {
     0xffe0_3e3e
 }
 
+fn bg_entries_for(ext: &LoadedExt) -> Vec<String> {
+    if !ext.service_worker.is_empty() {
+        vec![ext.service_worker.clone()]
+    } else {
+        ext.bg_scripts.clone()
+    }
+}
+
+fn css_injection_key(css: Option<&str>, files: Option<&[Value]>) -> String {
+    let mut has_input = false;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    if let Some(c) = css.filter(|s| !s.is_empty()) {
+        has_input = true;
+        feed(&mut h, b"css:");
+        feed(&mut h, c.as_bytes());
+        feed(&mut h, &[0]);
+    }
+    if let Some(arr) = files {
+        for f in arr.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()) {
+            has_input = true;
+            feed(&mut h, b"file:");
+            feed(&mut h, f.as_bytes());
+            feed(&mut h, &[0]);
+        }
+    }
+    if has_input {
+        format!("__inject_{h:016x}__")
+    } else {
+        "__inject__".to_string()
+    }
+}
+
+fn resolve_rel_path(base_dir: &str, raw: &str) -> Option<String> {
+    let trimmed = raw.trim().split(['?', '#']).next().unwrap_or("");
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.contains(':')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if !trimmed.starts_with('/') && !base_dir.is_empty() {
+        for seg in base_dir.split('/').filter(|s| !s.is_empty() && *s != ".") {
+            parts.push(seg);
+        }
+    }
+    for seg in trimmed.trim_start_matches('/').split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    let joined = parts.join("/");
+    is_safe_rel_path(&joined).then_some(joined)
+}
+
+fn extract_bg_page_scripts(html: &str, base_dir: &str) -> Vec<String> {
+    let doc = crate::web::html::parse_html(html);
+    let mut out = Vec::new();
+    let mut stack = vec![doc.root];
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.nodes.get(id.0) else { continue };
+        if let crate::web::dom::NodeKind::Element(el) = &node.kind {
+            if el.tag.eq_ignore_ascii_case("script") {
+                if let Some(src) = el.get_attr("src") {
+                    if let Some(rel) = resolve_rel_path(base_dir, src) {
+                        out.push(rel);
+                    }
+                }
+            }
+        }
+        for &child in node.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    out
+}
+
 fn load_ext_from_dir(id: &str, dir: &Path, data_dir: &Path, locale: &str, on: bool) -> Result<LoadedExt, String> {
     let manifest_raw = std::fs::read(dir.join("manifest.json")).map_err(|e| e.to_string())?;
-    let manifest: Value = serde_json::from_slice(manifest_raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&manifest_raw)).map_err(|e| e.to_string())?;
-    if manifest["manifest_version"].as_u64() != Some(3) {
-        return Err("Only Manifest V3 extensions are supported".into());
+    let mut manifest: Value = serde_json::from_slice(manifest_raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&manifest_raw)).map_err(|e| e.to_string())?;
+    let mv = manifest["manifest_version"].as_u64().unwrap_or(0);
+    if mv != 2 && mv != 3 {
+        return Err("Only Manifest V2 and V3 extensions are supported".into());
     }
     let default_locale = manifest["default_locale"].as_str().unwrap_or("en").to_string();
     let locales = load_locales(dir, locale, &default_locale);
+    let msgs = locales_to_msgs(&locales, id, locale);
+    localize_json_value(&mut manifest, id, locale, &msgs);
+    if manifest.get("action").is_none_or(Value::is_null) {
+        let src = manifest.get("browser_action").or_else(|| manifest.get("page_action")).cloned();
+        if let Some(Value::Object(src_obj)) = src {
+            let mut act = serde_json::Map::new();
+            for k in ["default_popup", "default_title", "default_icon"] {
+                if let Some(v) = src_obj.get(k) {
+                    act.insert(k.to_string(), v.clone());
+                }
+            }
+            if let Some(root) = manifest.as_object_mut() {
+                root.insert("action".into(), Value::Object(act));
+            }
+        }
+    }
     let list_str = |v: &Value| -> Vec<String> {
         v.as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect()
     };
@@ -1637,10 +1848,28 @@ fn load_ext_from_dir(id: &str, dir: &Path, data_dir: &Path, locale: &str, on: bo
     let popup_page = manifest["action"]["default_popup"].as_str().unwrap_or("").trim_start_matches('/').to_string();
     let service_worker = manifest["background"]["service_worker"].as_str().unwrap_or("").trim_start_matches('/').to_string();
     let service_worker_module = manifest["background"]["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("module"));
+    let mut bg_scripts = Vec::new();
+    if service_worker.is_empty() {
+        for s in list_str(&manifest["background"]["scripts"]) {
+            let clean = s.trim_start_matches('/').to_string();
+            if !clean.is_empty() {
+                bg_scripts.push(clean);
+            }
+        }
+        if bg_scripts.is_empty() {
+            if let Some(page) = manifest["background"]["page"].as_str() {
+                let page_clean = page.trim_start_matches('/');
+                if let Some(bytes) = read_ext_file(dir, page_clean) {
+                    if let Ok(html) = String::from_utf8(bytes) {
+                        let base_dir = page_clean.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                        bg_scripts = extract_bg_page_scripts(&html, base_dir);
+                    }
+                }
+            }
+        }
+    }
     #[cfg(test)]
-    let raw_name = manifest["name"].as_str().unwrap_or(id);
-    #[cfg(test)]
-    let name = resolve_i18n_msg(&locales, raw_name, &[]).unwrap_or_else(|| raw_name.to_string());
+    let name = manifest["name"].as_str().unwrap_or(id).to_string();
 
     Ok(LoadedExt {
         id: id.into(),
@@ -1653,6 +1882,7 @@ fn load_ext_from_dir(id: &str, dir: &Path, data_dir: &Path, locale: &str, on: bo
         popup_page: popup_page.clone(),
         service_worker,
         service_worker_module,
+        bg_scripts,
         permissions,
         optional_granted: HashSet::new(),
         content_scripts,
@@ -1694,8 +1924,36 @@ fn load_locales(dir: &Path, locale: &str, default_locale: &str) -> HashMap<Strin
     map
 }
 
-pub fn resolve_i18n_msg(locales: &HashMap<String, Value>, key: &str, subs: &[String]) -> Option<String> {
+fn is_rtl_locale(locale: &str) -> bool {
+    let lang = locale.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
+    matches!(lang.as_str(), "ar" | "fa" | "he" | "iw" | "ur" | "ps" | "sd" | "ug" | "yi")
+}
+
+fn predefined_i18n_msg(name: &str, ext_id: &str, locale: &str) -> Option<String> {
+    let ui_locale = locale.replace('-', "_");
+    let rtl = is_rtl_locale(&ui_locale);
+    match name {
+        "@@extension_id" => Some(ext_id.to_string()),
+        "@@ui_locale" => Some(ui_locale),
+        "@@bidi_dir" => Some(if rtl { "rtl" } else { "ltr" }.to_string()),
+        "@@bidi_reversed_dir" => Some(if rtl { "ltr" } else { "rtl" }.to_string()),
+        "@@bidi_start_edge" => Some(if rtl { "right" } else { "left" }.to_string()),
+        "@@bidi_end_edge" => Some(if rtl { "left" } else { "right" }.to_string()),
+        _ => None,
+    }
+}
+
+fn resolve_i18n_msg_ctx(
+    locales: &HashMap<String, Value>,
+    ext_id: &str,
+    locale: &str,
+    key: &str,
+    subs: &[String],
+) -> Option<String> {
     let name = key.strip_prefix("__MSG_").and_then(|s| s.strip_suffix("__")).unwrap_or(key);
+    if let Some(pre) = predefined_i18n_msg(name, ext_id, locale) {
+        return Some(pre);
+    }
     let entry = locales.get(&name.to_ascii_lowercase())?;
     let mut msg = entry["message"].as_str()?.to_string();
     if let Some(placeholders) = entry["placeholders"].as_object() {
@@ -1714,6 +1972,82 @@ pub fn resolve_i18n_msg(locales: &HashMap<String, Value>, key: &str, subs: &[Str
         msg = msg.replace(&format!("${}", idx + 1), sub);
     }
     Some(msg.replace("$$", "$"))
+}
+
+#[cfg(test)]
+pub fn resolve_i18n_msg(locales: &HashMap<String, Value>, key: &str, subs: &[String]) -> Option<String> {
+    resolve_i18n_msg_ctx(locales, "", "en", key, subs)
+}
+
+fn locales_to_msgs(locales: &HashMap<String, Value>, ext_id: &str, locale: &str) -> HashMap<String, String> {
+    let mut msgs = HashMap::with_capacity(locales.len());
+    for k in locales.keys() {
+        if let Some(val) = resolve_i18n_msg_ctx(locales, ext_id, locale, k, &[]) {
+            msgs.insert(k.clone(), val);
+        }
+    }
+    msgs
+}
+
+pub fn localize_text_with_msgs(
+    ext_id: &str,
+    locale: &str,
+    msgs: &HashMap<String, String>,
+    input: &str,
+) -> String {
+    if !input.contains("__MSG_") {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("__MSG_") {
+        out.push_str(&rest[..start]);
+        let after_prefix = &rest[start + 6..];
+        if let Some(end) = after_prefix.find("__") {
+            let key = &after_prefix[..end];
+            let valid_key = !key.is_empty()
+                && key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'@'));
+            if valid_key {
+                if let Some(pre) = predefined_i18n_msg(key, ext_id, locale) {
+                    out.push_str(&pre);
+                } else if let Some(val) = msgs.get(key).or_else(|| msgs.get(&key.to_ascii_lowercase())) {
+                    out.push_str(val);
+                } else {
+                    out.push_str(&rest[start..start + 6 + end + 2]);
+                }
+                rest = &after_prefix[end + 2..];
+            } else {
+                out.push_str("__MSG_");
+                rest = after_prefix;
+            }
+        } else {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn localize_json_value(v: &mut Value, ext_id: &str, locale: &str, msgs: &HashMap<String, String>) {
+    match v {
+        Value::String(s) => {
+            if s.contains("__MSG_") {
+                *s = localize_text_with_msgs(ext_id, locale, msgs, s);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                localize_json_value(item, ext_id, locale, msgs);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                localize_json_value(val, ext_id, locale, msgs);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn replace_ascii_ci(haystack: &str, needle_upper: &str, repl: &str) -> String {
@@ -2588,13 +2922,15 @@ mod tests {
         ).unwrap();
 
         let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
-        let (_, added1) = rt.sync(&[("ext1".into(), ext1.clone(), true, false)]);
+        let (_, added1, failed1) = rt.sync(&[("ext1".into(), ext1.clone(), true, false)]);
         assert!(added1.is_empty());
-        let (_, added2) = rt.sync(&[
+        assert!(failed1.is_empty());
+        let (_, added2, failed2) = rt.sync(&[
             ("ext1".into(), ext1, true, false),
             ("ext2".into(), ext2, true, false),
         ]);
         assert_eq!(added2, vec!["ext2".to_string()]);
+        assert!(failed2.is_empty());
 
         assert_eq!(
             rt.evaluate_dnr("https://tracker.example/x.js", Some("https://site.example/"), "script").verdict,
@@ -2668,7 +3004,8 @@ mod tests {
         assert_eq!(rt.handle_rpc("ext_p2", "action.getTitle", json!({ "tabId": 1 }), &mut |_| {}).unwrap(), "");
 
         rt.handle_rpc("ext_p2", "action.setPopup", json!({ "tabId": 2, "popup": "" }), &mut |_| {}).unwrap();
-        assert_eq!(rt.popup_for("ext_p2", Some(2)), None);
+        assert_eq!(rt.popup_for("ext_p2", Some(2)).as_deref(), Some(""));
+        assert_eq!(rt.popup_for("missing_ext", None), None);
 
         let mut cmds = Vec::new();
         rt.handle_rpc("ext_p2", "scripting.executeScript", json!({ "target": { "tabId": 1 }, "func": "() => 1" }), &mut |c| cmds.push(c)).unwrap();
@@ -2852,7 +3189,7 @@ mod tests {
         assert_eq!(created["title"], "Example");
         assert!(cmds.iter().any(|c| matches!(c, HostCmd::BookmarkCreate { url, .. } if url == "https://example.com/")));
         rt.handle_rpc("ext_bhd", "bookmarks.remove", json!({"id": created["id"]}), &mut |c| cmds.push(c)).unwrap();
-        assert!(cmds.iter().any(|c| matches!(c, HostCmd::BookmarkRemove { id } if Some(id.as_str()) == created["id"].as_str())));
+        assert!(cmds.iter().any(|c| matches!(c, HostCmd::BookmarkRemove { id, .. } if Some(id.as_str()) == created["id"].as_str())));
 
         rt.sync_history(vec![
             json!({"id":"0","url":"https://a.example/","title":"Alpha","lastVisitTime":1000,"visitCount":1,"typedCount":0}),
@@ -2882,6 +3219,172 @@ mod tests {
         let acts: Vec<(u64, u8)> = cmds.iter().filter_map(|c| match c { HostCmd::DownloadAct { id, act } => Some((*id, *act)), _ => None }).collect();
         assert_eq!(acts, vec![(0, 1), (0, 2), (0, 3)]);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mv2_background_scripts_page_and_browser_action() {
+        let tmp = std::env::temp_dir().join(format!("madify-mv2-ext-{}", std::process::id()));
+        let ext_scripts = tmp.join("ext_scripts");
+        let ext_page = tmp.join("ext_page");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&ext_scripts).unwrap();
+        std::fs::create_dir_all(ext_page.join("bg/js")).unwrap();
+        std::fs::write(
+            ext_scripts.join("manifest.json"),
+            r#"{"manifest_version":2,"name":"MV2 Scripts","version":"1.0",
+                "background":{"scripts":["/lib.js","bg.js"]},
+                "browser_action":{"default_popup":"popup.html","default_title":"Click me","default_icon":{"16":"i16.png"}}}"#,
+        ).unwrap();
+        std::fs::write(
+            ext_page.join("manifest.json"),
+            r#"{"manifest_version":2,"name":"MV2 Page","version":"1.0",
+                "background":{"page":"bg/index.html"},
+                "page_action":{"default_popup":"pa.html","default_title":"Page Action"}}"#,
+        ).unwrap();
+        std::fs::write(
+            ext_page.join("bg/index.html"),
+            r#"<!doctype html><html><head><script src="js/first.js"></script><script src="/root.js?v=1"></script><script src="https://cdn.example/skip.js"></script></head></html>"#,
+        ).unwrap();
+
+        let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        let (bg, _, failed) = rt.sync(&[
+            ("ext_scripts".into(), ext_scripts, true, false),
+            ("ext_page".into(), ext_page, true, false),
+        ]);
+        assert!(failed.is_empty());
+        assert_eq!(rt.bg_entry_scripts("ext_scripts"), vec!["lib.js", "bg.js"]);
+        assert_eq!(rt.bg_entry_scripts("ext_page"), vec!["bg/js/first.js", "root.js"]);
+        assert_eq!(bg.len(), 2);
+
+        let m1 = rt.meta("ext_scripts").unwrap().manifest;
+        assert_eq!(m1["action"]["default_popup"], "popup.html");
+        assert_eq!(m1["action"]["default_title"], "Click me");
+        assert_eq!(m1["action"]["default_icon"]["16"], "i16.png");
+        assert_eq!(rt.popup_for("ext_scripts", None).as_deref(), Some("popup.html"));
+        assert_eq!(rt.popup_for("ext_page", None).as_deref(), Some("pa.html"));
+        assert_eq!(rt.handle_rpc("ext_page", "action.getTitle", json!({}), &mut |_| {}).unwrap(), "Page Action");
+
+        let enabled = rt.ext_ids_enabled();
+        assert!(enabled.contains("ext_scripts") && enabled.contains("ext_page"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn i18n_predefined_manifest_and_css_localization() {
+        let tmp = std::env::temp_dir().join(format!("madify-i18n-ext-{}", std::process::id()));
+        let ext_dir = tmp.join("ext_i18n");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(ext_dir.join("_locales/ar")).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"__MSG_appName__","version":"1.0","default_locale":"ar",
+                "description":"id=__MSG_@@extension_id__ loc=__MSG_@@ui_locale__",
+                "action":{"default_title":"__MSG_appName__"},
+                "content_scripts":[{"matches":["https://example.com/*"],"css":["s.css"],"run_at":"document_end"}]}"#,
+        ).unwrap();
+        std::fs::write(
+            ext_dir.join("_locales/ar/messages.json"),
+            r##"{"appName":{"message":"مرحبا"},"accent":{"message":"#123456"}}"##,
+        ).unwrap();
+        std::fs::write(
+            ext_dir.join("s.css"),
+            "body { direction: __MSG_@@bidi_dir__; text-align: __MSG_@@bidi_start_edge__; color: __MSG_accent__; background: url(chrome-extension://__MSG_@@extension_id__/bg.png); }",
+        ).unwrap();
+
+        let rt = ExtRuntime::new(tmp.clone(), "ar-SA", CookieJar::new(None));
+        let (_, _, failed) = rt.sync(&[("ext_i18n".into(), ext_dir, true, false)]);
+        assert!(failed.is_empty());
+
+        assert_eq!(rt.i18n_message("ext_i18n", "@@extension_id", &[]), "ext_i18n");
+        assert_eq!(rt.i18n_message("ext_i18n", "@@ui_locale", &[]), "ar_SA");
+        assert_eq!(rt.i18n_message("ext_i18n", "@@bidi_dir", &[]), "rtl");
+        assert_eq!(rt.i18n_message("ext_i18n", "@@bidi_reversed_dir", &[]), "ltr");
+        assert_eq!(rt.i18n_message("ext_i18n", "@@bidi_start_edge", &[]), "right");
+        assert_eq!(rt.i18n_message("ext_i18n", "@@bidi_end_edge", &[]), "left");
+        assert_eq!(resolve_i18n_msg(&HashMap::new(), "@@bidi_dir", &[]).as_deref(), Some("ltr"));
+
+        let manifest = rt.meta("ext_i18n").unwrap().manifest;
+        assert_eq!(manifest["name"], "مرحبا");
+        assert_eq!(manifest["description"], "id=ext_i18n loc=ar_SA");
+        assert_eq!(manifest["action"]["default_title"], "مرحبا");
+
+        let expected_css = "body { direction: rtl; text-align: right; color: #123456; background: url(chrome-extension://ext_i18n/bg.png); }";
+        assert_eq!(rt.localize_css("ext_i18n", "body { direction: __MSG_@@bidi_dir__; text-align: __MSG_@@bidi_start_edge__; color: __MSG_accent__; background: url(chrome-extension://__MSG_@@extension_id__/bg.png); }"), expected_css);
+        let matched = rt.scripts_for_url("https://example.com/", "document_end");
+        assert_eq!(matched[0].css, vec![expected_css]);
+
+        let mut msgs = HashMap::new();
+        msgs.insert("k".into(), "V".into());
+        assert_eq!(localize_text_with_msgs("id1", "en-US", &msgs, "__MSG_k__/__MSG_@@ui_locale__/__MSG_bad key __MSG_k__/__MSG_missing__"), "V/en_US/__MSG_bad key V/__MSG_missing__");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn deferred_rpc_replies_badge_text_color_popup_clear_world_cfg_and_sync_errors() {
+        let tmp = std::env::temp_dir().join(format!("madify-def-ext-{}", std::process::id()));
+        let ext_ok = tmp.join("ext_ok");
+        let ext_bad = tmp.join("ext_bad");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&ext_ok).unwrap();
+        std::fs::create_dir_all(&ext_bad).unwrap();
+        std::fs::write(
+            ext_ok.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Def","version":"1.0","action":{"default_popup":"p.html"}}"#,
+        ).unwrap();
+        std::fs::write(ext_bad.join("manifest.json"), r#"{"manifest_version":1,"name":"Old"}"#).unwrap();
+
+        let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        let (_, _, failed) = rt.sync(&[
+            ("ext_ok".into(), ext_ok, true, false),
+            ("ext_bad".into(), ext_bad, true, false),
+        ]);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, "ext_bad");
+        assert!(rt.ext_ids_enabled().contains("ext_ok"));
+        assert!(!rt.ext_ids_enabled().contains("ext_bad"));
+
+        rt.update_tabs(vec![TabSnap { id: 42, index: 0, window_id: 1, active: true, url: "https://ex.com/".into(), ..TabSnap::default() }]);
+        assert_eq!(rt.handle_rpc_with_reply("ext_ok", "tabs.getCurrent", json!({}), None, 0, &mut |_| {}).unwrap(), Some(Value::Null));
+        assert_eq!(rt.handle_rpc_with_reply("ext_ok", "tabs.getCurrent", json!({}), Some(u64::MAX), 0, &mut |_| {}).unwrap(), Some(Value::Null));
+        assert_eq!(rt.handle_rpc_with_reply("ext_ok", "tabs.getCurrent", json!({}), Some(42), 0, &mut |_| {}).unwrap().unwrap()["id"], 42);
+
+        let mut cmds = Vec::new();
+        assert_eq!(rt.handle_rpc_with_reply("ext_ok", "tabs.create", json!({"url":"https://n.ex","active":false}), None, 11, &mut |c| cmds.push(c)).unwrap(), None);
+        assert_eq!(rt.handle_rpc_with_reply("ext_ok", "tabs.update", json!({"tabId":42,"pinned":true}), None, 12, &mut |c| cmds.push(c)).unwrap(), None);
+        assert_eq!(rt.handle_rpc_with_reply("ext_ok", "scripting.executeScript", json!({"target":{"tabId":42},"func":"() => 7"}), None, 13, &mut |c| cmds.push(c)).unwrap(), None);
+        assert_eq!(rt.handle_rpc_with_reply("ext_ok", "downloads.download", json!({"url":"https://ex.com/f.zip"}), None, 14, &mut |c| cmds.push(c)).unwrap(), None);
+        assert_eq!(rt.handle_rpc_with_reply("ext_ok", "bookmarks.create", json!({"title":"BM","url":"https://ex.com/","parentId":"folder:Dev"}), None, 15, &mut |c| cmds.push(c)).unwrap(), None);
+        assert_eq!(rt.handle_rpc_with_reply("ext_ok", "bookmarks.remove", json!({"id":"10"}), None, 16, &mut |c| cmds.push(c)).unwrap(), None);
+        assert_eq!(rt.handle_rpc_with_reply("ext_ok", "tabs.captureVisibleTab", json!({"options":{"format":"jpeg"}}), None, 17, &mut |c| cmds.push(c)).unwrap(), None);
+        assert_eq!(rt.handle_rpc_with_reply("ext_ok", "scripting.removeCSS", json!({"target":{"tabId":42},"css":"a{}"}), None, 0, &mut |c| cmds.push(c)).unwrap(), Some(Value::Null));
+        assert_eq!(rt.handle_rpc_with_reply("ext_ok", "scripting.removeCSS", json!({"target":{"tabId":42}}), None, 0, &mut |c| cmds.push(c)).unwrap(), Some(Value::Null));
+
+        assert!(cmds.iter().any(|c| matches!(c, HostCmd::TabCreate { reply_id: 11, active: false, .. })));
+        assert!(cmds.iter().any(|c| matches!(c, HostCmd::TabUpdate { reply_id: 12, tab_id: Some(42), pinned: Some(true), .. })));
+        assert!(cmds.iter().any(|c| matches!(c, HostCmd::InjectScript { reply_id: 13, tab_id: 42, .. })));
+        assert!(cmds.iter().any(|c| matches!(c, HostCmd::Download { reply_id: 14, .. })));
+        assert!(cmds.iter().any(|c| matches!(c, HostCmd::BookmarkCreate { reply_id: 15, folder, .. } if folder == "Dev")));
+        assert!(cmds.iter().any(|c| matches!(c, HostCmd::BookmarkRemove { reply_id: 16, id } if id == "10")));
+        assert!(cmds.iter().any(|c| matches!(c, HostCmd::CaptureVisibleTab { reply_id: 17, format, .. } if format == "jpeg")));
+        let rm_keys: Vec<Option<&str>> = cmds.iter().filter_map(|c| match c { HostCmd::RemoveCss { css_key, .. } => Some(css_key.as_deref()), _ => None }).collect();
+        assert_eq!(rm_keys.len(), 2);
+        assert!(rm_keys[0].is_some_and(|k| k.starts_with("__inject_")));
+        assert_eq!(rm_keys[1], Some("__inject__"));
+
+        rt.handle_rpc("ext_ok", "action.setBadgeText", json!({"text":"5"}), &mut |_| {}).unwrap();
+        assert_eq!(rt.badge_for("ext_ok", None), Some(("5".into(), 0xffe0_3e3e, 0xffff_ffff)));
+        rt.handle_rpc("ext_ok", "action.setBadgeTextColor", json!({"color":"#112233"}), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_ok", "action.setBadgeBackgroundColor", json!({"color":"#445566"}), &mut |_| {}).unwrap();
+        assert_eq!(rt.badge_for("ext_ok", None), Some(("5".into(), 0xff44_5566, 0xff11_2233)));
+
+        rt.handle_rpc("ext_ok", "action.setPopup", json!({"tabId":42,"popup":""}), &mut |_| {}).unwrap();
+        assert_eq!(rt.popup_for("ext_ok", Some(42)).as_deref(), Some(""));
+        assert_eq!(rt.popup_for("not_loaded", None), None);
+
+        rt.handle_rpc("ext_ok", "userScripts.configureWorld", json!({"worldId":"w1","csp":"default-src 'self'","messaging":true}), &mut |_| {}).unwrap();
+        assert_eq!(rt.user_script_world_config("ext_ok", "w1"), ("default-src 'self'".into(), true));
+        assert_eq!(rt.user_script_world_config("ext_ok", "missing"), (String::new(), false));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

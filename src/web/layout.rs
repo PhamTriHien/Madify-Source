@@ -124,7 +124,7 @@ pub enum BoxKind {
     Canvas { node: NodeId },
     Input { value: String, placeholder: String, password: bool, focused: bool, multiline: bool },
     Button { label: String },
-    Checkbox { checked: bool },
+    Checkbox { checked: bool, radio: bool },
     Select { selected_label: String },
     Hr,
 }
@@ -853,6 +853,13 @@ fn replaced_kind_and_size(
             let (w, h) = compute_replaced_size(st, nw, nh, avail_w, avail_h);
             Some((BoxKind::Canvas { node: id }, w, h))
         }
+        "iframe" => {
+            let e = doc.elem(id)?;
+            let nw = e.get_attr("width").and_then(parse_attr_len).unwrap_or(300.0);
+            let nh = e.get_attr("height").and_then(parse_attr_len).unwrap_or(150.0);
+            let (w, h) = compute_replaced_size(st, nw, nh, avail_w, avail_h);
+            Some((BoxKind::Container, w, h))
+        }
         _ => None,
     }
 }
@@ -1146,6 +1153,35 @@ fn layout_block(
             x + st.margin.left
         };
         return LayoutBox::leaf(id, RectF { x: ix, y: by, w: full_w, h: full_h }, st.clone(), kind);
+    }
+
+    if matches!(elem_tag, "input" | "textarea" | "select" | "button") {
+        if let Some(e) = doc.elem(id) {
+            let form_cb = RectF {
+                x: containing_cb.x,
+                y: containing_cb.y,
+                w: avail_w,
+                h: avail_h.unwrap_or(containing_cb.h),
+            };
+            let Some(mut fb) = build_form_control_box(doc, id, e, st, form_cb, ctx) else {
+                return LayoutBox::leaf(
+                    id,
+                    RectF { x: bx, y: by, w: 0.0, h: 0.0 },
+                    ComputedStyle::default(),
+                    BoxKind::Container,
+                );
+            };
+            let ix = if st.margin_auto_left && st.margin_auto_right && fb.rect.w < avail_w {
+                x + (avail_w - fb.rect.w) * 0.5
+            } else if st.margin_auto_left && fb.rect.w < avail_w {
+                x + (avail_w - fb.rect.w) - st.margin.right
+            } else {
+                x + st.margin.left
+            };
+            fb.rect.x = ix;
+            fb.rect.y = by;
+            return fb;
+        }
     }
 
     let establishes_cb = st.position != Position::Static || !st.transform.is_empty();
@@ -2646,11 +2682,123 @@ fn shift_box(b: &mut LayoutBox, dx: f32, dy: f32) {
 }
 
 fn is_control_or_inline(tag: &str, d: Display) -> bool {
-    if matches!(tag, "img" | "svg" | "video" | "audio" | "canvas") && d == Display::Block {
+    if matches!(tag, "img" | "svg" | "video" | "audio" | "canvas" | "iframe") && d == Display::Block {
         return false;
     }
-    matches!(tag, "img" | "svg" | "video" | "audio" | "canvas" | "input" | "button" | "textarea" | "select")
+    matches!(tag, "img" | "svg" | "video" | "audio" | "canvas" | "iframe" | "input" | "button" | "textarea" | "select")
         || matches!(d, Display::Inline | Display::InlineBlock)
+}
+
+fn build_form_control_box(
+    doc: &Document,
+    id: NodeId,
+    e: &crate::web::dom::ElemData,
+    st: &ComputedStyle,
+    cb: RectF,
+    ctx: &BuildCtx<'_>,
+) -> Option<LayoutBox> {
+    match e.tag.as_str() {
+        "input" => {
+            let kind = e.get_attr("type").unwrap_or("text").to_ascii_lowercase();
+            if kind == "hidden" {
+                return None;
+            }
+            if kind == "checkbox" || kind == "radio" {
+                return Some(LayoutBox::leaf(
+                    id,
+                    RectF { x: 0.0, y: 0.0, w: 18.0, h: 18.0 },
+                    st.clone(),
+                    BoxKind::Checkbox { checked: e.checked, radio: kind == "radio" },
+                ));
+            }
+            if kind == "submit" || kind == "button" || kind == "reset" {
+                let label = if e.value.is_empty() { "Submit".to_string() } else { e.value.clone() };
+                let (tw, th) = ctx.metrics.measure(&label, st.font_size, false, false, false, &st.font_family);
+                return Some(LayoutBox::leaf(
+                    id,
+                    RectF { x: 0.0, y: 0.0, w: (tw + 24.0).max(56.0), h: th + 12.0 },
+                    st.clone(),
+                    BoxKind::Button { label },
+                ));
+            }
+            let w = resolve_opt_len_calc(st.width, st.width_calc.as_ref(), Some(cb.w)).unwrap_or(210.0);
+            let h = resolve_opt_len_calc(st.height, st.height_calc.as_ref(), None)
+                .unwrap_or(st.font_size * 1.4 + 10.0);
+            Some(LayoutBox::leaf(
+                id,
+                RectF { x: 0.0, y: 0.0, w, h },
+                st.clone(),
+                BoxKind::Input {
+                    value: e.value.clone(),
+                    placeholder: e.get_attr("placeholder").unwrap_or("").to_string(),
+                    password: kind == "password",
+                    focused: ctx.focused == Some(id),
+                    multiline: false,
+                },
+            ))
+        }
+        "textarea" => {
+            let w = resolve_opt_len_calc(st.width, st.width_calc.as_ref(), Some(cb.w)).unwrap_or(280.0);
+            let h = resolve_opt_len_calc(st.height, st.height_calc.as_ref(), None).unwrap_or(76.0);
+            Some(LayoutBox::leaf(
+                id,
+                RectF { x: 0.0, y: 0.0, w, h },
+                st.clone(),
+                BoxKind::Input {
+                    value: e.value.clone(),
+                    placeholder: e.get_attr("placeholder").unwrap_or("").to_string(),
+                    password: false,
+                    focused: ctx.focused == Some(id),
+                    multiline: true,
+                },
+            ))
+        }
+        "select" => {
+            let mut options = Vec::new();
+            collect_select_options(doc, id, &mut options);
+            let selected_label = if !e.value.is_empty() {
+                options
+                    .iter()
+                    .find(|(val, text, _)| val.as_deref() == Some(e.value.as_str()) || text == &e.value)
+                    .map(|(_, text, _)| text.clone())
+            } else {
+                None
+            }
+            .or_else(|| options.iter().find(|(_, _, sel)| *sel).map(|(_, text, _)| text.clone()))
+            .or_else(|| options.first().map(|(_, text, _)| text.clone()))
+            .unwrap_or_default();
+            let w = resolve_opt_len_calc(st.width, st.width_calc.as_ref(), Some(cb.w)).unwrap_or_else(|| {
+                let max_w = options
+                    .iter()
+                    .map(|(_, text, _)| {
+                        ctx.metrics
+                            .measure(text, st.font_size, false, false, false, &st.font_family)
+                            .0
+                    })
+                    .fold(0.0_f32, f32::max);
+                (max_w + 36.0).clamp(90.0, 280.0)
+            });
+            let h = resolve_opt_len_calc(st.height, st.height_calc.as_ref(), None)
+                .unwrap_or(st.font_size * 1.4 + 10.0);
+            Some(LayoutBox::leaf(
+                id,
+                RectF { x: 0.0, y: 0.0, w, h },
+                st.clone(),
+                BoxKind::Select { selected_label },
+            ))
+        }
+        "button" => {
+            let label = doc.text_content(id).trim().to_string();
+            let (tw, th) = ctx.metrics.measure(&label, st.font_size, st.font_bold, false, false, &st.font_family);
+            Some(LayoutBox::leaf(
+                id,
+                RectF { x: 0.0, y: 0.0, w: (tw + 24.0).max(52.0), h: th + 12.0 },
+                st.clone(),
+                BoxKind::Button { label },
+            ))
+        }
+        _ => None,
+    }
 }
 
 enum InlineItem {
@@ -2677,7 +2825,7 @@ fn collect_inline_elem(
     let lnode = if e.tag == "a" && e.get_attr("href").is_some() { Some(id) } else { parent_link };
 
     if st.display == Display::InlineBlock
-        && !matches!(e.tag.as_str(), "img" | "svg" | "video" | "audio" | "canvas" | "input" | "button" | "textarea" | "select")
+        && !matches!(e.tag.as_str(), "img" | "svg" | "video" | "audio" | "canvas" | "iframe" | "input" | "button" | "textarea" | "select")
     {
         let est_w = if let Some(expr) = st.width_calc.as_ref() {
             let px = expr.eval(cb.w);
@@ -2711,7 +2859,7 @@ fn collect_inline_elem(
             )));
             return;
         }
-        "svg" | "video" | "audio" | "canvas" => {
+        "svg" | "video" | "audio" | "canvas" | "iframe" => {
             if let Some((kind, w, h)) =
                 replaced_kind_and_size(doc, id, st, e.tag.as_str(), cb.w, None, href, lnode)
             {
@@ -2724,107 +2872,10 @@ fn collect_inline_elem(
             }
             return;
         }
-        "input" => {
-            let kind = e.get_attr("type").unwrap_or("text").to_ascii_lowercase();
-            if kind == "hidden" {
-                return;
+        "input" | "textarea" | "select" | "button" => {
+            if let Some(b) = build_form_control_box(doc, id, e, st, cb, ctx) {
+                out.push(InlineItem::Leaf(b));
             }
-            if kind == "checkbox" || kind == "radio" {
-                out.push(InlineItem::Leaf(LayoutBox::leaf(
-                    id,
-                    RectF { x: 0.0, y: 0.0, w: 18.0, h: 18.0 },
-                    st.clone(),
-                    BoxKind::Checkbox { checked: e.checked },
-                )));
-                return;
-            }
-            if kind == "submit" || kind == "button" || kind == "reset" {
-                let label = if e.value.is_empty() { "Submit".to_string() } else { e.value.clone() };
-                let (tw, th) = ctx.metrics.measure(&label, st.font_size, false, false, false, &st.font_family);
-                out.push(InlineItem::Leaf(LayoutBox::leaf(
-                    id,
-                    RectF { x: 0.0, y: 0.0, w: (tw + 24.0).max(56.0), h: th + 12.0 },
-                    st.clone(),
-                    BoxKind::Button { label },
-                )));
-                return;
-            }
-            let w = resolve_opt_len_calc(st.width, st.width_calc.as_ref(), Some(cb.w)).unwrap_or(210.0);
-            out.push(InlineItem::Leaf(LayoutBox::leaf(
-                id,
-                RectF { x: 0.0, y: 0.0, w, h: st.font_size * 1.4 + 10.0 },
-                st.clone(),
-                BoxKind::Input {
-                    value: e.value.clone(),
-                    placeholder: e.get_attr("placeholder").unwrap_or("").to_string(),
-                    password: kind == "password",
-                    focused: ctx.focused == Some(id),
-                    multiline: false,
-                },
-            )));
-            return;
-        }
-        "textarea" => {
-            let w = resolve_opt_len_calc(st.width, st.width_calc.as_ref(), Some(cb.w)).unwrap_or(280.0);
-            let h = resolve_opt_len_calc(st.height, st.height_calc.as_ref(), None).unwrap_or(76.0);
-            out.push(InlineItem::Leaf(LayoutBox::leaf(
-                id,
-                RectF { x: 0.0, y: 0.0, w, h },
-                st.clone(),
-                BoxKind::Input {
-                    value: e.value.clone(),
-                    placeholder: e.get_attr("placeholder").unwrap_or("").to_string(),
-                    password: false,
-                    focused: ctx.focused == Some(id),
-                    multiline: true,
-                },
-            )));
-            return;
-        }
-        "select" => {
-            let mut options = Vec::new();
-            collect_select_options(doc, id, &mut options);
-            let selected_label = if !e.value.is_empty() {
-                options
-                    .iter()
-                    .find(|(val, text, _)| val.as_deref() == Some(e.value.as_str()) || text == &e.value)
-                    .map(|(_, text, _)| text.clone())
-            } else {
-                None
-            }
-            .or_else(|| options.iter().find(|(_, _, sel)| *sel).map(|(_, text, _)| text.clone()))
-            .or_else(|| options.first().map(|(_, text, _)| text.clone()))
-            .unwrap_or_default();
-            let w = resolve_opt_len_calc(st.width, st.width_calc.as_ref(), Some(cb.w)).unwrap_or_else(|| {
-                let max_w = options
-                    .iter()
-                    .map(|(_, text, _)| {
-                        ctx.metrics
-                            .measure(text, st.font_size, false, false, false, &st.font_family)
-                            .0
-                    })
-                    .fold(0.0_f32, f32::max);
-                (max_w + 36.0).clamp(90.0, 280.0)
-            });
-            let h = resolve_opt_len_calc(st.height, st.height_calc.as_ref(), None)
-                .unwrap_or(st.font_size * 1.4 + 10.0);
-            out.push(InlineItem::Leaf(LayoutBox::leaf(
-                id,
-                RectF { x: 0.0, y: 0.0, w, h },
-                st.clone(),
-                BoxKind::Select { selected_label },
-            )));
-            return;
-        }
-        "button" => {
-            let label = doc.text_content(id).trim().to_string();
-            let (tw, th) = ctx.metrics.measure(&label, st.font_size, st.font_bold, false, false, &st.font_family);
-            out.push(InlineItem::Leaf(LayoutBox::leaf(
-                id,
-                RectF { x: 0.0, y: 0.0, w: (tw + 24.0).max(52.0), h: th + 12.0 },
-                st.clone(),
-                BoxKind::Button { label },
-            )));
             return;
         }
         _ => {}
@@ -4218,5 +4269,62 @@ mod tests {
         assert!((vhit.box_rect.w - 300.0).abs() < 0.5);
 
         assert!(find_node(&root1, light).is_some());
+    }
+
+    #[test]
+    fn wave1b_form_controls_in_flex_grid_radio_and_iframe() {
+        let doc = html::parse_html(
+            r#"<body style="margin:0;">
+              <div id="fl" style="display:flex; width:400px;">
+                <input id="fl-in" type="text" value="hi">
+                <button id="fl-btn">Go</button>
+              </div>
+              <div id="gr" style="display:grid; grid-template-columns: 1fr 1fr; width:400px;">
+                <input id="gr-in" type="text" value="ok">
+                <button id="gr-btn">Send</button>
+              </div>
+              <div id="opts" style="display:flex; gap:8px;">
+                <input id="rad" type="radio" checked>
+                <input id="chk" type="checkbox">
+              </div>
+              <iframe id="fr" src="https://example.com"></iframe>
+            </body>"#,
+        );
+        let styles = css::compute_styles(&doc, &[], false, 1000.0, 600.0, None, None);
+        let (root, _) = build_layout(&doc, &styles, 1000.0, 600.0, 1.0, None, &FixedMetrics, &HashMap::new());
+
+        fn find_box<'a>(r: &'a LayoutBox, nid: NodeId) -> Option<&'a LayoutBox> {
+            if r.node == nid {
+                return Some(r);
+            }
+            for c in &r.children {
+                if let Some(x) = find_box(c, nid) {
+                    return Some(x);
+                }
+            }
+            None
+        }
+
+        for (in_id, btn_id) in [("fl-in", "fl-btn"), ("gr-in", "gr-btn")] {
+            let ib = find_box(&root, doc.get_element_by_id(in_id).unwrap()).unwrap();
+            assert!(matches!(ib.kind, BoxKind::Input { .. }));
+            let ih = hit_test(&root, ib.rect.x + 4.0, ib.rect.y + 4.0, 0.0, 0.0, 600.0).unwrap();
+            assert!(ih.is_input);
+
+            let bb = find_box(&root, doc.get_element_by_id(btn_id).unwrap()).unwrap();
+            assert!(matches!(bb.kind, BoxKind::Button { .. }));
+            let bh = hit_test(&root, bb.rect.x + 4.0, bb.rect.y + 4.0, 0.0, 0.0, 600.0).unwrap();
+            assert!(bh.is_button);
+        }
+
+        let rad = find_box(&root, doc.get_element_by_id("rad").unwrap()).unwrap();
+        assert!(matches!(rad.kind, BoxKind::Checkbox { checked: true, radio: true }));
+        let chk = find_box(&root, doc.get_element_by_id("chk").unwrap()).unwrap();
+        assert!(matches!(chk.kind, BoxKind::Checkbox { checked: false, radio: false }));
+
+        let fr = find_box(&root, doc.get_element_by_id("fr").unwrap()).unwrap();
+        assert!(matches!(fr.kind, BoxKind::Container));
+        assert!((fr.rect.w - 302.0).abs() < 0.5 || (fr.rect.w - 300.0).abs() < 0.5);
+        assert!((fr.rect.h - 152.0).abs() < 0.5 || (fr.rect.h - 150.0).abs() < 0.5);
     }
 }

@@ -1000,6 +1000,7 @@ pub fn ua_stylesheet() -> CssSheet {
         input { display: inline-block; padding: 4px 8px; border: 1px solid #888888; border-radius: 4px; background-color: #ffffff; cursor: text; }
         textarea { display: inline-block; padding: 6px 8px; border: 1px solid #888888; border-radius: 4px; background-color: #ffffff; cursor: text; }
         img { display: inline-block; }
+        iframe { border: 1px solid #888888; }
         [hidden] { display: none; }
         "#,
     )
@@ -1077,6 +1078,20 @@ pub fn compute_styles(
     hovered: Option<NodeId>,
     focused: Option<NodeId>,
 ) -> Vec<ComputedStyle> {
+    compute_styles_ext(doc, sheets, dark, vw, vh, hovered, focused, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_styles_ext(
+    doc: &Document,
+    sheets: &[CssSheet],
+    dark: bool,
+    vw: f32,
+    vh: f32,
+    hovered: Option<NodeId>,
+    focused: Option<NodeId>,
+    active: Option<NodeId>,
+) -> Vec<ComputedStyle> {
     let mut styles = vec![ComputedStyle::default(); doc.nodes.len()];
     let ua = ua_stylesheet();
     let layer_map = build_layer_map(sheets);
@@ -1091,12 +1106,14 @@ pub fn compute_styles(
         vh,
         hovered,
         focused,
+        active,
         16.0,
         &mut styles,
     );
     styles
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn compute_pseudo_styles(
     doc: &Document,
@@ -1106,6 +1123,21 @@ pub fn compute_pseudo_styles(
     vh: f32,
     hovered: Option<NodeId>,
     focused: Option<NodeId>,
+    base_styles: &[ComputedStyle],
+) -> PseudoStyles {
+    compute_pseudo_styles_ext(doc, sheets, dark, vw, vh, hovered, focused, None, base_styles)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_pseudo_styles_ext(
+    doc: &Document,
+    sheets: &[CssSheet],
+    dark: bool,
+    vw: f32,
+    vh: f32,
+    hovered: Option<NodeId>,
+    focused: Option<NodeId>,
+    active: Option<NodeId>,
     base_styles: &[ComputedStyle],
 ) -> PseudoStyles {
     let mut out = PseudoStyles::default();
@@ -1154,7 +1186,7 @@ pub fn compute_pseudo_styles(
                 if *rkind != kind {
                     continue;
                 }
-                if selector_matches_pseudo(doc, id, base_sel, hovered, focused) {
+                if selector_matches_pseudo(doc, id, base_sel, hovered, focused, active) {
                     let spec = specificity(base_sel);
                     for d in &rule.decls {
                         let key = if d.important {
@@ -1212,6 +1244,7 @@ fn compute_node(
     vh: f32,
     hovered: Option<NodeId>,
     focused: Option<NodeId>,
+    active: Option<NodeId>,
     root_fs: f32,
     styles: &mut [ComputedStyle],
 ) {
@@ -1246,7 +1279,7 @@ fn compute_node(
                     if split_pseudo_element(sel).1.is_some() {
                         continue;
                     }
-                    if selector_matches_pseudo(doc, id, sel, hovered, focused) {
+                    if selector_matches_pseudo(doc, id, sel, hovered, focused, active) {
                         let spec = specificity(sel);
                         for d in &rule.decls {
                             let (weight, lkey) = if d.important {
@@ -1339,6 +1372,7 @@ fn compute_node(
                 vh,
                 hovered,
                 focused,
+                active,
                 next_root_fs,
                 styles,
             );
@@ -1357,6 +1391,7 @@ fn compute_node(
             vh,
             hovered,
             focused,
+            active,
             next_root_fs,
             styles,
         );
@@ -1558,8 +1593,9 @@ fn selector_matches_pseudo(
     sel: &str,
     hovered: Option<NodeId>,
     focused: Option<NodeId>,
+    active: Option<NodeId>,
 ) -> bool {
-    doc.matches_selector_with_state(id, sel, hovered, focused)
+    doc.matches_selector_with_state(id, sel, hovered, focused, active)
 }
 
 pub fn specificity(sel: &str) -> (u16, u16, u16) {

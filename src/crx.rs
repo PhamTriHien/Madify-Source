@@ -170,19 +170,46 @@ fn json(file: &Path) -> Option<Value> {
     serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw)).ok()
 }
 
-/// Teks manifest; `__MSG_nama__` diambil dari folder bahasa ekstensi.
-fn text(dir: &Path, m: &Value, s: &str) -> String {
-    let Some(key) = s.strip_prefix("__MSG_").and_then(|s| s.strip_suffix("__")) else { return s.into() };
+fn lookup_msg(dir: &Path, m: &Value, key: &str) -> Option<String> {
     let code = crate::lang::code().replace('-', "_");
     let own = m["default_locale"].as_str().unwrap_or("en");
     for l in [code.as_str(), code.split('_').next().unwrap_or("en"), own, "en"] {
         let Some(v) = json(&dir.join("_locales").join(l).join("messages.json")) else { continue };
         let hit = v.as_object().and_then(|o| o.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)));
         if let Some(t) = hit.and_then(|(_, v)| v["message"].as_str()) {
-            return t.into();
+            return Some(t.into());
         }
     }
-    key.into()
+    None
+}
+
+/// Teks manifest; `__MSG_nama__` diambil dari folder bahasa ekstensi.
+fn text(dir: &Path, m: &Value, s: &str) -> String {
+    if !s.contains("__MSG_") {
+        return s.into();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("__MSG_") {
+        out.push_str(&rest[..start]);
+        let after_prefix = &rest[start + 6..];
+        if let Some(end) = after_prefix.find("__") {
+            let key = &after_prefix[..end];
+            if !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'@') {
+                if let Some(val) = lookup_msg(dir, m, key) {
+                    out.push_str(&val);
+                } else {
+                    out.push_str(key);
+                }
+                rest = &after_prefix[end + 2..];
+                continue;
+            }
+        }
+        out.push_str("__MSG_");
+        rest = after_prefix;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Semua nama ekstensi dalam bahasa apa pun yang disediakannya. Mesin web memakai salah satunya.
@@ -246,7 +273,7 @@ pub fn read(dir: &Path) -> Result<Info, String> {
     if m.get("theme").is_some() || m.get("app").is_some() {
         return Err(tr("Ini tema atau aplikasi Chrome, bukan ekstensi.").into());
     }
-    if m["manifest_version"].as_u64() != Some(3) {
+    if !matches!(m["manifest_version"].as_u64(), Some(2 | 3)) {
         return Err(tr("Ekstensi ini memakai format lama (Manifest V2) yang sudah tidak didukung mesin Chromium.").into());
     }
     let list = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(String::from).collect() };
@@ -255,19 +282,37 @@ pub fn read(dir: &Path) -> Result<Info, String> {
     wants.extend(m["content_scripts"].as_array().into_iter().flatten().flat_map(|c| list(&c["matches"])));
     wants.sort();
     wants.dedup();
-    let icon = m["icons"].as_object().and_then(|o| {
-        let mut all: Vec<(i32, &Value)> = o.iter().filter_map(|(k, v)| Some((k.parse().ok()?, v))).collect();
-        all.sort_by_key(|(n, _)| if *n >= 48 { *n } else { 10_000 - n });
-        let p = page(all.first()?.1);
-        (!p.is_empty()).then(|| dir.join(p))
-    });
+    let action = if m["action"].is_object() {
+        &m["action"]
+    } else if m["browser_action"].is_object() {
+        &m["browser_action"]
+    } else {
+        &m["page_action"]
+    };
+    let pick_icon = |v: &Value| -> Option<PathBuf> {
+        if let Some(o) = v.as_object() {
+            let mut all: Vec<(i32, &Value)> = o.iter().filter_map(|(k, v)| Some((k.parse().ok()?, v))).collect();
+            all.sort_by_key(|(n, _)| if *n >= 48 { *n } else { 10_000 - n });
+            let p = page(all.first()?.1);
+            (!p.is_empty()).then(|| dir.join(p))
+        } else {
+            let p = page(v);
+            (!p.is_empty()).then(|| dir.join(p))
+        }
+    };
+    let icon = pick_icon(&m["icons"]).or_else(|| pick_icon(&action["default_icon"]));
     let options = page(&m["options_ui"]["page"]);
-    let popup = page(&m["action"]["default_popup"]);
+    let popup = page(&action["default_popup"]);
+    let bg = &m["background"];
+    let has_bg = bg["service_worker"].is_string()
+        || bg["scripts"].as_array().is_some_and(|a| !a.is_empty())
+        || bg["page"].is_string();
+    let raw_name = m["name"].as_str().filter(|s| !s.is_empty()).or_else(|| action["default_title"].as_str()).unwrap_or("?");
     Ok(Info {
-        name: text(dir, &m, m["name"].as_str().unwrap_or("?")),
+        name: text(dir, &m, raw_name),
         version: m["version"].as_str().unwrap_or("0").into(),
         about: text(dir, &m, m["description"].as_str().unwrap_or("")),
-        click: popup.is_empty() && m["action"].is_object() && m["background"]["service_worker"].is_string(),
+        click: popup.is_empty() && action.is_object() && has_bg,
         popup,
         options: if options.is_empty() { page(&m["options_page"]) } else { options },
         icon,
@@ -797,5 +842,39 @@ mod tests {
         let want: String = cid.iter().flat_map(|b| [b >> 4, b & 15]).map(|n| (b'a' + n) as char).collect();
         assert_eq!(header_id(&raw), Some(want));
         assert_eq!(header_id(b"bukan crx sama sekali"), None);
+    }
+
+    #[test]
+    fn mv2_manifest_and_embedded_msg() {
+        let dir = std::env::temp_dir().join(format!("madify-mv2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("_locales/en")).unwrap();
+        std::fs::write(
+            dir.join("_locales/en/messages.json"),
+            r#"{"app":{"message":"Demo"},"desc":{"message":"Fast"}}"#,
+        ).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{"manifest_version":2,"default_locale":"en","name":"__MSG_app__ Helper","description":"Very __MSG_desc__ Tool","version":"2.0","browser_action":{"default_popup":"pop.html","default_icon":"btn.png"},"background":{"scripts":["bg.js"]}}"#,
+        ).unwrap();
+        let info = read(&dir).unwrap();
+        assert_eq!(info.name, "Demo Helper");
+        assert_eq!(info.about, "Very Fast Tool");
+        assert_eq!(info.popup, "pop.html");
+        assert_eq!(info.icon, Some(dir.join("btn.png")));
+        assert!(!info.click);
+
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{"manifest_version":2,"default_locale":"en","version":"2.1","page_action":{"default_title":"__MSG_app__","default_icon":{"16":"i16.png","48":"i48.png"}},"background":{"page":"bg.html"}}"#,
+        ).unwrap();
+        let info2 = read(&dir).unwrap();
+        assert_eq!(info2.name, "Demo");
+        assert_eq!(info2.icon, Some(dir.join("i48.png")));
+        assert!(info2.click);
+
+        let v = json(&dir.join("manifest.json")).unwrap();
+        assert_eq!(text(&dir, &v, "A __MSG_app__ __MSG_missing__ __MSG_open"), "A Demo missing __MSG_open");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -305,13 +305,13 @@ impl App {
             c.round(&ir, self.s(5), 0x9e << 24 | (k.bar & 0xffffff));
         } else if let Some(ext) = self.exts.get(i) {
             let tid = self.tabs.get(self.active).map(|t| t.id);
-            if let Some((badge, col)) = crate::engine::ext_badge(&ext.id, tid) {
+            if let Some((badge, col, txt_col)) = crate::engine::ext_badge(&ext.id, tid) {
                 let short: String = badge.chars().take(4).collect();
                 let bw = self.s(14).max(c.text_width(&short, &self.fonts.small) + self.s(6));
                 let bh = self.s(13);
                 let br = rect(r.right - bw, r.bottom - bh, bw, bh);
                 c.round(&br, bh / 2, col);
-                c.text(&short, &br, &self.fonts.small, 0xffffff, CENTER);
+                c.text(&short, &br, &self.fonts.small, txt_col, CENTER);
             }
         }
     }
@@ -1226,7 +1226,7 @@ impl App {
                 let unloaded = self.tabs.iter().filter(|t| t.page == Page::Web && t.view.is_none()).count();
                 let own = self.mem.first().map_or(0.0, |m| m.1 as f64 / 1048576.0);
                 let mem_line = if self.mem.len() <= 1 {
-                    format!("Madify Engine: {own:.1} MB")
+                    format!("{}: {own:.1} MB", tr("Madify Engine (Rust)"))
                 } else {
                     trf("Aplikasi Madify {} MB, sisanya mesin web", &[&format!("{own:.1}")])
                 };
@@ -1701,6 +1701,7 @@ impl App {
             LANG => {
                 self.set.lang = i.min(lang::LANGS.len() - 1);
                 lang::set(self.set.lang);
+                engine::set_ui_locale(lang::code());
             }
             ENGINE => self.set.engine = i.min(ENGINES.len() - 1),
             TOGGLE => match i {

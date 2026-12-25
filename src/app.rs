@@ -533,6 +533,7 @@ pub struct App {
     peek: bool,
     timers: (bool, bool),
     dls: Vec<dl::Dl>,
+    next_dl_id: u64,
     intro: Option<intro::Intro>,
     account: Option<Account>,
     photo: Option<Rc<Image>>,
@@ -681,6 +682,7 @@ impl App {
         set.burn_min = set.burn_min.clamp(1, 240);
         set.engine = set.engine.min(ENGINES.len() - 1);
         engine::ADBLOCK.set(set.adblock);
+        engine::sync_adblock();
         let marks = load(&dir, "bookmark.json").unwrap_or_else(|| {
             [("Google", "https://www.google.com/"), ("YouTube", "https://www.youtube.com/"), ("Gmail", "https://mail.google.com/")]
                 .map(|(t, u)| Bookmark { url: u.into(), title: t.into(), ..Default::default() })
@@ -755,6 +757,7 @@ impl App {
             peek: false,
             timers: (false, false),
             dls: vec![],
+            next_dl_id: 1,
             intro: None,
             account: None,
             photo: None,
@@ -1093,6 +1096,7 @@ impl App {
         self.ext_pop = None;
         self.ext_synced = false;
         self.page_full = false;
+        engine::shutdown();
         self.env = None;
         self.env_creating = true;
         // Setelan baru ditolak selama proses mesin yang lama masih hidup.
@@ -1119,7 +1123,7 @@ impl App {
         if want != used {
             Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "setelan-mesin.json", &want);
         }
-        engine::create_env(&self.dir, &self.dns_url(), &self.grab, self.lean)
+        engine::create_env(&self.dir, &self.dns_url(), &self.grab, self.lean, self.private)
     }
 
     // ---- pembaruan ----
@@ -1226,6 +1230,7 @@ impl App {
         if url.to_ascii_lowercase().starts_with("madify://") {
             self.cur().page = Page::from_url(url);
             self.entered_page();
+            self.sync_ext_tabs();
         } else {
             let icon = self.icons.get(host_of(url)).cloned();
             let t = self.cur();
@@ -1621,6 +1626,7 @@ impl App {
                     // Tab yang sedang mengunduh tidak ikut ditutup.
                     self.tabs.retain(|t| t.id == id || t.downloads > 0);
                     self.active = self.index(id).unwrap_or(0);
+                    self.sync_ext_tabs();
                 }
             }
             Ev::Duplicate(id) => {
@@ -1643,6 +1649,9 @@ impl App {
             }
             Ev::Audio(id, playing) => {
                 if let Some(i) = self.index(id) {
+                    if playing {
+                        self.tabs[i].seen = Instant::now();
+                    }
                     if self.tabs[i].audio != playing {
                         self.tabs[i].audio = playing;
                         self.sync_ext_tabs();
@@ -1689,6 +1698,7 @@ impl App {
                     }
                     self.reorder();
                     self.save_all();
+                    self.sync_ext_tabs();
                 }
             }
             Ev::NewGroup(id) => {
@@ -1700,6 +1710,7 @@ impl App {
                     self.tabs[i].pinned = false;
                     self.reorder();
                     self.save_all();
+                    self.sync_ext_tabs();
                 }
             }
             Ev::Recolor(g, c) => {
@@ -1800,8 +1811,10 @@ impl App {
                     env.local_storage.clear();
                 }
                 crate::web::net::clear_http_cache();
-                let _ = std::fs::remove_file(self.dir.join("cookies.json"));
-                let _ = std::fs::remove_file(self.dir.join("local_storage.json"));
+                if !self.private {
+                    let _ = std::fs::remove_file(self.dir.join("cookies.json"));
+                    let _ = std::fs::remove_file(self.dir.join("local_storage.json"));
+                }
                 self.modals.push(Modal::Msg(tr("Cookie, cache, dan data situs dihapus.").into()));
             }
             Ev::Cmd(c) => self.command(c),
@@ -2333,7 +2346,9 @@ impl App {
                 self.arm_scripts();
                 let t = &mut self.tabs[i];
                 if let Some(v) = &t.view {
-                    v.go(&url);
+                    if !v.go(&url) {
+                        t.loading = false;
+                    }
                 }
                 if i == self.active && t.page == Page::Web && unsafe { GetFocus() } != self.edit {
                     self.focus_content();
@@ -2344,25 +2359,25 @@ impl App {
         }
     }
 
+    fn tab_snap(&self, index: usize) -> crate::web::ext_runtime::TabSnap {
+        let t = &self.tabs[index];
+        crate::web::ext_runtime::TabSnap {
+            id: t.id,
+            index,
+            window_id: 1,
+            active: index == self.active,
+            pinned: t.pinned,
+            url: t.address().to_string(),
+            title: t.title.clone(),
+            loading: t.loading,
+            audible: t.audio,
+            muted: t.muted,
+        }
+    }
+
     fn sync_ext_tabs(&self) {
         let Some(env) = &self.env else { return };
-        let snaps: Vec<crate::web::ext_runtime::TabSnap> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(index, t)| crate::web::ext_runtime::TabSnap {
-                id: t.id,
-                index,
-                window_id: 1,
-                active: index == self.active,
-                pinned: t.pinned,
-                url: t.address().to_string(),
-                title: t.title.clone(),
-                loading: t.loading,
-                audible: t.audio,
-                muted: t.muted,
-            })
-            .collect();
+        let snaps = (0..self.tabs.len()).map(|i| self.tab_snap(i)).collect();
         crate::engine::sync_tabs_and_events(env, snaps);
     }
 
@@ -2409,29 +2424,95 @@ impl App {
     fn handle_ext_rpc(&mut self, cmd: crate::web::ext_runtime::HostCmd) {
         use crate::web::ext_runtime::HostCmd;
         match cmd {
-            HostCmd::TabCreate { url, active } => {
-                let prev = self.active;
+            HostCmd::TabCreate { url, active, reply_id } => {
+                let prev_id = self.tabs.get(self.active).map(|t| t.id);
                 self.open_new(&url);
-                if !active && prev < self.tabs.len() {
-                    self.activate(prev);
+                let created_id = self.tabs[self.active].id;
+                if !active {
+                    if let Some(pid) = prev_id.and_then(|id| self.index(id)) {
+                        self.activate(pid);
+                    }
+                }
+                self.sync_ext_tabs();
+                if reply_id != 0 {
+                    let res = self
+                        .index(created_id)
+                        .map(|idx| crate::web::ext_runtime::tab_to_json(&self.tab_snap(idx)))
+                        .ok_or_else(|| "tab not found".to_string());
+                    engine::resolve_host_rpc_reply(reply_id, res);
                 }
             }
-            HostCmd::TabUpdate { tab_id, url, active, pinned, muted } => {
-                let idx = tab_id.and_then(|id| self.index(id)).unwrap_or(self.active);
-                if idx >= self.tabs.len() { return; }
-                if let Some(p) = pinned { self.tabs[idx].pinned = p; }
+            HostCmd::TabUpdate { tab_id, url, active, pinned, muted, reply_id } => {
+                let idx_opt = match tab_id {
+                    Some(id) => self.index(id),
+                    None => (!self.tabs.is_empty()).then_some(self.active),
+                };
+                let Some(mut idx) = idx_opt else {
+                    if reply_id != 0 {
+                        engine::resolve_host_rpc_reply(reply_id, Err("tab not found".into()));
+                    }
+                    return;
+                };
+                let target_id = self.tabs[idx].id;
+                let mut pinned_changed = false;
+                if let Some(p) = pinned {
+                    if self.tabs[idx].pinned != p {
+                        self.tabs[idx].pinned = p;
+                        if p {
+                            self.tabs[idx].group = 0;
+                        }
+                        pinned_changed = true;
+                    }
+                }
                 if let Some(m) = muted {
                     self.tabs[idx].muted = m;
                     if let Some(v) = &self.tabs[idx].view { v.mute(m); }
                 }
-                if active == Some(true) { self.activate(idx); }
+                if pinned_changed {
+                    self.reorder();
+                    self.save_all();
+                    if let Some(new_idx) = self.index(target_id) {
+                        idx = new_idx;
+                    }
+                }
+                if active == Some(true) {
+                    self.activate(idx);
+                }
                 if let Some(u) = url {
-                    let prev = self.active;
-                    self.active = idx;
-                    self.navigate(&u);
-                    if active != Some(true) && prev < self.tabs.len() { self.active = prev; }
+                    if idx == self.active || active == Some(true) {
+                        self.navigate(&u);
+                    } else if u.to_ascii_lowercase().starts_with("madify://") {
+                        let t = &mut self.tabs[idx];
+                        t.page = Page::from_url(&u);
+                        t.url.clear();
+                        t.title.clear();
+                        t.loading = false;
+                    } else {
+                        let icon = self.icons.get(host_of(&u)).cloned();
+                        let t = &mut self.tabs[idx];
+                        t.page = Page::Web;
+                        t.url = u.clone();
+                        t.title = host_of(&u).into();
+                        t.icon = icon;
+                        t.loading = true;
+                        t.err = None;
+                        if let Some(v) = &t.view {
+                            if !v.go(&u) {
+                                t.loading = false;
+                            }
+                        } else {
+                            self.ensure_view(idx);
+                        }
+                    }
                 }
                 self.sync_ext_tabs();
+                if reply_id != 0 {
+                    let res = self
+                        .index(target_id)
+                        .map(|i| crate::web::ext_runtime::tab_to_json(&self.tab_snap(i)))
+                        .ok_or_else(|| "tab not found".to_string());
+                    engine::resolve_host_rpc_reply(reply_id, res);
+                }
             }
             HostCmd::TabRemove { tab_ids } => {
                 for id in tab_ids {
@@ -2467,28 +2548,56 @@ impl App {
             HostCmd::ActionUpdated => {
                 unsafe { let _ = InvalidateRect(Some(self.hwnd), None, false); }
             }
-            HostCmd::Download { url, filename } => {
-                let id = self.tabs.get(self.active).map_or(0, |t| t.id);
-                let referer = self.tabs.get(self.active).map(|t| t.url.clone());
-                let jar = self.env.as_ref().map(|e| e.jar.clone());
-                engine::start_download(id, &url, filename.as_deref(), jar, referer);
+            HostCmd::Download { url, filename, reply_id } => {
+                let tab_idx = self.active;
+                let tab_id = self.tabs.get(tab_idx).map_or(0, |t| t.id);
+                let referer = self.tabs.get(tab_idx).map(|t| t.url.clone());
+                let jar = self
+                    .tabs
+                    .get(tab_idx)
+                    .and_then(|t| t.view.as_ref())
+                    .map(View::cookie_jar)
+                    .or_else(|| self.env.as_ref().map(|e| e.jar.clone()));
+                let low = url.trim_start().to_ascii_lowercase();
+                let supported = low.starts_with("http://")
+                    || low.starts_with("https://")
+                    || low.starts_with("data:")
+                    || low.starts_with("file:");
+                if supported {
+                    let op = engine::DlOp::start(&url, filename.as_deref(), jar, referer);
+                    if let Some(i) = self.index(tab_id) {
+                        self.tabs[i].downloads += 1;
+                    }
+                    let dl_id = self.dl_new(tab_id, op);
+                    if reply_id != 0 {
+                        engine::resolve_host_rpc_reply(reply_id, Ok(serde_json::json!(dl_id)));
+                    }
+                } else if reply_id != 0 {
+                    engine::resolve_host_rpc_reply(reply_id, Err("unsupported download url".into()));
+                }
             }
-            HostCmd::InjectScript { ext_id, tab_id, js, world } => {
-                let idx = self.index(tab_id).unwrap_or(self.active);
-                if let Some(v) = self.tabs.get(idx).and_then(|t| t.view.as_ref()) {
-                    v.eval_ext_js(&ext_id, &js, &world);
+            HostCmd::InjectScript { ext_id, tab_id, js, world, reply_id } => {
+                let idx_opt = if tab_id == 0 { Some(self.active) } else { self.index(tab_id) };
+                let res = match idx_opt.and_then(|i| self.tabs.get(i)).and_then(|t| t.view.as_ref()) {
+                    Some(v) => v
+                        .eval_ext_js_result(&ext_id, &js, &world)
+                        .map(|val| serde_json::json!([{ "result": val }])),
+                    None => Err("tab view not ready".into()),
+                };
+                if reply_id != 0 {
+                    engine::resolve_host_rpc_reply(reply_id, res);
                 }
             }
             HostCmd::InjectCss { ext_id, tab_id, css } => {
-                let idx = self.index(tab_id).unwrap_or(self.active);
-                if let Some(v) = self.tabs.get(idx).and_then(|t| t.view.as_ref()) {
+                let idx = if tab_id == 0 { Some(self.active) } else { self.index(tab_id) };
+                if let Some(v) = idx.and_then(|i| self.tabs.get(i)).and_then(|t| t.view.as_ref()) {
                     v.inject_ext_css(&ext_id, &css);
                 }
             }
-            HostCmd::RemoveCss { ext_id, tab_id } => {
-                let idx = self.index(tab_id).unwrap_or(self.active);
-                if let Some(v) = self.tabs.get(idx).and_then(|t| t.view.as_ref()) {
-                    v.remove_ext_css(&ext_id);
+            HostCmd::RemoveCss { ext_id, tab_id, css_key } => {
+                let idx = if tab_id == 0 { Some(self.active) } else { self.index(tab_id) };
+                if let Some(v) = idx.and_then(|i| self.tabs.get(i)).and_then(|t| t.view.as_ref()) {
+                    v.remove_ext_css(&ext_id, css_key.as_deref());
                 }
             }
             HostCmd::StorageChanged { ext_id, area, changes } => {
@@ -2497,23 +2606,71 @@ impl App {
             HostCmd::Notify { title, message } => {
                 self.modals.push(Modal::Msg(format!("{title}\n\n{message}")));
             }
-            HostCmd::BookmarkCreate { title, url } => {
-                if !self.private && !url.is_empty() && !self.marks.iter().any(|m| m.url == url) {
-                    self.marks.push(Bookmark { url, title, ..Default::default() });
-                    self.save_marks();
-                    self.load_icons();
+            HostCmd::BookmarkCreate { title, url, folder, reply_id } => {
+                let res = if self.private {
+                    Err("cannot modify bookmarks in private mode".into())
+                } else if url.is_empty() {
+                    if title.is_empty() {
+                        Err("title or url required".into())
+                    } else {
+                        let parent_id = if folder.is_empty() { "1".to_string() } else { format!("folder:{folder}") };
+                        Ok(serde_json::json!({
+                            "id": format!("folder:{title}"),
+                            "parentId": parent_id,
+                            "title": title,
+                        }))
+                    }
                 } else {
-                    self.sync_ext_bookmarks();
+                    let idx = if let Some(existing) = self.marks.iter().position(|m| m.url == url) {
+                        existing
+                    } else {
+                        self.marks.push(Bookmark { url: url.clone(), title: title.clone(), folder: folder.clone() });
+                        self.save_marks();
+                        self.load_icons();
+                        self.marks.len() - 1
+                    };
+                    let m = &self.marks[idx];
+                    let parent_id = if m.folder.is_empty() { "1".to_string() } else { format!("folder:{}", m.folder) };
+                    Ok(serde_json::json!({
+                        "id": format!("{}", idx + 10),
+                        "parentId": parent_id,
+                        "index": idx,
+                        "title": m.title,
+                        "url": m.url,
+                    }))
+                };
+                if reply_id != 0 {
+                    engine::resolve_host_rpc_reply(reply_id, res);
                 }
             }
-            HostCmd::BookmarkRemove { id } => {
-                if let Ok(n) = id.parse::<usize>() {
-                    if let Some(idx) = n.checked_sub(10) {
-                        if idx < self.marks.len() {
-                            self.marks.remove(idx);
-                            self.save_marks();
-                        }
-                    }
+            HostCmd::BookmarkRemove { id, reply_id } => {
+                let res = if self.private {
+                    Err("cannot modify bookmarks in private mode".into())
+                } else if let Some(idx) = id.parse::<usize>().ok().and_then(|n| n.checked_sub(10)).filter(|&i| i < self.marks.len()) {
+                    self.marks.remove(idx);
+                    self.save_marks();
+                    Ok(serde_json::Value::Null)
+                } else {
+                    Err(format!("Can't find bookmark for id {id}"))
+                };
+                if reply_id != 0 {
+                    engine::resolve_host_rpc_reply(reply_id, res);
+                }
+            }
+            HostCmd::CaptureVisibleTab { tab_id, format, reply_id } => {
+                let idx_opt = match tab_id {
+                    Some(id) => self.index(id),
+                    None => (!self.tabs.is_empty()).then_some(self.active),
+                };
+                let res = match idx_opt.and_then(|i| self.tabs.get(i)).and_then(|t| t.view.as_ref()) {
+                    Some(v) => v
+                        .capture_visible_png(&format)
+                        .map(serde_json::Value::String)
+                        .ok_or_else(|| "capture failed".into()),
+                    None => Err("tab view not ready".into()),
+                };
+                if reply_id != 0 {
+                    engine::resolve_host_rpc_reply(reply_id, res);
                 }
             }
             HostCmd::HistoryDeleteUrl { url } => {
@@ -2533,9 +2690,9 @@ impl App {
             }
             HostCmd::DownloadAct { id, act } => {
                 match act {
-                    1 => self.dl_set_paused(id as usize, true),
-                    2 => self.dl_set_paused(id as usize, false),
-                    3 => self.dl_act(id as usize, 2),
+                    1 => self.dl_set_paused_by_id(id, true),
+                    2 => self.dl_set_paused_by_id(id, false),
+                    3 => self.dl_cancel_by_id(id),
                     _ => return,
                 }
                 if let Some(env) = &self.env {
@@ -2701,7 +2858,10 @@ impl App {
                 }
                 self.set_full(!self.user_full);
             }
-            Cmd::Unfull => self.set_full(false),
+            Cmd::Unfull => {
+                self.page_full = false;
+                self.set_full(false);
+            }
             Cmd::Quit => self.quit(),
         }
     }
@@ -2888,7 +3048,7 @@ impl App {
     /// Samakan jendela anak (kotak alamat, halaman web) dengan state.
     fn sync(&mut self) {
         self.apply_fullscreen();
-        FULL.set(self.user_full);
+        FULL.set(self.user_full || self.page_full);
         let mut r = RECT::default();
         let _ = unsafe { GetClientRect(self.hwnd, &mut r) };
         let top = self.chrome_h();
@@ -3090,7 +3250,10 @@ impl App {
             Hit::AddMark => self.open_add_mark(),
             Hit::Group(g) => self.handle(Ev::Collapse(g)),
             Hit::Close => self.command(Cmd::Quit),
-            Hit::Max if self.user_full => self.set_full(false),
+            Hit::Max if self.full() => {
+                self.page_full = false;
+                self.set_full(false);
+            }
             Hit::Max | Hit::Min => unsafe {
                 let how = match h {
                     Hit::Min => SW_MINIMIZE,

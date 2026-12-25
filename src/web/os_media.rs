@@ -1,7 +1,11 @@
 use std::ffi::c_void;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Once, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{s, w};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -299,6 +303,51 @@ fn ensure_pip_class() {
     });
 }
 
+fn sanitize_ext(ext_hint: &str) -> String {
+    let clean: String = ext_hint
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        "mp4".to_string()
+    } else {
+        clean
+    }
+}
+
+fn write_temp_media(bytes: &[u8], ext_hint: &str) -> Option<PathBuf> {
+    if bytes.is_empty() {
+        return None;
+    }
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let ext = sanitize_ext(ext_hint);
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tick = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "madify_media_{}_{}_{}.{}",
+        std::process::id(),
+        counter,
+        tick,
+        ext
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .ok()?;
+    if file.write_all(bytes).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(path)
+}
+
 pub struct MediaPlayer {
     player: Option<ComPtr>,
     callback: Option<ComPtr>,
@@ -306,6 +355,8 @@ pub struct MediaPlayer {
     parent: HWND,
     video_hwnd: Option<HWND>,
     pip_hwnd: Option<HWND>,
+    temp_file: Option<PathBuf>,
+    error_reported: bool,
 }
 
 impl MediaPlayer {
@@ -370,7 +421,30 @@ impl MediaPlayer {
             parent,
             video_hwnd,
             pip_hwnd: None,
+            temp_file: None,
+            error_reported: false,
         })
+    }
+
+    pub fn open_bytes(
+        parent: HWND,
+        bytes: &[u8],
+        ext_hint: &str,
+        is_video: bool,
+        autoplay: bool,
+    ) -> Option<Self> {
+        let path = write_temp_media(bytes, ext_hint)?;
+        let url = path.to_string_lossy();
+        match Self::open(parent, &url, is_video, autoplay) {
+            Ok(mut player) => {
+                player.temp_file = Some(path);
+                Some(player)
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&path);
+                None
+            }
+        }
     }
 
     pub fn play(&self) {
@@ -461,6 +535,15 @@ impl MediaPlayer {
 
     pub fn has_error(&self) -> bool {
         self.shared.last_error.load(Ordering::Acquire) != 0
+    }
+
+    pub fn poll_error_event(&mut self) -> bool {
+        if !self.error_reported && self.has_error() {
+            self.error_reported = true;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn poll_pip_closed(&mut self) -> bool {
@@ -605,6 +688,9 @@ impl MediaPlayer {
                 let _ = DestroyWindow(vh);
             }
         }
+        if let Some(path) = self.temp_file.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     fn current_state(&self) -> u32 {
@@ -702,6 +788,8 @@ mod tests {
             parent: HWND::default(),
             video_hwnd: None,
             pip_hwnd: None,
+            temp_file: None,
+            error_reported: false,
         };
         assert!(!player.poll_pip_closed());
         shared.pip_closed_by_user.store(true, Ordering::Release);
@@ -709,11 +797,63 @@ mod tests {
         assert!(!player.poll_pip_closed());
 
         assert!(!player.has_error());
+        assert!(!player.poll_error_event());
         shared
             .last_error
             .store(0x8000_4005u32 as i32, Ordering::Release);
         assert!(player.has_error());
+        assert!(player.poll_error_event());
+        assert!(!player.poll_error_event());
         shared.last_error.store(0, Ordering::Release);
         assert!(!player.has_error());
+        assert!(!player.poll_error_event());
+    }
+
+    #[test]
+    fn sanitize_ext_filters_and_defaults() {
+        assert_eq!(sanitize_ext(""), "mp4");
+        assert_eq!(sanitize_ext("../!@#"), "mp4");
+        assert_eq!(sanitize_ext(".webm"), "webm");
+        assert_eq!(sanitize_ext("../MOV?a=1"), "mova1");
+        assert_eq!(sanitize_ext("abcdefghijkl"), "abcdefgh");
+    }
+
+    #[test]
+    fn open_bytes_and_drop_cleanup_temp_files() {
+        let pid_prefix = format!("madify_media_{}_", std::process::id());
+        let sentinel_ext = "zz99test";
+        let suffix = format!(".{sentinel_ext}");
+        assert!(MediaPlayer::open_bytes(HWND::default(), b"", sentinel_ext, false, false).is_none());
+        drop(MediaPlayer::open_bytes(
+            HWND::default(),
+            b"not-media",
+            "../zz99test!",
+            false,
+            false,
+        ));
+        let leftover = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with(&pid_prefix) && name.ends_with(&suffix)
+            });
+        assert!(!leftover, "temp file was not cleaned up on failed open_bytes");
+
+        let temp_path = write_temp_media(b"payload", "mp3").expect("temp write failed");
+        assert!(temp_path.exists());
+        {
+            let _player = MediaPlayer {
+                player: None,
+                callback: None,
+                shared: Arc::new(MediaSharedState::new()),
+                parent: HWND::default(),
+                video_hwnd: None,
+                pip_hwnd: None,
+                temp_file: Some(temp_path.clone()),
+                error_reported: false,
+            };
+        }
+        assert!(!temp_path.exists(), "temp file was not removed on Drop");
     }
 }

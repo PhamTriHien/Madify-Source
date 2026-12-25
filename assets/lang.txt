@@ -456,3 +456,12 @@ Tidak ada media yang terdeteksi di halaman ini.|No media detected on this page.|
 Aliran media ini dilindungi DRM.|This media stream is DRM-protected.|Esta transmisión multimedia está protegida por DRM.|此媒体流受 DRM 保护。|هذا البث محمي بإدارة الحقوق الرقمية (DRM).|Luồng media này được bảo vệ bằng DRM.
 Unduhan media gagal.|Media download failed.|Error al descargar multimedia.|媒体下载失败。|فشل تنزيل الوسائط.|Tải media thất bại.
 Buka daftar unduhan|Open downloads list|Abrir lista de descargas|打开下载列表|فتح قائمة التنزيلات|Mở danh sách tải xuống
+Situs ini diblokir|This site is blocked|Este sitio está bloqueado|此网站已被拦截|تم حظر هذا الموقع|Trang web này đã bị chặn
+Diblokir oleh pemblokir iklan atau ekstensi|Blocked by an ad blocker or extension|Bloqueado por un bloqueador de anuncios o extensión|已被广告拦截器或扩展程序拦截|تم الحظر بواسطة مانع إعلانات أو إضافة|Đã bị chặn bởi trình chặn quảng cáo hoặc tiện ích mở rộng
+Madify Engine (Rust)|Madify Engine (Rust)|Madify Engine (Rust)|Madify Engine (Rust)|Madify Engine (Rust)|Madify Engine (Rust)
+Alamat tidak valid|Invalid address|Dirección no válida|无效网址|عنوان غير صالح|Địa chỉ không hợp lệ
+Buka tautan di tab baru|Open link in new tab|Abrir enlace en una pestaña nueva|在新标签页中打开链接|فتح الرابط في علامة تبويب جديدة|Mở liên kết trong tab mới
+Simpan tautan sebagai...|Save link as...|Guardar enlace como...|链接另存为...|حفظ الرابط باسم...|Lưu liên kết dưới dạng...
+Simpan gambar sebagai...|Save image as...|Guardar imagen como...|图片另存为...|حفظ الصورة باسم...|Lưu hình ảnh dưới dạng...
+Lihat sumber halaman|View page source|Ver código fuente de la página|查看网页源代码|عرض مصدر الصفحة|Xem nguồn trang
+Inspeksi|Inspect|Inspeccionar|检查|فحص|Kiểm tra

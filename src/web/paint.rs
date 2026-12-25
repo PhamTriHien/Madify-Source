@@ -1359,13 +1359,23 @@ fn paint_box_contents(
                 let font = fonts.get(&b.style.font_family, b.style.font_size, b.style.font_bold, false, false, false, false);
                 draw_text_raw_center(c, label, &r, font, b.style.color);
             }
-            BoxKind::Checkbox { checked } => {
+            BoxKind::Checkbox { checked, radio } => {
                 let sq = RECT { left: r.left + 2, top: r.top + 2, right: r.left + 16, bottom: r.top + 16 };
-                c.round(&sq, 3, if *checked { 0xff0b_57d0 } else { 0xffff_ffff });
-                c.ring(&sq, 3, 1, if *checked { 0xff0b_57d0 } else { 0xff77_7780 }, if *checked { 0xff0b_57d0 } else { 0xff77_7780 });
-                if *checked {
-                    let font = fonts.get(&[], 11.0, true, false, false, false, false);
-                    draw_text_raw_center(c, "✓", &sq, font, Color::WHITE);
+                let edge = if *checked { 0xff0b_57d0 } else { 0xff77_7780 };
+                if *radio {
+                    c.round(&sq, 7, 0xffff_ffff);
+                    c.ring(&sq, 7, 1, edge, edge);
+                    if *checked {
+                        let dot = RECT { left: sq.left + 3, top: sq.top + 3, right: sq.right - 3, bottom: sq.bottom - 3 };
+                        c.round(&dot, 4, 0xff0b_57d0);
+                    }
+                } else {
+                    c.round(&sq, 3, if *checked { 0xff0b_57d0 } else { 0xffff_ffff });
+                    c.ring(&sq, 3, 1, edge, edge);
+                    if *checked {
+                        let font = fonts.get(&[], 11.0, true, false, false, false, false);
+                        draw_text_raw_center(c, "✓", &sq, font, Color::WHITE);
+                    }
                 }
             }
             BoxKind::Select { selected_label } => {
