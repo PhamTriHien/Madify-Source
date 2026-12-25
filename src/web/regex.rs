@@ -339,6 +339,8 @@ enum Node {
         min: usize,
         max: Option<usize>,
         greedy: bool,
+        cap_start: usize,
+        cap_end: usize,
     },
 }
 
@@ -401,12 +403,12 @@ impl JsRegex {
             let mut caps: Vec<Option<(usize, usize)>> = vec![None; self.group_count + 1];
             caps[0] = Some((start, start));
             let mut matched_end = None;
-            let hit = self.run_node(
+            let hit = self.run_vm(
                 &self.root,
                 chars,
                 start,
                 &mut caps,
-                &[],
+                None,
                 &mut budget,
                 &mut matched_end,
             )?;
@@ -655,535 +657,685 @@ impl JsRegex {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_cont<'a>(
+    fn run_vm<'a>(
         &'a self,
+        start_node: &'a Node,
         chars: &[char],
-        mut pos: usize,
-        caps: &mut Vec<Option<(usize, usize)>>,
-        mut cont: &[Cont<'a>],
+        start_pos: usize,
+        caps: &mut [Option<(usize, usize)>],
+        assert_end: Option<usize>,
         budget: &mut ExecBudget,
         matched_end: &mut Option<usize>,
     ) -> Result<bool, String> {
         budget.enter()?;
-        let res = loop {
-            let Some((head, tail)) = cont.split_first() else {
-                *matched_end = Some(pos);
-                break Ok(true);
-            };
-            match head {
-                Cont::Seq(nodes, idx) => {
-                    let advanced = match self.advance_seq_deterministic(
-                        nodes, *idx, chars, pos, caps, budget,
-                    ) {
-                        Ok(v) => v,
-                        Err(e) => break Err(e),
-                    };
-                    let Some((ci, new_pos)) = advanced else {
-                        break Ok(false);
-                    };
-                    pos = new_pos;
-                    if ci >= nodes.len() {
-                        cont = tail;
-                    } else if ci + 1 < nodes.len() {
-                        let mut next = Vec::with_capacity(tail.len() + 1);
-                        next.push(Cont::Seq(nodes, ci + 1));
-                        next.extend_from_slice(tail);
-                        break self.run_node(
-                            &nodes[ci],
-                            chars,
-                            pos,
-                            caps,
-                            &next,
-                            budget,
-                            matched_end,
-                        );
-                    } else {
-                        break self.run_node(
-                            &nodes[ci],
-                            chars,
-                            pos,
-                            caps,
-                            tail,
-                            budget,
-                            matched_end,
-                        );
-                    }
-                }
-                Cont::EndGroup(index) => {
-                    let prev = caps[*index];
-                    if let Some((s, _)) = prev {
-                        caps[*index] = Some((s, pos));
-                    }
-                    let ok = match self.run_cont(chars, pos, caps, tail, budget, matched_end) {
-                        Ok(ok) => ok,
-                        Err(e) => {
-                            caps[*index] = prev;
-                            break Err(e);
-                        }
-                    };
-                    if !ok {
-                        caps[*index] = prev;
-                    }
-                    break Ok(ok);
-                }
-                Cont::AssertEnd(target) => {
-                    if pos == *target {
-                        cont = tail;
-                    } else {
-                        break Ok(false);
-                    }
-                }
-                Cont::Repeat {
-                    inner,
-                    min,
-                    max,
-                    greedy,
-                    count,
-                    start_pos,
-                } => {
-                    break self.run_repeat(
-                        inner,
-                        *min,
-                        *max,
-                        *greedy,
-                        *count,
-                        *start_pos,
-                        chars,
-                        pos,
-                        caps,
-                        tail,
-                        budget,
-                        matched_end,
-                    );
-                }
-            }
-        };
+        let res = self.run_vm_inner(
+            start_node,
+            chars,
+            start_pos,
+            caps,
+            assert_end,
+            budget,
+            matched_end,
+        );
         budget.leave();
         res
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_node<'a>(
+    fn run_vm_inner<'a>(
         &'a self,
-        mut node: &'a Node,
+        start_node: &'a Node,
         chars: &[char],
-        pos: usize,
-        caps: &mut Vec<Option<(usize, usize)>>,
-        cont: &[Cont<'a>],
+        start_pos: usize,
+        caps: &mut [Option<(usize, usize)>],
+        assert_end: Option<usize>,
         budget: &mut ExecBudget,
         matched_end: &mut Option<usize>,
     ) -> Result<bool, String> {
-        budget.enter()?;
-        if let Err(e) = budget.tick() {
-            budget.leave();
-            return Err(e);
+        let mut pos = start_pos;
+        let mut cont: Vec<Cont<'a>> = Vec::new();
+        if let Some(target) = assert_end {
+            cont.push(Cont::AssertEnd(target));
         }
-        while let Node::NonCap(inner) = node {
-            if let Err(e) = budget.tick() {
-                budget.leave();
-                return Err(e);
-            }
-            node = inner;
-        }
-        let res = match node {
-            Node::Lit(target) => {
-                if pos < chars.len() && char_eq(chars[pos], *target, self.flags.ignore_case) {
-                    self.run_cont(chars, pos + 1, caps, cont, budget, matched_end)
-                } else {
-                    Ok(false)
-                }
-            }
-            Node::Surrogate => Ok(false),
-            Node::Any => {
-                if pos < chars.len() && (self.flags.dot_all || !is_line_terminator(chars[pos])) {
-                    self.run_cont(chars, pos + 1, caps, cont, budget, matched_end)
-                } else {
-                    Ok(false)
-                }
-            }
-            Node::AnchorStart => {
-                let ok = pos == 0 || (self.flags.multiline && is_line_terminator(chars[pos - 1]));
-                if ok {
-                    self.run_cont(chars, pos, caps, cont, budget, matched_end)
-                } else {
-                    Ok(false)
-                }
-            }
-            Node::AnchorEnd => {
-                let ok = pos == chars.len()
-                    || (self.flags.multiline && is_line_terminator(chars[pos]));
-                if ok {
-                    self.run_cont(chars, pos, caps, cont, budget, matched_end)
-                } else {
-                    Ok(false)
-                }
-            }
-            Node::WordBound => {
-                if is_word_boundary(chars, pos) {
-                    self.run_cont(chars, pos, caps, cont, budget, matched_end)
-                } else {
-                    Ok(false)
-                }
-            }
-            Node::NonWordBound => {
-                if !is_word_boundary(chars, pos) {
-                    self.run_cont(chars, pos, caps, cont, budget, matched_end)
-                } else {
-                    Ok(false)
-                }
-            }
-            Node::Class { negated, items } => {
-                if pos < chars.len()
-                    && match_class(chars[pos], items, *negated, self.flags.ignore_case)
-                {
-                    self.run_cont(chars, pos + 1, caps, cont, budget, matched_end)
-                } else {
-                    Ok(false)
-                }
-            }
-            Node::Seq(nodes) => {
-                match self.advance_seq_deterministic(nodes, 0, chars, pos, caps, budget) {
-                    Err(e) => Err(e),
-                    Ok(None) => Ok(false),
-                    Ok(Some((ci, new_pos))) if ci >= nodes.len() => {
-                        self.run_cont(chars, new_pos, caps, cont, budget, matched_end)
-                    }
-                    Ok(Some((ci, new_pos))) if ci + 1 < nodes.len() => {
-                        let mut next = Vec::with_capacity(cont.len() + 1);
-                        next.push(Cont::Seq(nodes, ci + 1));
-                        next.extend_from_slice(cont);
-                        self.run_node(&nodes[ci], chars, new_pos, caps, &next, budget, matched_end)
-                    }
-                    Ok(Some((ci, new_pos))) => {
-                        self.run_node(&nodes[ci], chars, new_pos, caps, cont, budget, matched_end)
-                    }
-                }
-            }
-            Node::Alt(branches) => {
-                let saved = caps.clone();
-                let mut out = Ok(false);
-                for br in branches {
-                    match self.run_node(br, chars, pos, caps, cont, budget, matched_end) {
-                        Ok(true) => {
-                            out = Ok(true);
-                            break;
-                        }
-                        Ok(false) => {
-                            *caps = saved.clone();
-                        }
-                        Err(e) => {
-                            out = Err(e);
-                            break;
-                        }
-                    }
-                }
-                out
-            }
-            Node::Group { index, inner } => {
-                let prev = caps[*index];
-                caps[*index] = Some((pos, pos));
-                let mut next = Vec::with_capacity(cont.len() + 1);
-                next.push(Cont::EndGroup(*index));
-                next.extend_from_slice(cont);
-                let out = self.run_node(inner, chars, pos, caps, &next, budget, matched_end);
-                if !matches!(out, Ok(true)) {
-                    caps[*index] = prev;
-                }
-                out
-            }
-            Node::NonCap(_) => unreachable!(),
-            Node::Lookahead { positive, inner } => {
-                let saved = caps.clone();
-                let mut dummy_end = None;
-                match self.run_node(inner, chars, pos, caps, &[], budget, &mut dummy_end) {
-                    Err(e) => {
-                        *caps = saved;
-                        Err(e)
-                    }
-                    Ok(hit) => {
-                        if !*positive || !hit {
-                            *caps = saved;
-                        }
-                        if hit == *positive {
-                            self.run_cont(chars, pos, caps, cont, budget, matched_end)
-                        } else {
-                            Ok(false)
-                        }
-                    }
-                }
-            }
-            Node::Lookbehind { positive, inner } => {
-                let saved = caps.clone();
-                let (min_len, max_len) = node_len_bounds(inner);
-                let mut hit = false;
-                let mut err = None;
-                if min_len <= pos {
-                    let max_s = pos - min_len;
-                    let min_s = max_len.map_or(0, |m| pos.saturating_sub(m));
-                    let assert_cont = [Cont::AssertEnd(pos)];
-                    for s in min_s..=max_s {
-                        let mut dummy_end = None;
-                        match self.run_node(
-                            inner,
-                            chars,
-                            s,
-                            caps,
-                            &assert_cont,
-                            budget,
-                            &mut dummy_end,
-                        ) {
-                            Ok(true) => {
-                                hit = true;
-                                break;
-                            }
-                            Ok(false) => {
-                                *caps = saved.clone();
-                            }
-                            Err(e) => {
-                                err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                }
-                if let Some(e) = err {
-                    *caps = saved;
-                    Err(e)
-                } else {
-                    if !*positive || !hit {
-                        *caps = saved;
-                    }
-                    if hit == *positive {
-                        self.run_cont(chars, pos, caps, cont, budget, matched_end)
-                    } else {
-                        Ok(false)
-                    }
-                }
-            }
-            Node::BackRef(idx) => match caps.get(*idx).copied() {
-                Some(Some((s, e))) => {
-                    let len = e - s;
-                    if pos + len <= chars.len()
-                        && (0..len)
-                            .all(|i| char_eq(chars[pos + i], chars[s + i], self.flags.ignore_case))
-                    {
-                        self.run_cont(chars, pos + len, caps, cont, budget, matched_end)
-                    } else {
-                        Ok(false)
-                    }
-                }
-                _ => self.run_cont(chars, pos, caps, cont, budget, matched_end),
-            },
-            Node::Repeat {
-                inner,
-                min,
-                max,
-                greedy,
-            } => self.run_repeat(
-                inner,
-                *min,
-                *max,
-                *greedy,
-                0,
-                usize::MAX,
-                chars,
-                pos,
-                caps,
-                cont,
-                budget,
-                matched_end,
-            ),
-        };
-        budget.leave();
-        res
-    }
+        let mut choices: Vec<Choice<'a>> = Vec::new();
+        let mut cap_log: Vec<(usize, Option<(usize, usize)>)> = Vec::new();
+        let mut cont_log: Vec<ContOp<'a>> = Vec::new();
+        let mut state = Step::Node(start_node);
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_repeat<'a>(
-        &'a self,
-        inner: &'a Node,
-        min: usize,
-        max: Option<usize>,
-        greedy: bool,
-        count: usize,
-        prev_start: usize,
-        chars: &[char],
-        pos: usize,
-        caps: &mut Vec<Option<(usize, usize)>>,
-        cont: &[Cont<'a>],
-        budget: &mut ExecBudget,
-        matched_end: &mut Option<usize>,
-    ) -> Result<bool, String> {
-        budget.enter()?;
-        let res = if is_simple_atom(inner) {
-            self.run_simple_repeat(
-                inner,
-                min,
-                max,
-                greedy,
-                count,
-                chars,
-                pos,
-                caps,
-                cont,
-                budget,
-                matched_end,
-            )
-        } else if deterministic_len(inner).is_some() {
-            self.run_deterministic_repeat(
-                inner,
-                min,
-                max,
-                greedy,
-                count,
-                chars,
-                pos,
-                caps,
-                cont,
-                budget,
-                matched_end,
-            )
-        } else if let Err(e) = budget.tick() {
-            Err(e)
-        } else if count > min && pos == prev_start {
-            self.run_cont(chars, pos, caps, cont, budget, matched_end)
-        } else if count < min {
-            let mut next = Vec::with_capacity(cont.len() + 1);
-            next.push(Cont::Repeat {
-                inner,
-                min,
-                max,
-                greedy,
-                count: count + 1,
-                start_pos: pos,
-            });
-            next.extend_from_slice(cont);
-            self.run_node(inner, chars, pos, caps, &next, budget, matched_end)
-        } else if !max.is_none_or(|m| count < m) {
-            self.run_cont(chars, pos, caps, cont, budget, matched_end)
-        } else {
-            let saved = caps.clone();
-            if greedy {
-                let mut next = Vec::with_capacity(cont.len() + 1);
-                next.push(Cont::Repeat {
-                    inner,
-                    min,
-                    max,
-                    greedy,
-                    count: count + 1,
-                    start_pos: pos,
-                });
-                next.extend_from_slice(cont);
-                match self.run_node(inner, chars, pos, caps, &next, budget, matched_end) {
-                    Ok(true) => Ok(true),
-                    Ok(false) => {
-                        *caps = saved;
-                        self.run_cont(chars, pos, caps, cont, budget, matched_end)
+        loop {
+            match state {
+                Step::Node(mut node) => {
+                    budget.tick()?;
+                    while let Node::NonCap(inner) = node {
+                        budget.tick()?;
+                        node = inner;
                     }
-                    Err(e) => Err(e),
-                }
-            } else {
-                match self.run_cont(chars, pos, caps, cont, budget, matched_end) {
-                    Ok(true) => Ok(true),
-                    Ok(false) => {
-                        *caps = saved;
-                        let mut next = Vec::with_capacity(cont.len() + 1);
-                        next.push(Cont::Repeat {
+                    match node {
+                        Node::Lit(target) => {
+                            if pos < chars.len()
+                                && char_eq(chars[pos], *target, self.flags.ignore_case)
+                            {
+                                pos += 1;
+                                state = Step::Cont;
+                            } else {
+                                state = Step::Backtrack;
+                            }
+                        }
+                        Node::Surrogate => {
+                            state = Step::Backtrack;
+                        }
+                        Node::Any => {
+                            if pos < chars.len()
+                                && (self.flags.dot_all || !is_line_terminator(chars[pos]))
+                            {
+                                pos += 1;
+                                state = Step::Cont;
+                            } else {
+                                state = Step::Backtrack;
+                            }
+                        }
+                        Node::AnchorStart => {
+                            if pos == 0
+                                || (self.flags.multiline && is_line_terminator(chars[pos - 1]))
+                            {
+                                state = Step::Cont;
+                            } else {
+                                state = Step::Backtrack;
+                            }
+                        }
+                        Node::AnchorEnd => {
+                            if pos == chars.len()
+                                || (self.flags.multiline && is_line_terminator(chars[pos]))
+                            {
+                                state = Step::Cont;
+                            } else {
+                                state = Step::Backtrack;
+                            }
+                        }
+                        Node::WordBound => {
+                            if is_word_boundary(chars, pos) {
+                                state = Step::Cont;
+                            } else {
+                                state = Step::Backtrack;
+                            }
+                        }
+                        Node::NonWordBound => {
+                            if !is_word_boundary(chars, pos) {
+                                state = Step::Cont;
+                            } else {
+                                state = Step::Backtrack;
+                            }
+                        }
+                        Node::Class { negated, items } => {
+                            if pos < chars.len()
+                                && match_class(
+                                    chars[pos],
+                                    items,
+                                    *negated,
+                                    self.flags.ignore_case,
+                                )
+                            {
+                                pos += 1;
+                                state = Step::Cont;
+                            } else {
+                                state = Step::Backtrack;
+                            }
+                        }
+                        Node::Seq(nodes) => {
+                            match self
+                                .advance_seq_deterministic(nodes, 0, chars, pos, caps, budget)?
+                            {
+                                None => state = Step::Backtrack,
+                                Some((ci, new_pos)) => {
+                                    pos = new_pos;
+                                    if ci >= nodes.len() {
+                                        state = Step::Cont;
+                                    } else {
+                                        if ci + 1 < nodes.len() {
+                                            push_cont(
+                                                &mut cont,
+                                                &mut cont_log,
+                                                !choices.is_empty(),
+                                                Cont::Seq(nodes, ci + 1),
+                                            );
+                                        }
+                                        state = Step::Node(&nodes[ci]);
+                                    }
+                                }
+                            }
+                        }
+                        Node::Alt(branches) => {
+                            if branches.is_empty() {
+                                state = Step::Backtrack;
+                            } else {
+                                if branches.len() > 1 {
+                                    choices.push(Choice {
+                                        pos,
+                                        cap_log_len: cap_log.len(),
+                                        cont_log_len: cont_log.len(),
+                                        action: ChoiceAction::Alt {
+                                            branches,
+                                            next_idx: 1,
+                                        },
+                                    });
+                                }
+                                state = Step::Node(&branches[0]);
+                            }
+                        }
+                        Node::Group { index, inner } => {
+                            let rec = !choices.is_empty();
+                            set_cap(caps, &mut cap_log, rec, *index, Some((pos, pos)));
+                            push_cont(&mut cont, &mut cont_log, rec, Cont::EndGroup(*index));
+                            state = Step::Node(inner);
+                        }
+                        Node::NonCap(_) => unreachable!(),
+                        Node::Lookahead { positive, inner } => {
+                            let mut sub_caps = caps.to_vec();
+                            let mut dummy_end = None;
+                            let hit = self.run_vm(
+                                inner,
+                                chars,
+                                pos,
+                                &mut sub_caps,
+                                None,
+                                budget,
+                                &mut dummy_end,
+                            )?;
+                            if hit == *positive {
+                                if *positive {
+                                    let rec = !choices.is_empty();
+                                    for (idx, val) in sub_caps.into_iter().enumerate() {
+                                        set_cap(caps, &mut cap_log, rec, idx, val);
+                                    }
+                                }
+                                state = Step::Cont;
+                            } else {
+                                state = Step::Backtrack;
+                            }
+                        }
+                        Node::Lookbehind { positive, inner } => {
+                            let (min_len, max_len) = node_len_bounds(inner);
+                            let mut hit = false;
+                            let mut winning_caps = None;
+                            if min_len <= pos {
+                                let max_s = pos - min_len;
+                                let min_s = max_len.map_or(0, |m| pos.saturating_sub(m));
+                                for s in min_s..=max_s {
+                                    let mut sub_caps = caps.to_vec();
+                                    let mut dummy_end = None;
+                                    if self.run_vm(
+                                        inner,
+                                        chars,
+                                        s,
+                                        &mut sub_caps,
+                                        Some(pos),
+                                        budget,
+                                        &mut dummy_end,
+                                    )? {
+                                        hit = true;
+                                        winning_caps = Some(sub_caps);
+                                        break;
+                                    }
+                                }
+                            }
+                            if hit == *positive {
+                                if *positive {
+                                    if let Some(sub_caps) = winning_caps {
+                                        let rec = !choices.is_empty();
+                                        for (idx, val) in sub_caps.into_iter().enumerate() {
+                                            set_cap(caps, &mut cap_log, rec, idx, val);
+                                        }
+                                    }
+                                }
+                                state = Step::Cont;
+                            } else {
+                                state = Step::Backtrack;
+                            }
+                        }
+                        Node::BackRef(idx) => match caps.get(*idx).copied() {
+                            Some(Some((s, e))) => {
+                                let len = e - s;
+                                if pos + len <= chars.len()
+                                    && (0..len).all(|i| {
+                                        char_eq(
+                                            chars[pos + i],
+                                            chars[s + i],
+                                            self.flags.ignore_case,
+                                        )
+                                    })
+                                {
+                                    pos += len;
+                                    state = Step::Cont;
+                                } else {
+                                    state = Step::Backtrack;
+                                }
+                            }
+                            _ => {
+                                state = Step::Cont;
+                            }
+                        },
+                        Node::Repeat {
                             inner,
                             min,
                             max,
                             greedy,
-                            count: count + 1,
-                            start_pos: pos,
-                        });
-                        next.extend_from_slice(cont);
-                        self.run_node(inner, chars, pos, caps, &next, budget, matched_end)
+                            cap_start,
+                            cap_end,
+                        } => {
+                            if is_simple_atom(inner) {
+                                let mut cur = pos;
+                                let mut matched = 0usize;
+                                let mut ok = true;
+                                while matched < *min {
+                                    budget.tick()?;
+                                    if !self.matches_simple_atom(inner, chars, cur) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    cur += 1;
+                                    matched += 1;
+                                }
+                                if !ok {
+                                    state = Step::Backtrack;
+                                } else if *greedy {
+                                    let min_pos = cur;
+                                    while max.is_none_or(|m| matched < m) && cur < chars.len() {
+                                        budget.tick()?;
+                                        if self.matches_simple_atom(inner, chars, cur) {
+                                            cur += 1;
+                                            matched += 1;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    if cur > min_pos && !cont.is_empty() {
+                                        choices.push(Choice {
+                                            pos: cur - 1,
+                                            cap_log_len: cap_log.len(),
+                                            cont_log_len: cont_log.len(),
+                                            action: ChoiceAction::StepGreedy {
+                                                min_pos,
+                                                stride: 1,
+                                            },
+                                        });
+                                    }
+                                    pos = cur;
+                                    state = Step::Cont;
+                                } else {
+                                    if max.is_none_or(|m| matched < m)
+                                        && cur < chars.len()
+                                        && self.matches_simple_atom(inner, chars, cur)
+                                    {
+                                        choices.push(Choice {
+                                            pos: cur + 1,
+                                            cap_log_len: cap_log.len(),
+                                            cont_log_len: cont_log.len(),
+                                            action: ChoiceAction::SimpleLazy {
+                                                inner,
+                                                matched: matched + 1,
+                                                max: *max,
+                                            },
+                                        });
+                                    }
+                                    pos = cur;
+                                    state = Step::Cont;
+                                }
+                            } else if deterministic_len(inner).is_some() {
+                                let mut cur = pos;
+                                let mut matched = 0usize;
+                                let mut ok = true;
+                                while matched < *min {
+                                    budget.tick()?;
+                                    let Some(next) =
+                                        self.match_deterministic(inner, chars, cur, caps, budget)?
+                                    else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    if next == cur {
+                                        matched = *min;
+                                        break;
+                                    }
+                                    cur = next;
+                                    matched += 1;
+                                }
+                                if !ok {
+                                    state = Step::Backtrack;
+                                } else if *greedy {
+                                    let min_pos = cur;
+                                    let mut stride = 0usize;
+                                    while max.is_none_or(|m| matched < m) {
+                                        budget.tick()?;
+                                        let Some(next) = self.match_deterministic(
+                                            inner, chars, cur, caps, budget,
+                                        )?
+                                        else {
+                                            break;
+                                        };
+                                        if next == cur {
+                                            break;
+                                        }
+                                        stride = next - cur;
+                                        cur = next;
+                                        matched += 1;
+                                    }
+                                    if cur > min_pos && stride > 0 && !cont.is_empty() {
+                                        choices.push(Choice {
+                                            pos: cur - stride,
+                                            cap_log_len: cap_log.len(),
+                                            cont_log_len: cont_log.len(),
+                                            action: ChoiceAction::StepGreedy { min_pos, stride },
+                                        });
+                                    }
+                                    pos = cur;
+                                    state = Step::Cont;
+                                } else {
+                                    if max.is_none_or(|m| matched < m) {
+                                        choices.push(Choice {
+                                            pos: cur,
+                                            cap_log_len: cap_log.len(),
+                                            cont_log_len: cont_log.len(),
+                                            action: ChoiceAction::DetLazy {
+                                                inner,
+                                                matched,
+                                                max: *max,
+                                            },
+                                        });
+                                    }
+                                    pos = cur;
+                                    state = Step::Cont;
+                                }
+                            } else {
+                                state = Step::Repeat {
+                                    inner,
+                                    min: *min,
+                                    max: *max,
+                                    greedy: *greedy,
+                                    cap_start: *cap_start,
+                                    cap_end: *cap_end,
+                                    count: 0,
+                                    start_pos: usize::MAX,
+                                };
+                            }
+                        }
                     }
-                    Err(e) => Err(e),
                 }
-            }
-        };
-        budget.leave();
-        res
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_deterministic_repeat<'a>(
-        &'a self,
-        inner: &'a Node,
-        min: usize,
-        max: Option<usize>,
-        greedy: bool,
-        count: usize,
-        chars: &[char],
-        pos: usize,
-        caps: &mut Vec<Option<(usize, usize)>>,
-        cont: &[Cont<'a>],
-        budget: &mut ExecBudget,
-        matched_end: &mut Option<usize>,
-    ) -> Result<bool, String> {
-        let mut cur = pos;
-        let mut matched = count;
-        while matched < min {
-            budget.tick()?;
-            let Some(next) = self.match_deterministic(inner, chars, cur, caps, budget)? else {
-                return Ok(false);
-            };
-            if next == cur {
-                matched = min;
-                break;
-            }
-            cur = next;
-            matched += 1;
-        }
-        if greedy {
-            let mut positions = vec![cur];
-            while max.is_none_or(|m| matched < m) {
-                budget.tick()?;
-                let Some(next) = self.match_deterministic(inner, chars, cur, caps, budget)? else {
-                    break;
-                };
-                if next == cur {
-                    break;
+                Step::Repeat {
+                    inner,
+                    min,
+                    max,
+                    greedy,
+                    cap_start,
+                    cap_end,
+                    count,
+                    start_pos,
+                } => {
+                    budget.tick()?;
+                    if count > min && pos == start_pos {
+                        state = Step::Backtrack;
+                    } else if count < min {
+                        let rec = !choices.is_empty();
+                        clear_caps(caps, &mut cap_log, rec, cap_start, cap_end);
+                        push_cont(
+                            &mut cont,
+                            &mut cont_log,
+                            rec,
+                            Cont::Repeat {
+                                inner,
+                                min,
+                                max,
+                                greedy,
+                                cap_start,
+                                cap_end,
+                                count: count + 1,
+                                start_pos: pos,
+                            },
+                        );
+                        state = Step::Node(inner);
+                    } else if max.is_some_and(|m| count >= m) {
+                        state = Step::Cont;
+                    } else if greedy {
+                        choices.push(Choice {
+                            pos,
+                            cap_log_len: cap_log.len(),
+                            cont_log_len: cont_log.len(),
+                            action: ChoiceAction::Continue,
+                        });
+                        clear_caps(caps, &mut cap_log, true, cap_start, cap_end);
+                        push_cont(
+                            &mut cont,
+                            &mut cont_log,
+                            true,
+                            Cont::Repeat {
+                                inner,
+                                min,
+                                max,
+                                greedy,
+                                cap_start,
+                                cap_end,
+                                count: count + 1,
+                                start_pos: pos,
+                            },
+                        );
+                        state = Step::Node(inner);
+                    } else {
+                        choices.push(Choice {
+                            pos,
+                            cap_log_len: cap_log.len(),
+                            cont_log_len: cont_log.len(),
+                            action: ChoiceAction::RepeatOne {
+                                inner,
+                                min,
+                                max,
+                                cap_start,
+                                cap_end,
+                                count,
+                            },
+                        });
+                        state = Step::Cont;
+                    }
                 }
-                cur = next;
-                matched += 1;
-                positions.push(cur);
-            }
-            if cont.is_empty() {
-                *matched_end = Some(*positions.last().unwrap());
-                return Ok(true);
-            }
-            let saved = (positions.len() > 1).then(|| caps.clone());
-            for &end_pos in positions.iter().rev() {
-                budget.tick()?;
-                if self.run_cont(chars, end_pos, caps, cont, budget, matched_end)? {
-                    return Ok(true);
+                Step::Cont => {
+                    let Some(head) = pop_cont(&mut cont, &mut cont_log, !choices.is_empty()) else {
+                        *matched_end = Some(pos);
+                        return Ok(true);
+                    };
+                    match head {
+                        Cont::Seq(nodes, idx) => {
+                            match self.advance_seq_deterministic(
+                                nodes, idx, chars, pos, caps, budget,
+                            )? {
+                                None => state = Step::Backtrack,
+                                Some((ci, new_pos)) => {
+                                    pos = new_pos;
+                                    if ci >= nodes.len() {
+                                        state = Step::Cont;
+                                    } else {
+                                        if ci + 1 < nodes.len() {
+                                            push_cont(
+                                                &mut cont,
+                                                &mut cont_log,
+                                                !choices.is_empty(),
+                                                Cont::Seq(nodes, ci + 1),
+                                            );
+                                        }
+                                        state = Step::Node(&nodes[ci]);
+                                    }
+                                }
+                            }
+                        }
+                        Cont::EndGroup(index) => {
+                            if let Some((s, _)) = caps[index] {
+                                set_cap(
+                                    caps,
+                                    &mut cap_log,
+                                    !choices.is_empty(),
+                                    index,
+                                    Some((s, pos)),
+                                );
+                            }
+                            state = Step::Cont;
+                        }
+                        Cont::AssertEnd(target) => {
+                            if pos == target {
+                                state = Step::Cont;
+                            } else {
+                                state = Step::Backtrack;
+                            }
+                        }
+                        Cont::Repeat {
+                            inner,
+                            min,
+                            max,
+                            greedy,
+                            cap_start,
+                            cap_end,
+                            count,
+                            start_pos,
+                        } => {
+                            state = Step::Repeat {
+                                inner,
+                                min,
+                                max,
+                                greedy,
+                                cap_start,
+                                cap_end,
+                                count,
+                                start_pos,
+                            };
+                        }
+                    }
                 }
-                if let Some(ref s) = saved {
-                    *caps = s.clone();
+                Step::Backtrack => {
+                    let Some(choice) = choices.pop() else {
+                        return Ok(false);
+                    };
+                    while cap_log.len() > choice.cap_log_len {
+                        let (idx, prev) = cap_log.pop().unwrap();
+                        caps[idx] = prev;
+                    }
+                    while cont_log.len() > choice.cont_log_len {
+                        match cont_log.pop().unwrap() {
+                            ContOp::Pushed => {
+                                cont.pop();
+                            }
+                            ContOp::Popped(c) => {
+                                cont.push(c);
+                            }
+                        }
+                    }
+                    pos = choice.pos;
+                    match choice.action {
+                        ChoiceAction::Continue => {
+                            state = Step::Cont;
+                        }
+                        ChoiceAction::Alt { branches, next_idx } => {
+                            if next_idx + 1 < branches.len() {
+                                choices.push(Choice {
+                                    pos,
+                                    cap_log_len: cap_log.len(),
+                                    cont_log_len: cont_log.len(),
+                                    action: ChoiceAction::Alt {
+                                        branches,
+                                        next_idx: next_idx + 1,
+                                    },
+                                });
+                            }
+                            state = Step::Node(&branches[next_idx]);
+                        }
+                        ChoiceAction::RepeatOne {
+                            inner,
+                            min,
+                            max,
+                            cap_start,
+                            cap_end,
+                            count,
+                        } => {
+                            let rec = !choices.is_empty();
+                            clear_caps(caps, &mut cap_log, rec, cap_start, cap_end);
+                            push_cont(
+                                &mut cont,
+                                &mut cont_log,
+                                rec,
+                                Cont::Repeat {
+                                    inner,
+                                    min,
+                                    max,
+                                    greedy: false,
+                                    cap_start,
+                                    cap_end,
+                                    count: count + 1,
+                                    start_pos: pos,
+                                },
+                            );
+                            state = Step::Node(inner);
+                        }
+                        ChoiceAction::StepGreedy { min_pos, stride } => {
+                            budget.tick()?;
+                            if pos > min_pos {
+                                choices.push(Choice {
+                                    pos: pos - stride,
+                                    cap_log_len: cap_log.len(),
+                                    cont_log_len: cont_log.len(),
+                                    action: ChoiceAction::StepGreedy { min_pos, stride },
+                                });
+                            }
+                            state = Step::Cont;
+                        }
+                        ChoiceAction::SimpleLazy {
+                            inner,
+                            matched,
+                            max,
+                        } => {
+                            budget.tick()?;
+                            if max.is_none_or(|m| matched < m)
+                                && pos < chars.len()
+                                && self.matches_simple_atom(inner, chars, pos)
+                            {
+                                choices.push(Choice {
+                                    pos: pos + 1,
+                                    cap_log_len: cap_log.len(),
+                                    cont_log_len: cont_log.len(),
+                                    action: ChoiceAction::SimpleLazy {
+                                        inner,
+                                        matched: matched + 1,
+                                        max,
+                                    },
+                                });
+                            }
+                            state = Step::Cont;
+                        }
+                        ChoiceAction::DetLazy {
+                            inner,
+                            matched,
+                            max,
+                        } => {
+                            budget.tick()?;
+                            match self.match_deterministic(inner, chars, pos, caps, budget)? {
+                                Some(next) if next != pos => {
+                                    pos = next;
+                                    let next_matched = matched + 1;
+                                    if max.is_none_or(|m| next_matched < m) {
+                                        choices.push(Choice {
+                                            pos,
+                                            cap_log_len: cap_log.len(),
+                                            cont_log_len: cont_log.len(),
+                                            action: ChoiceAction::DetLazy {
+                                                inner,
+                                                matched: next_matched,
+                                                max,
+                                            },
+                                        });
+                                    }
+                                    state = Step::Cont;
+                                }
+                                _ => {
+                                    state = Step::Backtrack;
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-            Ok(false)
-        } else {
-            let saved = caps.clone();
-            loop {
-                budget.tick()?;
-                if self.run_cont(chars, cur, caps, cont, budget, matched_end)? {
-                    return Ok(true);
-                }
-                *caps = saved.clone();
-                if max.is_some_and(|m| matched >= m) {
-                    return Ok(false);
-                }
-                let Some(next) = self.match_deterministic(inner, chars, cur, caps, budget)? else {
-                    return Ok(false);
-                };
-                if next == cur {
-                    return Ok(false);
-                }
-                cur = next;
-                matched += 1;
             }
         }
     }
@@ -1203,78 +1355,84 @@ impl JsRegex {
             _ => false,
         }
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_simple_repeat<'a>(
-        &'a self,
+#[inline]
+fn set_cap(
+    caps: &mut [Option<(usize, usize)>],
+    cap_log: &mut Vec<(usize, Option<(usize, usize)>)>,
+    record: bool,
+    idx: usize,
+    val: Option<(usize, usize)>,
+) {
+    if caps[idx] != val {
+        if record {
+            cap_log.push((idx, caps[idx]));
+        }
+        caps[idx] = val;
+    }
+}
+
+#[inline]
+fn clear_caps(
+    caps: &mut [Option<(usize, usize)>],
+    cap_log: &mut Vec<(usize, Option<(usize, usize)>)>,
+    record: bool,
+    cap_start: usize,
+    cap_end: usize,
+) {
+    if cap_start >= cap_end {
+        return;
+    }
+    for (offset, slot) in caps[cap_start..cap_end].iter_mut().enumerate() {
+        if let Some(prev) = slot.take() {
+            if record {
+                cap_log.push((cap_start + offset, Some(prev)));
+            }
+        }
+    }
+}
+
+#[inline]
+fn push_cont<'a>(
+    cont: &mut Vec<Cont<'a>>,
+    cont_log: &mut Vec<ContOp<'a>>,
+    record: bool,
+    item: Cont<'a>,
+) {
+    if record {
+        cont_log.push(ContOp::Pushed);
+    }
+    cont.push(item);
+}
+
+#[inline]
+fn pop_cont<'a>(
+    cont: &mut Vec<Cont<'a>>,
+    cont_log: &mut Vec<ContOp<'a>>,
+    record: bool,
+) -> Option<Cont<'a>> {
+    let item = cont.pop()?;
+    if record {
+        cont_log.push(ContOp::Popped(item));
+    }
+    Some(item)
+}
+
+enum Step<'a> {
+    Node(&'a Node),
+    Repeat {
         inner: &'a Node,
         min: usize,
         max: Option<usize>,
         greedy: bool,
+        cap_start: usize,
+        cap_end: usize,
         count: usize,
-        chars: &[char],
-        pos: usize,
-        caps: &mut Vec<Option<(usize, usize)>>,
-        cont: &[Cont<'a>],
-        budget: &mut ExecBudget,
-        matched_end: &mut Option<usize>,
-    ) -> Result<bool, String> {
-        let mut cur = pos;
-        let mut matched = count;
-        while matched < min {
-            budget.tick()?;
-            if !self.matches_simple_atom(inner, chars, cur) {
-                return Ok(false);
-            }
-            cur += 1;
-            matched += 1;
-        }
-        if greedy {
-            let mut positions = vec![cur];
-            while max.is_none_or(|m| matched < m) && cur < chars.len() {
-                budget.tick()?;
-                if self.matches_simple_atom(inner, chars, cur) {
-                    cur += 1;
-                    matched += 1;
-                    positions.push(cur);
-                } else {
-                    break;
-                }
-            }
-            if cont.is_empty() {
-                *matched_end = Some(*positions.last().unwrap());
-                return Ok(true);
-            }
-            let saved = (positions.len() > 1).then(|| caps.clone());
-            for &end_pos in positions.iter().rev() {
-                budget.tick()?;
-                if self.run_cont(chars, end_pos, caps, cont, budget, matched_end)? {
-                    return Ok(true);
-                }
-                if let Some(ref s) = saved {
-                    *caps = s.clone();
-                }
-            }
-            Ok(false)
-        } else {
-            let saved = caps.clone();
-            loop {
-                budget.tick()?;
-                if self.run_cont(chars, cur, caps, cont, budget, matched_end)? {
-                    return Ok(true);
-                }
-                *caps = saved.clone();
-                if max.is_some_and(|m| matched >= m) || cur >= chars.len() {
-                    return Ok(false);
-                }
-                if !self.matches_simple_atom(inner, chars, cur) {
-                    return Ok(false);
-                }
-                cur += 1;
-                matched += 1;
-            }
-        }
-    }
+        start_pos: usize,
+    },
+    Cont,
+    Backtrack,
 }
 
 #[derive(Clone, Copy)]
@@ -1287,9 +1445,53 @@ enum Cont<'a> {
         min: usize,
         max: Option<usize>,
         greedy: bool,
+        cap_start: usize,
+        cap_end: usize,
         count: usize,
         start_pos: usize,
     },
+}
+
+enum ContOp<'a> {
+    Pushed,
+    Popped(Cont<'a>),
+}
+
+enum ChoiceAction<'a> {
+    Continue,
+    Alt {
+        branches: &'a [Node],
+        next_idx: usize,
+    },
+    RepeatOne {
+        inner: &'a Node,
+        min: usize,
+        max: Option<usize>,
+        cap_start: usize,
+        cap_end: usize,
+        count: usize,
+    },
+    StepGreedy {
+        min_pos: usize,
+        stride: usize,
+    },
+    SimpleLazy {
+        inner: &'a Node,
+        matched: usize,
+        max: Option<usize>,
+    },
+    DetLazy {
+        inner: &'a Node,
+        matched: usize,
+        max: Option<usize>,
+    },
+}
+
+struct Choice<'a> {
+    pos: usize,
+    cap_log_len: usize,
+    cont_log_len: usize,
+    action: ChoiceAction<'a>,
 }
 
 struct Parser<'a> {
@@ -1330,8 +1532,10 @@ impl<'a> Parser<'a> {
             if ch == '|' || ch == ')' {
                 break;
             }
+            let cap_start = self.group_count + 1;
             let atom = self.parse_atom()?;
-            let quant = self.parse_quantifier(&atom)?;
+            let cap_end = self.group_count + 1;
+            let quant = self.parse_quantifier(&atom, cap_start, cap_end)?;
             items.push(quant);
         }
         if items.len() == 1 {
@@ -1673,7 +1877,12 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_quantifier(&mut self, atom: &Node) -> Result<Node, String> {
+    fn parse_quantifier(
+        &mut self,
+        atom: &Node,
+        cap_start: usize,
+        cap_end: usize,
+    ) -> Result<Node, String> {
         let (min, max) = match self.peek() {
             Some('*') => {
                 self.pos += 1;
@@ -1713,6 +1922,8 @@ impl<'a> Parser<'a> {
             min,
             max,
             greedy,
+            cap_start,
+            cap_end,
         })
     }
 
@@ -2659,8 +2870,9 @@ mod tests {
         assert_eq!((m_seq.start, m_seq.end), (0, a_5000.len()));
 
         let re_cap_rep = JsRegex::compile(r"(a)*", RegexFlags::default()).unwrap();
-        let cap_res = re_cap_rep.exec_at(&a_5000, 0);
-        assert!(cap_res.is_err());
+        let m_cap = re_cap_rep.exec_at(&a_5000, 0).unwrap().unwrap();
+        assert_eq!((m_cap.start, m_cap.end), (0, a_5000.len()));
+        assert_eq!(m_cap.groups[1].as_deref(), Some("a"));
 
         let re_ambig = JsRegex::compile(r"^(?:a|ab)*$", RegexFlags::default()).unwrap();
         assert!(re_ambig.is_match("ab"));
@@ -2668,5 +2880,54 @@ mod tests {
 
         let re_nested = JsRegex::compile(r"(?:a+)+b", RegexFlags::default()).unwrap();
         let _ = re_nested.exec_at(&a_5000, 0);
+    }
+
+    #[test]
+    fn pass7_iterative_repeat_arbitrary_inner_and_semantics() {
+        let escaped_re = JsRegex::compile(r#""(?:\\.|[^"\\])*""#, RegexFlags::default()).unwrap();
+        let quoted = format!("\"{}\"", r#"abc\"def\\"#.repeat(60));
+        assert!(quoted.len() > 500);
+        let m_q = escaped_re.exec_at(&quoted, 0).unwrap().unwrap();
+        assert_eq!((m_q.start, m_q.end), (0, quoted.len()));
+
+        let cap_re = JsRegex::compile(r"(a)+", RegexFlags::default()).unwrap();
+        let a_500 = "a".repeat(500);
+        let m_a = cap_re.exec_at(&a_500, 0).unwrap().unwrap();
+        assert_eq!((m_a.start, m_a.end), (0, 500));
+        assert_eq!(m_a.groups[1].as_deref(), Some("a"));
+
+        let alt_re = JsRegex::compile(r"(?:ab|cd){1,300}", RegexFlags::default()).unwrap();
+        let abcd_600 = "abcd".repeat(150);
+        let m_alt = alt_re.exec_at(&abcd_600, 0).unwrap().unwrap();
+        assert_eq!((m_alt.start, m_alt.end), (0, abcd_600.len()));
+
+        let var_alt_re = JsRegex::compile(r"(?:a|bc){1,300}", RegexFlags::default()).unwrap();
+        let abc_450 = "abc".repeat(150);
+        let m_var = var_alt_re.exec_at(&abc_450, 0).unwrap().unwrap();
+        assert_eq!((m_var.start, m_var.end), (0, abc_450.len()));
+
+        let lazy_cap = JsRegex::compile(r"(a)+?b", RegexFlags::default()).unwrap();
+        let lazy_in = format!("{a_500}b");
+        let m_lazy = lazy_cap.exec_at(&lazy_in, 0).unwrap().unwrap();
+        assert_eq!((m_lazy.start, m_lazy.end), (0, lazy_in.len()));
+        assert_eq!(m_lazy.groups[1].as_deref(), Some("a"));
+
+        let reset_re = JsRegex::compile(r"(?:(a)|b)+", RegexFlags::default()).unwrap();
+        let m_ab = reset_re.exec_at("ab", 0).unwrap().unwrap();
+        assert_eq!(m_ab.groups[0].as_deref(), Some("ab"));
+        assert_eq!(m_ab.groups[1], None);
+        let m_ac = reset_re.exec_at("ac", 0).unwrap().unwrap();
+        assert_eq!(m_ac.groups[0].as_deref(), Some("a"));
+        assert_eq!(m_ac.groups[1].as_deref(), Some("a"));
+
+        let zw_re = JsRegex::compile(r"(a*)*", RegexFlags::default()).unwrap();
+        let m_zw = zw_re.exec_at("aa", 0).unwrap().unwrap();
+        assert_eq!(m_zw.groups[0].as_deref(), Some("aa"));
+        assert_eq!(m_zw.groups[1].as_deref(), Some("aa"));
+
+        let redos_re = JsRegex::compile(r"(a+)+b", RegexFlags::default()).unwrap();
+        let redos_in = format!("{}c", "a".repeat(30));
+        let err = redos_re.exec_at(&redos_in, 0).unwrap_err();
+        assert!(err.contains("step limit"), "unexpected error: {err}");
     }
 }

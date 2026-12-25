@@ -379,13 +379,23 @@ fn validate_sfnt(sfnt: &[u8]) -> Result<(), String> {
     if sfnt.len() < 12 {
         return Err("SFNT too short".into());
     }
+    let max_sfnt = MAX_FONT_BYTES.min(u32::MAX as usize);
+    if sfnt.len() > max_sfnt {
+        return Err("SFNT exceeds maximum font size".into());
+    }
     let num_tables = read_u16_be(sfnt, 4).unwrap() as usize;
     if num_tables == 0 || num_tables > MAX_SFNT_TABLES {
         return Err("SFNT invalid table count".into());
     }
-    let dir_end = 12usize.checked_add(num_tables.saturating_mul(16)).ok_or("SFNT overflow")?;
+    let dir_end = 12usize
+        .checked_add(num_tables.checked_mul(16).ok_or("SFNT overflow")?)
+        .ok_or("SFNT overflow")?;
     if dir_end > sfnt.len() {
         return Err("SFNT directory truncated".into());
+    }
+    let mut cumulative = dir_end;
+    if cumulative > max_sfnt {
+        return Err("SFNT cumulative table size exceeds limit".into());
     }
     for i in 0..num_tables {
         let rec = 12 + i * 16;
@@ -395,6 +405,14 @@ fn validate_sfnt(sfnt: &[u8]) -> Result<(), String> {
         if end > sfnt.len() {
             return Err("SFNT table out of bounds".into());
         }
+        let padded = len
+            .checked_add(3)
+            .map(|v| v & !3)
+            .ok_or("SFNT table size overflow")?;
+        cumulative = cumulative
+            .checked_add(padded)
+            .filter(|&n| n <= max_sfnt)
+            .ok_or("SFNT cumulative table size exceeds limit")?;
     }
     Ok(())
 }
@@ -668,7 +686,8 @@ fn rewrite_sfnt_family_name(sfnt: &[u8], new_family: &str) -> Option<Vec<u8>> {
     if new_family.is_empty() || new_family.encode_utf16().count() > LF_FACESIZE_MAX {
         return None;
     }
-    if sfnt.len() < 12 {
+    let max_sfnt = MAX_FONT_BYTES.min(u32::MAX as usize);
+    if sfnt.len() < 12 || sfnt.len() > max_sfnt {
         return None;
     }
     let sig = &sfnt[..4];
@@ -684,9 +703,44 @@ fn rewrite_sfnt_family_name(sfnt: &[u8], new_family: &str) -> Option<Vec<u8>> {
         return None;
     }
 
-    let mut tables: Vec<([u8; 4], u32, Vec<u8>)> = Vec::with_capacity(num_tables);
-    let mut replaced_name = false;
     let new_name = build_windows_name_table(new_family);
+    let new_name_padded = new_name.len().checked_add(3).map(|v| v & !3)?;
+    let mut cumulative_in = dir_end;
+    let mut cumulative_out = dir_end;
+    if cumulative_in > max_sfnt || cumulative_out > max_sfnt {
+        return None;
+    }
+    let mut has_name = false;
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        let tag: [u8; 4] = sfnt[rec..rec + 4].try_into().ok()?;
+        let off = read_u32_be(sfnt, rec + 8)? as usize;
+        let len = read_u32_be(sfnt, rec + 12)? as usize;
+        let end = off.checked_add(len)?;
+        if end > sfnt.len() {
+            return None;
+        }
+        let in_padded = len.checked_add(3).map(|v| v & !3)?;
+        cumulative_in = cumulative_in.checked_add(in_padded)?;
+        if cumulative_in > max_sfnt {
+            return None;
+        }
+        let out_padded = if &tag == b"name" {
+            has_name = true;
+            new_name_padded
+        } else {
+            in_padded
+        };
+        cumulative_out = cumulative_out.checked_add(out_padded)?;
+        if cumulative_out > max_sfnt {
+            return None;
+        }
+    }
+    if !has_name {
+        return None;
+    }
+
+    let mut tables: Vec<([u8; 4], u32, Vec<u8>)> = Vec::with_capacity(num_tables);
     for i in 0..num_tables {
         let rec = 12 + i * 16;
         let tag: [u8; 4] = sfnt[rec..rec + 4].try_into().ok()?;
@@ -698,7 +752,6 @@ fn rewrite_sfnt_family_name(sfnt: &[u8], new_family: &str) -> Option<Vec<u8>> {
         if &tag == b"name" {
             let cs = sfnt_checksum(&new_name);
             tables.push((tag, cs, new_name.clone()));
-            replaced_name = true;
         } else if &tag == b"head" && payload.len() >= 12 {
             let mut head = payload.to_vec();
             head[8..12].fill(0);
@@ -708,14 +761,11 @@ fn rewrite_sfnt_family_name(sfnt: &[u8], new_family: &str) -> Option<Vec<u8>> {
             tables.push((tag, orig_checksum, payload.to_vec()));
         }
     }
-    if !replaced_name {
-        return None;
-    }
     tables.sort_by_key(|(tag, _, _)| *tag);
 
     let (search_range, entry_selector, range_shift) = sfnt_search_params(num_tables);
 
-    let data_start = 12 + num_tables * 16;
+    let data_start = dir_end;
     let mut cur_off = data_start;
     let mut pads = Vec::with_capacity(num_tables);
     let mut head_off = None;
@@ -726,6 +776,9 @@ fn rewrite_sfnt_family_name(sfnt: &[u8], new_family: &str) -> Option<Vec<u8>> {
         let pad = (4 - (payload.len() % 4)) % 4;
         pads.push(pad);
         cur_off = cur_off.checked_add(payload.len())?.checked_add(pad)?;
+    }
+    if cur_off > max_sfnt {
+        return None;
     }
 
     let mut out = Vec::with_capacity(cur_off);
@@ -1334,5 +1387,49 @@ mod tests {
         mismatch.extend_from_slice(&comp);
         let err2 = decode_to_sfnt(&mismatch).unwrap_err();
         assert!(err2.contains("length mismatch"), "unexpected error: {err2}");
+    }
+
+    #[test]
+    fn pass7_rejects_overlapping_sfnt_table_bomb_and_oversized_sfnt() {
+        let name_tbl = build_name_table("OverlapBomb");
+        let name_pad = (4 - (name_tbl.len() % 4)) % 4;
+        let overlap_tables = 24usize;
+        let num_tables = overlap_tables + 1;
+        let dir_end = 12 + num_tables * 16;
+        let name_off = dir_end;
+        let blob_off = name_off + name_tbl.len() + name_pad;
+        let blob_len = 1024 * 1024;
+        let mut sfnt = Vec::with_capacity(blob_off + blob_len);
+        sfnt.extend_from_slice(&[0, 1, 0, 0]);
+        sfnt.extend_from_slice(&(num_tables as u16).to_be_bytes());
+        sfnt.extend_from_slice(&[0u8; 6]);
+        sfnt.extend_from_slice(b"name");
+        sfnt.extend_from_slice(&sfnt_checksum(&name_tbl).to_be_bytes());
+        sfnt.extend_from_slice(&(name_off as u32).to_be_bytes());
+        sfnt.extend_from_slice(&(name_tbl.len() as u32).to_be_bytes());
+        for i in 0..overlap_tables {
+            let tag = [b'x', b'0' + (i / 10) as u8, b'0' + (i % 10) as u8, b'a'];
+            sfnt.extend_from_slice(&tag);
+            sfnt.extend_from_slice(&0u32.to_be_bytes());
+            sfnt.extend_from_slice(&(blob_off as u32).to_be_bytes());
+            sfnt.extend_from_slice(&(blob_len as u32).to_be_bytes());
+        }
+        sfnt.extend_from_slice(&name_tbl);
+        sfnt.resize(blob_off + blob_len, 0x55);
+
+        assert!(validate_sfnt(&sfnt).is_err());
+        assert!(decode_to_sfnt(&sfnt).is_err());
+        assert!(rewrite_sfnt_family_name(&sfnt, "MDF_BOMB").is_none());
+
+        let mut oversized = vec![0u8; MAX_FONT_BYTES + 16];
+        oversized[0..4].copy_from_slice(&[0, 1, 0, 0]);
+        oversized[4..6].copy_from_slice(&1u16.to_be_bytes());
+        oversized[12..16].copy_from_slice(b"name");
+        oversized[20..24].copy_from_slice(&28u32.to_be_bytes());
+        oversized[24..28].copy_from_slice(&(name_tbl.len() as u32).to_be_bytes());
+        oversized[28..28 + name_tbl.len()].copy_from_slice(&name_tbl);
+        assert!(validate_sfnt(&oversized).is_err());
+        assert!(decode_to_sfnt(&oversized).is_err());
+        assert!(rewrite_sfnt_family_name(&oversized, "MDF_BIG").is_none());
     }
 }

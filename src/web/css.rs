@@ -4,6 +4,9 @@ use std::collections::HashMap;
 
 const MAX_CSS_DEPTH: usize = 64;
 const MAX_GRID_TRACKS: usize = 512;
+const MAX_CSS_VAR_LEN: usize = 16_384;
+const MAX_CSS_VAR_EXPANSIONS: usize = 4_096;
+const MAX_CALC_NODES: usize = 256;
 
 fn strip_prefix_ascii_ci<'a>(s: &'a str, pfx: &str) -> Option<&'a str> {
     (s.len() >= pfx.len() && s.is_char_boundary(pfx.len()) && s[..pfx.len()].eq_ignore_ascii_case(pfx))
@@ -527,7 +530,16 @@ impl ComputedStyle {
             cursor: parent.cursor,
             svg_fill: parent.svg_fill.clone(),
             svg_stroke: parent.svg_stroke.clone(),
-            vars: parent.vars.clone(),
+            vars: if parent.vars.is_empty() {
+                HashMap::new()
+            } else {
+                parent
+                    .vars
+                    .iter()
+                    .filter(|(_, v)| v.len() <= MAX_CSS_VAR_LEN)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            },
             ..Self::default()
         }
     }
@@ -1373,13 +1385,7 @@ pub fn compute_pseudo_styles_ext(
             let ordered: Vec<&Decl> = matched.iter().map(|(_, _, d)| *d).collect();
             for d in &ordered {
                 if d.prop.starts_with("--") {
-                    if var_refs_name(&d.val, &d.prop, 0) {
-                        if let Some(resolved) = resolve_vars(&d.val, &parent_style.vars, 0) {
-                            st.vars.insert(d.prop.clone(), resolved);
-                        }
-                    } else {
-                        st.vars.insert(d.prop.clone(), d.val.clone());
-                    }
+                    insert_custom_var(&mut st.vars, &parent_style.vars, &d.prop, &d.val);
                 }
             }
             apply_decl_batch(&mut st, &ordered, parent_style, root_fs, vw, vh);
@@ -1533,13 +1539,7 @@ fn compute_subtree(
 
             for d in ua_normal.iter().chain(after_pres.iter()) {
                 if d.prop.starts_with("--") {
-                    if var_refs_name(&d.val, &d.prop, 0) {
-                        if let Some(resolved) = resolve_vars(&d.val, &parent_style.vars, 0) {
-                            st.vars.insert(d.prop.clone(), resolved);
-                        }
-                    } else {
-                        st.vars.insert(d.prop.clone(), d.val.clone());
-                    }
+                    insert_custom_var(&mut st.vars, &parent_style.vars, &d.prop, &d.val);
                 }
             }
 
@@ -1643,12 +1643,51 @@ fn var_refs_name(val: &str, name: &str, depth: usize) -> bool {
     false
 }
 
-fn resolve_vars(val: &str, vars: &HashMap<String, String>, depth: u8) -> Option<String> {
-    if depth >= 16 {
-        return None;
+fn insert_custom_var(
+    vars: &mut HashMap<String, String>,
+    parent_vars: &HashMap<String, String>,
+    prop: &str,
+    val: &str,
+) {
+    if var_refs_name(val, prop, 0) {
+        if let Some(resolved) = resolve_vars(val, parent_vars, 0) {
+            if resolved.len() <= MAX_CSS_VAR_LEN {
+                vars.insert(prop.to_string(), resolved);
+            }
+        }
+    } else if val.len() <= MAX_CSS_VAR_LEN {
+        vars.insert(prop.to_string(), val.to_string());
     }
+}
+
+fn resolve_vars(val: &str, vars: &HashMap<String, String>, depth: u8) -> Option<String> {
+    let mut rem_bytes = MAX_CSS_VAR_LEN;
+    let mut rem_steps = MAX_CSS_VAR_EXPANSIONS;
+    resolve_vars_inner(val, vars, depth, &mut rem_bytes, &mut rem_steps)
+        .ok()
+        .flatten()
+}
+
+fn resolve_vars_inner(
+    val: &str,
+    vars: &HashMap<String, String>,
+    depth: u8,
+    rem_bytes: &mut usize,
+    rem_steps: &mut usize,
+) -> Result<Option<String>, ()> {
+    if depth >= 16 {
+        return Ok(None);
+    }
+    if val.len() > MAX_CSS_VAR_LEN || *rem_steps == 0 {
+        return Err(());
+    }
+    *rem_steps -= 1;
     if val.len() < 5 {
-        return Some(val.to_string());
+        if val.len() > *rem_bytes {
+            return Err(());
+        }
+        *rem_bytes -= val.len();
+        return Ok(Some(val.to_string()));
     }
     let bytes = val.as_bytes();
     let mut out = String::with_capacity(val.len());
@@ -1664,12 +1703,26 @@ fn resolve_vars(val: &str, vars: &HashMap<String, String>, depth: u8) -> Option<
             if let Some(end) = find_matching_paren(&val[i + 4..]) {
                 let inner = &val[i + 4..i + 4 + end];
                 let (name, fallback) = split_first_top_level_comma(inner);
-                let replaced = match vars.get(name.trim()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                    Some(raw) => resolve_vars(raw, vars, depth + 1),
+                let mut replaced = match vars
+                    .get(name.trim())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(raw) => resolve_vars_inner(raw, vars, depth + 1, rem_bytes, rem_steps)?,
                     None => None,
+                };
+                if replaced.is_none() {
+                    if let Some(fb) = fallback {
+                        replaced =
+                            resolve_vars_inner(fb.trim(), vars, depth + 1, rem_bytes, rem_steps)?;
+                    }
                 }
-                .or_else(|| fallback.and_then(|fb| resolve_vars(fb.trim(), vars, depth + 1)));
-                let rep = replaced?;
+                let Some(rep) = replaced else {
+                    return Ok(None);
+                };
+                if out.len().saturating_add(rep.len()) > MAX_CSS_VAR_LEN {
+                    return Err(());
+                }
                 out.push_str(&rep);
                 i += 4 + end + 1;
                 changed = true;
@@ -1677,10 +1730,15 @@ fn resolve_vars(val: &str, vars: &HashMap<String, String>, depth: u8) -> Option<
             }
         }
         let ch = val[i..].chars().next().unwrap();
+        let clen = ch.len_utf8();
+        if clen > *rem_bytes || out.len().saturating_add(clen) > MAX_CSS_VAR_LEN {
+            return Err(());
+        }
+        *rem_bytes -= clen;
         out.push(ch);
-        i += ch.len_utf8();
+        i += clen;
     }
-    Some(if changed { out } else { val.to_string() })
+    Ok(Some(if changed { out } else { val.to_string() }))
 }
 
 fn split_first_top_level_comma(s: &str) -> (&str, Option<&str>) {
@@ -4055,6 +4113,7 @@ struct CalcParser<'a> {
     s: &'a str,
     pos: usize,
     depth: usize,
+    nodes: usize,
     em: f32,
     rem: f32,
     vw: f32,
@@ -4062,6 +4121,26 @@ struct CalcParser<'a> {
 }
 
 impl<'a> CalcParser<'a> {
+    fn take_node(&mut self) -> Option<()> {
+        if self.nodes >= MAX_CALC_NODES {
+            return None;
+        }
+        self.nodes += 1;
+        Some(())
+    }
+
+    fn maybe_negate(&mut self, p: ParsedCalc, sign: f32) -> Option<ParsedCalc> {
+        if sign < 0.0 {
+            self.take_node()?;
+            Some(ParsedCalc {
+                expr: CalcExpr::Mul(Box::new(p.expr), -1.0),
+                scalar: p.scalar.map(|v| -v),
+            })
+        } else {
+            Some(p)
+        }
+    }
+
     fn skip_ws(&mut self) {
         let b = self.s.as_bytes();
         while self.pos < b.len() && b[self.pos].is_ascii_whitespace() {
@@ -4098,6 +4177,7 @@ impl<'a> CalcParser<'a> {
                 b'+' => {
                     self.pos += 1;
                     let rhs = self.parse_term()?;
+                    self.take_node()?;
                     let scalar = lhs.scalar.zip(rhs.scalar).map(|(a, c)| a + c);
                     lhs = ParsedCalc {
                         expr: CalcExpr::Add(Box::new(lhs.expr), Box::new(rhs.expr)),
@@ -4107,6 +4187,7 @@ impl<'a> CalcParser<'a> {
                 b'-' => {
                     self.pos += 1;
                     let rhs = self.parse_term()?;
+                    self.take_node()?;
                     let scalar = lhs.scalar.zip(rhs.scalar).map(|(a, c)| a - c);
                     lhs = ParsedCalc {
                         expr: CalcExpr::Sub(Box::new(lhs.expr), Box::new(rhs.expr)),
@@ -4132,12 +4213,14 @@ impl<'a> CalcParser<'a> {
                     self.pos += 1;
                     let rhs = self.parse_factor()?;
                     if let Some(k) = rhs.scalar {
+                        self.take_node()?;
                         let scalar = lhs.scalar.map(|a| a * k);
                         lhs = ParsedCalc {
                             expr: CalcExpr::Mul(Box::new(lhs.expr), k),
                             scalar,
                         };
                     } else if let Some(k) = lhs.scalar {
+                        self.take_node()?;
                         let scalar = rhs.scalar.map(|a| k * a);
                         lhs = ParsedCalc {
                             expr: CalcExpr::Mul(Box::new(rhs.expr), k),
@@ -4154,6 +4237,7 @@ impl<'a> CalcParser<'a> {
                     if k.abs() < 1e-6 {
                         return None;
                     }
+                    self.take_node()?;
                     let scalar = lhs.scalar.map(|a| a / k);
                     lhs = ParsedCalc {
                         expr: CalcExpr::Div(Box::new(lhs.expr), k),
@@ -4198,16 +4282,6 @@ impl<'a> CalcParser<'a> {
             return None;
         }
         let rest = &self.s[self.pos..];
-        let negate = |p: ParsedCalc, s: f32| -> ParsedCalc {
-            if s < 0.0 {
-                ParsedCalc {
-                    expr: CalcExpr::Mul(Box::new(p.expr), -1.0),
-                    scalar: p.scalar.map(|v| -v),
-                }
-            } else {
-                p
-            }
-        };
         if rest.starts_with("calc(") {
             self.pos += 5;
             let val = self.parse_expr()?;
@@ -4216,29 +4290,37 @@ impl<'a> CalcParser<'a> {
                 return None;
             }
             self.pos += 1;
-            return Some(negate(val, sign));
+            return self.maybe_negate(val, sign);
         }
         if rest.starts_with("min(") {
             self.pos += 4;
             let args = self.parse_arg_list()?;
-            return (!args.is_empty()).then_some(negate(
+            if args.is_empty() {
+                return None;
+            }
+            self.take_node()?;
+            return self.maybe_negate(
                 ParsedCalc {
                     expr: CalcExpr::Min(args),
                     scalar: None,
                 },
                 sign,
-            ));
+            );
         }
         if rest.starts_with("max(") {
             self.pos += 4;
             let args = self.parse_arg_list()?;
-            return (!args.is_empty()).then_some(negate(
+            if args.is_empty() {
+                return None;
+            }
+            self.take_node()?;
+            return self.maybe_negate(
                 ParsedCalc {
                     expr: CalcExpr::Max(args),
                     scalar: None,
                 },
                 sign,
-            ));
+            );
         }
         if rest.starts_with("clamp(") {
             self.pos += 6;
@@ -4249,13 +4331,14 @@ impl<'a> CalcParser<'a> {
             let hi = args.pop()?;
             let val = args.pop()?;
             let lo = args.pop()?;
-            return Some(negate(
+            self.take_node()?;
+            return self.maybe_negate(
                 ParsedCalc {
                     expr: CalcExpr::Clamp(Box::new(lo), Box::new(val), Box::new(hi)),
                     scalar: None,
                 },
                 sign,
-            ));
+            );
         }
         if b[self.pos] == b'(' {
             self.pos += 1;
@@ -4265,7 +4348,7 @@ impl<'a> CalcParser<'a> {
                 return None;
             }
             self.pos += 1;
-            return Some(negate(val, sign));
+            return self.maybe_negate(val, sign);
         }
         let start = self.pos;
         while self.pos < b.len() && (b[self.pos].is_ascii_digit() || b[self.pos] == b'.') {
@@ -4277,6 +4360,7 @@ impl<'a> CalcParser<'a> {
         let num = self.s[start..self.pos].parse::<f32>().ok().filter(|v| v.is_finite())? * sign;
         if self.s.as_bytes().get(self.pos) == Some(&b'%') {
             self.pos += 1;
+            self.take_node()?;
             return Some(ParsedCalc {
                 expr: CalcExpr::Pct(num),
                 scalar: None,
@@ -4287,49 +4371,24 @@ impl<'a> CalcParser<'a> {
             self.pos += 1;
         }
         let unit = &self.s[ustart..self.pos];
-        match unit {
-            "" => Some(ParsedCalc {
-                expr: CalcExpr::Px(num),
-                scalar: Some(num),
-            }),
-            "px" => Some(ParsedCalc {
-                expr: CalcExpr::Px(num),
-                scalar: None,
-            }),
-            "rem" => Some(ParsedCalc {
-                expr: CalcExpr::Px(num * self.rem),
-                scalar: None,
-            }),
-            "em" => Some(ParsedCalc {
-                expr: CalcExpr::Px(num * self.em),
-                scalar: None,
-            }),
-            "ch" => Some(ParsedCalc {
-                expr: CalcExpr::Px(num * 0.5 * self.em),
-                scalar: None,
-            }),
-            "pt" => Some(ParsedCalc {
-                expr: CalcExpr::Px(num * 96.0 / 72.0),
-                scalar: None,
-            }),
-            "vw" => Some(ParsedCalc {
-                expr: CalcExpr::Px(num * self.vw / 100.0),
-                scalar: None,
-            }),
-            "vh" | "dvh" | "svh" | "lvh" => Some(ParsedCalc {
-                expr: CalcExpr::Px(num * self.vh / 100.0),
-                scalar: None,
-            }),
-            "vmin" => Some(ParsedCalc {
-                expr: CalcExpr::Px(num * self.vw.min(self.vh) / 100.0),
-                scalar: None,
-            }),
-            "vmax" => Some(ParsedCalc {
-                expr: CalcExpr::Px(num * self.vw.max(self.vh) / 100.0),
-                scalar: None,
-            }),
-            _ => None,
-        }
+        let (px, scalar) = match unit {
+            "" => (num, Some(num)),
+            "px" => (num, None),
+            "rem" => (num * self.rem, None),
+            "em" => (num * self.em, None),
+            "ch" => (num * 0.5 * self.em, None),
+            "pt" => (num * 96.0 / 72.0, None),
+            "vw" => (num * self.vw / 100.0, None),
+            "vh" | "dvh" | "svh" | "lvh" => (num * self.vh / 100.0, None),
+            "vmin" => (num * self.vw.min(self.vh) / 100.0, None),
+            "vmax" => (num * self.vw.max(self.vh) / 100.0, None),
+            _ => return None,
+        };
+        self.take_node()?;
+        Some(ParsedCalc {
+            expr: CalcExpr::Px(px),
+            scalar,
+        })
     }
 }
 
@@ -4342,7 +4401,7 @@ pub fn parse_calc_expr(v: &str, em: f32, rem: f32, vw: f32, vh: f32) -> Option<C
     {
         return None;
     }
-    let mut p = CalcParser { s: &low, pos: 0, depth: 0, em, rem, vw, vh };
+    let mut p = CalcParser { s: &low, pos: 0, depth: 0, nodes: 0, em, rem, vw, vh };
     let val = p.parse_expr()?;
     p.skip_ws();
     (p.pos == low.len()).then_some(val.expr)
@@ -5136,5 +5195,51 @@ mod tests {
         let var_sheet = parse_css(&format!("#jp {{ --a: {deep_var}; }}"));
         let styles_var = compute_styles(&doc, &[var_sheet], false, 800.0, 600.0, None, None);
         assert!(styles_var[doc.get_element_by_id("jp").unwrap().0].opacity.is_finite());
+    }
+
+    #[test]
+    fn pass7_css_var_billion_laughs_and_nested_doubling_bounded() {
+        let mut vars = HashMap::new();
+        vars.insert("--v0".to_string(), "0123456789".to_string());
+        for i in 1..=9 {
+            let prev = format!("var(--v{})", i - 1);
+            let rhs = vec![prev.as_str(); 10].join(" ");
+            vars.insert(format!("--v{i}"), rhs);
+        }
+        assert!(resolve_vars("var(--v1)", &vars, 0).is_some());
+        assert_eq!(resolve_vars("var(--v9)", &vars, 0), None);
+        assert_eq!(resolve_vars("var(--v9, red)", &vars, 0), None);
+        assert_eq!(resolve_vars(&"a".repeat(MAX_CSS_VAR_LEN + 1), &vars, 0), None);
+
+        let mut doc = html::parse_html("<html><body><div id=\"seed\" style=\"--a: 0123456789abcdef;\"></div></body></html>");
+        let mut cur = doc.get_element_by_id("seed").unwrap();
+        for _ in 0..30 {
+            let next = doc.create_element("div", vec![("style".into(), "--a: var(--a) var(--a);".into())]);
+            doc.append_child(cur, next);
+            cur = next;
+        }
+        let huge_val = format!("--huge: {};", "x".repeat(MAX_CSS_VAR_LEN + 64));
+        let huge_el = doc.create_element("div", vec![("style".into(), huge_val)]);
+        doc.append_child(cur, huge_el);
+
+        let styles = compute_styles(&doc, &[], false, 800.0, 600.0, None, None);
+        for st in &styles {
+            for v in st.vars.values() {
+                assert!(v.len() <= MAX_CSS_VAR_LEN);
+            }
+        }
+        assert!(!styles[huge_el.0].vars.contains_key("--huge"));
+    }
+
+    #[test]
+    fn pass7_calc_node_limit_prevents_left_skewed_stack_overflow() {
+        let chained_mul = format!("calc(1px{})", "*1".repeat(1000));
+        assert_eq!(parse_calc_expr(&chained_mul, 16.0, 16.0, 800.0, 600.0), None);
+
+        let chained_add = format!("calc(1px{})", "+1px".repeat(300));
+        assert_eq!(parse_calc_expr(&chained_add, 16.0, 16.0, 800.0, 600.0), None);
+
+        let valid = format!("calc(1px{})", "+1px".repeat(20));
+        assert_eq!(parse_calc_expr(&valid, 16.0, 16.0, 800.0, 600.0).unwrap().eval(0.0), 21.0);
     }
 }

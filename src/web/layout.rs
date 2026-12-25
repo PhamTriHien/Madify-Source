@@ -3820,12 +3820,16 @@ fn collapse_ws(s: &str) -> String {
 }
 
 fn collect_select_options(doc: &Document, id: NodeId, out: &mut Vec<String>) {
-    for &cid in &doc.nodes[id.0].children {
-        if let Some(ce) = doc.elem(cid) {
-            if ce.tag == "option" {
-                out.push(doc.text_content(cid).trim().to_string());
-            } else {
-                collect_select_options(doc, cid, out);
+    let mut stack: Vec<NodeId> = doc.nodes[id.0].children.iter().rev().copied().collect();
+    while let Some(nid) = stack.pop() {
+        let Some(ce) = doc.elem(nid) else {
+            continue;
+        };
+        if ce.tag == "option" {
+            out.push(doc.text_content(nid).trim().to_string());
+        } else {
+            for &cid in doc.nodes[nid.0].children.iter().rev() {
+                stack.push(cid);
             }
         }
     }
@@ -5667,6 +5671,50 @@ mod tests {
             let txt = doc.create_text("Leaf");
             doc.append_child(cur, txt);
         }
+        let styles = css::compute_styles(&doc, &[], false, 800.0, 600.0, None, None);
+        let empty_imgs = HashMap::new();
+        let (_root, total_h) = build_layout(&doc, &styles, 800.0, 600.0, 1.0, None, &FixedMetrics, &empty_imgs);
+        assert!(total_h.is_finite());
+    }
+
+    #[test]
+    fn pass7_collect_select_options_iterative_deep_nesting_and_ordering() {
+        let ord_doc = html::parse_html(
+            r#"<html><body><select id="ord"><option>One</option><optgroup><option>Two</option><div><option>Three</option></div></optgroup><option>Four</option></select></body></html>"#,
+        );
+        let ord_sel = ord_doc.get_element_by_id("ord").unwrap();
+        let mut ord_opts = Vec::new();
+        collect_select_options(&ord_doc, ord_sel, &mut ord_opts);
+        assert_eq!(ord_opts, vec!["One", "Two", "Three", "Four"]);
+
+        let mut doc = html::parse_html(r#"<html><body><select id="deep"></select></body></html>"#);
+        let sel = doc.get_element_by_id("deep").unwrap();
+        let first_opt = doc.create_element("option", Vec::new());
+        let first_txt = doc.create_text("First");
+        doc.append_child(first_opt, first_txt);
+        doc.append_child(sel, first_opt);
+
+        let mut cur = sel;
+        for i in 0..2_000 {
+            let tag = if i % 2 == 0 { "optgroup" } else { "div" };
+            let next = doc.create_element(tag, Vec::new());
+            doc.append_child(cur, next);
+            cur = next;
+        }
+        let deep_opt = doc.create_element("option", Vec::new());
+        let deep_txt = doc.create_text("Deep");
+        doc.append_child(deep_opt, deep_txt);
+        doc.append_child(cur, deep_opt);
+
+        let last_opt = doc.create_element("option", Vec::new());
+        let last_txt = doc.create_text("Last");
+        doc.append_child(last_opt, last_txt);
+        doc.append_child(sel, last_opt);
+
+        let mut deep_opts = Vec::new();
+        collect_select_options(&doc, sel, &mut deep_opts);
+        assert_eq!(deep_opts, vec!["First", "Deep", "Last"]);
+
         let styles = css::compute_styles(&doc, &[], false, 800.0, 600.0, None, None);
         let empty_imgs = HashMap::new();
         let (_root, total_h) = build_layout(&doc, &styles, 800.0, 600.0, 1.0, None, &FixedMetrics, &empty_imgs);

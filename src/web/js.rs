@@ -1408,6 +1408,7 @@ pub struct JsCtx {
     pub ext_id: Option<String>,
     pub caller_tab_id: Option<u64>,
     pub pending_host_rpcs: HashMap<u64, PromiseHandle>,
+    pending_mv2_exec_rpcs: HashSet<u64>,
     pub canvas_dirty: bool,
     pub is_user_script: bool,
     pub shared_mutation_pump: bool,
@@ -1501,6 +1502,7 @@ impl JsCtx {
         self.mqls.clear();
         self.unhandled_rejections.clear();
         self.pending_host_rpcs.clear();
+        self.pending_mv2_exec_rpcs.clear();
         self.mutation_observers.clear();
         self.intersection_observers.clear();
         self.resize_observers.clear();
@@ -1692,6 +1694,7 @@ impl JsEngine {
             ext_id: ext_id.clone(),
             caller_tab_id: None,
             pending_host_rpcs: HashMap::new(),
+            pending_mv2_exec_rpcs: HashSet::new(),
             canvas_dirty: false,
             is_user_script,
             shared_mutation_pump: false,
@@ -2145,12 +2148,14 @@ impl JsEngine {
 
     pub fn resolve_host_rpc(&mut self, reply_id: u64, res: Result<Value, String>) {
         let Some(p) = self.ctx.pending_host_rpcs.remove(&reply_id) else { return };
+        let unwrap_mv2 = self.ctx.pending_mv2_exec_rpcs.remove(&reply_id);
         self.ctx.steps = 0;
         self.ctx.depth = 0;
         let prev_dl = self.ctx.deadline;
         if prev_dl.is_none() { self.ctx.deadline = Some(Instant::now() + Duration::from_millis(350)); }
         match res {
             Ok(v) => {
+                let v = if unwrap_mv2 { unwrap_mv2_execute_script_result(v) } else { v };
                 let jv = JsVal::from_json_with_protos(&v, &self.ctx.protos);
                 self.ctx.resolve_promise(&p, jv);
             }
@@ -5403,19 +5408,81 @@ fn canvas_blend_px(buf: &mut CanvasBuffer, x: i32, y: i32, col: css::Color, alph
         | ((ob * 255.0).round() as u32);
 }
 
+const MAX_CANVAS_IMAGE_DATA_BYTES: usize = 64 * 1024 * 1024;
+
 fn canvas_draw_line(buf: &mut CanvasBuffer, x0: f64, y0: f64, x1: f64, y1: f64, col: css::Color, alpha: f64, lw: f64) {
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite()
+        || !alpha.is_finite() || alpha <= 0.0
+        || !lw.is_finite() || lw <= 0.0
+        || buf.width == 0 || buf.height == 0
+    {
+        return;
+    }
+    let r = ((lw.clamp(0.0, 256.0).max(1.0) - 1.0) * 0.5).round() as i32;
     let dx = x1 - x0;
     let dy = y1 - y0;
-    let steps = dx.abs().max(dy.abs()).ceil() as usize;
-    let r = ((lw.max(1.0) - 1.0) * 0.5).round() as i32;
-    let n = steps.max(1);
+    if !dx.is_finite() || !dy.is_finite() {
+        return;
+    }
+    let min_x = -(r as f64) - 1.0;
+    let max_x = buf.width as f64 + r as f64 + 1.0;
+    let min_y = -(r as f64) - 1.0;
+    let max_y = buf.height as f64 + r as f64 + 1.0;
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+    let clip = |p: f64, q: f64, t0: &mut f64, t1: &mut f64| -> bool {
+        if p == 0.0 {
+            q >= 0.0
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                if t > *t1 { return false; }
+                if t > *t0 { *t0 = t; }
+            } else {
+                if t < *t0 { return false; }
+                if t < *t1 { *t1 = t; }
+            }
+            true
+        }
+    };
+    if !clip(-dx, x0 - min_x, &mut t0, &mut t1)
+        || !clip(dx, max_x - x0, &mut t0, &mut t1)
+        || !clip(-dy, y0 - min_y, &mut t0, &mut t1)
+        || !clip(dy, max_y - y0, &mut t0, &mut t1)
+    {
+        return;
+    }
+    let cx0 = x0 + dx * t0;
+    let cy0 = y0 + dy * t0;
+    let cx1 = x0 + dx * t1;
+    let cy1 = y0 + dy * t1;
+    let cdx = cx1 - cx0;
+    let cdy = cy1 - cy0;
+    if !cdx.is_finite() || !cdy.is_finite() {
+        return;
+    }
+    let max_steps = (buf.width as usize)
+        .saturating_add(buf.height as usize)
+        .saturating_add((r as usize) * 4)
+        .saturating_add(16)
+        .min(16_384);
+    let raw_steps = cdx.abs().max(cdy.abs()).ceil();
+    let n = if raw_steps.is_finite() && raw_steps >= 1.0 {
+        (raw_steps as usize).min(max_steps)
+    } else {
+        1
+    };
     for i in 0..=n {
         let t = i as f64 / n as f64;
-        let cx = (x0 + dx * t).round() as i32;
-        let cy = (y0 + dy * t).round() as i32;
-        for oy in -r..=r {
-            for ox in -r..=r {
-                canvas_blend_px(buf, cx + ox, cy + oy, col, alpha);
+        let cx = (cx0 + cdx * t).round() as i32;
+        let cy = (cy0 + cdy * t).round() as i32;
+        let py_start = cy.saturating_sub(r).max(0);
+        let py_end = cy.saturating_add(r).min(buf.height as i32 - 1);
+        let px_start = cx.saturating_sub(r).max(0);
+        let px_end = cx.saturating_add(r).min(buf.width as i32 - 1);
+        for py in py_start..=py_end {
+            for px in px_start..=px_end {
+                canvas_blend_px(buf, px, py, col, alpha);
             }
         }
     }
@@ -5480,7 +5547,18 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
         g.props.insert("canvas".into(), JsVal::Node(id));
         g.props.insert("fillStyle".into(), JsVal::Str("#000000".into()));
         g.props.insert("strokeStyle".into(), JsVal::Str("#000000".into()));
-        g.props.insert("lineWidth".into(), JsVal::Num(1.0));
+        let st_lw_g = state.clone();
+        g.getters.insert("lineWidth".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            Ok(JsVal::Num(st_lw_g.borrow().line_width))
+        }))));
+        let st_lw_s = state.clone();
+        g.setters.insert("lineWidth".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+            let lw = a.first().map_or(f64::NAN, JsVal::to_num);
+            if lw.is_finite() && lw > 0.0 {
+                st_lw_s.borrow_mut().line_width = lw;
+            }
+            Ok(JsVal::Undef)
+        }))));
         g.props.insert("globalAlpha".into(), JsVal::Num(1.0));
         g.props.insert("font".into(), JsVal::Str("10px sans-serif".into()));
         let w_o = Rc::downgrade(&o);
@@ -5494,10 +5572,6 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
             if let Some(v) = og.props.get("strokeStyle") {
                 if let Some(c) = css::parse_color(&v.to_str_val()) { s.stroke_color = c; }
             }
-            if let Some(v) = og.props.get("lineWidth") {
-                let lw = v.to_num();
-                if lw.is_finite() && lw > 0.0 { s.line_width = lw; }
-            }
             if let Some(v) = og.props.get("globalAlpha") {
                 let ga = v.to_num();
                 if ga.is_finite() && (0.0..=1.0).contains(&ga) { s.global_alpha = ga; }
@@ -5508,7 +5582,11 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
                 if let Some(px_pos) = fs.find("px") {
                     let prefix = &fs[..px_pos];
                     let num_s: String = prefix.chars().rev().take_while(|c| c.is_ascii_digit() || *c == '.').collect::<String>().chars().rev().collect();
-                    if let Ok(n) = num_s.parse::<f64>() { s.font_size = n.max(1.0); }
+                    if let Ok(n) = num_s.parse::<f64>() {
+                        if n.is_finite() && n > 0.0 {
+                            s.font_size = n.clamp(1.0, 512.0);
+                        }
+                    }
                 }
             }
             drop(og);
@@ -5530,7 +5608,6 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
                     let mut og = obj.borrow_mut();
                     og.props.insert("fillStyle".into(), JsVal::Str(fmt_css_color(prev.fill_color)));
                     og.props.insert("strokeStyle".into(), JsVal::Str(fmt_css_color(prev.stroke_color)));
-                    og.props.insert("lineWidth".into(), JsVal::Num(prev.line_width));
                     og.props.insert("globalAlpha".into(), JsVal::Num(prev.global_alpha));
                     og.props.insert("font".into(), JsVal::Str(prev.font_str));
                 }
@@ -5542,6 +5619,9 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
             let Some(obj) = w_fr.upgrade() else { return Ok(JsVal::Undef) };
             let st = s_fr(&obj);
             let (x, y, w, h) = (a.first().map_or(0.0, JsVal::to_num), a.get(1).map_or(0.0, JsVal::to_num), a.get(2).map_or(0.0, JsVal::to_num), a.get(3).map_or(0.0, JsVal::to_num));
+            if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+                return Ok(JsVal::Undef);
+            }
             let poly = vec![
                 canvas_tx(st.transform, x, y),
                 canvas_tx(st.transform, x + w, y),
@@ -5561,6 +5641,9 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
             let Some(obj) = w_sr.upgrade() else { return Ok(JsVal::Undef) };
             let st = s_sr(&obj);
             let (x, y, w, h) = (a.first().map_or(0.0, JsVal::to_num), a.get(1).map_or(0.0, JsVal::to_num), a.get(2).map_or(0.0, JsVal::to_num), a.get(3).map_or(0.0, JsVal::to_num));
+            if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+                return Ok(JsVal::Undef);
+            }
             let pts = [
                 canvas_tx(st.transform, x, y),
                 canvas_tx(st.transform, x + w, y),
@@ -5581,8 +5664,14 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
         g.props.insert("clearRect".into(), nf(move |c, _, a| {
             let m = s_cr.borrow().transform;
             let (x, y, w, h) = (a.first().map_or(0.0, JsVal::to_num), a.get(1).map_or(0.0, JsVal::to_num), a.get(2).map_or(0.0, JsVal::to_num), a.get(3).map_or(0.0, JsVal::to_num));
+            if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+                return Ok(JsVal::Undef);
+            }
             let (x0, y0) = canvas_tx(m, x, y);
             let (x1, y1) = canvas_tx(m, x + w, y + h);
+            if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+                return Ok(JsVal::Undef);
+            }
             let min_x = x0.min(x1).floor() as i32;
             let max_x = x0.max(x1).ceil() as i32;
             let min_y = y0.min(y1).floor() as i32;
@@ -5604,13 +5693,18 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
         g.props.insert("beginPath".into(), nf(move |_, _, _| { p_bp.borrow_mut().clear(); Ok(JsVal::Undef) }));
         let p_mt = path.clone(); let s_mt = state.clone();
         g.props.insert("moveTo".into(), nf(move |_, _, a| {
-            let pt = canvas_tx(s_mt.borrow().transform, a.first().map_or(0.0, JsVal::to_num), a.get(1).map_or(0.0, JsVal::to_num));
-            p_mt.borrow_mut().push(vec![pt]);
+            let (x, y) = (a.first().map_or(0.0, JsVal::to_num), a.get(1).map_or(0.0, JsVal::to_num));
+            if !x.is_finite() || !y.is_finite() { return Ok(JsVal::Undef); }
+            let pt = canvas_tx(s_mt.borrow().transform, x, y);
+            if pt.0.is_finite() && pt.1.is_finite() { p_mt.borrow_mut().push(vec![pt]); }
             Ok(JsVal::Undef)
         }));
         let p_lt = path.clone(); let s_lt = state.clone();
         g.props.insert("lineTo".into(), nf(move |_, _, a| {
-            let pt = canvas_tx(s_lt.borrow().transform, a.first().map_or(0.0, JsVal::to_num), a.get(1).map_or(0.0, JsVal::to_num));
+            let (x, y) = (a.first().map_or(0.0, JsVal::to_num), a.get(1).map_or(0.0, JsVal::to_num));
+            if !x.is_finite() || !y.is_finite() { return Ok(JsVal::Undef); }
+            let pt = canvas_tx(s_lt.borrow().transform, x, y);
+            if !pt.0.is_finite() || !pt.1.is_finite() { return Ok(JsVal::Undef); }
             let mut pg = p_lt.borrow_mut();
             if let Some(sp) = pg.last_mut() { sp.push(pt); } else { pg.push(vec![pt]); }
             Ok(JsVal::Undef)
@@ -5755,14 +5849,22 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
             Ok(JsVal::Undef)
         }));
         let s_di = sync_state.clone(); let w_di = w_o.clone();
-        let s_ft = sync_state; let w_ft = w_o;
+        let s_ft = sync_state.clone(); let w_ft = w_o.clone();
         g.props.insert("fillText".into(), nf(move |c, _, a| {
             let Some(obj) = w_ft.upgrade() else { return Ok(JsVal::Undef) };
             let st = s_ft(&obj);
             let txt = a.first().map(JsVal::to_str_val).unwrap_or_default();
             let base_x = a.get(1).map_or(0.0, JsVal::to_num);
             let base_y = a.get(2).map_or(0.0, JsVal::to_num);
-            let scale = (st.font_size / 7.0).max(1.0).round() as i32;
+            if !base_x.is_finite() || !base_y.is_finite() {
+                return Ok(JsVal::Undef);
+            }
+            let font_size = if st.font_size.is_finite() && st.font_size > 0.0 {
+                st.font_size.clamp(1.0, 512.0)
+            } else {
+                10.0
+            };
+            let scale = (font_size / 7.0).clamp(1.0, 74.0).round() as i32;
             let top_y = base_y - (7 * scale) as f64;
             if let Some(d) = &c.doc {
                 let mut db = d.borrow_mut();
@@ -5778,7 +5880,9 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
                                         let lx = pen_x + (col as i32 * scale + sx) as f64;
                                         let ly = top_y + (row as i32 * scale + sy) as f64;
                                         let (tx, ty) = canvas_tx(st.transform, lx, ly);
-                                        canvas_blend_px(buf, tx.round() as i32, ty.round() as i32, st.fill_color, st.global_alpha);
+                                        if tx.is_finite() && ty.is_finite() && tx >= -1.0 && ty >= -1.0 && tx <= buf.width as f64 && ty <= buf.height as f64 {
+                                            canvas_blend_px(buf, tx.round() as i32, ty.round() as i32, st.fill_color, st.global_alpha);
+                                        }
                                     }
                                 }
                             }
@@ -5846,40 +5950,121 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
             JsVal::Obj(obj)
         };
         g.props.insert("createImageData".into(), nf(move |c, _, a| {
-            let w = a.first().map_or(1.0, JsVal::to_num).clamp(1.0, 4096.0) as u32;
-            let h = a.get(1).map_or(1.0, JsVal::to_num).clamp(1.0, 4096.0) as u32;
-            Ok(mk_img_data(c, w, h, vec![0u8; w as usize * h as usize * 4]))
+            let raw_w = a.first().map_or(1.0, JsVal::to_num);
+            let raw_h = a.get(1).map_or(1.0, JsVal::to_num);
+            if !raw_w.is_finite() || !raw_h.is_finite() {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "TypeError",
+                    "createImageData dimensions must be finite numbers",
+                )));
+            }
+            let w = raw_w.abs().clamp(1.0, 4096.0) as u32;
+            let h = raw_h.abs().clamp(1.0, 4096.0) as u32;
+            let byte_len = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|n| n.checked_mul(4))
+                .filter(|&n| n <= MAX_CANVAS_IMAGE_DATA_BYTES)
+                .ok_or_else(|| JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "RangeError",
+                    "ImageData size exceeds maximum allocation limit",
+                )))?;
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(byte_len).map_err(|_| JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "RangeError",
+                "Failed to allocate ImageData buffer",
+            )))?;
+            bytes.resize(byte_len, 0u8);
+            Ok(mk_img_data(c, w, h, bytes))
         }));
         g.props.insert("getImageData".into(), nf(move |c, _, a| {
-            let sx = a.first().map_or(0.0, JsVal::to_num) as i32;
-            let sy = a.get(1).map_or(0.0, JsVal::to_num) as i32;
-            let sw = a.get(2).map_or(1.0, JsVal::to_num).clamp(1.0, 4096.0) as u32;
-            let sh = a.get(3).map_or(1.0, JsVal::to_num).clamp(1.0, 4096.0) as u32;
-            let mut out = vec![0u8; sw as usize * sh as usize * 4];
+            let sx_f = a.first().map_or(0.0, JsVal::to_num);
+            let sy_f = a.get(1).map_or(0.0, JsVal::to_num);
+            let sw_f = a.get(2).map_or(1.0, JsVal::to_num);
+            let sh_f = a.get(3).map_or(1.0, JsVal::to_num);
+            if !sx_f.is_finite() || !sy_f.is_finite() || !sw_f.is_finite() || !sh_f.is_finite() {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "TypeError",
+                    "getImageData arguments must be finite numbers",
+                )));
+            }
+            let mut sx = sx_f.trunc() as i64;
+            let mut sy = sy_f.trunc() as i64;
+            let mut sw_i = sw_f.trunc();
+            let mut sh_i = sh_f.trunc();
+            if sw_i == 0.0 || sh_i == 0.0 {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "IndexSizeError",
+                    "getImageData width and height must be non-zero",
+                )));
+            }
+            if sw_i < 0.0 {
+                sx = sx.saturating_add(sw_i as i64);
+                sw_i = -sw_i;
+            }
+            if sh_i < 0.0 {
+                sy = sy.saturating_add(sh_i as i64);
+                sh_i = -sh_i;
+            }
+            if sw_i > 4096.0 || sh_i > 4096.0 {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "RangeError",
+                    "getImageData size exceeds maximum allocation limit",
+                )));
+            }
+            let sw = sw_i as u32;
+            let sh = sh_i as u32;
+            let byte_len = (sw as usize)
+                .checked_mul(sh as usize)
+                .and_then(|n| n.checked_mul(4))
+                .filter(|&n| n <= MAX_CANVAS_IMAGE_DATA_BYTES)
+                .ok_or_else(|| JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "RangeError",
+                    "getImageData size exceeds maximum allocation limit",
+                )))?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(byte_len).map_err(|_| JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "RangeError",
+                "Failed to allocate ImageData buffer",
+            )))?;
+            out.resize(byte_len, 0u8);
             if let Some(d) = &c.doc {
                 let mut db = d.borrow_mut();
                 let buf = ensure_canvas_buf(&mut db, id);
-                for dy in 0..sh as i32 {
-                    for dx in 0..sw as i32 {
-                        let px_x = sx + dx;
-                        let px_y = sy + dy;
-                        if px_x >= 0 && px_y >= 0 && px_x < buf.width as i32 && px_y < buf.height as i32 {
-                            let px = buf.pixels[px_y as usize * buf.width as usize + px_x as usize];
-                            let a_v = (px >> 24) & 0xFF;
-                            let mut r_v = (px >> 16) & 0xFF;
-                            let mut g_v = (px >> 8) & 0xFF;
-                            let mut b_v = px & 0xFF;
-                            if a_v > 0 && a_v < 255 {
-                                r_v = ((r_v * 255 + a_v / 2) / a_v).min(255);
-                                g_v = ((g_v * 255 + a_v / 2) / a_v).min(255);
-                                b_v = ((b_v * 255 + a_v / 2) / a_v).min(255);
-                            }
-                            let idx = (dy as usize * sw as usize + dx as usize) * 4;
-                            out[idx] = r_v as u8;
-                            out[idx + 1] = g_v as u8;
-                            out[idx + 2] = b_v as u8;
-                            out[idx + 3] = a_v as u8;
+                let bw = buf.width as i64;
+                let bh = buf.height as i64;
+                let dy_start = 0i64.max(0i64.saturating_sub(sy));
+                let dy_end = (sh as i64).min(bh.saturating_sub(sy));
+                let dx_start = 0i64.max(0i64.saturating_sub(sx));
+                let dx_end = (sw as i64).min(bw.saturating_sub(sx));
+                for dy in dy_start..dy_end {
+                    let Some(px_y) = sy.checked_add(dy) else { continue };
+                    if px_y < 0 || px_y >= bh { continue; }
+                    for dx in dx_start..dx_end {
+                        let Some(px_x) = sx.checked_add(dx) else { continue };
+                        if px_x < 0 || px_x >= bw { continue; }
+                        let px = buf.pixels[px_y as usize * buf.width as usize + px_x as usize];
+                        let a_v = (px >> 24) & 0xFF;
+                        let mut r_v = (px >> 16) & 0xFF;
+                        let mut g_v = (px >> 8) & 0xFF;
+                        let mut b_v = px & 0xFF;
+                        if a_v > 0 && a_v < 255 {
+                            r_v = ((r_v * 255 + a_v / 2) / a_v).min(255);
+                            g_v = ((g_v * 255 + a_v / 2) / a_v).min(255);
+                            b_v = ((b_v * 255 + a_v / 2) / a_v).min(255);
                         }
+                        let idx = (dy as usize * sw as usize + dx as usize) * 4;
+                        out[idx] = r_v as u8;
+                        out[idx + 1] = g_v as u8;
+                        out[idx + 2] = b_v as u8;
+                        out[idx + 3] = a_v as u8;
                     }
                 }
             }
@@ -5887,33 +6072,59 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
         }));
         g.props.insert("putImageData".into(), nf(move |c, _, a| {
             let Some(JsVal::Obj(img)) = a.first() else { return Ok(JsVal::Undef) };
-            let dx = a.get(1).map_or(0.0, JsVal::to_num) as i32;
-            let dy = a.get(2).map_or(0.0, JsVal::to_num) as i32;
-            let (w, h, data_opt) = {
+            let dx_f = a.get(1).map_or(0.0, JsVal::to_num);
+            let dy_f = a.get(2).map_or(0.0, JsVal::to_num);
+            if !dx_f.is_finite() || !dy_f.is_finite() {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "TypeError",
+                    "putImageData coordinates must be finite numbers",
+                )));
+            }
+            let dx = dx_f.trunc() as i64;
+            let dy = dy_f.trunc() as i64;
+            let (w_f, h_f, data_opt) = {
                 let ig = img.borrow();
                 (
-                    ig.props.get("width").map_or(0.0, JsVal::to_num) as i32,
-                    ig.props.get("height").map_or(0.0, JsVal::to_num) as i32,
+                    ig.props.get("width").map_or(0.0, JsVal::to_num),
+                    ig.props.get("height").map_or(0.0, JsVal::to_num),
                     ig.props.get("data").cloned(),
                 )
             };
+            if !w_f.is_finite() || !h_f.is_finite() || w_f <= 0.0 || h_f <= 0.0 {
+                return Ok(JsVal::Undef);
+            }
+            let w = (w_f.trunc() as i64).min(4096);
+            let h = (h_f.trunc() as i64).min(4096);
             let Some(bytes) = data_opt.as_ref().and_then(extract_bytes) else { return Ok(JsVal::Undef) };
             if let Some(d) = &c.doc {
                 let mut db = d.borrow_mut();
                 let buf = ensure_canvas_buf(&mut db, id);
-                for y in 0..h {
-                    for x in 0..w {
-                        let tx = dx + x;
-                        let ty = dy + y;
-                        if tx >= 0 && ty >= 0 && tx < buf.width as i32 && ty < buf.height as i32 {
-                            let idx = (y as usize * w as usize + x as usize) * 4;
-                            if idx + 3 < bytes.len() {
-                                let a_v = bytes[idx + 3] as u32;
-                                let r_v = (bytes[idx] as u32 * a_v + 127) / 255;
-                                let g_v = (bytes[idx + 1] as u32 * a_v + 127) / 255;
-                                let b_v = (bytes[idx + 2] as u32 * a_v + 127) / 255;
-                                buf.pixels[ty as usize * buf.width as usize + tx as usize] = (a_v << 24) | (r_v << 16) | (g_v << 8) | b_v;
-                            }
+                let bw = buf.width as i64;
+                let bh = buf.height as i64;
+                let y_start = 0i64.max(0i64.saturating_sub(dy));
+                let y_end = h.min(bh.saturating_sub(dy));
+                let x_start = 0i64.max(0i64.saturating_sub(dx));
+                let x_end = w.min(bw.saturating_sub(dx));
+                for y in y_start..y_end {
+                    let Some(ty) = dy.checked_add(y) else { continue };
+                    if ty < 0 || ty >= bh { continue; }
+                    for x in x_start..x_end {
+                        let Some(tx) = dx.checked_add(x) else { continue };
+                        if tx < 0 || tx >= bw { continue; }
+                        let Some(idx) = (y as usize)
+                            .checked_mul(w as usize)
+                            .and_then(|row| row.checked_add(x as usize))
+                            .and_then(|px_i| px_i.checked_mul(4))
+                        else {
+                            continue;
+                        };
+                        if idx + 3 < bytes.len() {
+                            let a_v = bytes[idx + 3] as u32;
+                            let r_v = (bytes[idx] as u32 * a_v + 127) / 255;
+                            let g_v = (bytes[idx + 1] as u32 * a_v + 127) / 255;
+                            let b_v = (bytes[idx + 2] as u32 * a_v + 127) / 255;
+                            buf.pixels[ty as usize * buf.width as usize + tx as usize] = (a_v << 24) | (r_v << 16) | (g_v << 8) | b_v;
                         }
                     }
                 }
@@ -6055,10 +6266,13 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
             c.canvas_dirty = true;
             Ok(JsVal::Undef)
         }));
-        let s_mt2 = state;
+        let s_mt2 = sync_state; let w_mt2 = w_o; let st_mt2 = state;
         g.props.insert("measureText".into(), nf(move |c, _, a| {
             let txt = a.first().map(JsVal::to_str_val).unwrap_or_default();
-            let fs = s_mt2.borrow().font_size;
+            let fs = w_mt2.upgrade()
+                .map(|obj| s_mt2(&obj).font_size)
+                .unwrap_or_else(|| st_mt2.borrow().font_size)
+                .clamp(1.0, 512.0);
             let m = JsObject::with_proto(c.protos.object_proto.clone());
             m.borrow_mut().props.insert("width".into(), JsVal::Num(txt.chars().count() as f64 * fs * 0.6));
             Ok(JsVal::Obj(m))
@@ -6444,13 +6658,32 @@ fn install_core_protos(protos: &Intrinsics) {
                 }
             }
         };
+        const MAX_SAFE_INTEGER_U64: u64 = 9_007_199_254_740_991;
+        fn js_to_length(v: &JsVal) -> u64 {
+            let n = v.to_num();
+            if n.is_nan() || n <= 0.0 {
+                0
+            } else if n.is_infinite() || n >= MAX_SAFE_INTEGER_U64 as f64 {
+                MAX_SAFE_INTEGER_U64
+            } else {
+                n.trunc() as u64
+            }
+        }
         set_non_enum(ap, "push", nf(|c, this, args| {
             if let JsVal::Arr(a) = this {
                 let mut g = a.borrow_mut();
                 g.elems.extend(args);
                 return Ok(JsVal::Num(g.elems.len() as f64));
             }
-            let mut len = get_prop(c, &this, "length")?.to_num().max(0.0) as usize;
+            let mut len = js_to_length(&get_prop(c, &this, "length")?);
+            let arg_count = args.len() as u64;
+            if len.saturating_add(arg_count) > MAX_SAFE_INTEGER_U64 {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "TypeError",
+                    "Cannot push past 2^53 - 1 elements",
+                )));
+            }
             for v in args {
                 set_prop(c, &this, &len.to_string(), v)?;
                 len += 1;
@@ -6468,12 +6701,47 @@ fn install_core_protos(protos: &Intrinsics) {
                 Ok(if g.elems.is_empty() { JsVal::Undef } else { g.elems.remove(0) })
             } else { Ok(JsVal::Undef) }
         }));
-        set_non_enum(ap, "unshift", nf(|_, this, args| {
+        set_non_enum(ap, "unshift", nf(|c, this, args| {
             if let JsVal::Arr(a) = this {
                 let mut g = a.borrow_mut();
                 for (i, v) in args.into_iter().enumerate() { g.elems.insert(i, v); }
-                Ok(JsVal::Num(g.elems.len() as f64))
-            } else { Ok(JsVal::Num(0.0)) }
+                return Ok(JsVal::Num(g.elems.len() as f64));
+            }
+            let len = js_to_length(&get_prop(c, &this, "length")?);
+            let arg_count = args.len() as u64;
+            if arg_count > 0 {
+                if len.saturating_add(arg_count) > MAX_SAFE_INTEGER_U64 {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "TypeError",
+                        "Cannot unshift past 2^53 - 1 elements",
+                    )));
+                }
+                let shift_len = len.min(1_000_000);
+                for k in (0..shift_len).rev() {
+                    let from_key = k.to_string();
+                    let to_key = (k + arg_count).to_string();
+                    let has = match &this {
+                        JsVal::Obj(o) => {
+                            let g = o.borrow();
+                            g.props.contains_key(&from_key) || g.getters.contains_key(&from_key)
+                        }
+                        _ => true,
+                    };
+                    if has {
+                        let v = get_prop(c, &this, &from_key)?;
+                        set_prop(c, &this, &to_key, v)?;
+                    } else if let JsVal::Obj(o) = &this {
+                        o.borrow_mut().props.remove(&to_key);
+                    }
+                }
+                for (j, v) in args.into_iter().enumerate() {
+                    set_prop(c, &this, &j.to_string(), v)?;
+                }
+            }
+            let new_len = len + arg_count;
+            set_prop(c, &this, "length", JsVal::Num(new_len as f64))?;
+            Ok(JsVal::Num(new_len as f64))
         }));
         set_non_enum(ap, "join", nf(move |c, this, args| {
             let sep = args.first().filter(|v| !matches!(v, JsVal::Undef)).map(JsVal::to_str_val).unwrap_or_else(|| ",".into());
@@ -13644,6 +13912,36 @@ fn js_val_to_int_json(v: &JsVal) -> Value {
     normalize_int_json(v.to_json())
 }
 
+fn unwrap_mv2_execute_script_result(v: Value) -> Value {
+    match v {
+        Value::Array(items) => {
+            let is_injection_results = !items.is_empty()
+                && items.iter().all(|item| {
+                    item.as_object().is_some_and(|m| {
+                        m.len() == 2
+                            && m.get("frameId").is_some_and(Value::is_number)
+                            && m.contains_key("result")
+                    })
+                });
+            if is_injection_results {
+                Value::Array(
+                    items
+                        .into_iter()
+                        .map(|mut item| {
+                            item.as_object_mut()
+                                .and_then(|m| m.remove("result"))
+                                .unwrap_or(Value::Null)
+                        })
+                        .collect(),
+                )
+            } else {
+                Value::Array(items)
+            }
+        }
+        other => other,
+    }
+}
+
 fn is_deferred_rpc(method: &str) -> bool {
     matches!(
         method,
@@ -13813,6 +14111,11 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
             let p = c.new_promise();
             match res {
                 Ok(Some(v)) => {
+                    let v = if method == "tabs.executeScript" {
+                        unwrap_mv2_execute_script_result(v)
+                    } else {
+                        v
+                    };
                     let jv = JsVal::from_json_with_protos(&v, &c.protos);
                     if let Some(f) = cb {
                         c.last_error = None;
@@ -13823,6 +14126,9 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
                 }
                 Ok(None) => {
                     c.pending_host_rpcs.insert(rid, p.clone());
+                    if method == "tabs.executeScript" {
+                        c.pending_mv2_exec_rpcs.insert(rid);
+                    }
                     if let Some(f) = cb {
                         wire_promise_callback(c, &p, f);
                     }
@@ -15374,7 +15680,7 @@ fn make_readable_controller(ctx: &JsCtx, state: Rc<RefCell<ReadableStreamState>>
         }))));
         g.props.insert("enqueue".into(), nf(move |c, _, a| {
             let chunk = a.into_iter().next().unwrap_or(JsVal::Undef);
-            let next_read = {
+            let (next_read, should_pull) = {
                 let mut s = st_enq.borrow_mut();
                 if !matches!(s.status, StreamStatus::Open) {
                     return Err(JsErr::Throw(make_error_obj_with_proto(
@@ -15383,16 +15689,30 @@ fn make_readable_controller(ctx: &JsCtx, state: Rc<RefCell<ReadableStreamState>>
                         "Cannot enqueue into a closed or errored ReadableStream",
                     )));
                 }
-                if let Some(p) = s.pending_reads.pop_front() {
+                let next_read = if let Some(p) = s.pending_reads.pop_front() {
                     Some(p)
                 } else {
                     s.queue.push_back(chunk.clone());
                     None
-                }
+                };
+                let should_pull = if matches!(s.status, StreamStatus::Open) && s.pull_fn.is_some() && !s.pending_reads.is_empty() {
+                    if s.pulling {
+                        s.pull_again = true;
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+                (next_read, should_pull)
             };
             if let Some(p) = next_read {
                 let res = make_gen_result(c, chunk, false);
                 c.resolve_promise(&p, res);
+            }
+            if should_pull {
+                readable_maybe_pull(c, &st_enq);
             }
             Ok(JsVal::Undef)
         }));
@@ -17252,7 +17572,13 @@ fn parse_radix_f64(digits: &str, radix: u32) -> f64 {
     acc
 }
 
+const MAX_TEMPLATE_DEPTH: usize = 32;
+
 fn lex_spanned_at(src: &str, base: usize) -> Result<Vec<SpannedTok>, String> {
+    lex_spanned_at_depth(src, base, 0)
+}
+
+fn lex_spanned_at_depth(src: &str, base: usize, template_depth: usize) -> Result<Vec<SpannedTok>, String> {
     let chars: Vec<(usize, char)> = src.char_indices().collect();
     let byte_at = |idx: usize| -> usize { chars.get(idx).map_or(src.len(), |&(b, _)| b) };
     let mut i = 0usize;
@@ -17323,7 +17649,7 @@ fn lex_spanned_at(src: &str, base: usize) -> Result<Vec<SpannedTok>, String> {
             continue;
         }
         if ch == '`' {
-            let tmpl = lex_template(src, &chars, &mut i, base)?;
+            let tmpl = lex_template(src, &chars, &mut i, base, template_depth + 1)?;
             out.push(SpannedTok { tok: Tok::Template(tmpl), start: base + byte_at(tok_start), end: base + byte_at(i), newline_before: nl });
             can_regex = false;
             at_stmt_start = false;
@@ -17598,7 +17924,67 @@ fn read_escape_into(chars: &[(usize, char)], i: &mut usize, out: &mut String) {
     }
 }
 
-fn lex_template(src: &str, chars: &[(usize, char)], i: &mut usize, base: usize) -> Result<TemplateLit, String> {
+fn skip_template(chars: &[(usize, char)], i: &mut usize, template_depth: usize) -> Result<(), String> {
+    if template_depth > MAX_TEMPLATE_DEPTH {
+        return Err("SyntaxError: Maximum template literal nesting depth exceeded".into());
+    }
+    *i += 1;
+    while *i < chars.len() {
+        let ch = chars[*i].1;
+        if ch == '`' {
+            *i += 1;
+            return Ok(());
+        }
+        if ch == '\\' && *i + 1 < chars.len() {
+            *i += 2;
+            continue;
+        }
+        if ch == '$' && chars.get(*i + 1).map(|&(_, c)| c) == Some('{') {
+            *i += 2;
+            let mut depth = 1usize;
+            while *i < chars.len() && depth > 0 {
+                let c = chars[*i].1;
+                if c == '/' && chars.get(*i + 1).map(|&(_, nc)| nc) == Some('/') {
+                    while *i < chars.len() && !is_line_term(chars[*i].1) { *i += 1; }
+                    continue;
+                }
+                if c == '/' && chars.get(*i + 1).map(|&(_, nc)| nc) == Some('*') {
+                    *i += 2;
+                    while *i + 1 < chars.len() && !(chars[*i].1 == '*' && chars[*i + 1].1 == '/') { *i += 1; }
+                    *i = (*i + 2).min(chars.len());
+                    continue;
+                }
+                match c {
+                    '{' => depth += 1,
+                    '}' => { depth -= 1; if depth == 0 { break; } }
+                    '"' | '\'' => {
+                        let q = c;
+                        *i += 1;
+                        while *i < chars.len() && chars[*i].1 != q {
+                            if chars[*i].1 == '\\' && *i + 1 < chars.len() { *i += 1; }
+                            *i += 1;
+                        }
+                    }
+                    '`' => {
+                        skip_template(chars, i, template_depth + 1)?;
+                        continue;
+                    }
+                    _ => {}
+                }
+                *i += 1;
+            }
+            if *i < chars.len() { *i += 1; }
+            continue;
+        }
+        *i += 1;
+    }
+    Ok(())
+}
+
+fn lex_template(src: &str, chars: &[(usize, char)], i: &mut usize, base: usize, template_depth: usize) -> Result<TemplateLit, String> {
+    if template_depth > MAX_TEMPLATE_DEPTH {
+        return Err("SyntaxError: Maximum template literal nesting depth exceeded".into());
+    }
     *i += 1;
     let mut cooked = Vec::new();
     let mut raw = Vec::new();
@@ -17651,18 +18037,18 @@ fn lex_template(src: &str, chars: &[(usize, char)], i: &mut usize, base: usize) 
                     '"' | '\'' => {
                         let q = c; *i += 1;
                         while *i < chars.len() && chars[*i].1 != q {
-                            if chars[*i].1 == '\\' { *i += 1; }
+                            if chars[*i].1 == '\\' && *i + 1 < chars.len() { *i += 1; }
                             *i += 1;
                         }
                     }
-                    '`' => { let _ = lex_template(src, chars, i, base)?; continue; }
+                    '`' => { skip_template(chars, i, template_depth + 1)?; continue; }
                     _ => {}
                 }
                 *i += 1;
             }
             let expr_end = chars.get(*i).map_or(src.len(), |&(b, _)| b);
             if *i < chars.len() { *i += 1; }
-            exprs.push(lex_spanned_at(&src[expr_start..expr_end], base + expr_start)?);
+            exprs.push(lex_spanned_at_depth(&src[expr_start..expr_end], base + expr_start, template_depth)?);
             continue;
         }
         cur_cooked.push(ch);
@@ -17798,23 +18184,30 @@ pub enum CallArg { Val(Expr), Spread(Expr) }
 
 // ---------- PARSER ----------
 
+const MAX_PARSE_DEPTH: usize = 64;
+const MAX_EXPR_CHAIN: usize = 2_048;
+
 struct Parser<'a> {
     tokens: Vec<Tok>,
     spans: Vec<(usize, usize)>,
     newlines: Vec<bool>,
     src: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser<'static> {
     fn new(tokens: Vec<Tok>) -> Self {
         let len = tokens.len();
-        Self { tokens, spans: Vec::new(), newlines: vec![false; len], src: "", pos: 0 }
+        Self { tokens, spans: Vec::new(), newlines: vec![false; len], src: "", pos: 0, depth: 0 }
     }
 }
 
 impl<'a> Parser<'a> {
     fn with_source(spanned: Vec<SpannedTok>, src: &'a str) -> Self {
+        Self::with_source_depth(spanned, src, 0)
+    }
+    fn with_source_depth(spanned: Vec<SpannedTok>, src: &'a str, depth: usize) -> Self {
         let mut tokens = Vec::with_capacity(spanned.len());
         let mut spans = Vec::with_capacity(spanned.len());
         let mut newlines = Vec::with_capacity(spanned.len());
@@ -17823,7 +18216,16 @@ impl<'a> Parser<'a> {
             spans.push((s.start, s.end));
             newlines.push(s.newline_before);
         }
-        Self { tokens, spans, newlines, src, pos: 0 }
+        Self { tokens, spans, newlines, src, pos: 0, depth }
+    }
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err("SyntaxError: Maximum parse recursion depth exceeded".into());
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
     }
     fn newline_before(&self) -> bool {
         self.newlines.get(self.pos).copied().unwrap_or(false)
@@ -17866,6 +18268,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        self.with_depth(|this| this.parse_stmt_inner())
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
         if self.eat_punct(';') { return Ok(Stmt::Empty); }
         if self.eat_punct('{') {
             let mut body = Vec::new();
@@ -18169,6 +18575,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_pattern(&mut self) -> Result<Pattern, String> {
+        self.with_depth(|this| this.parse_pattern_inner())
+    }
+
+    fn parse_pattern_inner(&mut self) -> Result<Pattern, String> {
         if self.eat_punct('[') {
             let mut elems = Vec::new();
             while !self.eat_punct(']') && !matches!(self.peek(), Tok::Eof) {
@@ -18228,6 +18638,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_class_body(&mut self) -> Result<Vec<ClassMember>, String> {
+        self.with_depth(|this| this.parse_class_body_inner())
+    }
+
+    fn parse_class_body_inner(&mut self) -> Result<Vec<ClassMember>, String> {
         self.eat_punct('{');
         let mut members = Vec::new();
         while !self.eat_punct('}') && !matches!(self.peek(), Tok::Eof) {
@@ -18313,7 +18727,7 @@ impl<'a> Parser<'a> {
         if let Tok::Op(op) = self.peek().clone() {
             if matches!(op.as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | ">>>=" | "&&=" | "||=" | "??=") {
                 self.pos += 1;
-                let right = self.parse_assign()?;
+                let right = self.with_depth(|this| this.parse_assign())?;
                 return Ok(Expr::Assign(op, Box::new(left), Box::new(right)));
             }
         }
@@ -18323,9 +18737,12 @@ impl<'a> Parser<'a> {
     fn parse_cond(&mut self) -> Result<Expr, String> {
         let c = self.parse_binary(1)?;
         if self.eat_op("?") {
-            let t = self.parse_assign()?;
-            self.eat_punct(':');
-            let e = self.parse_assign()?;
+            let (t, e) = self.with_depth(|this| {
+                let t = this.parse_assign()?;
+                this.eat_punct(':');
+                let e = this.parse_assign()?;
+                Ok((t, e))
+            })?;
             return Ok(Expr::Cond(Box::new(c), Box::new(t), Box::new(e)));
         }
         Ok(c)
@@ -18333,6 +18750,7 @@ impl<'a> Parser<'a> {
 
     fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, String> {
         let mut left = self.parse_unary()?;
+        let mut chain_len = 0usize;
         loop {
             let (op, prec) = match self.peek() {
                 Tok::Op(s) => {
@@ -18348,9 +18766,16 @@ impl<'a> Parser<'a> {
                 _ => (String::new(), 0),
             };
             if prec == 0 || prec < min_prec { break; }
+            chain_len += 1;
+            if chain_len > MAX_EXPR_CHAIN {
+                return Err("SyntaxError: Maximum expression chain length exceeded".into());
+            }
             self.pos += 1;
-            let next_min = if op == "**" { prec } else { prec + 1 };
-            let right = self.parse_binary(next_min)?;
+            let right = if op == "**" {
+                self.with_depth(|this| this.parse_binary(prec))?
+            } else {
+                self.parse_binary(prec + 1)?
+            };
             left = Expr::Binary(op, Box::new(left), Box::new(right));
         }
         Ok(left)
@@ -18360,27 +18785,37 @@ impl<'a> Parser<'a> {
         if let Tok::PrivateIdent(name) = self.peek().clone() {
             if matches!(self.tokens.get(self.pos + 1), Some(Tok::Ident(w)) if w == "in") {
                 self.pos += 2;
-                let rhs = self.parse_unary()?;
+                let rhs = self.with_depth(|this| this.parse_unary())?;
                 return Ok(Expr::PrivateIn(name, Box::new(rhs)));
             }
         }
         if let Tok::Op(op) = self.peek().clone() {
             if matches!(op.as_str(), "!" | "-" | "+" | "~" | "++" | "--") {
                 self.pos += 1;
-                return Ok(Expr::Unary(op, Box::new(self.parse_unary()?)));
+                let arg = self.with_depth(|this| this.parse_unary())?;
+                return Ok(Expr::Unary(op, Box::new(arg)));
             }
         }
         if let Tok::Ident(w) = self.peek().clone() {
             match w.as_str() {
-                "typeof" | "void" | "delete" => { self.pos += 1; return Ok(Expr::Unary(w, Box::new(self.parse_unary()?))); }
-                "await" => { self.pos += 1; return Ok(Expr::Await(Box::new(self.parse_unary()?))); }
+                "typeof" | "void" | "delete" => {
+                    self.pos += 1;
+                    let arg = self.with_depth(|this| this.parse_unary())?;
+                    return Ok(Expr::Unary(w, Box::new(arg)));
+                }
+                "await" => {
+                    self.pos += 1;
+                    let arg = self.with_depth(|this| this.parse_unary())?;
+                    return Ok(Expr::Await(Box::new(arg)));
+                }
                 "yield" => {
                     self.pos += 1;
                     if self.newline_before() || matches!(self.peek(), Tok::Punct(';' | '}' | ')' | ',' | ']' | ':') | Tok::Eof) {
                         return Ok(Expr::Yield(None, false));
                     }
                     let delegate = self.eat_op("*");
-                    return Ok(Expr::Yield(Some(Box::new(self.parse_assign()?)), delegate));
+                    let arg = self.with_depth(|this| this.parse_assign())?;
+                    return Ok(Expr::Yield(Some(Box::new(arg)), delegate));
                 }
                 "new" => {
                     self.pos += 1;
@@ -18395,7 +18830,7 @@ impl<'a> Parser<'a> {
                         let name = self.expect_ident()?;
                         callee = Expr::Member(Box::new(callee), name, false);
                     }
-                    let args = if self.eat_punct('(') { self.parse_call_args()? } else { Vec::new() };
+                    let args = if self.eat_punct('(') { self.with_depth(|this| this.parse_call_args())? } else { Vec::new() };
                     let mut expr = Expr::New(Box::new(callee), args);
                     expr = self.parse_postfix_tail(expr)?;
                     return Ok(expr);
@@ -18408,7 +18843,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_postfix_tail(&mut self, mut expr: Expr) -> Result<Expr, String> {
+        let mut chain_len = 0usize;
         loop {
+            chain_len += 1;
+            if chain_len > MAX_EXPR_CHAIN {
+                return Err("SyntaxError: Maximum postfix chain length exceeded".into());
+            }
             if self.eat_punct('.') {
                 match self.next() {
                     Tok::PrivateIdent(prop) => expr = Expr::PrivateMember(Box::new(expr), prop, false),
@@ -18417,10 +18857,11 @@ impl<'a> Parser<'a> {
                 }
             } else if self.eat_op("?.") {
                 if self.eat_punct('[') {
-                    let idx = self.parse_expr()?; self.eat_punct(']');
+                    let idx = self.with_depth(|this| this.parse_expr())?;
+                    self.eat_punct(']');
                     expr = Expr::Index(Box::new(expr), Box::new(idx), true);
                 } else if self.eat_punct('(') {
-                    let args = self.parse_call_args()?;
+                    let args = self.with_depth(|this| this.parse_call_args())?;
                     expr = Expr::Call(Box::new(expr), args, true);
                 } else {
                     match self.next() {
@@ -18430,17 +18871,21 @@ impl<'a> Parser<'a> {
                     }
                 }
             } else if self.eat_punct('[') {
-                let idx = self.parse_expr()?; self.eat_punct(']');
+                let idx = self.with_depth(|this| this.parse_expr())?;
+                self.eat_punct(']');
                 expr = Expr::Index(Box::new(expr), Box::new(idx), false);
             } else if self.eat_punct('(') {
-                let args = self.parse_call_args()?;
+                let args = self.with_depth(|this| this.parse_call_args())?;
                 expr = Expr::Call(Box::new(expr), args, false);
             } else if matches!(self.peek(), Tok::Template(_)) && !self.newline_before() {
                 if let Tok::Template(tmpl) = self.next() {
-                    let mut expr_asts = Vec::with_capacity(tmpl.exprs.len());
-                    for toks in tmpl.exprs {
-                        expr_asts.push(Parser::with_source(toks, self.src).parse_expr()?);
-                    }
+                    let expr_asts = self.with_depth(|this| {
+                        let mut out = Vec::with_capacity(tmpl.exprs.len());
+                        for toks in tmpl.exprs {
+                            out.push(Parser::with_source_depth(toks, this.src, this.depth).parse_expr()?);
+                        }
+                        Ok(out)
+                    })?;
                     expr = Expr::TaggedTemplate(Box::new(expr), tmpl.cooked, tmpl.raw, expr_asts);
                 }
             } else if !self.newline_before() && self.eat_op("++") {
@@ -18465,40 +18910,48 @@ impl<'a> Parser<'a> {
     fn parse_primary(&mut self) -> Result<Expr, String> {
         if let Tok::Ident(w) = self.peek().clone() {
             if w == "async" && self.is_arrow_ahead_at(self.pos + 1) {
-                let fn_start = self.pos;
-                self.pos += 1;
-                let params = self.parse_arrow_params()?;
-                self.eat_op("=>");
-                let body = if self.peek() == &Tok::Punct('{') { self.parse_block_vec()? } else { vec![Stmt::Return(Some(self.parse_assign()?))] };
-                let source = self.slice_span(fn_start, self.pos);
-                return Ok(Expr::Fn { name: None, params, body, is_async: true, is_arrow: true, is_gen: false, source });
+                return self.with_depth(|this| {
+                    let fn_start = this.pos;
+                    this.pos += 1;
+                    let params = this.parse_arrow_params()?;
+                    this.eat_op("=>");
+                    let body = if this.peek() == &Tok::Punct('{') { this.parse_block_vec()? } else { vec![Stmt::Return(Some(this.parse_assign()?))] };
+                    let source = this.slice_span(fn_start, this.pos);
+                    Ok(Expr::Fn { name: None, params, body, is_async: true, is_arrow: true, is_gen: false, source })
+                });
             }
             if w == "async" && matches!(self.tokens.get(self.pos + 1), Some(Tok::Ident(f)) if f == "function") {
-                let fn_start = self.pos;
-                self.pos += 2;
-                let is_gen = self.eat_op("*");
-                let fn_name = if let Tok::Ident(n) = self.peek().clone() { self.pos += 1; Some(n) } else { None };
-                let params = self.parse_params()?;
-                let body = self.parse_block_vec()?;
-                let source = self.slice_span(fn_start, self.pos);
-                return Ok(Expr::Fn { name: fn_name, params, body, is_async: true, is_arrow: false, is_gen, source });
+                return self.with_depth(|this| {
+                    let fn_start = this.pos;
+                    this.pos += 2;
+                    let is_gen = this.eat_op("*");
+                    let fn_name = if let Tok::Ident(n) = this.peek().clone() { this.pos += 1; Some(n) } else { None };
+                    let params = this.parse_params()?;
+                    let body = this.parse_block_vec()?;
+                    let source = this.slice_span(fn_start, this.pos);
+                    Ok(Expr::Fn { name: fn_name, params, body, is_async: true, is_arrow: false, is_gen, source })
+                });
             }
             if self.is_arrow_ahead_at(self.pos) {
-                let fn_start = self.pos;
-                let params = self.parse_arrow_params()?;
-                self.eat_op("=>");
-                let body = if self.peek() == &Tok::Punct('{') { self.parse_block_vec()? } else { vec![Stmt::Return(Some(self.parse_assign()?))] };
-                let source = self.slice_span(fn_start, self.pos);
-                return Ok(Expr::Fn { name: None, params, body, is_async: false, is_arrow: true, is_gen: false, source });
+                return self.with_depth(|this| {
+                    let fn_start = this.pos;
+                    let params = this.parse_arrow_params()?;
+                    this.eat_op("=>");
+                    let body = if this.peek() == &Tok::Punct('{') { this.parse_block_vec()? } else { vec![Stmt::Return(Some(this.parse_assign()?))] };
+                    let source = this.slice_span(fn_start, this.pos);
+                    Ok(Expr::Fn { name: None, params, body, is_async: false, is_arrow: true, is_gen: false, source })
+                });
             }
         }
         if self.peek() == &Tok::Punct('(') && self.is_arrow_ahead_at(self.pos) {
-            let fn_start = self.pos;
-            let params = self.parse_params()?;
-            self.eat_op("=>");
-            let body = if self.peek() == &Tok::Punct('{') { self.parse_block_vec()? } else { vec![Stmt::Return(Some(self.parse_assign()?))] };
-            let source = self.slice_span(fn_start, self.pos);
-            return Ok(Expr::Fn { name: None, params, body, is_async: false, is_arrow: true, is_gen: false, source });
+            return self.with_depth(|this| {
+                let fn_start = this.pos;
+                let params = this.parse_params()?;
+                this.eat_op("=>");
+                let body = if this.peek() == &Tok::Punct('{') { this.parse_block_vec()? } else { vec![Stmt::Return(Some(this.parse_assign()?))] };
+                let source = this.slice_span(fn_start, this.pos);
+                Ok(Expr::Fn { name: None, params, body, is_async: false, is_arrow: true, is_gen: false, source })
+            });
         }
 
         let tok_start = self.pos;
@@ -18508,10 +18961,13 @@ impl<'a> Parser<'a> {
             Tok::Str(s) => Ok(Expr::Str(s)),
             Tok::Regex(p, f) => Ok(Expr::Regex(p, f)),
             Tok::Template(tmpl) => {
-                let mut expr_asts = Vec::with_capacity(tmpl.exprs.len());
-                for toks in tmpl.exprs {
-                    expr_asts.push(Parser::with_source(toks, self.src).parse_expr()?);
-                }
+                let expr_asts = self.with_depth(|this| {
+                    let mut out = Vec::with_capacity(tmpl.exprs.len());
+                    for toks in tmpl.exprs {
+                        out.push(Parser::with_source_depth(toks, this.src, this.depth).parse_expr()?);
+                    }
+                    Ok(out)
+                })?;
                 Ok(Expr::Template(tmpl.cooked, expr_asts))
             }
             Tok::Ident(w) => match w.as_str() {
@@ -18526,67 +18982,73 @@ impl<'a> Parser<'a> {
                         let _ = self.expect_ident()?;
                         return Ok(Expr::ImportMeta);
                     }
-                    self.eat_punct('('); let spec = self.parse_expr()?; self.eat_punct(')');
+                    self.eat_punct('(');
+                    let spec = self.with_depth(|this| this.parse_expr())?;
+                    self.eat_punct(')');
                     Ok(Expr::DynImport(Box::new(spec)))
                 }
-                "function" => {
-                    let is_gen = self.eat_op("*");
-                    let fn_name = if let Tok::Ident(n) = self.peek().clone() { self.pos += 1; Some(n) } else { None };
-                    let params = self.parse_params()?;
-                    let body = self.parse_block_vec()?;
-                    let source = self.slice_span(tok_start, self.pos);
+                "function" => self.with_depth(|this| {
+                    let is_gen = this.eat_op("*");
+                    let fn_name = if let Tok::Ident(n) = this.peek().clone() { this.pos += 1; Some(n) } else { None };
+                    let params = this.parse_params()?;
+                    let body = this.parse_block_vec()?;
+                    let source = this.slice_span(tok_start, this.pos);
                     Ok(Expr::Fn { name: fn_name, params, body, is_async: false, is_arrow: false, is_gen, source })
-                }
-                "class" => {
-                    let cls_name = if let Tok::Ident(n) = self.peek().clone() {
-                        if n != "extends" { self.pos += 1; Some(n) } else { None }
+                }),
+                "class" => self.with_depth(|this| {
+                    let cls_name = if let Tok::Ident(n) = this.peek().clone() {
+                        if n != "extends" { this.pos += 1; Some(n) } else { None }
                     } else { None };
-                    let super_expr = if self.eat_ident("extends") { Some(Box::new(self.parse_unary()?)) } else { None };
-                    Ok(Expr::Class { name: cls_name, super_expr, members: self.parse_class_body()? })
-                }
+                    let super_expr = if this.eat_ident("extends") { Some(Box::new(this.parse_unary()?)) } else { None };
+                    Ok(Expr::Class { name: cls_name, super_expr, members: this.parse_class_body()? })
+                }),
                 _ => Ok(Expr::Ident(w)),
             },
-            Tok::Punct('(') => { let e = self.parse_expr()?; self.eat_punct(')'); Ok(e) }
-            Tok::Punct('[') => {
+            Tok::Punct('(') => self.with_depth(|this| {
+                let e = this.parse_expr()?;
+                this.eat_punct(')');
+                Ok(e)
+            }),
+            Tok::Punct('[') => self.with_depth(|this| {
                 let mut elems = Vec::new();
-                while !self.eat_punct(']') && !matches!(self.peek(), Tok::Eof) {
-                    if self.eat_punct(',') { elems.push(ArrElem::Hole); continue; }
-                    if self.eat_op("...") { elems.push(ArrElem::Spread(self.parse_assign()?)); }
-                    else { elems.push(ArrElem::Val(self.parse_assign()?)); }
-                    let _ = self.eat_punct(',');
+                while !this.eat_punct(']') && !matches!(this.peek(), Tok::Eof) {
+                    if this.eat_punct(',') { elems.push(ArrElem::Hole); continue; }
+                    if this.eat_op("...") { elems.push(ArrElem::Spread(this.parse_assign()?)); }
+                    else { elems.push(ArrElem::Val(this.parse_assign()?)); }
+                    let _ = this.eat_punct(',');
                 }
                 Ok(Expr::Arr(elems))
-            }
-            Tok::Punct('{') => {
+            }),
+            Tok::Punct('{') => self.with_depth(|this| {
                 let mut props = Vec::new();
-                while !self.eat_punct('}') && !matches!(self.peek(), Tok::Eof) {
-                    if self.eat_op("...") { props.push(ObjProp::Spread(self.parse_assign()?)); let _ = self.eat_punct(','); continue; }
-                    let is_gen = self.eat_op("*");
-                    if self.eat_punct('[') {
-                        let ke = self.parse_expr()?; self.eat_punct(']');
-                        if self.peek() == &Tok::Punct('(') {
-                            let params_start = self.pos;
-                            let params = self.parse_params()?;
-                            let body = self.parse_block_vec()?;
-                            let sig_body = self.slice_span(params_start, self.pos);
+                while !this.eat_punct('}') && !matches!(this.peek(), Tok::Eof) {
+                    if this.eat_op("...") { props.push(ObjProp::Spread(this.parse_assign()?)); let _ = this.eat_punct(','); continue; }
+                    let is_gen = this.eat_op("*");
+                    if this.eat_punct('[') {
+                        let ke = this.parse_expr()?; this.eat_punct(']');
+                        if this.peek() == &Tok::Punct('(') {
+                            let params_start = this.pos;
+                            let params = this.parse_params()?;
+                            let body = this.parse_block_vec()?;
+                            let sig_body = this.slice_span(params_start, this.pos);
                             let source = if sig_body.is_empty() { String::new() } else { format!("{}function{}{sig_body}", "", if is_gen { "*" } else { "" }) };
                             props.push(ObjProp::Computed(ke, Expr::Fn { name: None, params, body, is_async: false, is_arrow: false, is_gen, source }));
                         } else {
-                            self.eat_punct(':');
-                            props.push(ObjProp::Computed(ke, self.parse_assign()?));
+                            this.eat_punct(':');
+                            props.push(ObjProp::Computed(ke, this.parse_assign()?));
                         }
-                        let _ = self.eat_punct(','); continue;
+                        let _ = this.eat_punct(','); continue;
                     }
-                    let is_obj_mod = !is_gen && !matches!(self.tokens.get(self.pos + 1), Some(Tok::Punct(':') | Tok::Punct('(') | Tok::Punct(',') | Tok::Punct('}')));
-                    if is_obj_mod && matches!(self.peek(), Tok::Ident(w) if matches!(w.as_str(), "get" | "set" | "async")) {
-                        let modifier = match self.next() { Tok::Ident(s) => s, _ => unreachable!() };
-                        let m_gen = modifier == "async" && self.eat_op("*");
-                        if self.eat_punct('[') {
-                            let ke = self.parse_expr()?; self.eat_punct(']');
-                            let params_start = self.pos;
-                            let params = self.parse_params()?;
-                            let body = self.parse_block_vec()?;
-                            let sig_body = self.slice_span(params_start, self.pos);
+                    let is_obj_mod = !is_gen && !matches!(this.tokens.get(this.pos + 1), Some(Tok::Punct(':') | Tok::Punct('(') | Tok::Punct(',') | Tok::Punct('}')));
+                    if is_obj_mod && matches!(this.peek(), Tok::Ident(w) if matches!(w.as_str(), "get" | "set" | "async")) {
+                        let modifier = match this.next() { Tok::Ident(s) => s, _ => unreachable!() };
+                        let m_gen = modifier == "async" && this.eat_op("*");
+                        if this.eat_punct('[') {
+                            let ke = this.parse_expr()?; this.eat_punct(']');
+                            let params_start = this.pos;
+                            let params = this.parse_params()?;
+                            let body = this.parse_block_vec()?;
+                            let sig_body = this.slice_span(params_start, this.pos);
                             match modifier.as_str() {
                                 "get" => {
                                     let source = if sig_body.is_empty() { String::new() } else { format!("function{sig_body}") };
@@ -18601,14 +19063,14 @@ impl<'a> Parser<'a> {
                                     props.push(ObjProp::Computed(ke, Expr::Fn { name: None, params, body, is_async: true, is_arrow: false, is_gen: m_gen, source }));
                                 }
                             }
-                            let _ = self.eat_punct(',');
+                            let _ = this.eat_punct(',');
                             continue;
                         }
-                        let key = match self.next() { Tok::Ident(s) | Tok::Str(s) => s, Tok::Num(n) => n.to_string(), o => return Err(format!("invalid object key {o:?}")) };
-                        let params_start = self.pos;
-                        let params = self.parse_params()?;
-                        let body = self.parse_block_vec()?;
-                        let sig_body = self.slice_span(params_start, self.pos);
+                        let key = match this.next() { Tok::Ident(s) | Tok::Str(s) => s, Tok::Num(n) => n.to_string(), o => return Err(format!("invalid object key {o:?}")) };
+                        let params_start = this.pos;
+                        let params = this.parse_params()?;
+                        let body = this.parse_block_vec()?;
+                        let sig_body = this.slice_span(params_start, this.pos);
                         match modifier.as_str() {
                             "get" => {
                                 let source = if sig_body.is_empty() { String::new() } else { format!("function{sig_body}") };
@@ -18623,29 +19085,29 @@ impl<'a> Parser<'a> {
                                 props.push(ObjProp::Prop(key, Expr::Fn { name: None, params, body, is_async: true, is_arrow: false, is_gen: m_gen, source }));
                             }
                         }
-                        let _ = self.eat_punct(',');
+                        let _ = this.eat_punct(',');
                         continue;
                     }
-                    let key = match self.next() { Tok::Ident(s) | Tok::Str(s) => s, Tok::Num(n) => n.to_string(), o => return Err(format!("invalid object key {o:?}")) };
-                    if self.eat_punct(':') {
-                        props.push(ObjProp::Prop(key, self.parse_assign()?));
-                    } else if self.peek() == &Tok::Punct('(') {
-                        let params_start = self.pos;
-                        let params = self.parse_params()?;
-                        let body = self.parse_block_vec()?;
-                        let sig_body = self.slice_span(params_start, self.pos);
+                    let key = match this.next() { Tok::Ident(s) | Tok::Str(s) => s, Tok::Num(n) => n.to_string(), o => return Err(format!("invalid object key {o:?}")) };
+                    if this.eat_punct(':') {
+                        props.push(ObjProp::Prop(key, this.parse_assign()?));
+                    } else if this.peek() == &Tok::Punct('(') {
+                        let params_start = this.pos;
+                        let params = this.parse_params()?;
+                        let body = this.parse_block_vec()?;
+                        let sig_body = this.slice_span(params_start, this.pos);
                         let source = if sig_body.is_empty() { String::new() } else { format!("function{}{sig_body}", if is_gen { "*" } else { "" }) };
                         props.push(ObjProp::Prop(key, Expr::Fn { name: None, params, body, is_async: false, is_arrow: false, is_gen, source }));
-                    } else if self.eat_op("=") {
-                        let def = self.parse_assign()?;
+                    } else if this.eat_op("=") {
+                        let def = this.parse_assign()?;
                         props.push(ObjProp::Prop(key.clone(), Expr::Assign("=".into(), Box::new(Expr::Ident(key)), Box::new(def))));
                     } else {
                         props.push(ObjProp::Prop(key.clone(), Expr::Ident(key)));
                     }
-                    let _ = self.eat_punct(',');
+                    let _ = this.eat_punct(',');
                 }
                 Ok(Expr::Obj(props))
-            }
+            }),
             o => Err(format!("unexpected token {o:?}")),
         }
     }
@@ -21885,24 +22347,49 @@ fn eval_expr(ctx: &mut JsCtx, env: &EnvRef, expr: &Expr, this_val: JsVal, bs: Op
             })
         }
         Expr::Binary(op, l, r) => {
-            if op == "&&" { let lv = eval_expr(ctx, env, l, this_val.clone(), bs.clone())?; return if lv.is_truthy() { eval_expr(ctx, env, r, this_val, bs) } else { Ok(lv) }; }
-            if op == "||" { let lv = eval_expr(ctx, env, l, this_val.clone(), bs.clone())?; return if lv.is_truthy() { Ok(lv) } else { eval_expr(ctx, env, r, this_val, bs) }; }
-            if op == "??" { let lv = eval_expr(ctx, env, l, this_val.clone(), bs.clone())?; return if matches!(lv, JsVal::Null | JsVal::Undef) { eval_expr(ctx, env, r, this_val, bs) } else { Ok(lv) }; }
-            let lv = eval_expr(ctx, env, l, this_val.clone(), bs.clone())?;
-            let rv = eval_expr(ctx, env, r, this_val, bs)?;
-            Ok(match op.as_str() {
-                "+" => add_vals(ctx, &lv, &rv)?,
-                "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>" => numeric_bin(ctx, op, &lv, &rv)?,
-                ">>>" => JsVal::Num(((lv.to_num() as u32) >> (rv.to_num() as u32 & 31)) as f64),
-                "===" => JsVal::Bool(strict_eq(&lv, &rv)),
-                "!==" => JsVal::Bool(!strict_eq(&lv, &rv)),
-                "==" => JsVal::Bool(loose_eq(&lv, &rv)),
-                "!=" => JsVal::Bool(!loose_eq(&lv, &rv)),
-                "<" | "<=" | ">" | ">=" => JsVal::Bool(rel_cmp(&lv, &rv, op)),
-                "in" => JsVal::Bool(has_prop_val(ctx, &rv, &lv)?),
-                "instanceof" => JsVal::Bool(check_instanceof(ctx, &lv, &rv)?),
-                _ => JsVal::Undef,
-            })
+            let mut chain: Vec<(&str, &Expr)> = Vec::new();
+            let mut cur_l = l.as_ref();
+            chain.push((op.as_str(), r.as_ref()));
+            while let Expr::Binary(op2, l2, r2) = cur_l {
+                chain.push((op2.as_str(), r2.as_ref()));
+                cur_l = l2.as_ref();
+            }
+            let mut lv = eval_expr(ctx, env, cur_l, this_val.clone(), bs.clone())?;
+            for (bop, rhs) in chain.into_iter().rev() {
+                if bop == "&&" {
+                    if lv.is_truthy() {
+                        lv = eval_expr(ctx, env, rhs, this_val.clone(), bs.clone())?;
+                    }
+                    continue;
+                }
+                if bop == "||" {
+                    if !lv.is_truthy() {
+                        lv = eval_expr(ctx, env, rhs, this_val.clone(), bs.clone())?;
+                    }
+                    continue;
+                }
+                if bop == "??" {
+                    if matches!(lv, JsVal::Null | JsVal::Undef) {
+                        lv = eval_expr(ctx, env, rhs, this_val.clone(), bs.clone())?;
+                    }
+                    continue;
+                }
+                let rv = eval_expr(ctx, env, rhs, this_val.clone(), bs.clone())?;
+                lv = match bop {
+                    "+" => add_vals(ctx, &lv, &rv)?,
+                    "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>" => numeric_bin(ctx, bop, &lv, &rv)?,
+                    ">>>" => JsVal::Num(((lv.to_num() as u32) >> (rv.to_num() as u32 & 31)) as f64),
+                    "===" => JsVal::Bool(strict_eq(&lv, &rv)),
+                    "!==" => JsVal::Bool(!strict_eq(&lv, &rv)),
+                    "==" => JsVal::Bool(loose_eq(&lv, &rv)),
+                    "!=" => JsVal::Bool(!loose_eq(&lv, &rv)),
+                    "<" | "<=" | ">" | ">=" => JsVal::Bool(rel_cmp(&lv, &rv, bop)),
+                    "in" => JsVal::Bool(has_prop_val(ctx, &rv, &lv)?),
+                    "instanceof" => JsVal::Bool(check_instanceof(ctx, &lv, &rv)?),
+                    _ => JsVal::Undef,
+                };
+            }
+            Ok(lv)
         }
         Expr::Cond(c, t, f) => {
             if eval_expr(ctx, env, c, this_val.clone(), bs.clone())?.is_truthy() { eval_expr(ctx, env, t, this_val, bs) }
@@ -27862,5 +28349,293 @@ mod tests {
         assert_eq!(ext_js.eval("execRes1 + '|' + execRes2").unwrap().to_str_val(), "2|4");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pass7_parser_and_template_depth_limits() {
+        let mut js = JsEngine::new(None, "https://example.com/", None, None);
+
+        let deep_cases = [
+            format!("{}1{}", "(".repeat(500), ")".repeat(500)),
+            format!("{}0", "!".repeat(2000)),
+            format!("{}{}", "[".repeat(500), "]".repeat(500)),
+            format!("{}{}", "{".repeat(500), "}".repeat(500)),
+            format!("{}1{}", "({a:".repeat(200), "})".repeat(200)),
+            format!("{}1", "a=".repeat(200)),
+            format!("{}2", "2**".repeat(200)),
+            format!("{}a", "a=>".repeat(200)),
+            format!("{}1{}", "`${".repeat(100), "}`".repeat(100)),
+        ];
+        for src in &deep_cases {
+            let err = js.eval(src).expect_err("deeply nested input must fail cleanly");
+            assert!(err.contains("SyntaxError"), "unexpected error: {err}");
+        }
+
+        let eval_err = js.eval(
+            r#"
+            const kinds = [];
+            for (const src of [
+                "(".repeat(500) + "1" + ")".repeat(500),
+                "!".repeat(2000) + "0",
+                "[".repeat(500) + "]".repeat(500),
+                "{".repeat(500) + "}".repeat(500),
+                "`${".repeat(100) + "1" + "}`".repeat(100),
+            ]) {
+                try { eval(src); kinds.push("ok"); } catch (e) { kinds.push(e.name); }
+            }
+            kinds.join("|");
+            "#,
+        ).unwrap();
+        assert_eq!(eval_err.to_str_val(), "SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError");
+
+        let flat_stmts = format!("let s = 0; {} s;", "s += 1; ".repeat(300));
+        assert_eq!(js.eval(&flat_stmts).unwrap().to_num(), 300.0);
+
+        let chained_add = format!("1{}", "+1".repeat(199));
+        assert_eq!(js.eval(&chained_add).unwrap().to_num(), 200.0);
+
+        let nested_tmpl = format!("{}'ok'{}", "`${".repeat(8), "}`".repeat(8));
+        assert_eq!(js.eval(&nested_tmpl).unwrap().to_str_val(), "ok");
+    }
+
+    #[test]
+    fn pass7_readable_stream_concurrent_async_pull() {
+        let mut js = JsEngine::new(None, "https://example.com/", None, None);
+
+        js.eval(
+            r#"
+            let out1 = '';
+            let pulls1 = 0;
+            (async () => {
+                const s = new ReadableStream({
+                    async pull(controller) {
+                        pulls1++;
+                        const idx = pulls1;
+                        await Promise.resolve();
+                        controller.enqueue('c' + idx);
+                    }
+                });
+                const r = s.getReader();
+                const res = await Promise.all([r.read(), r.read(), r.read(), r.read()]);
+                out1 = res.map(x => x.value + ':' + x.done).join('|') + '#' + pulls1;
+            })();
+            "#,
+        ).unwrap();
+        assert_eq!(
+            js.eval("out1").unwrap().to_str_val(),
+            "c1:false|c2:false|c3:false|c4:false#4"
+        );
+
+        js.eval(
+            r#"
+            let out2 = '';
+            let pulls2 = 0;
+            (async () => {
+                const s = new ReadableStream({
+                    pull(controller) {
+                        pulls2++;
+                        const idx = pulls2;
+                        return new Promise(resolve => {
+                            setTimeout(() => {
+                                if (idx <= 4) {
+                                    controller.enqueue('t' + idx);
+                                } else {
+                                    controller.close();
+                                }
+                                resolve();
+                            }, 0);
+                        });
+                    }
+                });
+                const r = s.getReader();
+                const res = await Promise.all([r.read(), r.read(), r.read(), r.read(), r.read()]);
+                out2 = res.map(x => String(x.value) + ':' + x.done).join('|') + '#' + pulls2;
+            })();
+            "#,
+        ).unwrap();
+        for _ in 0..8 {
+            js.tick_timers(Instant::now() + Duration::from_millis(50));
+        }
+        assert_eq!(
+            js.eval("out2").unwrap().to_str_val(),
+            "t1:false|t2:false|t3:false|t4:false|undefined:true#5"
+        );
+    }
+
+    #[test]
+    fn pass7_mv2_tabs_execute_script_unwraps_frame_results() {
+        let tmp = std::env::temp_dir().join(format!("madify_js_p7_mv2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ext_dir = tmp.join("p7mv2");
+        let _ = std::fs::create_dir_all(&ext_dir);
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":2,"name":"P7MV2","version":"1.0","permissions":["tabs","scripting","<all_urls>"]}"#,
+        ).unwrap();
+        let ext_id = "ffffffffffffffffffffffffffffffff";
+        let rt = ExtRuntime::new(tmp.clone(), "en-US", CookieJar::new(None));
+        rt.sync(&[(ext_id.into(), ext_dir, true, false)]);
+        let mut ext_js = JsEngine::new(None, &format!("chrome-extension://{ext_id}/bg.js"), Some(rt), Some(ext_id));
+        ext_js.eval(
+            r#"
+            let mv2Prom = '';
+            let mv2Cb = '';
+            let mv2Multi = '';
+            let mv3Prom = '';
+            let mv3Cb = '';
+            chrome.tabs.executeScript(3, { code: '1+1', frameId: 2 }).then(r => {
+                mv2Prom = Array.isArray(r) + ':' + typeof r[0] + ':' + r[0];
+            });
+            chrome.tabs.executeScript({ code: '2+2' }, r => {
+                mv2Cb = Array.isArray(r) + ':' + typeof r[0] + ':' + r[0];
+            });
+            chrome.tabs.executeScript(3, { code: 'frame', allFrames: true }).then(r => {
+                mv2Multi = r.join(',');
+            });
+            chrome.scripting.executeScript({ target: { tabId: 3 }, func: () => 99 }).then(r => {
+                mv3Prom = r[0].frameId + ':' + r[0].result;
+            });
+            chrome.scripting.executeScript({ target: { tabId: 3 }, func: () => 77 }, r => {
+                mv3Cb = r[0].frameId + ':' + r[0].result;
+            });
+            "#,
+        ).unwrap();
+        let rids: Vec<u64> = ext_js.ctx.host_cmds.iter().filter_map(|c| match c {
+            HostCmd::InjectScript { reply_id, .. } => Some(*reply_id),
+            _ => None,
+        }).collect();
+        assert_eq!(rids.len(), 5);
+        ext_js.resolve_host_rpc(rids[0], Ok(json!([{ "frameId": 2, "result": 2 }])));
+        ext_js.resolve_host_rpc(rids[1], Ok(json!([{ "frameId": 0, "result": 4 }])));
+        ext_js.resolve_host_rpc(rids[2], Ok(json!([{ "frameId": 0, "result": "top" }, { "frameId": 5, "result": "sub" }])));
+        ext_js.resolve_host_rpc(rids[3], Ok(json!([{ "frameId": 0, "result": 99 }])));
+        ext_js.resolve_host_rpc(rids[4], Ok(json!([{ "frameId": 0, "result": 77 }])));
+        assert_eq!(
+            ext_js.eval("[mv2Prom, mv2Cb, mv2Multi, mv3Prom, mv3Cb].join('|')").unwrap().to_str_val(),
+            "true:number:2|true:number:4|top,sub|0:99|0:77"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pass7_canvas2d_extreme_coords_and_bounds() {
+        let doc = Rc::new(RefCell::new(html::parse_html(
+            r#"<html><body><canvas id="c" width="20" height="20"></canvas></body></html>"#,
+        )));
+        let mut js = JsEngine::new(Some(doc), "https://example.com/", None, None);
+        let res = js.eval(
+            r##"
+            const ctx = document.getElementById("c").getContext("2d");
+            ctx.strokeStyle = "#ff0000";
+            ctx.lineWidth = 3;
+            ctx.lineWidth = 0;
+            ctx.lineWidth = -5;
+            ctx.lineWidth = NaN;
+            ctx.lineWidth = Infinity;
+            const lwKept = ctx.lineWidth;
+
+            ctx.lineWidth = 1e20;
+            ctx.beginPath();
+            ctx.moveTo(0, 5);
+            ctx.lineTo(1e20, 5);
+            ctx.stroke();
+            const pxLine = ctx.getImageData(10, 5, 1, 1).data;
+
+            ctx.beginPath();
+            ctx.moveTo(-1e20, -1e20);
+            ctx.lineTo(1e20, 1e20);
+            ctx.moveTo(NaN, 0);
+            ctx.lineTo(Infinity, -Infinity);
+            ctx.stroke();
+
+            ctx.font = "999999999999px sans-serif";
+            ctx.fillText("A", 1, 10);
+            ctx.font = "9".repeat(400) + "px sans-serif";
+            ctx.fillText("B", 1, 10);
+            const mtOk = ctx.measureText("A").width === 512 * 0.6;
+
+            const far = ctx.getImageData(2147483647, 2147483647, 4, 4);
+            let getNanErr = "";
+            try { ctx.getImageData(NaN, 0, 4, 4); } catch (e) { getNanErr = e.name; }
+            let getOomErr = "";
+            try { ctx.getImageData(0, 0, 100000, 100000); } catch (e) { getOomErr = e.name; }
+
+            const small = ctx.createImageData(2, 2);
+            small.data[0] = 12; small.data[1] = 34; small.data[2] = 56; small.data[3] = 255;
+            ctx.putImageData(small, 2147483647, 2147483647);
+            ctx.putImageData(small, -2147483648, -2147483648);
+            let putNanErr = "";
+            try { ctx.putImageData(small, NaN, 0); } catch (e) { putNanErr = e.name; }
+
+            ctx.putImageData(small, 2, 3);
+            const roundTrip = ctx.getImageData(2, 3, 1, 1).data;
+            [
+                lwKept,
+                pxLine[0] === 255 && pxLine[3] === 255,
+                mtOk,
+                far.width + "x" + far.height + ":" + far.data[0],
+                getNanErr,
+                getOomErr,
+                putNanErr,
+                roundTrip[0] + "," + roundTrip[1] + "," + roundTrip[2] + "," + roundTrip[3],
+            ].join("|");
+            "##,
+        ).unwrap();
+        assert_eq!(
+            res.to_str_val(),
+            "3|true|true|4x4:0|TypeError|RangeError|TypeError|12,34,56,255"
+        );
+    }
+
+    #[test]
+    fn pass7_array_push_unshift_to_length_overflow() {
+        let mut js = JsEngine::new(None, "https://example.com/", None, None);
+        let res = js.eval(
+            r#"
+            const o1 = { length: Infinity };
+            let pushInfErr = "";
+            try { Array.prototype.push.call(o1, 1); } catch (e) { pushInfErr = e.name; }
+            const o1Unchanged = o1.length === Infinity && !("9007199254740991" in o1);
+
+            const o2 = { length: Infinity };
+            const pushZeroArgs = Array.prototype.push.call(o2);
+
+            const o3 = { length: Number.MAX_SAFE_INTEGER - 1 };
+            let pushOverflow2 = "";
+            try { Array.prototype.push.call(o3, "a", "b"); } catch (e) { pushOverflow2 = e.name; }
+            const o3Unchanged = o3.length === Number.MAX_SAFE_INTEGER - 1 && !("9007199254740990" in o3);
+
+            const pushExact = Array.prototype.push.call(o3, "a");
+            const o3ExactOk = pushExact === Number.MAX_SAFE_INTEGER && o3["9007199254740990"] === "a" && o3.length === Number.MAX_SAFE_INTEGER;
+
+            const oNan = { length: NaN };
+            const oNeg = { length: -5 };
+            Array.prototype.push.call(oNan, "x");
+            Array.prototype.push.call(oNeg, "y");
+
+            const uInf = { length: Infinity };
+            let unshiftInfErr = "";
+            try { Array.prototype.unshift.call(uInf, 1); } catch (e) { unshiftInfErr = e.name; }
+
+            const uObj = { 0: "a", 1: "b", length: 2 };
+            const uLen = Array.prototype.unshift.call(uObj, "x");
+
+            [
+                pushInfErr,
+                o1Unchanged,
+                pushZeroArgs === Number.MAX_SAFE_INTEGER && o2.length === Number.MAX_SAFE_INTEGER,
+                pushOverflow2,
+                o3Unchanged,
+                o3ExactOk,
+                oNan[0] + ":" + oNan.length + ":" + oNeg[0] + ":" + oNeg.length,
+                unshiftInfErr,
+                uLen + ":" + uObj[0] + "," + uObj[1] + "," + uObj[2],
+            ].join("|");
+            "#,
+        ).unwrap();
+        assert_eq!(
+            res.to_str_val(),
+            "TypeError|true|true|TypeError|true|true|x:1:y:1|TypeError|3:x,a,b"
+        );
     }
 }
