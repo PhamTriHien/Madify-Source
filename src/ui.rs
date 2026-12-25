@@ -316,6 +316,27 @@ impl App {
         }
     }
 
+    fn paint_ext_tooltip(&self, c: &Canvas, pin: RECT, title: &str, full_w: i32, chrome_h: i32) {
+        let k = self.col();
+        let ac = self.ac();
+        let s = |v: i32| self.s(v);
+        let th = s(24);
+        let max_w = s(240).min((full_w - s(16)).max(s(48)));
+        let tw = (c.text_width(title, &self.fonts.small) + s(18)).clamp(s(48), max_w);
+        let (tx, ty) = if pin.bottom + s(3) + th <= chrome_h - s(2) {
+            (((pin.left + pin.right - tw) / 2).clamp(s(8), (full_w - tw - s(8)).max(s(8))), pin.bottom + s(3))
+        } else if pin.top - s(3) - th >= s(2) {
+            (((pin.left + pin.right - tw) / 2).clamp(s(8), (full_w - tw - s(8)).max(s(8))), pin.top - s(3) - th)
+        } else {
+            ((pin.left - s(6) - tw).max(s(8)), ((pin.top + pin.bottom - th) / 2).clamp(s(2), (chrome_h - th - s(2)).max(s(2))))
+        };
+        let r = rect(tx, ty, tw, th);
+        c.round(&RECT { left: r.left, top: r.top + s(2), right: r.right, bottom: r.bottom + s(2) }, s(8), 0x44000000);
+        c.round(&r, s(8), op(lerp(k.hover, ac, 0.35)));
+        c.round(&inset(&r, 1), s(7), op(k.field));
+        c.text(title, &RECT { left: r.left + s(9), right: r.right - s(9), ..r }, &self.fonts.small, k.text, LEFT);
+    }
+
     /// Tombol pil. `main` memakai gradasi aksen.
     pub(super) fn pill(&mut self, c: &Canvas, r: RECT, glyph: &str, text: &str, h: Hit, main: bool) {
         let text = tr(text);
@@ -695,13 +716,27 @@ impl App {
 
         let pw = self.dl_pill_w(w);
         let tail = self.tail_w(w);
+        let mut ext_tip: Option<(RECT, String)> = None;
         if self.ext_w() > 0 {
             let px = w - tail - pw - s(40);
             let bar = self.ext_bar();
             let n = bar.len() as i32;
             for (idx, (i, on)) in bar.into_iter().enumerate() {
                 let bx = px - (n - idx as i32) * s(34);
-                self.paint_ext_pin(&c, rect(bx, y, s(34), s(34)), i, on);
+                let pin_r = rect(bx, y, s(34), s(34));
+                self.paint_ext_pin(&c, pin_r, i, on);
+                let hit = Hit::Ext(i, super::ext::OPEN);
+                if self.hover == Some(hit) && self.pop.is_none() && self.ext_pop.is_none() && self.glow(hit) > 0.5 {
+                    if let Some(ext) = self.exts.get(i) {
+                        let tid = self.tabs.get(self.active).map(|t| t.id);
+                        let title = engine::ext_title(&ext.id, tid)
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| ext.info.name.clone());
+                        if !title.is_empty() {
+                            ext_tip = Some((pin_r, title));
+                        }
+                    }
+                }
             }
             self.button(&c, rect(px, y, s(34), s(34)), "\u{EA86}", Hit::Ext(0, super::ext::PUZZLE), true, None);
         }
@@ -754,6 +789,9 @@ impl App {
             c.round2(&rect(x, h - s(2), seg, s(3)), s(1), ga, gb);
         } else if page != Page::Home {
             c.fill(&rect(0, h - 1, w, 1), k.field);
+        }
+        if let Some((pin_r, title)) = ext_tip {
+            self.paint_ext_tooltip(&c, pin_r, &title, full_w, h);
         }
     }
 
@@ -1295,12 +1333,12 @@ impl App {
                 y += rh + gap;
             }
             5 => {
-                const KEYS: [(&str, &str); 16] = [
+                const KEYS: [(&str, &str); 17] = [
                     ("Tab baru", "Ctrl+T"), ("Tab Bara", "Ctrl+Shift+E"), ("Tutup tab", "Ctrl+W"),
                     ("Buka lagi tab tertutup", "Ctrl+Shift+T"), ("Pindah tab", "Ctrl+Tab"), ("Kotak alamat", "Ctrl+L"),
                     ("Bookmark halaman", "Ctrl+D"), ("Riwayat", "Ctrl+H"), ("Unduhan", "Ctrl+J"), ("Cari di halaman", "Ctrl+F"),
-                    ("Jendela privat", "Ctrl+Shift+N"), ("Muat ulang", "F5"), ("Layar penuh", "F11"), ("Home page", "Alt+Home"),
-                    ("Video di jendela kecil", "Alt+P"), ("Tab vertikal", "Ctrl+Shift+,"),
+                    ("Jendela privat", "Ctrl+Shift+N"), ("Muat ulang", "F5"), ("Layar penuh", "F11"), ("Inspeksi", "F12"),
+                    ("Home page", "Alt+Home"), ("Video di jendela kecil", "Alt+P"), ("Tab vertikal", "Ctrl+Shift+,"),
                 ];
                 let cols = if w >= s(620) { 2 } else { 1 };
                 let cw = (w - (cols - 1) * gap) / cols;
@@ -1536,6 +1574,7 @@ impl App {
             return;
         }
         self.set.dns = i.min(own);
+        engine::set_dns(&self.dns_url());
     }
 
     /// Tangani ketikan "dns:https://…". Benar bila itu memang perintah DNS.
@@ -1546,6 +1585,7 @@ impl App {
                 self.set.dns_own = u;
                 self.set.dns = DNS.len() - 1;
                 self.save_settings();
+                engine::set_dns(&self.dns_url());
             }
             None => self.modals.push(Modal::Msg(tr("Alamat DNS harus berupa server DoH, contohnya dns:https://dns.google/dns-query").into())),
         }
@@ -1587,13 +1627,9 @@ impl App {
         }
         y += (DNS.len() as i32 + cols - 1) / cols * (s(100) + gap);
         let r = rect(x, y, w, s(68));
-        if self.env.is_some() && engine::dns_active() != self.dns_url() {
-            self.button_row(c, r, "\u{E72C}", "Terapkan sekarang", "Semua halaman yang terbuka akan dimuat ulang", "Terapkan", 7, true);
-        } else {
-            let safe = if self.set.dns == 0 { "DNS Windows kamu tidak diubah" } else { "Terenkripsi, dan hanya berlaku di Madify" };
-            let t = if self.set.dns == 0 { "DNS bawaan sistem dipakai" } else { "DNS pilihanmu dipakai" };
-            self.row_card(c, r, "\u{E72E}", t, safe, r.right - s(18), 0.0);
-        }
+        let safe = if self.set.dns == 0 { "DNS Windows kamu tidak diubah" } else { "Terenkripsi, dan hanya berlaku di Madify" };
+        let t = if self.set.dns == 0 { "DNS bawaan sistem dipakai" } else { "DNS pilihanmu dipakai" };
+        self.row_card(c, r, "\u{E72E}", t, safe, r.right - s(18), 0.0);
         y + s(68) + s(10)
     }
 
@@ -1718,12 +1754,7 @@ impl App {
                 9 => self.set.side_slim = !self.set.side_slim,
                 10 => self.set.compact = !self.set.compact,
                 7 => self.toggle_drive(),
-                6 => {
-                    self.set.ram_cache = !self.set.ram_cache;
-                    if self.env.is_some() && self.set.ram_cache != self.lean {
-                        self.modals.push(Modal::AskEngineRestart);
-                    }
-                }
+                6 => self.set.ram_cache = !self.set.ram_cache,
                 _ => self.set.updates = !self.set.updates,
             },
             _ => match i {
@@ -1735,7 +1766,6 @@ impl App {
                 }
                 4 => self.command(Cmd::Burn),
                 6 => self.intro_start(),
-                7 => self.restart_engine(),
                 8 => {
                     if let Err(e) = crate::shell::ask_default() {
                         self.modals.push(Modal::Msg(format!("{}\n\n{e}", tr("Pengaturan Windows tidak bisa dibuka."))));
@@ -1909,11 +1939,13 @@ impl App {
                         cmd("\u{E896}", "Unduhan", "Ctrl+J", Cmd::Downloads),
                         cmd("\u{EA86}", "Ekstensi", "", Cmd::Extensions),
                         cmd("\u{E7A7}", "Buka lagi tab tertutup", "Ctrl+Shift+T", Cmd::Reopen),
+                        cmd("\u{E721}", "Cari di halaman", "Ctrl+F", Cmd::Find),
                         cmd("\u{E8A7}", "Video di jendela kecil", "Alt+P", Cmd::Pip),
                         cmd("\u{E736}", "Mode Baca", "", Cmd::Reader),
                         cmd("\u{F2B7}", if t.translated { "Tampilkan halaman asli" } else { "Terjemahkan halaman" }, "Alt+T", Cmd::Translate),
                         cmd("\u{E714}", "Unduh media", "", Cmd::Media),
                         cmd("\u{E749}", "Cetak", "Ctrl+P", Cmd::Print),
+                        cmd("\u{E943}", "Inspeksi", "F12", Cmd::Inspect),
                         sep(),
                         cmd("\u{E950}", "Pemakaian memori", "", Cmd::Memory),
                         item("\u{E771}", "Tema", "", Some(Ev::Section(0))),
@@ -2217,12 +2249,6 @@ impl App {
                     }
                     self.open_ask(t, "Pasang", Some(Ev::Ext(ExtEv::Install(id))), true)
                 }
-                Modal::AskEngineRestart => self.open_ask(
-                    "Setelan ini berlaku setelah mesin web dinyalakan ulang. Semua tab akan dimuat ulang. Lanjutkan sekarang?".into(),
-                    "Nyalakan ulang",
-                    Some(Ev::Ext(ExtEv::Restart)),
-                    true,
-                ),
                 Modal::AskExtRestart(name) => self.open_ask(
                     trf("{} perlu menyalakan ulang mesin web supaya bisa mengatur suara tab. Semua tab akan dimuat ulang. Lanjutkan sekarang?", &[&name]),
                     "Nyalakan ulang",
@@ -2551,7 +2577,8 @@ impl App {
                             let _ = std::fs::write(store::icon_file(&self.dir, host_of(&u)), bytes);
                         }
                         let folder = if self.tabs[self.active].page == Page::Bookmarks { self.open_dir().to_string() } else { String::new() };
-                        self.marks.push(Bookmark { url: u, title, folder });
+                        let id = self.alloc_mark_id();
+                        self.marks.push(Bookmark { id, url: u, title, folder });
                         self.save_marks();
                         self.load_icons();
                     }

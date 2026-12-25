@@ -40,6 +40,17 @@ impl Image {
     pub fn from_bytes(raw: &[u8]) -> Option<Self> {
         Self::from_stream(&unsafe { SHCreateMemStream(Some(raw)) }?)
     }
+    #[allow(dead_code)]
+    pub fn from_web_bytes(raw: &[u8], content_type: &str) -> Option<Self> {
+        if looks_like_svg(raw, content_type) {
+            let xml = String::from_utf8_lossy(raw);
+            let (w, h) = parse_svg_intrinsic_size(&xml);
+            let png = crate::web::os_d2d::rasterize_svg_to_png(&xml, w, h)?;
+            return Self::from_bytes(&png);
+        }
+        Self::from_bytes(raw)
+            .or_else(|| crate::icon::to_png(raw).and_then(|png| Self::from_bytes(&png)))
+    }
     pub fn is_black(&self) -> bool {
         self.1
     }
@@ -572,5 +583,182 @@ impl Canvas {
 impl Drop for Canvas {
     fn drop(&mut self) {
         unsafe { GdipDeleteGraphics(self.g) };
+    }
+}
+
+#[allow(dead_code)]
+fn looks_like_svg(raw: &[u8], content_type: &str) -> bool {
+    if content_type.to_ascii_lowercase().contains("svg") {
+        return true;
+    }
+    let s = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    let trimmed = s
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |i| &s[i..]);
+    (trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case(b"<svg"))
+        || (trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case(b"<?xml"))
+}
+
+#[allow(dead_code)]
+fn parse_svg_len(val: &str) -> Option<f32> {
+    let s = val.trim();
+    if s.is_empty() || s.ends_with('%') {
+        return None;
+    }
+    let num = if s.len() >= 2 && s[s.len() - 2..].eq_ignore_ascii_case("px") {
+        s[..s.len() - 2].trim()
+    } else {
+        s
+    };
+    let v = num.parse::<f32>().ok()?;
+    (v.is_finite() && v > 0.0).then_some(v)
+}
+
+#[allow(dead_code)]
+fn parse_svg_viewbox(val: &str) -> Option<(f32, f32)> {
+    let nums: Vec<f32> = val
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| t.parse::<f32>().ok())
+        .collect();
+    if nums.len() >= 4 && nums[2].is_finite() && nums[3].is_finite() && nums[2] > 0.0 && nums[3] > 0.0 {
+        Some((nums[2], nums[3]))
+    } else {
+        None
+    }
+}
+
+#[allow(dead_code)]
+fn parse_svg_intrinsic_size(xml: &str) -> (u32, u32) {
+    let b = xml.as_bytes();
+    let mut tag_start = None;
+    let mut i = 0usize;
+    while i + 4 <= b.len() {
+        if b[i] == b'<' && b[i + 1..i + 4].eq_ignore_ascii_case(b"svg") {
+            let next = b.get(i + 4).copied();
+            if next.is_none_or(|c| c.is_ascii_whitespace() || c == b'>' || c == b'/') {
+                tag_start = Some(i + 4);
+                break;
+            }
+        }
+        i += 1;
+    }
+    let Some(mut pos) = tag_start else {
+        return (256, 256);
+    };
+    let mut quote: Option<u8> = None;
+    let mut tag_end = b.len();
+    let mut scan = pos;
+    while scan < b.len() {
+        let c = b[scan];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = Some(c);
+        } else if c == b'>' {
+            tag_end = scan;
+            break;
+        }
+        scan += 1;
+    }
+    let inner_end = if tag_end > pos && b[tag_end - 1] == b'/' {
+        tag_end - 1
+    } else {
+        tag_end
+    };
+    let mut w_attr = None;
+    let mut h_attr = None;
+    let mut vb = None;
+    while pos < inner_end {
+        while pos < inner_end && b[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let name_start = pos;
+        while pos < inner_end && !b[pos].is_ascii_whitespace() && b[pos] != b'=' {
+            pos += 1;
+        }
+        if name_start == pos {
+            break;
+        }
+        let name = &xml[name_start..pos];
+        while pos < inner_end && b[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let val = if pos < inner_end && b[pos] == b'=' {
+            pos += 1;
+            while pos < inner_end && b[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < inner_end && (b[pos] == b'"' || b[pos] == b'\'') {
+                let q = b[pos];
+                pos += 1;
+                let vs = pos;
+                while pos < inner_end && b[pos] != q {
+                    pos += 1;
+                }
+                let v = &xml[vs..pos];
+                if pos < inner_end {
+                    pos += 1;
+                }
+                Some(v)
+            } else {
+                let vs = pos;
+                while pos < inner_end && !b[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                Some(&xml[vs..pos])
+            }
+        } else {
+            None
+        };
+        if let Some(v) = val {
+            if name.eq_ignore_ascii_case("width") {
+                w_attr = parse_svg_len(v);
+            } else if name.eq_ignore_ascii_case("height") {
+                h_attr = parse_svg_len(v);
+            } else if name.eq_ignore_ascii_case("viewbox") {
+                vb = parse_svg_viewbox(v);
+            }
+        }
+    }
+    let (fw, fh) = match (w_attr, h_attr, vb) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some((vw, vh))) => (w, w * vh / vw),
+        (None, Some(h), Some((vw, vh))) => (h * vw / vh, h),
+        (None, None, Some((vw, vh))) => (vw, vh),
+        (Some(w), None, None) => (w, w),
+        (None, Some(h), None) => (h, h),
+        (None, None, None) => (256.0, 256.0),
+    };
+    let clamp = |v: f32| {
+        if v.is_finite() && v > 0.0 {
+            (v.round() as u32).clamp(16, 2048)
+        } else {
+            256
+        }
+    };
+    (clamp(fw), clamp(fh))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_web_bytes_rasterizes_svg_with_intrinsic_size() {
+        startup();
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80"><rect width="120" height="80" fill="#ff0000"/></svg>"##;
+        let img = Image::from_web_bytes(svg, "image/svg+xml").expect("svg rasterized");
+        assert_eq!(img.size(), (120, 80));
+
+        let xml_svg = br##"<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 32"><circle cx="24" cy="16" r="12" fill="#00aa00"/></svg>"##;
+        let img2 = Image::from_web_bytes(xml_svg, "").expect("xml svg rasterized");
+        assert_eq!(img2.size(), (48, 32));
+
+        assert_eq!(parse_svg_intrinsic_size("<svg></svg>"), (256, 256));
+        assert_eq!(parse_svg_intrinsic_size("<svg width='4' height='5000'/>"), (16, 2048));
     }
 }

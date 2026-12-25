@@ -927,7 +927,53 @@ impl Document {
         None
     }
 
-    pub fn meta_refresh(&self) -> Option<(u64, Option<String>)> {
+    pub fn effective_img_src(&self, img_id: NodeId, dpr: f32) -> Option<String> {
+        let e = self.elem(img_id)?;
+        let mut unsupported_fallback: Option<String> = None;
+        if let Some(pid) = self.parent_of(img_id) {
+            if self.elem(pid).is_some_and(|pe| pe.tag == "picture") {
+                for cid in self.element_children_of(pid) {
+                    if cid == img_id {
+                        break;
+                    }
+                    let Some(ce) = self.elem(cid) else { continue };
+                    if ce.tag != "source" {
+                        continue;
+                    }
+                    let (is_img, supported) = is_supported_img_mime(ce.get_attr("type").unwrap_or(""));
+                    if !is_img {
+                        continue;
+                    }
+                    let cand = ce
+                        .get_attr("srcset")
+                        .and_then(|s| pick_srcset_candidate(s, dpr))
+                        .or_else(|| {
+                            ce.get_attr("src")
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                        });
+                    if let Some(url) = cand {
+                        if supported {
+                            return Some(url);
+                        }
+                        if unsupported_fallback.is_none() {
+                            unsupported_fallback = Some(url);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(url) = e.get_attr("srcset").and_then(|s| pick_srcset_candidate(s, dpr)) {
+            return Some(url);
+        }
+        if let Some(src) = e.get_attr("src").map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(src.to_string());
+        }
+        unsupported_fallback
+    }
+
+    pub fn meta_refresh_ms(&self) -> Option<(u64, Option<String>)> {
         for id in self.iter_elements(self.root) {
             let Some(e) = self.elem(id) else { continue };
             if e.tag != "meta" {
@@ -942,19 +988,28 @@ impl Document {
             let Some(content) = e.get_attr("content").map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let (delay_raw, rest_opt) = match content.split_once(';') {
+            let (delay_raw, rest_opt) = match content.split_once([';', ',']) {
                 Some((d, r)) => (d.trim(), Some(r.trim())),
                 None => (content, None),
             };
-            let Ok(delay) = delay_raw.parse::<u64>() else {
+            let Ok(delay_sec) = delay_raw.parse::<f64>() else {
                 continue;
             };
+            if !delay_sec.is_finite() || delay_sec < 0.0 {
+                continue;
+            }
+            let delay_ms = (delay_sec * 1000.0).round().clamp(0.0, 86_400_000.0) as u64;
             let target_url = rest_opt.and_then(|rest| {
                 if rest.is_empty() {
                     return None;
                 }
-                let after = if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("url=")) {
-                    rest[4..].trim()
+                let after = if rest.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("url")) {
+                    let tail = rest[3..].trim_start();
+                    if let Some(rhs) = tail.strip_prefix('=') {
+                        rhs.trim()
+                    } else {
+                        rest
+                    }
                 } else {
                     rest
                 };
@@ -968,9 +1023,14 @@ impl Document {
                 let cleaned = unquoted.trim();
                 (!cleaned.is_empty()).then(|| cleaned.to_string())
             });
-            return Some((delay, target_url));
+            return Some((delay_ms, target_url));
         }
         None
+    }
+
+    #[cfg(test)]
+    pub fn meta_refresh(&self) -> Option<(u64, Option<String>)> {
+        self.meta_refresh_ms().map(|(ms, url)| (ms.div_ceil(1000), url))
     }
 
     pub fn set_title(&mut self, text: &str) {
@@ -1156,7 +1216,8 @@ impl Document {
             let default_kind = if e.tag == "audio" { "audio" } else { "video" };
             let attr_w = e.get_attr("width").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
             let attr_h = e.get_attr("height").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-            let (d, p, w, h) = match media_states.and_then(|m| m.get(&id).copied()) {
+            let live_state = media_states.and_then(|m| m.get(&id).copied());
+            let (d, p, w, h) = match live_state {
                 Some((dur, playing, vw, vh)) => (
                     if dur.is_finite() && dur > 0.0 { dur } else { 0.0 },
                     playing,
@@ -1165,6 +1226,7 @@ impl Document {
                 ),
                 None => (0.0, false, attr_w, attr_h),
             };
+            let has_meta = live_state.is_some() || h > 0 || d > 0.0 || p;
             let caption = self.media_caption(id);
             let mut candidates = Vec::new();
             if let Some(src) = e.get_attr("src").filter(|s| !s.is_empty()) {
@@ -1177,24 +1239,27 @@ impl Document {
                     }
                 }
             }
+            if candidates.is_empty() && has_meta {
+                candidates.push((String::new(), e.get_attr("type").unwrap_or("").to_string()));
+            }
             for (raw_src, mime) in candidates {
                 if items.len() >= 20 {
                     break;
                 }
                 let low_raw = raw_src.to_ascii_lowercase();
-                let (src_out, kind) = if low_raw.starts_with("blob:") {
-                    if default_kind != "video" || (h == 0 && d <= 0.0) {
+                let (src_out, kind) = if raw_src.is_empty() || low_raw.starts_with("blob:") {
+                    if !has_meta {
                         continue;
                     }
-                    (raw_src, "video")
+                    (raw_src, default_kind)
                 } else {
                     let Some(resolved) = base.resolve(&raw_src) else { continue };
                     let is_http = resolved.scheme == "http" || resolved.scheme == "https";
                     if !is_http {
-                        if default_kind != "video" || (h == 0 && d <= 0.0) {
+                        if !has_meta {
                             continue;
                         }
-                        (resolved.raw, "video")
+                        (resolved.raw, default_kind)
                     } else {
                         let low_url = resolved.raw.to_ascii_lowercase();
                         let low_mime = mime.to_ascii_lowercase();
@@ -1673,14 +1738,14 @@ impl Document {
             "disabled" => {
                 matches!(
                     e.tag.as_str(),
-                    "button" | "input" | "select" | "textarea" | "option" | "fieldset"
-                ) && e.get_attr("disabled").is_some()
+                    "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset"
+                ) && self.is_control_disabled(id)
             }
             "enabled" => {
                 matches!(
                     e.tag.as_str(),
-                    "button" | "input" | "select" | "textarea" | "option" | "fieldset"
-                ) && e.get_attr("disabled").is_none()
+                    "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset"
+                ) && !self.is_control_disabled(id)
             }
             "checked" => e.checked || (e.tag == "option" && e.get_attr("selected").is_some()),
             "link" | "any-link" => matches!(e.tag.as_str(), "a" | "area") && e.get_attr("href").is_some(),
@@ -1697,10 +1762,45 @@ impl Document {
         }
     }
 
+    pub fn is_control_disabled(&self, id: NodeId) -> bool {
+        let Some(e) = self.elem(id) else {
+            return false;
+        };
+        if e.get_attr("disabled").is_some() {
+            return true;
+        }
+        let mut cur = self.parent_of(id);
+        while let Some(anc) = cur {
+            if let Some(ae) = self.elem(anc) {
+                if ae.tag == "optgroup" && ae.get_attr("disabled").is_some() {
+                    return true;
+                }
+                if ae.tag == "fieldset" && ae.get_attr("disabled").is_some() {
+                    let first_legend = self
+                        .element_children_of(anc)
+                        .into_iter()
+                        .find(|&c| self.elem(c).is_some_and(|ce| ce.tag == "legend"));
+                    let in_first_legend =
+                        first_legend.is_some_and(|leg| leg == id || self.is_ancestor(leg, id));
+                    if !in_first_legend {
+                        return true;
+                    }
+                }
+            }
+            cur = self.parent_of(anc);
+        }
+        false
+    }
+
     pub fn collect_form_data(&self, form: NodeId, submit_btn: Option<NodeId>) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for id in self.iter_elements(form) {
             let Some(e) = self.elem(id) else { continue };
+            if matches!(e.tag.as_str(), "input" | "textarea" | "select" | "button")
+                && self.is_control_disabled(id)
+            {
+                continue;
+            }
             let Some(name) = e.get_attr("name").filter(|n| !n.is_empty()) else { continue };
             match e.tag.as_str() {
                 "input" => {
@@ -1736,6 +1836,9 @@ impl Document {
                     if picked.is_none() {
                         for oid in self.iter_elements(id) {
                             if let Some(oe) = self.elem(oid).filter(|o| o.tag == "option") {
+                                if self.is_control_disabled(oid) {
+                                    continue;
+                                }
                                 let opt_val = || {
                                     oe.get_attr("value")
                                         .map(String::from)
@@ -1744,7 +1847,7 @@ impl Document {
                                 if oe.get_attr("selected").is_some() {
                                     picked = Some(opt_val());
                                 }
-                                if first_enabled.is_none() && oe.get_attr("disabled").is_none() {
+                                if first_enabled.is_none() {
                                     first_enabled = Some(opt_val());
                                 }
                             }
@@ -1848,6 +1951,125 @@ struct SimpleCompound {
     classes: Vec<String>,
     attrs: Vec<(String, Option<String>, Option<String>, bool)>,
     pseudos: Vec<String>,
+}
+
+fn is_supported_img_mime(raw: &str) -> (bool, bool) {
+    let mime = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime.is_empty() {
+        return (true, true);
+    }
+    if !mime.starts_with("image/") {
+        return (false, false);
+    }
+    let supported = matches!(
+        mime.as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/jpg"
+            | "image/gif"
+            | "image/webp"
+            | "image/bmp"
+            | "image/x-icon"
+            | "image/vnd.microsoft.icon"
+            | "image/svg+xml"
+            | "image/tiff"
+    );
+    (true, supported)
+}
+
+fn pick_srcset_candidate(srcset: &str, dpr: f32) -> Option<String> {
+    let b = srcset.as_bytes();
+    let mut i = 0usize;
+    let mut cands: Vec<(&str, f32)> = Vec::new();
+    while i < b.len() {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b',') {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let url_start = i;
+        while i < b.len() && !b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let raw_url = &srcset[url_start..i];
+        if raw_url.ends_with(',') {
+            let url = raw_url.trim_end_matches(',');
+            if !url.is_empty() {
+                cands.push((url, 1.0));
+            }
+            continue;
+        }
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let desc_start = i;
+        let mut parens = 0i32;
+        while i < b.len() {
+            match b[i] {
+                b'(' => parens += 1,
+                b')' => parens = (parens - 1).max(0),
+                b',' if parens == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        let desc = srcset[desc_start..i].trim();
+        if i < b.len() && b[i] == b',' {
+            i += 1;
+        }
+        if raw_url.is_empty() {
+            continue;
+        }
+        let score = if desc.is_empty() {
+            Some(1.0f32)
+        } else {
+            let mut parsed = None;
+            for tok in desc.split_whitespace() {
+                let tl = tok.to_ascii_lowercase();
+                if let Some(num) = tl.strip_suffix('x') {
+                    if let Ok(v) = num.parse::<f32>() {
+                        if v.is_finite() && v > 0.0 {
+                            parsed = Some(v);
+                            break;
+                        }
+                    }
+                } else if let Some(num) = tl.strip_suffix('w') {
+                    if let Ok(v) = num.parse::<f32>() {
+                        if v.is_finite() && v > 0.0 {
+                            parsed = Some(v / 800.0);
+                            break;
+                        }
+                    }
+                }
+            }
+            parsed
+        };
+        if let Some(sc) = score {
+            cands.push((raw_url, sc));
+        }
+    }
+    if cands.is_empty() {
+        return None;
+    }
+    let target = if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 };
+    let mut best_ge: Option<(&str, f32)> = None;
+    let mut best_lt: Option<(&str, f32)> = None;
+    for (url, sc) in cands {
+        if sc >= target {
+            if best_ge.is_none_or(|(_, bsc)| sc < bsc) {
+                best_ge = Some((url, sc));
+            }
+        } else if best_lt.is_none_or(|(_, bsc)| sc > bsc) {
+            best_lt = Some((url, sc));
+        }
+    }
+    best_ge.or(best_lt).map(|(u, _)| u.to_string())
 }
 
 fn is_untranslatable_elem(e: &ElemData) -> bool {
@@ -2632,5 +2854,108 @@ mod tests {
         assert_eq!(doc.find_anchor("legacy-sec"), doc.query_selector(doc.root, r#"a[name="legacy-sec"]"#));
         assert_eq!(doc.find_anchor("caf%C3%A9"), doc.get_element_by_id("café"));
         assert_eq!(doc.find_anchor("missing"), None);
+    }
+
+    #[test]
+    fn wave1b_pass2_img_srcset_disabled_fieldset_meta_ms_and_media() {
+        let doc = html::parse_html(
+            r##"<html><head>
+              <meta http-equiv="refresh" content="0.5, url=https://example.com/fast">
+            </head><body>
+              <picture>
+                <source type="application/pdf" srcset="bad.pdf 1x">
+                <source type="image/avif" srcset="hero.avif 1x">
+                <source type="image/webp" srcset="hero-1x.webp 1x, hero-2x.webp 2x">
+                <img id="pic-img" src="hero-fallback.jpg">
+              </picture>
+              <picture>
+                <source type="image/avif" srcset="only.avif 1x">
+                <img id="avif-fallback" src="  plain.png  ">
+              </picture>
+              <img id="srcset-w" srcset="s.jpg 400w, m.jpg 800w, l.jpg 1600w" src="old.jpg">
+              <img id="srcset-data" srcset="data:image/png;base64,AAA 1x, data:image/png;base64,BBB 2x">
+              <form id="frm">
+                <fieldset id="fs" disabled>
+                  <legend><span><input id="in-leg" name="leg" value="ok"></span></legend>
+                  <legend><input id="in-leg2" name="leg2" value="skip"></legend>
+                  <input id="in-fs" name="fs_in" value="no">
+                  <textarea id="ta-fs" name="fs_ta">nope</textarea>
+                  <select id="sel-fs" name="fs_sel"><option value="x">X</option></select>
+                  <button id="btn-fs" name="fs_btn" value="go">Go</button>
+                </fieldset>
+                <input id="in-dis" name="dis" value="no" disabled>
+                <select id="sel-og" name="og">
+                  <optgroup disabled><option id="opt-dis" value="a" selected>A</option></optgroup>
+                  <option id="opt-ok" value="b">B</option>
+                </select>
+              </form>
+              <video id="mse-v"></video>
+              <audio id="blob-a" src="blob:https://example.com/aud-1"></audio>
+            </body></html>"##,
+        );
+
+        let pic_img = doc.get_element_by_id("pic-img").unwrap();
+        assert_eq!(doc.effective_img_src(pic_img, 1.0).as_deref(), Some("hero-1x.webp"));
+        assert_eq!(doc.effective_img_src(pic_img, 2.0).as_deref(), Some("hero-2x.webp"));
+
+        let avif_fb = doc.get_element_by_id("avif-fallback").unwrap();
+        assert_eq!(doc.effective_img_src(avif_fb, 1.0).as_deref(), Some("plain.png"));
+
+        let sw = doc.get_element_by_id("srcset-w").unwrap();
+        assert_eq!(doc.effective_img_src(sw, 1.0).as_deref(), Some("m.jpg"));
+        assert_eq!(doc.effective_img_src(sw, 2.0).as_deref(), Some("l.jpg"));
+
+        let sd = doc.get_element_by_id("srcset-data").unwrap();
+        assert_eq!(doc.effective_img_src(sd, 2.0).as_deref(), Some("data:image/png;base64,BBB"));
+
+        let in_leg = doc.get_element_by_id("in-leg").unwrap();
+        let in_leg2 = doc.get_element_by_id("in-leg2").unwrap();
+        let in_fs = doc.get_element_by_id("in-fs").unwrap();
+        let opt_dis = doc.get_element_by_id("opt-dis").unwrap();
+        let opt_ok = doc.get_element_by_id("opt-ok").unwrap();
+        assert!(!doc.is_control_disabled(in_leg));
+        assert!(doc.is_control_disabled(in_leg2));
+        assert!(doc.is_control_disabled(in_fs));
+        assert!(doc.is_control_disabled(opt_dis));
+        assert!(!doc.is_control_disabled(opt_ok));
+        assert!(doc.matches_selector(in_leg, ":enabled"));
+        assert!(!doc.matches_selector(in_leg, ":disabled"));
+        assert!(doc.matches_selector(in_leg2, ":disabled"));
+        assert!(doc.matches_selector(in_fs, ":disabled"));
+        assert!(doc.matches_selector(opt_dis, ":disabled"));
+
+        let frm = doc.get_element_by_id("frm").unwrap();
+        let btn_fs = doc.get_element_by_id("btn-fs").unwrap();
+        assert_eq!(
+            doc.collect_form_data(frm, Some(btn_fs)),
+            vec![("leg".into(), "ok".into()), ("og".into(), "b".into())]
+        );
+
+        assert_eq!(
+            doc.meta_refresh_ms(),
+            Some((500, Some("https://example.com/fast".into())))
+        );
+        assert_eq!(
+            doc.meta_refresh(),
+            Some((1, Some("https://example.com/fast".into())))
+        );
+
+        let base = ParsedUrl::parse("https://example.com/").unwrap();
+        let mse_v = doc.get_element_by_id("mse-v").unwrap();
+        let blob_a = doc.get_element_by_id("blob-a").unwrap();
+        let mut states = HashMap::new();
+        states.insert(mse_v, (0.0, false, 0, 0));
+        states.insert(blob_a, (45.0, true, 0, 0));
+        let media_json = doc
+            .extract_media_dom_json_with_states(&base, "UA", Some(&states))
+            .unwrap();
+        let mv: serde_json::Value = serde_json::from_str(&media_json).unwrap();
+        let items = mv["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["src"], "");
+        assert_eq!(items[0]["kind"], "video");
+        assert_eq!(items[1]["src"], "blob:https://example.com/aud-1");
+        assert_eq!(items[1]["kind"], "audio");
+        assert_eq!(items[1]["p"], true);
     }
 }

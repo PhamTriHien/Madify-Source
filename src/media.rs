@@ -313,6 +313,32 @@ fn ext_for_mime(mime: &str, fallback_ext: &str, kind: Kind) -> String {
     }
 }
 
+#[allow(dead_code)]
+pub fn infer_mime_from_url(url: &str, is_video: bool) -> &'static str {
+    let ext = if let Some((_, after_scheme)) = url.split_once("://") {
+        match after_scheme.find('/') {
+            Some(i) => url_ext(&after_scheme[i..]),
+            None => String::new(),
+        }
+    } else {
+        url_ext(url)
+    };
+    match ext.as_str() {
+        "webm" => if is_video { "video/webm" } else { "audio/webm" },
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "ogv" => "video/ogg",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "m3u8" => "application/vnd.apple.mpegurl",
+        "mpd" => "application/dash+xml",
+        _ => if is_video { "video/mp4" } else { "audio/mpeg" },
+    }
+}
+
 fn parse_itag_quality(itag: &str) -> &'static str {
     match itag {
         "18" => "360p",
@@ -533,6 +559,7 @@ pub fn parse_dom_message(raw: &str) -> Option<(String, String, Vec<DomMedia>)> {
         let src = entry.get("src").and_then(|s| s.as_str()).unwrap_or("").trim().to_string();
         let kind = match entry.get("kind").and_then(|k| k.as_str()) {
             Some("audio") => Kind::Audio,
+            Some("hls") => Kind::Hls,
             _ => Kind::Video,
         };
         let width = entry.get("w").and_then(|n| n.as_u64()).unwrap_or(0) as u32;
@@ -2458,5 +2485,32 @@ mod tests {
         assert!(h.contains("Range: bytes=0-\r\n"));
         assert!(!h.contains("Origin:"));
         assert!(has_manual_cookie(&h));
+    }
+
+    #[test]
+    fn parses_hls_dom_message_and_infers_mime_from_url() {
+        let raw = r#"{"__madify_media":true,"title":"Live","ua":"UA","items":[{"src":"https://cdn.example/live/master.m3u8","kind":"hls","w":1920,"h":1080,"d":0,"p":1,"t":"Stream"},{"src":"https://cdn.example/a.ogg","kind":"audio","w":0,"h":0,"d":12.5,"p":false,"t":"Track"}]}"#;
+        let (title, ua, items) = parse_dom_message(raw).expect("dom media");
+        assert_eq!(title, "Live");
+        assert_eq!(ua, "UA");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].kind, Kind::Hls);
+        assert!(items[0].playing);
+        assert_eq!(items[1].kind, Kind::Audio);
+
+        assert_eq!(infer_mime_from_url("https://cdn.example/v.webm?tok=1", true), "video/webm");
+        assert_eq!(infer_mime_from_url("https://cdn.example/a.webm", false), "audio/webm");
+        assert_eq!(infer_mime_from_url("https://cdn.example/v.MKV#t=5", true), "video/x-matroska");
+        assert_eq!(infer_mime_from_url("https://cdn.example/v.mov", true), "video/quicktime");
+        assert_eq!(infer_mime_from_url("https://cdn.example/v.ogv", true), "video/ogg");
+        assert_eq!(infer_mime_from_url("https://cdn.example/a.ogg", false), "audio/ogg");
+        assert_eq!(infer_mime_from_url("https://cdn.example/a.flac", false), "audio/flac");
+        assert_eq!(infer_mime_from_url("https://cdn.example/a.wav", false), "audio/wav");
+        assert_eq!(infer_mime_from_url("https://cdn.example/a.m4a", false), "audio/mp4");
+        assert_eq!(infer_mime_from_url("https://cdn.example/a.aac", false), "audio/aac");
+        assert_eq!(infer_mime_from_url("https://cdn.example/live/index.m3u8?x=1", true), "application/vnd.apple.mpegurl");
+        assert_eq!(infer_mime_from_url("https://cdn.example/dash/manifest.mpd", true), "application/dash+xml");
+        assert_eq!(infer_mime_from_url("https://cdn.example/stream", true), "video/mp4");
+        assert_eq!(infer_mime_from_url("https://cdn.example/stream", false), "audio/mpeg");
     }
 }

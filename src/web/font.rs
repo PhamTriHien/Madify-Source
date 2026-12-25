@@ -566,19 +566,131 @@ pub fn parse_sfnt_family(sfnt: &[u8]) -> Option<String> {
     best.map(|(_, s)| s)
 }
 
+struct RegisteredFace {
+    weight: u16,
+    italic: bool,
+    unicode_range: Option<Vec<(u32, u32)>>,
+    gdi_face: String,
+}
+
+fn parse_unicode_range(spec: &str) -> Option<Vec<(u32, u32)>> {
+    let mut ranges = Vec::new();
+    for tok in spec.split(',') {
+        let t = tok.trim();
+        let rest = t
+            .strip_prefix("U+")
+            .or_else(|| t.strip_prefix("u+"))
+            .unwrap_or("");
+        if rest.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = rest.split_once('-') {
+            let end_clean = end_s
+                .trim()
+                .strip_prefix("U+")
+                .or_else(|| end_s.trim().strip_prefix("u+"))
+                .unwrap_or(end_s.trim());
+            let Ok(lo) = u32::from_str_radix(start_s.trim(), 16) else {
+                continue;
+            };
+            let Ok(hi) = u32::from_str_radix(end_clean, 16) else {
+                continue;
+            };
+            if lo <= hi && lo <= 0x10_FFFF {
+                ranges.push((lo, hi.min(0x10_FFFF)));
+            }
+        } else if rest.contains('?') {
+            if rest.len() > 6 || !rest.bytes().all(|b| b.is_ascii_hexdigit() || b == b'?') {
+                continue;
+            }
+            let lo_s = rest.replace('?', "0");
+            let hi_s = rest.replace('?', "F");
+            if let (Ok(lo), Ok(hi)) = (u32::from_str_radix(&lo_s, 16), u32::from_str_radix(&hi_s, 16)) {
+                if lo <= hi && lo <= 0x10_FFFF {
+                    ranges.push((lo, hi.min(0x10_FFFF)));
+                }
+            }
+        } else if let Ok(cp) = u32::from_str_radix(rest, 16) {
+            if cp <= 0x10_FFFF {
+                ranges.push((cp, cp));
+            }
+        }
+    }
+    (!ranges.is_empty()).then_some(ranges)
+}
+
+fn range_contains(ranges: &[(u32, u32)], cp: u32) -> bool {
+    ranges.iter().any(|&(lo, hi)| cp >= lo && cp <= hi)
+}
+
+fn sample_probe_chars(sample_text: &str) -> Vec<u32> {
+    let mut non_ascii_alpha: Vec<u32> = sample_text
+        .chars()
+        .filter(|c| !c.is_ascii() && c.is_alphabetic())
+        .map(|c| c as u32)
+        .take(32)
+        .collect();
+    if !non_ascii_alpha.is_empty() {
+        non_ascii_alpha.sort_unstable();
+        non_ascii_alpha.dedup();
+        return non_ascii_alpha;
+    }
+    let mut non_ascii: Vec<u32> = sample_text
+        .chars()
+        .filter(|c| !c.is_ascii())
+        .map(|c| c as u32)
+        .take(32)
+        .collect();
+    if !non_ascii.is_empty() {
+        non_ascii.sort_unstable();
+        non_ascii.dedup();
+        return non_ascii;
+    }
+    if let Some(c) = sample_text.chars().find(|c| !c.is_whitespace()).or_else(|| sample_text.chars().next()) {
+        return vec![c as u32];
+    }
+    Vec::new()
+}
+
 #[derive(Default)]
 pub struct WebFontRegistry {
     handles: Vec<HANDLE>,
-    exact: HashMap<(String, bool, bool), String>,
-    fallback: HashMap<String, String>,
+    faces: HashMap<String, Vec<RegisteredFace>>,
 }
 
 impl WebFontRegistry {
-    pub fn register(
+    fn insert_face(
         &mut self,
-        css_family: &str,
-        bold: bool,
+        family: &str,
+        weight: u16,
         italic: bool,
+        unicode_range: Option<&str>,
+        gdi_face: String,
+    ) {
+        let key = family.trim().to_ascii_lowercase();
+        let clamped_weight = weight.clamp(100, 900);
+        let parsed_range = unicode_range.and_then(parse_unicode_range);
+        let list = self.faces.entry(key).or_default();
+        if let Some(existing) = list.iter_mut().find(|f| {
+            f.weight == clamped_weight && f.italic == italic && f.unicode_range == parsed_range
+        }) {
+            existing.gdi_face = gdi_face;
+        } else {
+            list.push(RegisteredFace {
+                weight: clamped_weight,
+                italic,
+                unicode_range: parsed_range,
+                gdi_face,
+            });
+        }
+    }
+
+    pub fn register_ext(
+        &mut self,
+        family: &str,
+        weight: u16,
+        italic: bool,
+        unicode_range: Option<&str>,
         raw: &[u8],
     ) -> Result<String, String> {
         let sfnt = decode_to_sfnt(raw)?;
@@ -596,19 +708,53 @@ impl WebFontRegistry {
         if handle.is_invalid() || num_fonts == 0 {
             return Err("AddFontMemResourceEx rejected font data".into());
         }
-        let key = css_family.trim().to_ascii_lowercase();
         self.handles.push(handle);
-        self.exact.insert((key.clone(), bold, italic), gdi_face.clone());
-        self.fallback.entry(key).or_insert_with(|| gdi_face.clone());
+        self.insert_face(family, weight, italic, unicode_range, gdi_face.clone());
         Ok(gdi_face)
     }
 
+    pub fn resolve_ext(
+        &self,
+        family: &str,
+        weight: u16,
+        italic: bool,
+        sample_text: &str,
+    ) -> Option<&str> {
+        let key = family.trim().to_ascii_lowercase();
+        let list = self.faces.get(&key)?;
+        if list.is_empty() {
+            return None;
+        }
+        let target_weight = weight.clamp(100, 900);
+        let probes = sample_probe_chars(sample_text);
+        list.iter()
+            .min_by_key(|f| {
+                let (range_tier, missed) = if probes.is_empty() {
+                    (if f.unicode_range.is_none() { 0u8 } else { 1u8 }, 0usize)
+                } else {
+                    match &f.unicode_range {
+                        Some(r) => {
+                            let matched = probes.iter().filter(|&&cp| range_contains(r, cp)).count();
+                            if matched > 0 {
+                                (0u8, probes.len() - matched)
+                            } else {
+                                (2u8, probes.len())
+                            }
+                        }
+                        None => (1u8, 0usize),
+                    }
+                };
+                let italic_mismatch = u8::from(f.italic != italic);
+                let weight_diff = f.weight.abs_diff(target_weight);
+                (range_tier, missed, italic_mismatch, weight_diff)
+            })
+            .map(|f| f.gdi_face.as_str())
+    }
+
+    #[cfg(test)]
     pub fn resolve(&self, css_family: &str, bold: bool, italic: bool) -> Option<&str> {
-        let key = css_family.trim().to_ascii_lowercase();
-        self.exact
-            .get(&(key.clone(), bold, italic))
-            .or_else(|| self.fallback.get(&key))
-            .map(|s| s.as_str())
+        let weight = if bold { 700 } else { 400 };
+        self.resolve_ext(css_family, weight, italic, "")
     }
 
     pub fn clear(&mut self) {
@@ -617,8 +763,7 @@ impl WebFontRegistry {
                 let _ = RemoveFontMemResourceEx(h);
             }
         }
-        self.exact.clear();
-        self.fallback.clear();
+        self.faces.clear();
     }
 }
 
@@ -795,5 +940,51 @@ mod tests {
         assert_eq!(parse_sfnt_family(&build_sfnt(&records[..3])).as_deref(), Some("UniFace"));
         assert_eq!(parse_sfnt_family(&build_sfnt(&records[..2])).as_deref(), Some("JpFace"));
         assert_eq!(parse_sfnt_family(&build_sfnt(&records[..1])).as_deref(), Some("MacFace"));
+    }
+
+    #[test]
+    fn unicode_range_subsets_and_numeric_weights_do_not_overwrite() {
+        assert_eq!(
+            parse_unicode_range("U+0102-0103, U+1EA0-1EF9, U+20AB, U+04??"),
+            Some(vec![(0x0102, 0x0103), (0x1EA0, 0x1EF9), (0x20AB, 0x20AB), (0x0400, 0x04FF)])
+        );
+        let mut reg = WebFontRegistry::default();
+        let latin = Some("U+0000-00FF, U+2000-206F");
+        let viet = Some("U+0102-0103, U+0110-0111, U+1EA0-1EF9");
+        let cyr = Some("U+0400-04FF");
+        reg.insert_face("Inter", 300, false, latin, "Inter Light Latin".into());
+        reg.insert_face("Inter", 400, false, latin, "Inter Regular Latin".into());
+        reg.insert_face("Inter", 500, false, latin, "Inter Medium Latin".into());
+        reg.insert_face("Inter", 700, false, latin, "Inter Bold Latin".into());
+        reg.insert_face("Inter", 400, true, latin, "Inter Italic Latin".into());
+        reg.insert_face("Inter", 400, false, viet, "Inter Regular Viet".into());
+        reg.insert_face("Inter", 700, false, viet, "Inter Bold Viet".into());
+        reg.insert_face("Inter", 400, false, cyr, "Inter Regular Cyr".into());
+
+        assert_eq!(reg.faces.get("inter").map(Vec::len), Some(8));
+        assert_eq!(reg.resolve_ext("Inter", 300, false, "Hello"), Some("Inter Light Latin"));
+        assert_eq!(reg.resolve_ext("Inter", 400, false, "Hello"), Some("Inter Regular Latin"));
+        assert_eq!(reg.resolve_ext("Inter", 500, false, "Hello"), Some("Inter Medium Latin"));
+        assert_eq!(reg.resolve_ext("Inter", 700, false, "Hello"), Some("Inter Bold Latin"));
+        assert_eq!(reg.resolve_ext("Inter", 600, false, "Hello"), Some("Inter Medium Latin"));
+        assert_eq!(reg.resolve_ext("Inter", 400, true, "Hello"), Some("Inter Italic Latin"));
+        assert_eq!(reg.resolve_ext("Inter", 400, false, "Tiếng Việt"), Some("Inter Regular Viet"));
+        assert_eq!(reg.resolve_ext("Inter", 400, false, "Hello — Tiếng Việt"), Some("Inter Regular Viet"));
+        assert_eq!(reg.resolve_ext("Inter", 700, false, "Tiếng Việt"), Some("Inter Bold Viet"));
+        assert_eq!(reg.resolve_ext("Inter", 400, false, "Привет"), Some("Inter Regular Cyr"));
+        assert_eq!(reg.resolve("Inter", true, false), Some("Inter Bold Latin"));
+
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let fonts_dir = std::path::Path::new(&root).join("Fonts");
+        if let (Ok(a), Ok(b)) = (
+            std::fs::read(fonts_dir.join("arial.ttf")),
+            std::fs::read(fonts_dir.join("tahoma.ttf")),
+        ) {
+            let mut live = WebFontRegistry::default();
+            let fa = live.register_ext("TestDual", 400, false, latin, &a).unwrap();
+            let fb = live.register_ext("TestDual", 400, false, viet, &b).unwrap();
+            assert_eq!(live.resolve_ext("TestDual", 400, false, "Hello"), Some(fa.as_str()));
+            assert_eq!(live.resolve_ext("TestDual", 400, false, "Tiếng Việt"), Some(fb.as_str()));
+        }
     }
 }

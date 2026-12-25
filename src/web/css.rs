@@ -1,4 +1,5 @@
 use crate::web::dom::{Document, NodeId, NodeKind};
+use crate::web::url::ParsedUrl;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,6 +311,7 @@ pub struct ComputedStyle {
     pub box_shadows: Vec<BoxShadow>,
     pub content: Option<String>,
     pub font_size: f32,
+    pub font_weight: u16,
     pub font_bold: bool,
     pub font_italic: bool,
     pub font_mono: bool,
@@ -396,6 +398,7 @@ impl Default for ComputedStyle {
             box_shadows: Vec::new(),
             content: None,
             font_size: 16.0,
+            font_weight: 400,
             font_bold: false,
             font_italic: false,
             font_mono: false,
@@ -479,6 +482,7 @@ impl ComputedStyle {
         Self {
             color: parent.color,
             font_size: parent.font_size,
+            font_weight: parent.font_weight,
             font_bold: parent.font_bold,
             font_italic: parent.font_italic,
             font_mono: parent.font_mono,
@@ -509,8 +513,9 @@ impl ComputedStyle {
 pub struct FontFaceRule {
     pub family: String,
     pub src_urls: Vec<(String, Option<String>)>,
-    pub weight_bold: bool,
+    pub font_weight: u16,
     pub italic: bool,
+    pub unicode_range: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -554,12 +559,13 @@ pub fn parse_css(input: &str) -> CssSheet {
 
 pub fn parse_css_with_base(input: &str, base_url: Option<String>) -> CssSheet {
     let cleaned = strip_comments(input);
+    let parsed_base = base_url.as_deref().and_then(ParsedUrl::parse);
     let mut sheet = CssSheet {
         base_url,
         ..CssSheet::default()
     };
     let mut anon_layer = 0usize;
-    parse_block(&cleaned, None, None, &mut anon_layer, &mut sheet);
+    parse_block(&cleaned, None, None, &mut anon_layer, parsed_base.as_ref(), &mut sheet);
     sheet
 }
 
@@ -641,6 +647,7 @@ fn parse_block(
     media: Option<&str>,
     current_layer: Option<&str>,
     anon_layer: &mut usize,
+    base_url: Option<&ParsedUrl>,
     sheet: &mut CssSheet,
 ) {
     let b = src.as_bytes();
@@ -730,7 +737,7 @@ fn parse_block(
                 Some(prev) if !prev.is_empty() => prev.to_string(),
                 _ => trimmed.to_string(),
             };
-            parse_block(body, Some(&combined), current_layer, anon_layer, sheet);
+            parse_block(body, Some(&combined), current_layer, anon_layer, base_url, sheet);
         } else if header_low == "@font-face" {
             if let Some(ff) = parse_font_face(body) {
                 sheet.font_faces.push(ff);
@@ -744,9 +751,9 @@ fn parse_block(
                 qualify_layer(current_layer, layer_name)
             };
             register_layer(&mut sheet.layer_order, &full);
-            parse_block(body, media, Some(&full), anon_layer, sheet);
+            parse_block(body, media, Some(&full), anon_layer, base_url, sheet);
         } else if header_low.starts_with("@supports") {
-            parse_block(body, media, current_layer, anon_layer, sheet);
+            parse_block(body, media, current_layer, anon_layer, base_url, sheet);
         } else if header.starts_with('@') {
             continue;
         } else {
@@ -755,7 +762,14 @@ fn parse_block(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-            let decls = parse_decls(body);
+            let mut decls = parse_decls(body);
+            if let Some(base) = base_url {
+                for d in &mut decls {
+                    if matches!(d.prop.as_str(), "background-image" | "background") {
+                        d.val = resolve_css_urls(&d.val, base);
+                    }
+                }
+            }
             if !selectors.is_empty() && !decls.is_empty() {
                 sheet.rules.push((
                     media.map(String::from),
@@ -770,11 +784,92 @@ fn parse_block(
     }
 }
 
+fn is_unresolvable_css_url(raw: &str) -> bool {
+    let low = raw.to_ascii_lowercase();
+    raw.is_empty()
+        || low.starts_with("data:")
+        || low.starts_with("blob:")
+        || low.starts_with("http:")
+        || low.starts_with("https:")
+        || low.starts_with("chrome-extension:")
+}
+
+fn resolve_css_urls(val: &str, base: &ParsedUrl) -> String {
+    let b = val.as_bytes();
+    if !b.windows(4).any(|w| w.eq_ignore_ascii_case(b"url(")) {
+        return val.to_string();
+    }
+    let mut out = String::with_capacity(val.len());
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut changed = false;
+    while i < b.len() {
+        if let Some(q) = quote {
+            let ch = val[i..].chars().next().unwrap();
+            out.push(ch);
+            if b[i] == q && (i == 0 || b[i - 1] != b'\\') {
+                quote = None;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b[i] == b'"' || b[i] == b'\'' {
+            quote = Some(b[i]);
+            out.push(b[i] as char);
+            i += 1;
+            continue;
+        }
+        let prev_ident =
+            i > 0 && (b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'-' | b'_'));
+        if !prev_ident && i + 4 <= b.len() && b[i..i + 4].eq_ignore_ascii_case(b"url(") {
+            if let Some(end) = find_matching_paren(&val[i + 4..]) {
+                let inner = val[i + 4..i + 4 + end].trim();
+                let raw = unquote(inner).trim();
+                if !is_unresolvable_css_url(raw) {
+                    if let Some(resolved) = base.resolve(raw) {
+                        let q = if resolved.raw.contains('"') { '\'' } else { '"' };
+                        out.push_str("url(");
+                        out.push(q);
+                        out.push_str(&resolved.raw);
+                        out.push(q);
+                        out.push(')');
+                        i += 4 + end + 1;
+                        changed = true;
+                        continue;
+                    }
+                }
+                out.push_str(&val[i..i + 4 + end + 1]);
+                i += 4 + end + 1;
+                continue;
+            }
+        }
+        let ch = val[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if changed { out } else { val.to_string() }
+}
+
+fn parse_font_weight(raw: &str) -> Option<u16> {
+    let wl = raw.trim().to_ascii_lowercase();
+    match wl.as_str() {
+        "normal" => Some(400),
+        "bold" | "bolder" => Some(700),
+        "lighter" => Some(300),
+        _ => wl
+            .parse::<f32>()
+            .ok()
+            .filter(|n| n.is_finite() && *n >= 1.0 && *n <= 1000.0)
+            .map(|n| (n.round() as u16).clamp(100, 900)),
+    }
+}
+
 fn parse_font_face(body: &str) -> Option<FontFaceRule> {
     let mut family = String::new();
     let mut src_urls = Vec::new();
-    let mut weight_bold = false;
+    let mut font_weight = 400u16;
     let mut italic = false;
+    let mut unicode_range = None;
     for d in parse_decls(body) {
         match d.prop.as_str() {
             "font-family" => {
@@ -782,13 +877,21 @@ fn parse_font_face(body: &str) -> Option<FontFaceRule> {
                 family = unquote(first.trim()).to_string();
             }
             "font-weight" => {
-                let wl = d.val.to_ascii_lowercase();
-                weight_bold = matches!(wl.as_str(), "bold" | "bolder" | "600" | "700" | "800" | "900")
-                    || wl.split_whitespace().any(|p| p.parse::<u32>().is_ok_and(|n| n >= 600));
+                if let Some(w) = parse_font_weight(&d.val)
+                    .or_else(|| d.val.split_whitespace().find_map(parse_font_weight))
+                {
+                    font_weight = w;
+                }
             }
             "font-style" => {
                 let sl = d.val.to_ascii_lowercase();
                 italic = sl.contains("italic") || sl.contains("oblique");
+            }
+            "unicode-range" => {
+                let trimmed = d.val.trim();
+                if !trimmed.is_empty() {
+                    unicode_range = Some(trimmed.to_string());
+                }
             }
             "src" => {
                 for entry in split_top_level(&d.val, ',') {
@@ -817,8 +920,9 @@ fn parse_font_face(body: &str) -> Option<FontFaceRule> {
     (!family.is_empty() && !src_urls.is_empty()).then_some(FontFaceRule {
         family,
         src_urls,
-        weight_bold,
+        font_weight,
         italic,
+        unicode_range,
     })
 }
 
@@ -1050,21 +1154,38 @@ fn apply_decl_batch(
     vw: f32,
     vh: f32,
 ) {
+    let mut probe_fs = st.font_size;
     for d in batch {
-        if d.prop == "font-size" {
+        if d.prop == "font-size" || d.prop == "font" {
             let Some(resolved) = resolve_vars(&d.val, &st.vars, 0) else {
                 continue;
             };
-            apply_decl(st, &d.prop, &resolved, parent_style, parent_style.font_size, root_fs, vw, vh);
+            let vl = resolved.trim().to_ascii_lowercase();
+            if vl == "inherit" || vl == "unset" {
+                probe_fs = parent_style.font_size;
+            } else if vl == "initial" {
+                probe_fs = 16.0;
+            } else if d.prop == "font-size" {
+                if let Some(sz) = parse_font_size_val(&resolved, parent_style.font_size, root_fs, vw, vh) {
+                    probe_fs = sz;
+                }
+            } else if let Some(pf) = parse_font_shorthand(&resolved, parent_style.font_size, root_fs, vw, vh) {
+                probe_fs = pf.size;
+            }
         }
     }
-    let elem_em = st.font_size;
+    let elem_em = probe_fs;
     for d in batch {
-        if !d.prop.starts_with("--") && d.prop != "font-size" {
+        if !d.prop.starts_with("--") {
             let Some(resolved) = resolve_vars(&d.val, &st.vars, 0) else {
                 continue;
             };
-            apply_decl(st, &d.prop, &resolved, parent_style, elem_em, root_fs, vw, vh);
+            let em = if d.prop == "font-size" || d.prop == "font" {
+                parent_style.font_size
+            } else {
+                elem_em
+            };
+            apply_decl(st, &d.prop, &resolved, parent_style, em, root_fs, vw, vh);
         }
     }
 }
@@ -1657,6 +1778,7 @@ fn is_inherited_prop(prop: &str) -> bool {
     matches!(
         prop,
         "color"
+            | "font"
             | "font-size"
             | "font-weight"
             | "font-style"
@@ -1725,8 +1847,20 @@ fn copy_prop(st: &mut ComputedStyle, prop: &str, src: &ComputedStyle) {
         "aspect-ratio" => st.aspect_ratio = src.aspect_ratio,
         "box-shadow" => st.box_shadows = src.box_shadows.clone(),
         "content" => st.content = src.content.clone(),
+        "font" => {
+            st.font_size = src.font_size;
+            st.font_weight = src.font_weight;
+            st.font_bold = src.font_bold;
+            st.font_italic = src.font_italic;
+            st.font_family = src.font_family.clone();
+            st.font_mono = src.font_mono;
+            st.line_height = src.line_height;
+        }
         "font-size" => st.font_size = src.font_size,
-        "font-weight" => st.font_bold = src.font_bold,
+        "font-weight" => {
+            st.font_weight = src.font_weight;
+            st.font_bold = src.font_bold;
+        }
         "font-style" => st.font_italic = src.font_italic,
         "font-family" => {
             st.font_family = src.font_family.clone();
@@ -2113,15 +2247,30 @@ fn apply_decl(
         "content" => {
             st.content = parse_content(v);
         }
+        "font" => {
+            if let Some(pf) = parse_font_shorthand(v, em, rem, vw, vh) {
+                st.font_italic = pf.italic;
+                st.font_weight = pf.weight;
+                st.font_bold = pf.weight >= 600;
+                st.font_size = pf.size;
+                st.line_height = pf.line_height;
+                st.font_mono = pf.families.iter().any(|f| {
+                    let fl = f.to_ascii_lowercase();
+                    fl.contains("mono") || fl.contains("consolas") || fl.contains("courier")
+                });
+                st.font_family = pf.families;
+            }
+        }
         "font-size" => {
-            if let Some(px) = parse_len(v, em, rem, vw, vh) {
-                st.font_size = px.clamp(8.0, 96.0);
-            } else if let Some(p) = v.strip_suffix('%').and_then(|s| s.parse::<f32>().ok()) {
-                st.font_size = (em * p / 100.0).clamp(8.0, 96.0);
+            if let Some(px) = parse_font_size_val(v, em, rem, vw, vh) {
+                st.font_size = px;
             }
         }
         "font-weight" => {
-            st.font_bold = matches!(vl.as_str(), "bold" | "bolder" | "600" | "700" | "800" | "900");
+            if let Some(w) = parse_font_weight(&vl) {
+                st.font_weight = w;
+                st.font_bold = w >= 600;
+            }
         }
         "font-style" => st.font_italic = vl == "italic" || vl == "oblique",
         "font-family" => {
@@ -2828,6 +2977,176 @@ fn apply_flex_shorthand(
         st.flex_basis = SizeVal::Px(0.0);
         st.flex_basis_calc = None;
     }
+}
+
+struct ParsedFontShorthand {
+    italic: bool,
+    weight: u16,
+    size: f32,
+    line_height: f32,
+    families: Vec<String>,
+}
+
+fn parse_font_size_val(v: &str, em: f32, rem: f32, vw: f32, vh: f32) -> Option<f32> {
+    let t = v.trim();
+    if let Some(px) = parse_len(t, em, rem, vw, vh) {
+        return Some(px.clamp(8.0, 96.0));
+    }
+    if let Some(p) = t.strip_suffix('%').and_then(|s| s.trim().parse::<f32>().ok()) {
+        return Some((em * p / 100.0).clamp(8.0, 96.0));
+    }
+    match t.to_ascii_lowercase().as_str() {
+        "xx-small" => Some(9.0),
+        "x-small" => Some(10.0),
+        "small" => Some(13.0),
+        "medium" => Some(16.0),
+        "large" => Some(18.0),
+        "x-large" => Some(24.0),
+        "xx-large" => Some(32.0),
+        "smaller" => Some((em * 0.833).clamp(8.0, 96.0)),
+        "larger" => Some((em * 1.2).clamp(8.0, 96.0)),
+        _ => None,
+    }
+}
+
+fn parse_line_height_val(v: &str, fs: f32, rem: f32, vw: f32, vh: f32) -> Option<f32> {
+    let t = v.trim();
+    let tl = t.to_ascii_lowercase();
+    if tl == "normal" {
+        return Some(1.4);
+    }
+    if let Ok(mult) = tl.parse::<f32>() {
+        if mult.is_finite() {
+            return Some(mult.clamp(0.8, 3.0));
+        }
+    }
+    if let Some(p) = t.strip_suffix('%').and_then(|s| s.trim().parse::<f32>().ok()) {
+        return Some((p / 100.0).clamp(0.8, 3.0));
+    }
+    parse_len(t, fs, rem, vw, vh).map(|px| (px / fs.max(1.0)).clamp(0.8, 3.0))
+}
+
+fn split_ws_top_level_spans(src: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let b = src.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let start = i;
+        let mut parens = 0i32;
+        let mut quote: Option<u8> = None;
+        while i < b.len() {
+            if let Some(q) = quote {
+                if b[i] == q && (i == 0 || b[i - 1] != b'\\') {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b[i] {
+                b'"' | b'\'' => quote = Some(b[i]),
+                b'(' => parens += 1,
+                b')' => parens = (parens - 1).max(0),
+                c if c.is_ascii_whitespace() && parens == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        out.push((start, i));
+    }
+    out
+}
+
+fn parse_font_shorthand(
+    v: &str,
+    em: f32,
+    rem: f32,
+    vw: f32,
+    vh: f32,
+) -> Option<ParsedFontShorthand> {
+    let spans = split_ws_top_level_spans(v);
+    if spans.len() < 2 {
+        return None;
+    }
+    let mut italic = false;
+    let mut weight = 400u16;
+    let mut size_opt = None;
+    let mut line_height = 1.4f32;
+    let mut fam_start = None;
+    for (idx, &(s, e)) in spans.iter().enumerate() {
+        let tok = &v[s..e];
+        let (sz_raw, lh_inline) = match tok.split_once('/') {
+            Some((a, b)) => (a, Some(b)),
+            None => (tok, None),
+        };
+        if let Some(sz) = parse_font_size_val(sz_raw, em, rem, vw, vh) {
+            size_opt = Some(sz);
+            let fam_idx = if let Some(lh_part) = lh_inline {
+                if !lh_part.is_empty() {
+                    if let Some(lh) = parse_line_height_val(lh_part, sz, rem, vw, vh) {
+                        line_height = lh;
+                    }
+                    idx + 1
+                } else if let Some(&(ns, ne)) = spans.get(idx + 1) {
+                    if let Some(lh) = parse_line_height_val(&v[ns..ne], sz, rem, vw, vh) {
+                        line_height = lh;
+                    }
+                    idx + 2
+                } else {
+                    idx + 1
+                }
+            } else if let Some(&(ns, ne)) = spans.get(idx + 1) {
+                let next = &v[ns..ne];
+                if next == "/" {
+                    if let Some(&(ls, le)) = spans.get(idx + 2) {
+                        if let Some(lh) = parse_line_height_val(&v[ls..le], sz, rem, vw, vh) {
+                            line_height = lh;
+                        }
+                    }
+                    idx + 3
+                } else if let Some(rest) = next.strip_prefix('/') {
+                    if let Some(lh) = parse_line_height_val(rest, sz, rem, vw, vh) {
+                        line_height = lh;
+                    }
+                    idx + 2
+                } else {
+                    idx + 1
+                }
+            } else {
+                idx + 1
+            };
+            fam_start = spans.get(fam_idx).map(|(fs, _)| *fs);
+            break;
+        }
+        let tl = tok.to_ascii_lowercase();
+        if matches!(tl.as_str(), "italic" | "oblique") {
+            italic = true;
+        } else if let Some(w) = parse_font_weight(&tl) {
+            weight = w;
+        }
+    }
+    let size = size_opt?;
+    let fam_slice = v[fam_start?..].trim();
+    let families: Vec<String> = split_top_level(fam_slice, ',')
+        .into_iter()
+        .map(|s| unquote(s.trim()).to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if families.is_empty() {
+        return None;
+    }
+    Some(ParsedFontShorthand {
+        italic,
+        weight,
+        size,
+        line_height,
+        families,
+    })
 }
 
 fn parse_background_image(v: &str, current: Color) -> Option<BackgroundImage> {
@@ -3607,7 +3926,7 @@ mod tests {
         );
         assert_eq!(sheet.font_faces.len(), 1);
         assert_eq!(sheet.font_faces[0].family, "MyWebFont");
-        assert!(sheet.font_faces[0].weight_bold);
+        assert_eq!(sheet.font_faces[0].font_weight, 700);
         assert_eq!(sheet.font_faces[0].src_urls.len(), 2);
         assert_eq!(sheet.font_faces[0].src_urls[0].0, "data:font/ttf;base64,AAAA");
 
@@ -3918,5 +4237,73 @@ mod tests {
 
         let si = &styles[inner.0];
         assert_eq!(si.color, Color { r: 0, g: 255, b: 0, a: 255 });
+    }
+
+    #[test]
+    fn wave1b_pass2_relative_bg_url_font_weight_and_unicode_range() {
+        let sheet = parse_css_with_base(
+            r#"
+            @font-face {
+                font-family: "Inter";
+                font-weight: 500;
+                unicode-range: U+0000-00FF, U+0131;
+                src: url("../fonts/inter-500.woff2") format("woff2");
+            }
+            #rel { background-image: url(../img/a.svg); }
+            #short { background: #ffffff url("../img/b.png") no-repeat; }
+            #abs { background-image: url("https://cdn.example/c.png"); }
+            #data { background-image: url("data:image/svg+xml;base64,AAAA"); }
+            #parent { font-weight: 500; }
+            #bold-sh { font: italic 600 18px/1.5 "Inter", sans-serif; }
+            #light { font-weight: lighter; }
+            "#,
+            Some("https://example.com/assets/css/app.css".into()),
+        );
+        assert_eq!(sheet.font_faces.len(), 1);
+        assert_eq!(sheet.font_faces[0].font_weight, 500);
+        assert_eq!(
+            sheet.font_faces[0].unicode_range.as_deref(),
+            Some("U+0000-00FF, U+0131")
+        );
+
+        let doc = html::parse_html(
+            r#"<div id="rel"></div><div id="short"></div><div id="abs"></div><div id="data"></div>
+            <div id="parent"><span id="child"></span></div>
+            <div id="bold-sh"></div><div id="light"></div>"#,
+        );
+        let styles = compute_styles(&doc, &[sheet], false, 800.0, 600.0, None, None);
+
+        assert_eq!(
+            styles[doc.get_element_by_id("rel").unwrap().0].background_image,
+            BackgroundImage::Url("https://example.com/assets/img/a.svg".into())
+        );
+        assert_eq!(
+            styles[doc.get_element_by_id("short").unwrap().0].background_image,
+            BackgroundImage::Url("https://example.com/assets/img/b.png".into())
+        );
+        assert_eq!(
+            styles[doc.get_element_by_id("abs").unwrap().0].background_image,
+            BackgroundImage::Url("https://cdn.example/c.png".into())
+        );
+        assert_eq!(
+            styles[doc.get_element_by_id("data").unwrap().0].background_image,
+            BackgroundImage::Url("data:image/svg+xml;base64,AAAA".into())
+        );
+
+        let child = &styles[doc.get_element_by_id("child").unwrap().0];
+        assert_eq!(child.font_weight, 500);
+        assert!(!child.font_bold);
+
+        let bold_sh = &styles[doc.get_element_by_id("bold-sh").unwrap().0];
+        assert_eq!(bold_sh.font_weight, 600);
+        assert!(bold_sh.font_bold);
+        assert!(bold_sh.font_italic);
+        assert_eq!(bold_sh.font_size, 18.0);
+        assert!((bold_sh.line_height - 1.5).abs() < 0.001);
+        assert_eq!(bold_sh.font_family, vec!["Inter", "sans-serif"]);
+
+        let light = &styles[doc.get_element_by_id("light").unwrap().0];
+        assert_eq!(light.font_weight, 300);
+        assert!(!light.font_bold);
     }
 }

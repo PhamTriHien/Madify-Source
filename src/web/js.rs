@@ -293,6 +293,13 @@ pub struct Intrinsics {
     pub response_proto: Rc<RefCell<JsObject>>,
     pub request_proto: Rc<RefCell<JsObject>>,
     pub event_proto: Rc<RefCell<JsObject>>,
+    pub mouse_event_proto: Rc<RefCell<JsObject>>,
+    pub keyboard_event_proto: Rc<RefCell<JsObject>>,
+    pub wheel_event_proto: Rc<RefCell<JsObject>>,
+    pub focus_event_proto: Rc<RefCell<JsObject>>,
+    pub message_event_proto: Rc<RefCell<JsObject>>,
+    pub pop_state_event_proto: Rc<RefCell<JsObject>>,
+    pub hash_change_event_proto: Rc<RefCell<JsObject>>,
     pub event_target_proto: Rc<RefCell<JsObject>>,
     pub node_proto: Rc<RefCell<JsObject>>,
     pub element_proto: Rc<RefCell<JsObject>>,
@@ -302,6 +309,14 @@ pub struct Intrinsics {
 impl Intrinsics {
     fn new() -> Self {
         let object_proto = JsObject::new();
+        let event_proto = JsObject::with_proto(object_proto.clone());
+        let mouse_event_proto = JsObject::with_proto(event_proto.clone());
+        let keyboard_event_proto = JsObject::with_proto(event_proto.clone());
+        let wheel_event_proto = JsObject::with_proto(mouse_event_proto.clone());
+        let focus_event_proto = JsObject::with_proto(event_proto.clone());
+        let message_event_proto = JsObject::with_proto(event_proto.clone());
+        let pop_state_event_proto = JsObject::with_proto(event_proto.clone());
+        let hash_change_event_proto = JsObject::with_proto(event_proto.clone());
         let event_target_proto = JsObject::with_proto(object_proto.clone());
         let node_proto = JsObject::with_proto(event_target_proto.clone());
         let element_proto = JsObject::with_proto(node_proto.clone());
@@ -328,7 +343,14 @@ impl Intrinsics {
             blob_proto: JsObject::with_proto(object_proto.clone()),
             response_proto: JsObject::with_proto(object_proto.clone()),
             request_proto: JsObject::with_proto(object_proto.clone()),
-            event_proto: JsObject::with_proto(object_proto.clone()),
+            event_proto,
+            mouse_event_proto,
+            keyboard_event_proto,
+            wheel_event_proto,
+            focus_event_proto,
+            message_event_proto,
+            pop_state_event_proto,
+            hash_change_event_proto,
             object_proto,
             event_target_proto,
             node_proto,
@@ -871,6 +893,7 @@ pub enum OutExtMsg {
     PortMessage { ext_id: String, port_id: u64, message: Value, from_bg: bool },
     PortDisconnect { ext_id: String, port_id: u64, from_bg: bool },
     AsyncReply { reply_id: u64, value: Value },
+    ScriptEvalDone { reply_id: u64, res: Result<Value, String> },
 }
 
 pub struct OriginStorage {
@@ -968,6 +991,24 @@ pub enum OutAction {
     SubmitForm(NodeId),
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MouseEvInit {
+    pub client_x: f32,
+    pub client_y: f32,
+    pub page_x: f32,
+    pub page_y: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub button: i32,
+    pub buttons: i32,
+    pub detail: i32,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub meta: bool,
+    pub related_target: Option<NodeId>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LayoutBridge {
     pub styles: Vec<ComputedStyle>,
@@ -982,6 +1023,8 @@ pub struct LayoutBridge {
     pub dark: bool,
     pub pending_scroll: Option<(f32, f32)>,
     pub focused_node: Option<NodeId>,
+    pub image_sizes: HashMap<String, (i32, i32)>,
+    pub input_selection: HashMap<NodeId, (usize, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1153,6 +1196,9 @@ pub struct JsCtx {
     pip_el: Option<NodeId>,
     canvas_ctxs: HashMap<NodeId, Rc<RefCell<JsObject>>>,
     pub adblock: bool,
+    pub in_user_gesture: bool,
+    pub opened_by_script: bool,
+    input_selection_fallback: HashMap<NodeId, (usize, usize)>,
     ready_state: String,
     blob_urls: HashMap<String, JsVal>,
     perf_entries: Vec<(String, String, f64, f64)>,
@@ -1387,6 +1433,9 @@ impl JsEngine {
             pip_el: None,
             canvas_ctxs: HashMap::new(),
             adblock: true,
+            in_user_gesture: false,
+            opened_by_script: false,
+            input_selection_fallback: HashMap::new(),
             ready_state: "complete".into(),
             blob_urls: HashMap::new(),
             perf_entries: Vec::new(),
@@ -1413,6 +1462,8 @@ impl JsEngine {
     }
     pub fn set_caller_tab_id(&mut self, id: Option<u64>) { self.ctx.caller_tab_id = id; }
     pub fn set_adblock(&mut self, on: bool) { self.ctx.adblock = on; }
+    pub fn set_user_gesture(&mut self, on: bool) { self.ctx.in_user_gesture = on; }
+    pub fn set_opened_by_script(&mut self, on: bool) { self.ctx.opened_by_script = on; }
     pub fn set_url(&mut self, url: &str) { self.ctx.page_url = url.to_string(); }
     pub fn take_canvas_dirty(&mut self) -> bool { std::mem::take(&mut self.ctx.canvas_dirty) }
     pub fn resolve_blob_url(&self, url: &str) -> Option<(Vec<u8>, String)> { resolve_blob_url_from_ctx(&self.ctx, url) }
@@ -1928,18 +1979,18 @@ impl JsEngine {
         else if deferred { RuntimeMsgResult::Deferred } else { RuntimeMsgResult::NoReply }
     }
 
-    pub fn dispatch_port_connect(&mut self, ext_id: &str, port_id: u64, name: &str, sender: &Value) {
-        self.dispatch_port_connect_event("runtime.onConnect", ext_id, port_id, name, sender);
+    pub fn dispatch_port_connect(&mut self, ext_id: &str, port_id: u64, name: &str, sender: &Value, reply_from_bg: bool) {
+        self.dispatch_port_connect_event("runtime.onConnect", ext_id, port_id, name, sender, reply_from_bg);
     }
 
-    pub fn dispatch_user_script_port_connect(&mut self, ext_id: &str, port_id: u64, name: &str, sender: &Value) {
-        self.dispatch_port_connect_event("runtime.onUserScriptConnect", ext_id, port_id, name, sender);
+    pub fn dispatch_user_script_port_connect(&mut self, ext_id: &str, port_id: u64, name: &str, sender: &Value, reply_from_bg: bool) {
+        self.dispatch_port_connect_event("runtime.onUserScriptConnect", ext_id, port_id, name, sender, reply_from_bg);
     }
 
-    fn dispatch_port_connect_event(&mut self, event: &str, ext_id: &str, port_id: u64, name: &str, sender: &Value) {
+    fn dispatch_port_connect_event(&mut self, event: &str, ext_id: &str, port_id: u64, name: &str, sender: &Value, reply_from_bg: bool) {
         let prev_dl = self.ctx.deadline;
         if prev_dl.is_none() { self.ctx.deadline = Some(Instant::now() + Duration::from_millis(350)); }
-        let port = make_port_obj(&mut self.ctx, ext_id.to_string(), port_id, name.to_string(), Some(sender.clone()));
+        let port = make_port_obj(&mut self.ctx, ext_id.to_string(), port_id, name.to_string(), Some(sender.clone()), reply_from_bg);
         let list = self.ctx.ext_listeners.get(event).cloned().unwrap_or_default();
         for cb in list {
             self.ctx.steps = 0;
@@ -1947,6 +1998,38 @@ impl JsEngine {
             self.drain_microtasks();
         }
         self.ctx.deadline = prev_dl;
+    }
+
+    pub fn eval_ext_script_async(&mut self, js: &str, reply_id: u64) -> Option<Result<Value, String>> {
+        match self.eval(js) {
+            Err(e) => Some(Err(e)),
+            Ok(JsVal::Promise(p)) => {
+                let settled = {
+                    let g = p.0.borrow();
+                    match &g.state {
+                        PromiseState::Fulfilled(v) => Some(Ok(v.to_json())),
+                        PromiseState::Rejected(e) => Some(Err(js_err_reason_to_string(e))),
+                        PromiseState::Pending(_) => None,
+                    }
+                };
+                if let Some(res) = settled {
+                    return Some(res);
+                }
+                let ok_fn = nf(move |c, _, a| {
+                    let v = a.first().map(JsVal::to_json).unwrap_or(Value::Null);
+                    c.out_ext_msgs.push(OutExtMsg::ScriptEvalDone { reply_id, res: Ok(v) });
+                    Ok(JsVal::Undef)
+                });
+                let err_fn = nf(move |c, _, a| {
+                    let msg = a.first().map(js_err_reason_to_string).unwrap_or_else(|| "rejected".into());
+                    c.out_ext_msgs.push(OutExtMsg::ScriptEvalDone { reply_id, res: Err(msg) });
+                    Ok(JsVal::Undef)
+                });
+                self.ctx.promise_then(&p, Some(ok_fn), Some(err_fn));
+                None
+            }
+            Ok(v) => Some(Ok(v.to_json())),
+        }
     }
 
     pub fn dispatch_port_message(&mut self, port_id: u64, message: &Value) {
@@ -2030,12 +2113,150 @@ impl JsEngine {
         self.ctx.deadline = prev_dl;
     }
 
+    pub fn dispatch_mouse_event(&mut self, target: NodeId, ev_type: &str, init: &MouseEvInit) {
+        self.ctx.ev_prevent = false;
+        self.ctx.ev_stop = false;
+        let prev_dl = self.ctx.deadline;
+        if prev_dl.is_none() { self.ctx.deadline = Some(Instant::now() + Duration::from_millis(350)); }
+        let bubbles = !matches!(ev_type, "mouseenter" | "mouseleave" | "pointerenter" | "pointerleave");
+        let cancelable = bubbles;
+        let ts = self.ctx.start_instant.elapsed().as_secs_f64() * 1000.0;
+        let ev = JsObject::with_proto(self.ctx.protos.mouse_event_proto.clone());
+        {
+            let mut ep = ev.borrow_mut();
+            ep.props.insert("type".into(), JsVal::Str(ev_type.into()));
+            ep.props.insert("bubbles".into(), JsVal::Bool(bubbles));
+            ep.props.insert("cancelable".into(), JsVal::Bool(cancelable));
+            ep.props.insert("defaultPrevented".into(), JsVal::Bool(false));
+            ep.props.insert("eventPhase".into(), JsVal::Num(0.0));
+            ep.props.insert("isTrusted".into(), JsVal::Bool(true));
+            ep.props.insert("timeStamp".into(), JsVal::Num(ts));
+            fill_mouse_ev_props(&mut ep, init);
+        }
+        dispatch_node_event_obj(&mut self.ctx, target, &ev);
+        self.drain_microtasks();
+        self.flush_mutations();
+        self.ctx.deadline = prev_dl;
+    }
+
+    pub fn dispatch_wheel_event(&mut self, target: NodeId, init: &MouseEvInit, dx: f32, dy: f32) {
+        self.ctx.ev_prevent = false;
+        self.ctx.ev_stop = false;
+        let prev_dl = self.ctx.deadline;
+        if prev_dl.is_none() { self.ctx.deadline = Some(Instant::now() + Duration::from_millis(350)); }
+        let ts = self.ctx.start_instant.elapsed().as_secs_f64() * 1000.0;
+        let ev = JsObject::with_proto(self.ctx.protos.wheel_event_proto.clone());
+        {
+            let mut ep = ev.borrow_mut();
+            ep.props.insert("type".into(), JsVal::Str("wheel".into()));
+            ep.props.insert("bubbles".into(), JsVal::Bool(true));
+            ep.props.insert("cancelable".into(), JsVal::Bool(true));
+            ep.props.insert("defaultPrevented".into(), JsVal::Bool(false));
+            ep.props.insert("eventPhase".into(), JsVal::Num(0.0));
+            ep.props.insert("isTrusted".into(), JsVal::Bool(true));
+            ep.props.insert("timeStamp".into(), JsVal::Num(ts));
+            fill_mouse_ev_props(&mut ep, init);
+            ep.props.insert("deltaX".into(), JsVal::Num(dx as f64));
+            ep.props.insert("deltaY".into(), JsVal::Num(dy as f64));
+            ep.props.insert("deltaZ".into(), JsVal::Num(0.0));
+            ep.props.insert("deltaMode".into(), JsVal::Num(0.0));
+        }
+        dispatch_node_event_obj(&mut self.ctx, target, &ev);
+        self.drain_microtasks();
+        self.flush_mutations();
+        self.ctx.deadline = prev_dl;
+    }
+
+    pub fn dispatch_focus_event(&mut self, target: NodeId, ev_type: &str, related: Option<NodeId>) {
+        self.ctx.ev_prevent = false;
+        self.ctx.ev_stop = false;
+        let prev_dl = self.ctx.deadline;
+        if prev_dl.is_none() { self.ctx.deadline = Some(Instant::now() + Duration::from_millis(350)); }
+        let bubbles = matches!(ev_type, "focusin" | "focusout");
+        let ts = self.ctx.start_instant.elapsed().as_secs_f64() * 1000.0;
+        let ev = JsObject::with_proto(self.ctx.protos.focus_event_proto.clone());
+        {
+            let mut ep = ev.borrow_mut();
+            ep.props.insert("type".into(), JsVal::Str(ev_type.into()));
+            ep.props.insert("bubbles".into(), JsVal::Bool(bubbles));
+            ep.props.insert("cancelable".into(), JsVal::Bool(false));
+            ep.props.insert("defaultPrevented".into(), JsVal::Bool(false));
+            ep.props.insert("eventPhase".into(), JsVal::Num(0.0));
+            ep.props.insert("isTrusted".into(), JsVal::Bool(true));
+            ep.props.insert("timeStamp".into(), JsVal::Num(ts));
+            ep.props.insert("relatedTarget".into(), related.map(JsVal::Node).unwrap_or(JsVal::Null));
+        }
+        dispatch_node_event_obj(&mut self.ctx, target, &ev);
+        self.drain_microtasks();
+        self.flush_mutations();
+        self.ctx.deadline = prev_dl;
+    }
+
+    pub fn sync_history_state(&mut self, idx: usize, url: &str, fire_popstate: bool) {
+        if !self.ctx.history_stack.is_empty() {
+            self.ctx.history_idx = idx.min(self.ctx.history_stack.len() - 1);
+        } else {
+            self.ctx.history_idx = 0;
+        }
+        self.ctx.page_url = url.to_string();
+        if fire_popstate {
+            self.ctx.ev_prevent = false;
+            self.ctx.ev_stop = false;
+            let prev_dl = self.ctx.deadline;
+            if prev_dl.is_none() { self.ctx.deadline = Some(Instant::now() + Duration::from_millis(350)); }
+            let state = self.ctx.history_stack.get(idx).map(|(_, s)| s.clone()).unwrap_or(JsVal::Null);
+            let ts = self.ctx.start_instant.elapsed().as_secs_f64() * 1000.0;
+            let ev = JsObject::with_proto(self.ctx.protos.pop_state_event_proto.clone());
+            {
+                let mut ep = ev.borrow_mut();
+                ep.props.insert("type".into(), JsVal::Str("popstate".into()));
+                ep.props.insert("state".into(), state);
+                ep.props.insert("bubbles".into(), JsVal::Bool(false));
+                ep.props.insert("cancelable".into(), JsVal::Bool(false));
+                ep.props.insert("defaultPrevented".into(), JsVal::Bool(false));
+                ep.props.insert("eventPhase".into(), JsVal::Num(0.0));
+                ep.props.insert("isTrusted".into(), JsVal::Bool(true));
+                ep.props.insert("timeStamp".into(), JsVal::Num(ts));
+            }
+            dispatch_node_event_obj(&mut self.ctx, WINDOW_NODE_ID, &ev);
+            self.drain_microtasks();
+            self.flush_mutations();
+            self.ctx.deadline = prev_dl;
+        }
+    }
+
+    pub fn dispatch_hashchange(&mut self, old_url: &str, new_url: &str) {
+        self.ctx.ev_prevent = false;
+        self.ctx.ev_stop = false;
+        let prev_dl = self.ctx.deadline;
+        if prev_dl.is_none() { self.ctx.deadline = Some(Instant::now() + Duration::from_millis(350)); }
+        let ts = self.ctx.start_instant.elapsed().as_secs_f64() * 1000.0;
+        let ev = JsObject::with_proto(self.ctx.protos.hash_change_event_proto.clone());
+        {
+            let mut ep = ev.borrow_mut();
+            ep.props.insert("type".into(), JsVal::Str("hashchange".into()));
+            ep.props.insert("oldURL".into(), JsVal::Str(old_url.to_string()));
+            ep.props.insert("newURL".into(), JsVal::Str(new_url.to_string()));
+            ep.props.insert("bubbles".into(), JsVal::Bool(true));
+            ep.props.insert("cancelable".into(), JsVal::Bool(false));
+            ep.props.insert("defaultPrevented".into(), JsVal::Bool(false));
+            ep.props.insert("eventPhase".into(), JsVal::Num(0.0));
+            ep.props.insert("isTrusted".into(), JsVal::Bool(true));
+            ep.props.insert("timeStamp".into(), JsVal::Num(ts));
+        }
+        dispatch_node_event_obj(&mut self.ctx, WINDOW_NODE_ID, &ev);
+        self.drain_microtasks();
+        self.flush_mutations();
+        self.ctx.deadline = prev_dl;
+    }
+
     pub fn dispatch_keyboard_event(&mut self, target: NodeId, ev_type: &str, key: &str, code: &str, ctrl: bool, shift: bool, alt: bool) {
         self.ctx.ev_prevent = false;
         self.ctx.ev_stop = false;
         let prev_dl = self.ctx.deadline;
         if prev_dl.is_none() { self.ctx.deadline = Some(Instant::now() + Duration::from_millis(350)); }
-        let ev = JsObject::with_proto(self.ctx.protos.event_proto.clone());
+        let ts = self.ctx.start_instant.elapsed().as_secs_f64() * 1000.0;
+        let ev = JsObject::with_proto(self.ctx.protos.keyboard_event_proto.clone());
         {
             let mut ep = ev.borrow_mut();
             ep.props.insert("type".into(), JsVal::Str(ev_type.into()));
@@ -2049,6 +2270,8 @@ impl JsEngine {
             ep.props.insert("cancelable".into(), JsVal::Bool(true));
             ep.props.insert("defaultPrevented".into(), JsVal::Bool(false));
             ep.props.insert("eventPhase".into(), JsVal::Num(0.0));
+            ep.props.insert("isTrusted".into(), JsVal::Bool(true));
+            ep.props.insert("timeStamp".into(), JsVal::Num(ts));
         }
         dispatch_node_event_obj(&mut self.ctx, target, &ev);
         self.drain_microtasks();
@@ -2874,12 +3097,20 @@ fn dispatch_node_event_obj(ctx: &mut JsCtx, target: NodeId, ev: &Rc<RefCell<JsOb
             let ct = node_to_val(nid);
             ev.borrow_mut().props.insert("currentTarget".into(), ct.clone());
             invoke_listener_list(ctx, &cap_list, &ct, ev, &mut passive_flag, Some(&key), None);
-            let eg = ev.borrow();
-            if eg.props.get("__madify_stopped").is_some_and(JsVal::is_truthy)
-                || eg.props.get("__madify_stop_immediate").is_some_and(JsVal::is_truthy)
-            {
-                ctx.ev_prevent = eg.props.get("defaultPrevented").is_some_and(JsVal::is_truthy);
-                ctx.ev_stop = true;
+            let stopped = {
+                let eg = ev.borrow();
+                if eg.props.get("__madify_stopped").is_some_and(JsVal::is_truthy)
+                    || eg.props.get("__madify_stop_immediate").is_some_and(JsVal::is_truthy)
+                {
+                    ctx.ev_prevent = eg.props.get("defaultPrevented").is_some_and(JsVal::is_truthy);
+                    ctx.ev_stop = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if stopped {
+                ev.borrow_mut().props.insert("currentTarget".into(), JsVal::Null);
                 return;
             }
         }
@@ -2931,10 +3162,43 @@ fn dispatch_node_event_obj(ctx: &mut JsCtx, target: NodeId, ev: &Rc<RefCell<JsOb
         }
     }
 
-    let eg = ev.borrow();
-    ctx.ev_prevent = eg.props.get("defaultPrevented").is_some_and(JsVal::is_truthy);
-    ctx.ev_stop = eg.props.get("__madify_stopped").is_some_and(JsVal::is_truthy)
-        || eg.props.get("__madify_stop_immediate").is_some_and(JsVal::is_truthy);
+    {
+        let eg = ev.borrow();
+        ctx.ev_prevent = eg.props.get("defaultPrevented").is_some_and(JsVal::is_truthy);
+        ctx.ev_stop = eg.props.get("__madify_stopped").is_some_and(JsVal::is_truthy)
+            || eg.props.get("__madify_stop_immediate").is_some_and(JsVal::is_truthy);
+    }
+    ev.borrow_mut().props.insert("currentTarget".into(), JsVal::Null);
+}
+
+fn fill_mouse_ev_props(ep: &mut JsObject, init: &MouseEvInit) {
+    ep.props.insert("clientX".into(), JsVal::Num(init.client_x as f64));
+    ep.props.insert("clientY".into(), JsVal::Num(init.client_y as f64));
+    ep.props.insert("x".into(), JsVal::Num(init.client_x as f64));
+    ep.props.insert("y".into(), JsVal::Num(init.client_y as f64));
+    ep.props.insert("pageX".into(), JsVal::Num(init.page_x as f64));
+    ep.props.insert("pageY".into(), JsVal::Num(init.page_y as f64));
+    ep.props.insert("offsetX".into(), JsVal::Num(init.offset_x as f64));
+    ep.props.insert("offsetY".into(), JsVal::Num(init.offset_y as f64));
+    ep.props.insert("screenX".into(), JsVal::Num(init.client_x as f64));
+    ep.props.insert("screenY".into(), JsVal::Num(init.client_y as f64));
+    ep.props.insert("button".into(), JsVal::Num(init.button as f64));
+    ep.props.insert("buttons".into(), JsVal::Num(init.buttons as f64));
+    ep.props.insert("detail".into(), JsVal::Num(init.detail as f64));
+    ep.props.insert("ctrlKey".into(), JsVal::Bool(init.ctrl));
+    ep.props.insert("shiftKey".into(), JsVal::Bool(init.shift));
+    ep.props.insert("altKey".into(), JsVal::Bool(init.alt));
+    ep.props.insert("metaKey".into(), JsVal::Bool(init.meta));
+    ep.props.insert("relatedTarget".into(), init.related_target.map(JsVal::Node).unwrap_or(JsVal::Null));
+}
+
+fn js_err_reason_to_string(v: &JsVal) -> String {
+    if let JsVal::Obj(o) = v {
+        if let Some(msg) = o.borrow().props.get("message") {
+            return msg.to_str_val();
+        }
+    }
+    v.to_str_val()
 }
 
 fn fire_obj_event(ctx: &mut JsCtx, obj: &Rc<RefCell<JsObject>>, ev_name: &str, ev_val: JsVal) {
@@ -4574,7 +4838,7 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
     JsVal::Obj(o)
 }
 
-fn make_port_obj(c: &mut JsCtx, ext_id: String, port_id: u64, name: String, sender: Option<Value>) -> JsVal {
+fn make_port_obj(c: &mut JsCtx, ext_id: String, port_id: u64, name: String, sender: Option<Value>, from_bg: bool) -> JsVal {
     let port = make_obj();
     {
         let mut p = port.borrow_mut();
@@ -4591,7 +4855,7 @@ fn make_port_obj(c: &mut JsCtx, ext_id: String, port_id: u64, name: String, send
                 ext_id: ep.clone(),
                 port_id,
                 message: ma.first().map(JsVal::to_json).unwrap_or(Value::Null),
-                from_bg: ctx.doc.is_none(),
+                from_bg,
             });
             Ok(JsVal::Undef)
         }));
@@ -4603,7 +4867,7 @@ fn make_port_obj(c: &mut JsCtx, ext_id: String, port_id: u64, name: String, send
                 ctx.out_ext_msgs.push(OutExtMsg::PortDisconnect {
                     ext_id: ed.clone(),
                     port_id,
-                    from_bg: ctx.doc.is_none(),
+                    from_bg,
                 });
             }
             Ok(JsVal::Undef)
@@ -6123,7 +6387,12 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     win.borrow_mut().props.insert("__madify_global".into(), JsVal::Bool(true));
     global.borrow_mut().define("window".into(), JsVal::Obj(win.clone()), false);
     global.borrow_mut().define("globalThis".into(), JsVal::Obj(win.clone()), false);
-    global.borrow_mut().define("self".into(), JsVal::Obj(win), false);
+    global.borrow_mut().define("self".into(), JsVal::Obj(win.clone()), false);
+    global.borrow_mut().define("top".into(), JsVal::Obj(win.clone()), false);
+    global.borrow_mut().define("parent".into(), JsVal::Obj(win.clone()), false);
+    global.borrow_mut().define("frames".into(), JsVal::Obj(win), false);
+    global.borrow_mut().define("frameElement".into(), JsVal::Null, false);
+    global.borrow_mut().define("opener".into(), JsVal::Null, false);
 
     // EventTarget.prototype unified 3-phase listeners
     {
@@ -6494,7 +6763,16 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         "UIEvent", "HashChangeEvent", "PopStateEvent", "MessageEvent", "ErrorEvent",
         "CloseEvent", "ProgressEvent", "WheelEvent", "SubmitEvent", "StorageEvent",
     ] {
-        let sub_proto = JsObject::with_proto(protos.event_proto.clone());
+        let sub_proto = match ev_sub {
+            "MouseEvent" => protos.mouse_event_proto.clone(),
+            "KeyboardEvent" => protos.keyboard_event_proto.clone(),
+            "WheelEvent" => protos.wheel_event_proto.clone(),
+            "FocusEvent" => protos.focus_event_proto.clone(),
+            "MessageEvent" => protos.message_event_proto.clone(),
+            "PopStateEvent" => protos.pop_state_event_proto.clone(),
+            "HashChangeEvent" => protos.hash_change_event_proto.clone(),
+            _ => JsObject::with_proto(protos.event_proto.clone()),
+        };
         let sub_c = sub_proto.clone();
         let sub_cls = make_native_class(None, sub_proto, fn_proto, move |_, this, a| {
             let o = match this { JsVal::Obj(o) => o, _ => JsObject::with_proto(sub_c.clone()) };
@@ -7889,10 +8167,38 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             return Ok(JsVal::Node(id));
         }
         let o = JsObject::with_proto(c.protos.html_element_proto.clone());
+        let o_play = Rc::downgrade(&o);
+        let o_pause = Rc::downgrade(&o);
+        let o_load = Rc::downgrade(&o);
         let mut g = o.borrow_mut();
         g.props.insert("tagName".into(), JsVal::Str("AUDIO".into()));
         g.props.insert("src".into(), JsVal::Str(a.first().filter(|v| !matches!(v, JsVal::Undef)).map(JsVal::to_str_val).unwrap_or_default()));
         g.props.insert("paused".into(), JsVal::Bool(true));
+        g.props.insert("currentTime".into(), JsVal::Num(0.0));
+        g.props.insert("volume".into(), JsVal::Num(1.0));
+        g.props.insert("muted".into(), JsVal::Bool(false));
+        g.props.insert("play".into(), nf(move |ctx, _, _| {
+            if let Some(obj) = o_play.upgrade() {
+                obj.borrow_mut().props.insert("paused".into(), JsVal::Bool(false));
+            }
+            let p = ctx.new_promise();
+            ctx.resolve_promise(&p, JsVal::Undef);
+            Ok(JsVal::Promise(p))
+        }));
+        g.props.insert("pause".into(), nf(move |_, _, _| {
+            if let Some(obj) = o_pause.upgrade() {
+                obj.borrow_mut().props.insert("paused".into(), JsVal::Bool(true));
+            }
+            Ok(JsVal::Undef)
+        }));
+        g.props.insert("load".into(), nf(move |_, _, _| {
+            if let Some(obj) = o_load.upgrade() {
+                let mut ob = obj.borrow_mut();
+                ob.props.insert("paused".into(), JsVal::Bool(true));
+                ob.props.insert("currentTime".into(), JsVal::Num(0.0));
+            }
+            Ok(JsVal::Undef)
+        }));
         drop(g);
         Ok(JsVal::Obj(o))
     });
@@ -9045,28 +9351,17 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             c.out_actions.push(OutAction::HistoryReplace(url));
             Ok(JsVal::Undef)
         }));
-        let fire_pop = |c: &mut JsCtx, delta: i32| {
-            let new_idx = c.history_idx as isize + delta as isize;
-            if new_idx >= 0 && (new_idx as usize) < c.history_stack.len() {
-                c.history_idx = new_idx as usize;
-                let (url, state) = c.history_stack[c.history_idx].clone();
-                c.page_url = url;
-                let ev = JsObject::with_proto(c.protos.event_proto.clone());
-                {
-                    let mut eg = ev.borrow_mut();
-                    eg.props.insert("type".into(), JsVal::Str("popstate".into()));
-                    eg.props.insert("state".into(), state);
-                    eg.props.insert("bubbles".into(), JsVal::Bool(false));
-                }
-                dispatch_node_event_obj(c, WINDOW_NODE_ID, &ev);
-            }
-            c.out_actions.push(OutAction::HistoryGo(delta));
-        };
-        hp.props.insert("back".into(), nf(move |c, _, _| { fire_pop(c, -1); Ok(JsVal::Undef) }));
-        hp.props.insert("forward".into(), nf(move |c, _, _| { fire_pop(c, 1); Ok(JsVal::Undef) }));
-        hp.props.insert("go".into(), nf(move |c, _, a| {
+        hp.props.insert("back".into(), nf(|c, _, _| {
+            c.out_actions.push(OutAction::HistoryGo(-1));
+            Ok(JsVal::Undef)
+        }));
+        hp.props.insert("forward".into(), nf(|c, _, _| {
+            c.out_actions.push(OutAction::HistoryGo(1));
+            Ok(JsVal::Undef)
+        }));
+        hp.props.insert("go".into(), nf(|c, _, a| {
             let d = a.first().map_or(0, |v| v.to_num() as i32);
-            if d != 0 { fire_pop(c, d); }
+            if d != 0 { c.out_actions.push(OutAction::HistoryGo(d)); }
             Ok(JsVal::Undef)
         }));
     }
@@ -9117,7 +9412,41 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             Ok(JsVal::Bool(secure))
         }))));
     }
+    global.borrow_mut().define("postMessage".into(), nf(|c, _, a| {
+        let data = a.first().cloned().unwrap_or(JsVal::Undef);
+        c.microtasks.push_back(Microtask::Call {
+            func: nf(move |ctx, _, _| {
+                let origin = ParsedUrl::parse(&ctx.page_url).map(|p| p.origin()).unwrap_or_else(|| "null".into());
+                let src = ctx.global.borrow().get("window").unwrap_or(JsVal::Null);
+                let ts = ctx.start_instant.elapsed().as_secs_f64() * 1000.0;
+                let ev = JsObject::with_proto(ctx.protos.message_event_proto.clone());
+                {
+                    let mut eg = ev.borrow_mut();
+                    eg.props.insert("type".into(), JsVal::Str("message".into()));
+                    eg.props.insert("data".into(), data.clone());
+                    eg.props.insert("origin".into(), JsVal::Str(origin));
+                    eg.props.insert("source".into(), src);
+                    eg.props.insert("lastEventId".into(), JsVal::Str(String::new()));
+                    eg.props.insert("bubbles".into(), JsVal::Bool(false));
+                    eg.props.insert("cancelable".into(), JsVal::Bool(false));
+                    eg.props.insert("defaultPrevented".into(), JsVal::Bool(false));
+                    eg.props.insert("eventPhase".into(), JsVal::Num(0.0));
+                    eg.props.insert("isTrusted".into(), JsVal::Bool(true));
+                    eg.props.insert("timeStamp".into(), JsVal::Num(ts));
+                }
+                dispatch_node_event_obj(ctx, WINDOW_NODE_ID, &ev);
+                Ok(JsVal::Undef)
+            }),
+            this: JsVal::Undef,
+            args: Vec::new(),
+            next: None,
+        });
+        Ok(JsVal::Undef)
+    }), false);
     global.borrow_mut().define("open".into(), nf(|c, _, a| {
+        if !(c.in_user_gesture || c.ext_id.is_some()) {
+            return Ok(JsVal::Null);
+        }
         let raw = a.first().filter(|v| !matches!(v, JsVal::Undef | JsVal::Null)).map(JsVal::to_str_val).unwrap_or_default();
         let resolved = if raw.is_empty() {
             "about:blank".to_string()
@@ -9140,7 +9469,9 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         Ok(JsVal::Obj(stub))
     }), false);
     global.borrow_mut().define("close".into(), nf(|c, _, _| {
-        c.out_actions.push(OutAction::CloseTab);
+        if c.opened_by_script || c.caller_tab_id == Some(u64::MAX) || c.ext_id.is_some() {
+            c.out_actions.push(OutAction::CloseTab);
+        }
         Ok(JsVal::Undef)
     }), false);
     global.borrow_mut().define("scrollTo".into(), nf(|c, _, a| {
@@ -9595,6 +9926,29 @@ fn make_event_obj(event_name: &str) -> JsVal {
     JsVal::Obj(o)
 }
 
+fn normalize_int_json(v: Value) -> Value {
+    match v {
+        Value::Number(n) => {
+            if let Some(f) = n.as_f64() {
+                if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f <= u64::MAX as f64 {
+                    return Value::Number(serde_json::Number::from(f as u64));
+                }
+                if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+                    return Value::Number(serde_json::Number::from(f as i64));
+                }
+            }
+            Value::Number(n)
+        }
+        Value::Array(arr) => Value::Array(arr.into_iter().map(normalize_int_json).collect()),
+        Value::Object(map) => Value::Object(map.into_iter().map(|(k, val)| (k, normalize_int_json(val))).collect()),
+        other => other,
+    }
+}
+
+fn js_val_to_int_json(v: &JsVal) -> Value {
+    normalize_int_json(v.to_json())
+}
+
 fn is_deferred_rpc(method: &str) -> bool {
     matches!(
         method,
@@ -9605,6 +9959,12 @@ fn is_deferred_rpc(method: &str) -> bool {
             | "bookmarks.create"
             | "bookmarks.remove"
             | "tabs.captureVisibleTab"
+            | "windows.create"
+            | "tabs.duplicate"
+            | "tabs.move"
+            | "tabs.discard"
+            | "tabs.getZoom"
+            | "tabs.setZoom"
     )
 }
 
@@ -9670,7 +10030,7 @@ fn make_runtime_connect_fn(ext_id: String, from_user_script: bool) -> JsVal {
     nf(move |c, _, a| {
         let name = a.first().and_then(|v| if let JsVal::Obj(o) = v { o.borrow().props.get("name").map(JsVal::to_str_val) } else { None }).unwrap_or_default();
         let port_id = PORT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let port = make_port_obj(c, ext_id.clone(), port_id, name.clone(), None);
+        let port = make_port_obj(c, ext_id.clone(), port_id, name.clone(), None, false);
         c.out_ext_msgs.push(OutExtMsg::PortConnect {
             ext_id: ext_id.clone(),
             port_id,
@@ -9747,7 +10107,7 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
         })
     };
     let obj0 = |a: Vec<JsVal>| a.first().map(JsVal::to_json).unwrap_or(json!({}));
-    let id0 = |a: Vec<JsVal>| json!({ "tabId": a.first().map(JsVal::to_json).unwrap_or(Value::Null) });
+    let id0 = |a: Vec<JsVal>| json!({ "tabId": a.first().map(js_val_to_int_json).unwrap_or(Value::Null) });
     let empty_o = |_: Vec<JsVal>| json!({});
 
     // runtime
@@ -9765,6 +10125,8 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
             Ok(JsVal::Str(format!("chrome-extension://{e2}/{}", p.trim_start_matches('/'))))
         }));
         r.props.insert("openOptionsPage".into(), mk_rpc(rt.clone(), eid_s.clone(), "runtime.openOptionsPage", empty_o));
+        r.props.insert("getPlatformInfo".into(), mk_rpc(rt.clone(), eid_s.clone(), "runtime.getPlatformInfo", empty_o));
+        r.props.insert("reload".into(), mk_rpc(rt.clone(), eid_s.clone(), "runtime.reload", empty_o));
         r.props.insert("sendMessage".into(), make_runtime_send_message_fn(eid_s.clone(), false));
         r.props.insert("connect".into(), make_runtime_connect_fn(eid_s.clone(), false));
         for ev in ["onMessage", "onConnect", "onUserScriptMessage", "onUserScriptConnect", "onInstalled", "onStartup"] {
@@ -9845,6 +10207,23 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
     tabs.borrow_mut().props.insert("reload".into(), mk_rpc(rt.clone(), eid_s.clone(), "tabs.reload", id0));
     tabs.borrow_mut().props.insert("goBack".into(), mk_rpc(rt.clone(), eid_s.clone(), "tabs.goBack", id0));
     tabs.borrow_mut().props.insert("goForward".into(), mk_rpc(rt.clone(), eid_s.clone(), "tabs.goForward", id0));
+    tabs.borrow_mut().props.insert("duplicate".into(), mk_rpc(rt.clone(), eid_s.clone(), "tabs.duplicate", id0));
+    tabs.borrow_mut().props.insert("move".into(), mk_rpc(rt.clone(), eid_s.clone(), "tabs.move", |a| {
+        json!({
+            "tabIds": a.first().map(js_val_to_int_json).unwrap_or(Value::Null),
+            "moveProperties": a.get(1).map(js_val_to_int_json).unwrap_or(json!({}))
+        })
+    }));
+    tabs.borrow_mut().props.insert("discard".into(), mk_rpc(rt.clone(), eid_s.clone(), "tabs.discard", id0));
+    tabs.borrow_mut().props.insert("getZoom".into(), mk_rpc(rt.clone(), eid_s.clone(), "tabs.getZoom", id0));
+    tabs.borrow_mut().props.insert("setZoom".into(), mk_rpc(rt.clone(), eid_s.clone(), "tabs.setZoom", |a| {
+        if a.len() >= 2 {
+            json!({ "tabId": js_val_to_int_json(&a[0]), "zoomFactor": a[1].to_json() })
+        } else {
+            json!({ "zoomFactor": a.first().map(JsVal::to_json).unwrap_or(Value::Null) })
+        }
+    }));
+    tabs.borrow_mut().props.insert("detectLanguage".into(), mk_rpc(rt.clone(), eid_s.clone(), "tabs.detectLanguage", id0));
     tabs.borrow_mut().props.insert("captureVisibleTab".into(), mk_rpc(rt.clone(), eid_s.clone(), "tabs.captureVisibleTab", |a| {
         match (a.first(), a.get(1)) {
             (Some(JsVal::Obj(o)), _) => json!({ "options": JsVal::Obj(o.clone()).to_json() }),
@@ -9870,24 +10249,41 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
         let tab_id = a.first().map(JsVal::to_num).unwrap_or(0.0) as u64;
         let name = a.get(1).and_then(|v| if let JsVal::Obj(o) = v { o.borrow().props.get("name").map(JsVal::to_str_val) } else { None }).unwrap_or_default();
         let port_id = PORT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let port = make_port_obj(c, etc.clone(), port_id, name.clone(), None);
+        let port = make_port_obj(c, etc.clone(), port_id, name.clone(), None, true);
         c.out_ext_msgs.push(OutExtMsg::TabConnect { ext_id: etc.clone(), tab_id, name, port_id });
         Ok(port)
     }));
-    for ev in ["onUpdated", "onActivated", "onCreated", "onRemoved"] {
+    for ev in ["onUpdated", "onActivated", "onCreated", "onRemoved", "onMoved", "onZoomChange"] {
         tabs.borrow_mut().props.insert(ev.into(), make_event_obj(&format!("tabs.{ev}")));
     }
     chrome.borrow_mut().props.insert("tabs".into(), JsVal::Obj(tabs));
 
     // windows
     let wins = make_obj();
-    for m in ["getCurrent", "getLastFocused", "get", "getAll", "create"] {
-        let rn: &'static str = match m {
-            "getCurrent" => "windows.getCurrent", "getLastFocused" => "windows.getLastFocused",
-            "get" => "windows.get", "getAll" => "windows.getAll", _ => "windows.create",
-        };
+    for (m, rn) in [
+        ("getCurrent", "windows.getCurrent"),
+        ("getLastFocused", "windows.getLastFocused"),
+        ("getAll", "windows.getAll"),
+        ("create", "windows.create"),
+    ] {
         wins.borrow_mut().props.insert(m.into(), mk_rpc(rt.clone(), eid_s.clone(), rn, obj0));
     }
+    wins.borrow_mut().props.insert("get".into(), mk_rpc(rt.clone(), eid_s.clone(), "windows.get", |a| {
+        let mut out = serde_json::Map::new();
+        if let Some(id) = a.first() {
+            out.insert("windowId".into(), js_val_to_int_json(id));
+        }
+        if let Some(JsVal::Obj(info)) = a.get(1) {
+            let j = JsVal::Obj(info.clone()).to_json();
+            if let Some(pop) = j.get("populate") {
+                out.insert("populate".into(), pop.clone());
+            }
+            if let Some(wt) = j.get("windowTypes") {
+                out.insert("windowTypes".into(), wt.clone());
+            }
+        }
+        Value::Object(out)
+    }));
     chrome.borrow_mut().props.insert("windows".into(), JsVal::Obj(wins));
 
     // scripting & userScripts
@@ -9945,13 +10341,62 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
         ("updateSessionRules", "declarativeNetRequest.updateSessionRules"),
         ("getEnabledRulesets", "declarativeNetRequest.getEnabledRulesets"),
         ("updateEnabledRulesets", "declarativeNetRequest.updateEnabledRulesets"),
+        ("isRegexSupported", "declarativeNetRequest.isRegexSupported"),
     ] {
         dnr.borrow_mut().props.insert(m.into(), mk_rpc(rt.clone(), eid_s.clone(), rn, obj0));
     }
+    let mk_enum = |pairs: &[(&str, &str)]| -> JsVal {
+        let o = make_obj();
+        let mut g = o.borrow_mut();
+        for &(k, v) in pairs {
+            g.props.insert(k.into(), JsVal::Str(v.into()));
+        }
+        drop(g);
+        JsVal::Obj(o)
+    };
+    dnr.borrow_mut().props.insert("RuleActionType".into(), mk_enum(&[
+        ("BLOCK", "block"),
+        ("REDIRECT", "redirect"),
+        ("ALLOW", "allow"),
+        ("UPGRADE_SCHEME", "upgradeScheme"),
+        ("MODIFY_HEADERS", "modifyHeaders"),
+        ("ALLOW_ALL_REQUESTS", "allowAllRequests"),
+    ]));
+    dnr.borrow_mut().props.insert("ResourceType".into(), mk_enum(&[
+        ("MAIN_FRAME", "main_frame"),
+        ("SUB_FRAME", "sub_frame"),
+        ("STYLESHEET", "stylesheet"),
+        ("SCRIPT", "script"),
+        ("IMAGE", "image"),
+        ("FONT", "font"),
+        ("OBJECT", "object"),
+        ("XMLHTTPREQUEST", "xmlhttprequest"),
+        ("PING", "ping"),
+        ("CSP_REPORT", "csp_report"),
+        ("MEDIA", "media"),
+        ("WEBSOCKET", "websocket"),
+        ("WEBTRANSPORT", "webtransport"),
+        ("WEBBUNDLE", "webbundle"),
+        ("OTHER", "other"),
+    ]));
+    dnr.borrow_mut().props.insert("HeaderOperation".into(), mk_enum(&[
+        ("APPEND", "append"),
+        ("SET", "set"),
+        ("REMOVE", "remove"),
+    ]));
+    dnr.borrow_mut().props.insert("DomainType".into(), mk_enum(&[
+        ("FIRST_PARTY", "firstParty"),
+        ("THIRD_PARTY", "thirdParty"),
+    ]));
     chrome.borrow_mut().props.insert("declarativeNetRequest".into(), JsVal::Obj(dnr));
 
     // action
     let act = make_obj();
+    let tab_or_obj = |a: Vec<JsVal>| match a.first() {
+        Some(JsVal::Obj(o)) => js_val_to_int_json(&JsVal::Obj(o.clone())),
+        Some(v) if !matches!(v, JsVal::Undef | JsVal::Null) => json!({ "tabId": js_val_to_int_json(v) }),
+        _ => json!({}),
+    };
     for (m, rn) in [
         ("setBadgeText", "action.setBadgeText"), ("getBadgeText", "action.getBadgeText"),
         ("setBadgeBackgroundColor", "action.setBadgeBackgroundColor"), ("getBadgeBackgroundColor", "action.getBadgeBackgroundColor"),
@@ -9959,11 +10404,20 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
         ("getBadgeTextColor", "action.getBadgeTextColor"),
         ("setTitle", "action.setTitle"), ("getTitle", "action.getTitle"),
         ("setPopup", "action.setPopup"), ("getPopup", "action.getPopup"),
+        ("openPopup", "action.openPopup"),
     ] {
         act.borrow_mut().props.insert(m.into(), mk_rpc(rt.clone(), eid_s.clone(), rn, obj0));
     }
+    for (m, rn) in [
+        ("enable", "action.enable"),
+        ("disable", "action.disable"),
+        ("isEnabled", "action.isEnabled"),
+    ] {
+        act.borrow_mut().props.insert(m.into(), mk_rpc(rt.clone(), eid_s.clone(), rn, tab_or_obj));
+    }
     act.borrow_mut().props.insert("onClicked".into(), make_event_obj("action.onClicked"));
     chrome.borrow_mut().props.insert("browserAction".into(), JsVal::Obj(act.clone()));
+    chrome.borrow_mut().props.insert("pageAction".into(), JsVal::Obj(act.clone()));
     chrome.borrow_mut().props.insert("action".into(), JsVal::Obj(act));
 
     // alarms
@@ -9979,10 +10433,13 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
     alarms.borrow_mut().props.insert("onAlarm".into(), make_event_obj("alarms.onAlarm"));
     chrome.borrow_mut().props.insert("alarms".into(), JsVal::Obj(alarms));
 
-    // permissions, cookies, downloads, contextMenus, notifications, webNavigation
+    // permissions, cookies, downloads, contextMenus, notifications, webNavigation, webRequest
     let perms = make_obj();
     for (m, rn) in [("contains", "permissions.contains"), ("request", "permissions.request"), ("remove", "permissions.remove"), ("getAll", "permissions.getAll")] {
         perms.borrow_mut().props.insert(m.into(), mk_rpc(rt.clone(), eid_s.clone(), rn, obj0));
+    }
+    for ev in ["onAdded", "onRemoved"] {
+        perms.borrow_mut().props.insert(ev.into(), make_event_obj(&format!("permissions.{ev}")));
     }
     chrome.borrow_mut().props.insert("permissions".into(), JsVal::Obj(perms));
 
@@ -10035,10 +10492,69 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
     chrome.borrow_mut().props.insert("notifications".into(), JsVal::Obj(notif));
 
     let wn = make_obj();
-    for ev in ["onBeforeNavigate", "onCommitted", "onDOMContentLoaded", "onCompleted"] {
+    for ev in [
+        "onBeforeNavigate", "onCommitted", "onDOMContentLoaded", "onCompleted",
+        "onHistoryStateUpdated", "onReferenceFragmentUpdated", "onErrorOccurred",
+    ] {
         wn.borrow_mut().props.insert(ev.into(), make_event_obj(&format!("webNavigation.{ev}")));
     }
     chrome.borrow_mut().props.insert("webNavigation".into(), JsVal::Obj(wn));
+
+    let wr = make_obj();
+    for ev in [
+        "onBeforeRequest", "onBeforeSendHeaders", "onHeadersReceived",
+        "onBeforeRedirect", "onCompleted", "onErrorOccurred",
+    ] {
+        let key = format!("webRequest.{ev}");
+        let evo = make_obj();
+        let k1 = key.clone(); let rt1 = rt.clone(); let e1 = eid_s.clone();
+        evo.borrow_mut().props.insert("addListener".into(), nf(move |c, _, a| {
+            let Some(cb) = a.first().cloned() else { return Ok(JsVal::Undef) };
+            c.ext_listeners.entry(k1.clone()).or_default().push(cb);
+            let (urls, types, tab_id) = match a.get(1) {
+                Some(JsVal::Obj(fo)) => {
+                    let j = JsVal::Obj(fo.clone()).to_json();
+                    let urls = match j.get("urls") {
+                        Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).map(String::from).collect(),
+                        Some(Value::String(s)) => vec![s.clone()],
+                        _ => Vec::new(),
+                    };
+                    let types = match j.get("types") {
+                        Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).map(String::from).collect(),
+                        Some(Value::String(s)) => vec![s.clone()],
+                        _ => Vec::new(),
+                    };
+                    let tab_id = j.get("tabId").and_then(|v| {
+                        let n = v.as_f64()?;
+                        if n >= 0.0 && n.is_finite() { Some(n as u64) } else { None }
+                    });
+                    (urls, types, tab_id)
+                }
+                _ => (Vec::new(), Vec::new(), None),
+            };
+            rt1.add_web_request_listener(&e1, ev, urls, types, tab_id);
+            Ok(JsVal::Undef)
+        }));
+        let k2 = key.clone(); let rt2 = rt.clone(); let e2 = eid_s.clone();
+        evo.borrow_mut().props.insert("removeListener".into(), nf(move |c, _, a| {
+            if let Some(cb) = a.first() {
+                if let Some(list) = c.ext_listeners.get_mut(&k2) {
+                    list.retain(|x| !strict_eq(x, cb));
+                }
+                if c.ext_listeners.get(&k2).is_none_or(Vec::is_empty) {
+                    rt2.remove_web_request_listeners(&e2, ev);
+                }
+            }
+            Ok(JsVal::Undef)
+        }));
+        let k3 = key;
+        evo.borrow_mut().props.insert("hasListener".into(), nf(move |c, _, a| {
+            let has = a.first().is_some_and(|cb| c.ext_listeners.get(&k3).is_some_and(|l| l.iter().any(|x| strict_eq(x, cb))));
+            Ok(JsVal::Bool(has))
+        }));
+        wr.borrow_mut().props.insert(ev.into(), JsVal::Obj(evo));
+    }
+    chrome.borrow_mut().props.insert("webRequest".into(), JsVal::Obj(wr));
 
     let i18n = make_obj();
     let rt_i1 = rt.clone(); let ei1 = eid_s.clone();
@@ -15841,6 +16357,57 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
             _ => {}
         }
     }
+    if tag_lower.as_deref() == Some("img") {
+        let img_sz = || -> Option<(i32, i32)> {
+            let raw = doc.borrow().get_attr(id, "src").map(String::from)?;
+            if raw.is_empty() { return None; }
+            let b = ctx.layout_bridge.as_ref()?.borrow();
+            b.image_sizes.get(&raw).copied().or_else(|| {
+                let resolved = ParsedUrl::parse(&ctx.page_url).and_then(|u| u.resolve(&raw)).map(|u| u.raw)?;
+                b.image_sizes.get(&resolved).copied()
+            })
+        };
+        match prop {
+            "naturalWidth" => return Ok(JsVal::Num(img_sz().map_or(0, |(w, _)| w) as f64)),
+            "naturalHeight" => return Ok(JsVal::Num(img_sz().map_or(0, |(_, h)| h) as f64)),
+            "complete" => {
+                let has_src = doc.borrow().get_attr(id, "src").is_some_and(|s| !s.is_empty());
+                return Ok(JsVal::Bool(!has_src || img_sz().is_some_and(|(w, h)| w > 0 && h > 0)));
+            }
+            _ => {}
+        }
+    }
+    if matches!(tag_lower.as_deref(), Some("input" | "textarea")) {
+        let cur_sel = || -> (usize, usize) {
+            let len = doc.borrow().elem(id).map(|e| e.value.chars().count()).unwrap_or(0);
+            let raw = ctx.layout_bridge.as_ref()
+                .and_then(|b| b.borrow().input_selection.get(&id).copied())
+                .or_else(|| ctx.input_selection_fallback.get(&id).copied())
+                .unwrap_or((len, len));
+            let s = raw.0.min(len);
+            let e = raw.1.min(len).max(s);
+            (s, e)
+        };
+        match prop {
+            "selectionStart" => return Ok(JsVal::Num(cur_sel().0 as f64)),
+            "selectionEnd" => return Ok(JsVal::Num(cur_sel().1 as f64)),
+            "setSelectionRange" => return Ok(nf(move |c, _, a| {
+                let len = c.doc.as_ref().and_then(|d| d.borrow().elem(id).map(|e| e.value.chars().count())).unwrap_or(0);
+                let raw_s = a.first().map_or(0.0, JsVal::to_num);
+                let raw_e = a.get(1).map_or(raw_s, JsVal::to_num);
+                let s = if raw_s.is_finite() { (raw_s.max(0.0) as usize).min(len) } else { 0 };
+                let e = if raw_e.is_finite() { (raw_e.max(0.0) as usize).min(len) } else { len };
+                let (s, e) = if s > e { (e, e) } else { (s, e) };
+                if let Some(b) = &c.layout_bridge {
+                    b.borrow_mut().input_selection.insert(id, (s, e));
+                } else {
+                    c.input_selection_fallback.insert(id, (s, e));
+                }
+                Ok(JsVal::Undef)
+            })),
+            _ => {}
+        }
+    }
     if tag_lower.as_deref() == Some("label") {
         match prop {
             "htmlFor" => return Ok(JsVal::Str(doc.borrow().get_attr(id, "for").unwrap_or("").into())),
@@ -16384,12 +16951,15 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
             Ok(js_arr(list))
         }),
         "click" => nf(move |c, _, _| {
-            let ev = JsObject::with_proto(c.protos.event_proto.clone());
+            let ts = c.start_instant.elapsed().as_secs_f64() * 1000.0;
+            let ev = JsObject::with_proto(c.protos.mouse_event_proto.clone());
             {
                 let mut ep = ev.borrow_mut();
                 ep.props.insert("type".into(), JsVal::Str("click".into()));
                 ep.props.insert("bubbles".into(), JsVal::Bool(true));
                 ep.props.insert("cancelable".into(), JsVal::Bool(true));
+                ep.props.insert("isTrusted".into(), JsVal::Bool(false));
+                ep.props.insert("timeStamp".into(), JsVal::Num(ts));
             }
             dispatch_node_event_obj(c, id, &ev);
             Ok(JsVal::Undef)
@@ -16667,6 +17237,39 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                     _ => {}
                 }
             }
+            if matches!(tag_lower.as_deref(), Some("input" | "textarea")) {
+                match prop {
+                    "selectionStart" => {
+                        let len = ctx.doc.as_ref().and_then(|d| d.borrow().elem(*id).map(|e| e.value.chars().count())).unwrap_or(0);
+                        let raw = val.to_num();
+                        let s = if raw.is_finite() { (raw.max(0.0) as usize).min(len) } else { 0 };
+                        if let Some(b) = &ctx.layout_bridge {
+                            let mut br = b.borrow_mut();
+                            let cur_e = br.input_selection.get(id).map(|&(_, e)| e.min(len)).unwrap_or(len);
+                            br.input_selection.insert(*id, (s, cur_e.max(s)));
+                        } else {
+                            let cur_e = ctx.input_selection_fallback.get(id).map(|&(_, e)| e.min(len)).unwrap_or(len);
+                            ctx.input_selection_fallback.insert(*id, (s, cur_e.max(s)));
+                        }
+                        return Ok(());
+                    }
+                    "selectionEnd" => {
+                        let len = ctx.doc.as_ref().and_then(|d| d.borrow().elem(*id).map(|e| e.value.chars().count())).unwrap_or(0);
+                        let raw = val.to_num();
+                        let e = if raw.is_finite() { (raw.max(0.0) as usize).min(len) } else { 0 };
+                        if let Some(b) = &ctx.layout_bridge {
+                            let mut br = b.borrow_mut();
+                            let cur_s = br.input_selection.get(id).map(|&(s, _)| s.min(len)).unwrap_or(0);
+                            br.input_selection.insert(*id, (cur_s.min(e), e));
+                        } else {
+                            let cur_s = ctx.input_selection_fallback.get(id).map(|&(s, _)| s.min(len)).unwrap_or(0);
+                            ctx.input_selection_fallback.insert(*id, (cur_s.min(e), e));
+                        }
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
             if tag_lower.as_deref() == Some("label") && prop == "htmlFor" {
                 if let Some(d) = &ctx.doc {
                     d.borrow_mut().set_attr(*id, "for", &val.to_str_val());
@@ -16718,7 +17321,27 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                     }
                 }
                 "innerHTML" => { if let Some(d) = &ctx.doc { d.borrow_mut().set_inner_html(*id, &val.to_str_val()); } }
-                "value" => { if let Some(d) = &ctx.doc { let mut db = d.borrow_mut(); if let Some(e) = db.elem_mut(*id) { e.value = val.to_str_val(); db.mutation_ver = db.mutation_ver.wrapping_add(1); } } }
+                "value" => {
+                    let new_val = val.to_str_val();
+                    let char_len = new_val.chars().count();
+                    if let Some(d) = &ctx.doc {
+                        let mut db = d.borrow_mut();
+                        if let Some(e) = db.elem_mut(*id) {
+                            e.value = new_val;
+                            db.mutation_ver = db.mutation_ver.wrapping_add(1);
+                        }
+                    }
+                    if matches!(tag_lower.as_deref(), Some("input" | "textarea")) {
+                        if let Some(b) = &ctx.layout_bridge {
+                            let mut br = b.borrow_mut();
+                            if br.input_selection.contains_key(id) {
+                                br.input_selection.insert(*id, (char_len, char_len));
+                            }
+                        } else if ctx.input_selection_fallback.contains_key(id) {
+                            ctx.input_selection_fallback.insert(*id, (char_len, char_len));
+                        }
+                    }
+                }
                 "checked" => {
                     if let Some(d) = &ctx.doc {
                         let b = val.is_truthy();
@@ -17325,14 +17948,14 @@ mod tests {
             OutExtMsg::PortConnect { port_id, name, .. } if name == "chan" => Some(*port_id),
             _ => None,
         }).expect("expected PortConnect");
-        assert!(ext_js.ctx.out_ext_msgs.iter().any(|m| matches!(m, OutExtMsg::PortMessage { port_id: pid, from_bg: true, .. } if *pid == port_id)));
+        assert!(ext_js.ctx.out_ext_msgs.iter().any(|m| matches!(m, OutExtMsg::PortMessage { port_id: pid, from_bg: false, .. } if *pid == port_id)));
         ext_js.dispatch_port_message(port_id, &json!({ "k": "pong" }));
         ext_js.dispatch_port_disconnect(port_id);
         assert_eq!(ext_js.eval("portMsgs.join(',') + '|' + portClosed").unwrap().to_str_val(), "pong|true");
 
         let mut bg2 = JsEngine::new(None, "chrome-extension://ext_p2/bg.js", Some(rt), Some("ext_p2"));
         bg2.eval("let gotPort = ''; chrome.runtime.onConnect.addListener(p => { gotPort = p.name; p.onMessage.addListener(m => { gotPort += ':' + m.x; }); });").unwrap();
-        bg2.dispatch_port_connect("ext_p2", 9001, "from-tab", &json!({ "tab": { "id": 1 } }));
+        bg2.dispatch_port_connect("ext_p2", 9001, "from-tab", &json!({ "tab": { "id": 1 } }), true);
         bg2.dispatch_port_message(9001, &json!({ "x": 7 }));
         assert_eq!(bg2.eval("gotPort").unwrap().to_str_val(), "from-tab:7");
 
@@ -17575,6 +18198,8 @@ mod tests {
         )));
         let mut js = JsEngine::new(Some(doc), "https://a.example/start", None, None);
         js.set_local_storage(store.clone());
+        js.set_user_gesture(true);
+        js.set_opened_by_script(true);
 
         let setup = js.eval(
             r#"
@@ -17646,8 +18271,13 @@ mod tests {
         ).unwrap();
         assert_eq!(
             setup.to_str_val(),
-            "abc|2|20|/page2b|,20|user=alice,role=owner,extra=1,extra=2|Sub:Hello:v|wCap:1,dCap:1,oCap:1,t:2,t2:false,oBub:3:true,wCap:1,dCap:1,t:2,t2:false,oBub:3:true"
+            "abc|2|20|/page2b||user=alice,role=owner,extra=1,extra=2|Sub:Hello:v|wCap:1,dCap:1,oCap:1,t:2,t2:false,oBub:3:true,wCap:1,dCap:1,t:2,t2:false,oBub:3:true"
         );
+        assert!(js.ctx.out_actions.iter().any(|a| matches!(a, OutAction::HistoryGo(-1))));
+        assert!(js.ctx.out_actions.iter().any(|a| matches!(a, OutAction::HistoryGo(1))));
+        js.sync_history_state(0, "https://a.example/start", true);
+        js.sync_history_state(1, "https://a.example/page2b", true);
+        assert_eq!(js.eval("popStates.join(',')").unwrap().to_str_val(), ",20");
 
         assert!(js.ctx.out_actions.iter().any(|a| matches!(a, OutAction::HistoryPush(u) if u == "https://a.example/page2")));
         assert!(js.ctx.out_actions.iter().any(|a| matches!(a, OutAction::HistoryReplace(u) if u == "https://a.example/page2b")));
@@ -17715,6 +18345,7 @@ mod tests {
             dark: true,
             pending_scroll: None,
             focused_node: None,
+            ..Default::default()
         }));
 
         let mut js = JsEngine::new(Some(doc), "https://example.com/", None, None);
@@ -18309,6 +18940,7 @@ mod tests {
 
         // Navigation, location hash/pathname/search/replace/reload, window.open().close() must NOT CloseTab
         js.ctx.out_actions.clear();
+        js.set_user_gesture(true);
         let popup_closed = js.eval(
             r##"
             location.hash = "#sec2";
@@ -18463,6 +19095,199 @@ mod tests {
         assert_eq!(us_check.to_str_val(), "undefined,undefined,undefined");
         assert!(us_yes.ctx.out_ext_msgs.iter().any(|m| matches!(m, OutExtMsg::RuntimeSend { from_user_script: true, .. })));
         assert!(us_yes.ctx.out_ext_msgs.iter().any(|m| matches!(m, OutExtMsg::PortConnect { from_user_script: true, .. })));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pass2_wave2_mouse_events_postmessage_gesture_async_exec_and_webrequest() {
+        let doc = Rc::new(RefCell::new(html::parse_html(
+            r##"<html><body>
+                <div id="wrap"><button id="btn">Click</button></div>
+                <img id="pic" src="/logo.png">
+                <input id="inp" value="hello world">
+            </body></html>"##,
+        )));
+        let btn_id = doc.borrow().get_element_by_id("btn").unwrap();
+        let inp_id = doc.borrow().get_element_by_id("inp").unwrap();
+        let mut bridge = LayoutBridge::default();
+        bridge.image_sizes.insert("https://a.example/logo.png".into(), (320, 180));
+        let bridge = Rc::new(RefCell::new(bridge));
+
+        let mut js = JsEngine::new(Some(doc), "https://a.example/page", None, None);
+        js.set_layout_bridge(bridge.clone());
+
+        js.eval(
+            r##"
+            let lastEv = null;
+            let mouseLog = [];
+            let wheelInfo = '';
+            let focusLog = [];
+            let keyInfo = '';
+            let msgInfo = '';
+            let hashInfo = '';
+            const wrap = document.getElementById('wrap');
+            const btn = document.getElementById('btn');
+            const inp = document.getElementById('inp');
+            btn.addEventListener('mousedown', e => {
+                lastEv = e;
+                mouseLog.push((e instanceof MouseEvent) + ':' + e.clientX + ':' + e.clientY + ':' + e.button + ':' + e.buttons + ':' + e.ctrlKey + ':' + e.isTrusted + ':' + (e.currentTarget === btn));
+            });
+            wrap.addEventListener('mouseenter', () => mouseLog.push('wrap-enter'));
+            btn.addEventListener('mouseenter', () => mouseLog.push('btn-enter'));
+            btn.addEventListener('wheel', e => {
+                wheelInfo = (e instanceof WheelEvent) + ':' + (e instanceof MouseEvent) + ':' + e.deltaX + ':' + e.deltaY + ':' + e.deltaMode;
+            });
+            wrap.addEventListener('focus', () => focusLog.push('wrap-focus'));
+            btn.addEventListener('focus', () => focusLog.push('btn-focus'));
+            wrap.addEventListener('focusin', () => focusLog.push('wrap-focusin'));
+            btn.addEventListener('focusin', () => focusLog.push('btn-focusin'));
+            btn.addEventListener('keydown', e => {
+                keyInfo = (e instanceof KeyboardEvent) + ':' + e.key + ':' + e.isTrusted + ':' + (e.timeStamp >= 0);
+            });
+            window.addEventListener('message', e => {
+                msgInfo = (e instanceof MessageEvent) + ':' + e.data + ':' + e.origin + ':' + (e.source === window) + ':' + e.lastEventId;
+            });
+            window.addEventListener('hashchange', e => {
+                hashInfo = e.oldURL + '->' + e.newURL;
+            });
+            "##,
+        ).unwrap();
+
+        let init = MouseEvInit {
+            client_x: 42.0,
+            client_y: 84.0,
+            page_x: 42.0,
+            page_y: 184.0,
+            offset_x: 12.0,
+            offset_y: 14.0,
+            button: 2,
+            buttons: 2,
+            detail: 1,
+            ctrl: true,
+            shift: false,
+            alt: false,
+            meta: false,
+            related_target: None,
+        };
+        js.dispatch_mouse_event(btn_id, "mousedown", &init);
+        js.dispatch_mouse_event(btn_id, "mouseenter", &init);
+        js.dispatch_wheel_event(btn_id, &init, 5.0, -120.0);
+        js.dispatch_focus_event(btn_id, "focus", None);
+        js.dispatch_focus_event(btn_id, "focusin", Some(inp_id));
+        js.dispatch_keyboard_event(btn_id, "keydown", "Enter", "Enter", false, false, false);
+        js.dispatch_hashchange("https://a.example/page#a", "https://a.example/page#b");
+
+        let dom_check = js.eval(
+            r##"
+            window.postMessage('hi', '*');
+            const winRefs = [window.top === window, window.parent === window, window.frames === window, window.frameElement === null, window.opener === null].join(',');
+            const pic = document.getElementById('pic');
+            const picInfo = pic.naturalWidth + 'x' + pic.naturalHeight + ':' + pic.complete;
+            inp.setSelectionRange(2, 7);
+            const sel1 = inp.selectionStart + ':' + inp.selectionEnd;
+            inp.selectionStart = 3;
+            inp.selectionEnd = 9;
+            const sel2 = inp.selectionStart + ':' + inp.selectionEnd;
+            [
+                mouseLog.join('|'),
+                lastEv.currentTarget === null,
+                wheelInfo,
+                focusLog.join(','),
+                keyInfo,
+                winRefs,
+                picInfo,
+                sel1,
+                sel2,
+                hashInfo,
+            ].join(' || ');
+            "##,
+        ).unwrap();
+        assert_eq!(
+            dom_check.to_str_val(),
+            "true:42:84:2:2:true:true:true|btn-enter || true || true:true:5:-120:0 || btn-focus,btn-focusin,wrap-focusin || true:Enter:true:true || true,true,true,true,true || 320x180:true || 2:7 || 3:9 || https://a.example/page#a->https://a.example/page#b"
+        );
+        assert_eq!(bridge.borrow().input_selection.get(&inp_id).copied(), Some((3, 9)));
+        assert_eq!(js.eval("msgInfo").unwrap().to_str_val(), "true:hi:https://a.example:true:");
+
+        js.ctx.out_actions.clear();
+        assert_eq!(js.eval("window.open('/blocked') === null").unwrap().to_str_val(), "true");
+        js.eval("window.close()").unwrap();
+        assert!(js.ctx.out_actions.is_empty());
+
+        js.set_user_gesture(true);
+        assert_eq!(js.eval("window.open('/ok') !== null").unwrap().to_str_val(), "true");
+        assert!(js.ctx.out_actions.iter().any(|a| matches!(a, OutAction::OpenTab(u) if u == "https://a.example/ok")));
+        js.set_opened_by_script(true);
+        js.eval("window.close()").unwrap();
+        assert!(js.ctx.out_actions.iter().any(|a| matches!(a, OutAction::CloseTab)));
+
+        let imm = js.eval_ext_script_async("(async () => 42)()", 101).unwrap().unwrap();
+        assert_eq!(imm.as_f64(), Some(42.0));
+        assert!(js.eval_ext_script_async("new Promise(r => setTimeout(() => r(99), 5))", 102).is_none());
+        js.tick_timers(Instant::now() + Duration::from_millis(10));
+        let done = js.ctx.out_ext_msgs.iter().find_map(|m| match m {
+            OutExtMsg::ScriptEvalDone { reply_id: 102, res: Ok(v) } => v.as_f64(),
+            _ => None,
+        });
+        assert_eq!(done, Some(99.0));
+
+        let tmp = std::env::temp_dir().join(format!("madify-w2-p2-{}", std::process::id()));
+        let ext_dir = tmp.join("ext_w2p2");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"W2P2","version":"1.0","permissions":["webRequest","declarativeNetRequest","tabs","windows","webNavigation"]}"#,
+        ).unwrap();
+        let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        rt.sync(&[("ext_w2p2".into(), ext_dir, true, false)]);
+        rt.update_tabs(vec![crate::web::ext_runtime::TabSnap {
+            id: 3, index: 0, window_id: 1, active: true, url: "https://example.com/".into(),
+            ..crate::web::ext_runtime::TabSnap::default()
+        }]);
+
+        let mut bg = JsEngine::new(None, "chrome-extension://ext_w2p2/bg.js", Some(rt.clone()), Some("ext_w2p2"));
+        let ext_check = bg.eval(
+            r##"
+            const wrCb = () => {};
+            chrome.webRequest.onBeforeRequest.addListener(wrCb, { urls: ['*://example.com/*'], types: ['xmlhttprequest'] });
+            const a = new Audio('https://cdn.example/beep.mp3');
+            const pPlay = a.play();
+            a.pause();
+            a.load();
+            let winTabs = -1;
+            chrome.windows.get(1, { populate: true }, w => { winTabs = w.tabs.length; });
+            let platOs = '';
+            chrome.runtime.getPlatformInfo(p => { platOs = p.os; });
+            let reOk = false;
+            chrome.declarativeNetRequest.isRegexSupported({ regex: '^https://a\\.b$' }, r => { reOk = r.isSupported; });
+            let actEn = true;
+            let actGlob = false;
+            chrome.action.disable(3);
+            chrome.action.isEnabled(3, v => { actEn = v; });
+            chrome.action.isEnabled(v => { actGlob = v; });
+            const pTab = chrome.tabs.connect(3, { name: 'bg2tab' });
+            pTab.postMessage({ ping: 1 });
+            const hasAll = [
+                chrome.declarativeNetRequest.RuleActionType.BLOCK === 'block',
+                chrome.declarativeNetRequest.ResourceType.XMLHTTPREQUEST === 'xmlhttprequest',
+                chrome.declarativeNetRequest.HeaderOperation.SET === 'set',
+                chrome.declarativeNetRequest.DomainType.FIRST_PARTY === 'firstParty',
+                chrome.pageAction === chrome.action,
+                Boolean(chrome.webNavigation.onHistoryStateUpdated && chrome.webNavigation.onReferenceFragmentUpdated && chrome.webNavigation.onErrorOccurred),
+                Boolean(chrome.tabs.onMoved && chrome.tabs.onZoomChange && chrome.tabs.duplicate && chrome.tabs.move && chrome.tabs.discard && chrome.tabs.getZoom && chrome.tabs.setZoom && chrome.tabs.detectLanguage),
+                Boolean(chrome.permissions.onAdded && chrome.permissions.onRemoved),
+                Boolean(chrome.runtime.reload && chrome.action.openPopup),
+                pPlay instanceof Promise,
+            ].every(Boolean);
+            [hasAll, winTabs, platOs, reOk, actEn, actGlob].join('|');
+            "##,
+        ).unwrap();
+        assert_eq!(ext_check.to_str_val(), "true|1|win|true|false|true");
+        assert!(rt.has_web_request_listeners("onBeforeRequest"));
+        assert!(bg.ctx.out_ext_msgs.iter().any(|m| matches!(m, OutExtMsg::PortMessage { from_bg: true, .. })));
+        bg.eval("chrome.webRequest.onBeforeRequest.removeListener(wrCb);").unwrap();
+        assert!(!rt.has_web_request_listeners("onBeforeRequest"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

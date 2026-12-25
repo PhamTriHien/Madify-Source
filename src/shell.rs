@@ -224,7 +224,7 @@ fn read_html(raw: &[u8]) -> Option<Vec<Bookmark>> {
         }
         let title = unescape(text[open + 1..end].split('<').next().unwrap_or("").trim());
         let title = if title.is_empty() { crate::store::host_of(&url).to_string() } else { title };
-        out.push(Bookmark { url, title, folder: join(&path) });
+        out.push(Bookmark { id: 0, url, title, folder: join(&path) });
     }
     Some(out)
 }
@@ -268,7 +268,7 @@ fn read_json(raw: &[u8]) -> Option<Vec<Bookmark>> {
         let url = text("url");
         if url.starts_with("http://") || url.starts_with("https://") {
             let title = if text("name").is_empty() { crate::store::host_of(url) } else { text("name") };
-            out.push(Bookmark { url: url.into(), title: title.into(), folder: join(path) });
+            out.push(Bookmark { id: 0, url: url.into(), title: title.into(), folder: join(path) });
         }
         for c in v.get("children").and_then(|c| c.as_array()).into_iter().flatten() {
             if path.len() >= 64 {

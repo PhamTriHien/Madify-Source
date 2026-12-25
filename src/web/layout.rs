@@ -122,7 +122,7 @@ pub enum BoxKind {
     Video { node: NodeId, src: String, poster: Option<String>, controls: bool },
     Audio { node: NodeId, src: String },
     Canvas { node: NodeId },
-    Input { value: String, placeholder: String, password: bool, focused: bool, multiline: bool },
+    Input { value: String, placeholder: String, password: bool, focused: bool, multiline: bool, input_kind: u8 },
     Button { label: String },
     Checkbox { checked: bool, radio: bool },
     Select { selected_label: String },
@@ -1111,7 +1111,7 @@ fn layout_block(
 
     if elem_tag == "img" {
         let e = doc.elem(id).unwrap();
-        let src = e.get_attr("src").unwrap_or("").to_string();
+        let src = doc.effective_img_src(id, 1.0).unwrap_or_default();
         let alt = e.get_attr("alt").unwrap_or("").to_string();
         let (iw, ih) = compute_img_size(st, &src, avail_w, avail_h, ctx.img_sizes);
         let pad_x = st.padding.left + st.padding.right + st.border_width.left + st.border_width.right;
@@ -1589,8 +1589,8 @@ fn intrinsic_width(
     if let Some(e) = doc.elem(id) {
         match e.tag.as_str() {
             "img" => {
-                let src = e.get_attr("src").unwrap_or("");
-                return (compute_img_size(st, src, avail_w, None, img_sizes).0 + pad_b).min(avail_w.max(0.0));
+                let src = doc.effective_img_src(id, 1.0).unwrap_or_default();
+                return (compute_img_size(st, &src, avail_w, None, img_sizes).0 + pad_b).min(avail_w.max(0.0));
             }
             "svg" => {
                 let (nw, nh) = svg_intrinsic_size(doc, id, st, avail_w, None);
@@ -1617,6 +1617,12 @@ fn intrinsic_width(
                     let label = if e.value.is_empty() { "Submit" } else { e.value.as_str() };
                     let (tw, _) = metrics.measure(label, st.font_size, false, false, false, &st.font_family);
                     return (tw + 24.0).max(56.0);
+                }
+                if kind == "color" {
+                    return 44.0;
+                }
+                if kind == "range" {
+                    return 150.0;
                 }
                 return 210.0;
             }
@@ -2721,19 +2727,31 @@ fn build_form_control_box(
                     BoxKind::Button { label },
                 ));
             }
-            let w = resolve_opt_len_calc(st.width, st.width_calc.as_ref(), Some(cb.w)).unwrap_or(210.0);
-            let h = resolve_opt_len_calc(st.height, st.height_calc.as_ref(), None)
-                .unwrap_or(st.font_size * 1.4 + 10.0);
+            let (input_kind, def_w, def_h) = match kind.as_str() {
+                "range" => (1u8, 150.0, 24.0),
+                "color" => (2u8, 44.0, 28.0),
+                _ => (0u8, 210.0, st.font_size * 1.4 + 10.0),
+            };
+            let w = resolve_opt_len_calc(st.width, st.width_calc.as_ref(), Some(cb.w)).unwrap_or(def_w);
+            let h = resolve_opt_len_calc(st.height, st.height_calc.as_ref(), None).unwrap_or(def_h);
+            let placeholder = if input_kind == 1 {
+                let min_s = e.get_attr("min").map(str::trim).filter(|s| !s.is_empty()).unwrap_or("0");
+                let max_s = e.get_attr("max").map(str::trim).filter(|s| !s.is_empty()).unwrap_or("100");
+                format!("{min_s}:{max_s}")
+            } else {
+                e.get_attr("placeholder").unwrap_or("").to_string()
+            };
             Some(LayoutBox::leaf(
                 id,
                 RectF { x: 0.0, y: 0.0, w, h },
                 st.clone(),
                 BoxKind::Input {
                     value: e.value.clone(),
-                    placeholder: e.get_attr("placeholder").unwrap_or("").to_string(),
+                    placeholder,
                     password: kind == "password",
                     focused: ctx.focused == Some(id),
                     multiline: false,
+                    input_kind,
                 },
             ))
         }
@@ -2750,6 +2768,7 @@ fn build_form_control_box(
                     password: false,
                     focused: ctx.focused == Some(id),
                     multiline: true,
+                    input_kind: 0,
                 },
             ))
         }
@@ -2848,7 +2867,7 @@ fn collect_inline_elem(
 
     match e.tag.as_str() {
         "img" => {
-            let src = e.get_attr("src").unwrap_or("").to_string();
+            let src = doc.effective_img_src(id, 1.0).unwrap_or_default();
             let alt = e.get_attr("alt").unwrap_or("").to_string();
             let (w, h) = compute_img_size(st, &src, cb.w, None, ctx.img_sizes);
             out.push(InlineItem::Leaf(LayoutBox::leaf(
@@ -3591,12 +3610,12 @@ fn hit_test_inner(
             is_checkbox: false,
             is_select: false,
         }),
-        BoxKind::Input { .. } => Some(HitInfo {
+        BoxKind::Input { input_kind, .. } => Some(HitInfo {
             node: root.node,
             link_href: None,
             link_node: None,
             image_src: None,
-            cursor: CursorKind::Text,
+            cursor: if *input_kind == 0 { CursorKind::Text } else { CursorKind::Pointer },
             box_rect: screen_rect,
             is_input: true,
             is_button: false,
@@ -4326,5 +4345,50 @@ mod tests {
         assert!(matches!(fr.kind, BoxKind::Container));
         assert!((fr.rect.w - 302.0).abs() < 0.5 || (fr.rect.w - 300.0).abs() < 0.5);
         assert!((fr.rect.h - 152.0).abs() < 0.5 || (fr.rect.h - 150.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn wave1b_pass2_picture_img_and_range_color_inputs() {
+        let doc = html::parse_html(
+            r##"<body style="margin:0;">
+              <picture>
+                <source type="image/webp" srcset="blk.webp 1x, blk2.webp 2x">
+                <img id="blk-img" style="display:block;" src="blk.jpg">
+              </picture>
+              <p><img id="inl-img" srcset="inl1.png 1x, inl2.png 2x" src="inl.jpg"></p>
+              <input id="rng" type="range" min="10" max="50" value="30">
+              <input id="clr" type="color" value="#ff00aa">
+            </body>"##,
+        );
+        let styles = css::compute_styles(&doc, &[], false, 1000.0, 600.0, None, None);
+        let (root, _) = build_layout(&doc, &styles, 1000.0, 600.0, 1.0, None, &FixedMetrics, &HashMap::new());
+
+        fn find_box<'a>(r: &'a LayoutBox, nid: NodeId) -> Option<&'a LayoutBox> {
+            if r.node == nid {
+                return Some(r);
+            }
+            for c in &r.children {
+                if let Some(x) = find_box(c, nid) {
+                    return Some(x);
+                }
+            }
+            None
+        }
+
+        let blk = find_box(&root, doc.get_element_by_id("blk-img").unwrap()).unwrap();
+        assert!(matches!(&blk.kind, BoxKind::Image { src, .. } if src == "blk.webp"));
+
+        let inl = find_box(&root, doc.get_element_by_id("inl-img").unwrap()).unwrap();
+        assert!(matches!(&inl.kind, BoxKind::Image { src, .. } if src == "inl1.png"));
+
+        let rng = find_box(&root, doc.get_element_by_id("rng").unwrap()).unwrap();
+        assert!(matches!(&rng.kind, BoxKind::Input { input_kind: 1, placeholder, value, .. } if placeholder == "10:50" && value == "30"));
+        assert!((rng.rect.w - 150.0).abs() < 0.5);
+        assert!((rng.rect.h - 24.0).abs() < 0.5);
+
+        let clr = find_box(&root, doc.get_element_by_id("clr").unwrap()).unwrap();
+        assert!(matches!(&clr.kind, BoxKind::Input { input_kind: 2, value, .. } if value == "#ff00aa"));
+        assert!((clr.rect.w - 44.0).abs() < 0.5);
+        assert!((clr.rect.h - 28.0).abs() < 0.5);
     }
 }

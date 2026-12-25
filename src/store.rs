@@ -112,6 +112,8 @@ impl Default for Settings {
 #[derive(Clone, Serialize, Deserialize)]
 #[derive(Default)]
 pub struct Bookmark {
+    #[serde(default)]
+    pub id: u64,
     pub url: String,
     pub title: String,
     /// Nama folder, kosong bila di luar folder. Folder ada selama masih berisi.
@@ -501,7 +503,7 @@ mod tests {
 
     #[test]
     fn folder_bookmark() {
-        let b = |u: &str, f: &str| Bookmark { url: u.into(), title: u.into(), folder: f.into() };
+        let b = |u: &str, f: &str| Bookmark { url: u.into(), title: u.into(), folder: f.into(), ..Default::default() };
         let m = [b("1", ""), b("2", "A"), b("3", "B"), b("4", "A"), b("5", "")];
         assert_eq!(entries(&m, ""), [Entry::Mark(0), Entry::Folder(1, 2), Entry::Folder(2, 1), Entry::Mark(4)]);
         assert_eq!(entries(&m, "A"), [Entry::Up, Entry::Mark(1), Entry::Mark(3)]);

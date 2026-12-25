@@ -519,7 +519,7 @@ pub fn adapt(dir: &Path, known: bool) -> std::io::Result<()> {
     if !own.is_empty() && name != WORKER {
         // Pembungkusnya di folder yang sama, supaya alamat relatif di dalam kode ekstensi tidak berubah.
         let url = Value::from(format!("./{}", name.replace('%', "%25").replace('#', "%23").replace('?', "%3F")));
-        let code = if m["background"]["type"] == "module" {
+        let code = if m["background"]["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("module")) {
             format!("import \"/madify-ekstensi.js\";\nimport {url};\n")
         } else {
             format!("importScripts(\"/madify-ekstensi.js\", {url});\n")
@@ -784,6 +784,9 @@ mod tests {
         adapt(&dir, true).unwrap();
         assert_eq!(json(&dir.join("manifest.json")).unwrap()["version"], "0.1");
         assert_eq!(std::fs::read_to_string(dir.join("madify-latar.js")).unwrap(), "import \"/madify-ekstensi.js\";\nimport \"./b.js\";\n");
+        manifest(r#"{"manifest_version":3,"background":{"service_worker":"c.js","type":"MODULE"}}"#);
+        adapt(&dir, false).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("madify-latar.js")).unwrap(), "import \"/madify-ekstensi.js\";\nimport \"./c.js\";\n");
         assert!(!read(&dir).unwrap().click);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!((bump("1.2").as_str(), bump("1.2.3.4").as_str()), ("1.2.1", "1.2.3.5"));

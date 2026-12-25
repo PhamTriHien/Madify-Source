@@ -212,10 +212,13 @@ pub struct StoredCookie {
     pub expires_epoch: Option<u64>,
 }
 
+type CookieChangeCallback = Arc<dyn Fn(Value) + Send + Sync>;
+
 #[derive(Default)]
 pub struct CookieJar {
     cookies: Mutex<Vec<StoredCookie>>,
     file: Option<PathBuf>,
+    on_change: Mutex<Option<CookieChangeCallback>>,
 }
 
 impl CookieJar {
@@ -230,35 +233,75 @@ impl CookieJar {
         Arc::new(Self {
             cookies: Mutex::new(initial),
             file: persist_path,
+            on_change: Mutex::new(None),
         })
     }
 
+    #[allow(dead_code)]
+    pub fn set_on_change(&self, cb: Arc<dyn Fn(Value) + Send + Sync>) {
+        if let Ok(mut slot) = self.on_change.lock() {
+            *slot = Some(cb);
+        }
+    }
+
+    fn emit_changes(&self, events: Vec<(bool, &'static str, StoredCookie)>) {
+        if events.is_empty() {
+            return;
+        }
+        let cb = self.on_change.lock().ok().and_then(|g| g.clone());
+        let Some(cb) = cb else { return };
+        for (removed, cause, cookie) in events {
+            cb(json!({
+                "removed": removed,
+                "cause": cause,
+                "cookie": cookie_to_json(&cookie),
+            }));
+        }
+    }
+
     pub fn header_for(&self, url: &ParsedUrl) -> String {
-        self.header_for_inner(url, true)
+        self.header_for_inner(url, true, None, true, true)
     }
 
     pub fn header_for_js(&self, url: &str) -> String {
         let Some(u) = ParsedUrl::parse(url) else { return String::new() };
-        self.header_for_inner(&u, false)
+        self.header_for_inner(&u, false, Some(&u), false, true)
     }
 
-    fn header_for_inner(&self, url: &ParsedUrl, include_http_only: bool) -> String {
-        let Ok(mut g) = self.cookies.lock() else { return String::new() };
-        if self.evict_expired(&mut g, now_epoch_secs()) {
-            self.save_locked(&g);
-        }
-        let secure = url.scheme == "https";
-        let path = if url.path.is_empty() { "/" } else { &url.path };
-        g.iter()
-            .filter(|c| {
-                cookie_domain_matches(&url.host, c)
-                    && path_matches(path, &c.path)
-                    && (!c.secure || secure)
-                    && (include_http_only || !c.http_only)
-            })
-            .map(|c| format!("{}={}", c.name, c.value))
-            .collect::<Vec<_>>()
-            .join("; ")
+    fn header_for_inner(
+        &self,
+        url: &ParsedUrl,
+        include_http_only: bool,
+        initiator: Option<&ParsedUrl>,
+        is_top_nav: bool,
+        is_safe_method: bool,
+    ) -> String {
+        let mut events = Vec::new();
+        let header = {
+            let Ok(mut g) = self.cookies.lock() else { return String::new() };
+            let expired = self.evict_expired(&mut g, now_epoch_secs());
+            if !expired.is_empty() {
+                self.save_locked(&g);
+                for c in expired {
+                    events.push((true, "expired", c));
+                }
+            }
+            let secure = url.scheme == "https";
+            let path = if url.path.is_empty() { "/" } else { &url.path };
+            g.iter()
+                .filter(|c| {
+                    cookie_domain_matches(&url.host, c)
+                        && path_matches(path, &c.path)
+                        && (!c.secure || secure)
+                        && (include_http_only || !c.http_only)
+                        && same_site_allows(c, url, initiator, is_top_nav, is_safe_method)
+                })
+                .map(|c| format!("{}={}", c.name, c.value))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        self.emit_changes(events);
+        header
     }
 
     pub fn set_from_document(&self, url: &str, raw: &str) {
@@ -283,9 +326,15 @@ impl CookieJar {
                 }
             }
         }
+        let mut events = Vec::new();
+        let mut blocked = false;
         if let Ok(mut g) = self.cookies.lock() {
-            if self.evict_expired(&mut g, now_epoch_secs()) {
+            let expired = self.evict_expired(&mut g, now_epoch_secs());
+            if !expired.is_empty() {
                 self.save_locked(&g);
+                for c in expired {
+                    events.push((true, "expired", c));
+                }
             }
             if g.iter().any(|c| {
                 cookie_domain_matches(&parsed.host, c)
@@ -293,40 +342,62 @@ impl CookieJar {
                     && c.http_only
                     && (path_matches(req_path, &c.path) || path_matches(&target_path, &c.path))
             }) {
-                return;
+                blocked = true;
             }
+        }
+        self.emit_changes(events);
+        if blocked {
+            return;
         }
         self.ingest_set_cookie(&parsed, raw);
     }
 
     pub fn ext_get(&self, url: &str, name: &str) -> Option<Value> {
         let u = ParsedUrl::parse(url)?;
-        let mut g = self.cookies.lock().ok()?;
-        if self.evict_expired(&mut g, now_epoch_secs()) {
-            self.save_locked(&g);
-        }
-        let path = if u.path.is_empty() { "/" } else { &u.path };
-        g.iter()
-            .find(|c| cookie_domain_matches(&u.host, c) && path_matches(path, &c.path) && c.name == name)
-            .map(cookie_to_json)
+        let mut events = Vec::new();
+        let found = {
+            let mut g = self.cookies.lock().ok()?;
+            let expired = self.evict_expired(&mut g, now_epoch_secs());
+            if !expired.is_empty() {
+                self.save_locked(&g);
+                for c in expired {
+                    events.push((true, "expired", c));
+                }
+            }
+            let path = if u.path.is_empty() { "/" } else { &u.path };
+            g.iter()
+                .find(|c| cookie_domain_matches(&u.host, c) && path_matches(path, &c.path) && c.name == name)
+                .map(cookie_to_json)
+        };
+        self.emit_changes(events);
+        found
     }
 
     pub fn ext_get_all(&self, url: Option<&str>, domain: Option<&str>, name: Option<&str>) -> Vec<Value> {
         let parsed_url = url.and_then(ParsedUrl::parse);
-        let Ok(mut g) = self.cookies.lock() else { return Vec::new() };
-        if self.evict_expired(&mut g, now_epoch_secs()) {
-            self.save_locked(&g);
-        }
-        g.iter()
-            .filter(|c| {
-                parsed_url.as_ref().is_none_or(|u| {
-                    let path = if u.path.is_empty() { "/" } else { &u.path };
-                    cookie_domain_matches(&u.host, c) && path_matches(path, &c.path)
-                }) && domain.is_none_or(|d| domain_matches(&c.domain, d))
-                    && name.is_none_or(|n| c.name == n)
-            })
-            .map(cookie_to_json)
-            .collect()
+        let mut events = Vec::new();
+        let list = {
+            let Ok(mut g) = self.cookies.lock() else { return Vec::new() };
+            let expired = self.evict_expired(&mut g, now_epoch_secs());
+            if !expired.is_empty() {
+                self.save_locked(&g);
+                for c in expired {
+                    events.push((true, "expired", c));
+                }
+            }
+            g.iter()
+                .filter(|c| {
+                    parsed_url.as_ref().is_none_or(|u| {
+                        let path = if u.path.is_empty() { "/" } else { &u.path };
+                        cookie_domain_matches(&u.host, c) && path_matches(path, &c.path)
+                    }) && domain.is_none_or(|d| domain_matches(&c.domain, d))
+                        && name.is_none_or(|n| c.name == n)
+                })
+                .map(cookie_to_json)
+                .collect()
+        };
+        self.emit_changes(events);
+        list
     }
 
     pub fn ext_set(&self, val: &Value) {
@@ -357,32 +428,75 @@ impl CookieJar {
         });
     }
 
-    pub fn ext_remove(&self, url: &str, name: &str) {
-        let Some(u) = ParsedUrl::parse(url) else { return };
+    pub fn ext_remove(&self, url: &str, name: &str) -> Option<Value> {
+        let u = ParsedUrl::parse(url)?;
+        let req_path = if u.path.is_empty() { "/" } else { &u.path };
+        let mut events = Vec::new();
+        let mut removed_json = None;
         if let Ok(mut g) = self.cookies.lock() {
-            g.retain(|c| !(cookie_domain_matches(&u.host, c) && c.name == name));
-            self.evict_expired(&mut g, now_epoch_secs());
+            for c in self.evict_expired(&mut g, now_epoch_secs()) {
+                events.push((true, "expired", c));
+            }
+            let mut kept = Vec::with_capacity(g.len());
+            for c in g.drain(..) {
+                if cookie_domain_matches(&u.host, &c) && path_matches(req_path, &c.path) && c.name == name {
+                    if removed_json.is_none() {
+                        removed_json = Some(cookie_to_json(&c));
+                    }
+                    events.push((true, "explicit", c));
+                } else {
+                    kept.push(c);
+                }
+            }
+            *g = kept;
             self.save_locked(&g);
         }
+        self.emit_changes(events);
+        removed_json
     }
 
     pub fn set(&self, cookie: StoredCookie) {
+        let mut events = Vec::new();
         if let Ok(mut g) = self.cookies.lock() {
             let now = now_epoch_secs();
-            self.evict_expired(&mut g, now);
-            g.retain(|c| !(c.domain == cookie.domain && c.path == cookie.path && c.name == cookie.name));
+            for c in self.evict_expired(&mut g, now) {
+                events.push((true, "expired", c));
+            }
+            let mut kept = Vec::with_capacity(g.len());
+            let mut replaced = Vec::new();
+            for c in g.drain(..) {
+                if c.domain == cookie.domain && c.path == cookie.path && c.name == cookie.name {
+                    replaced.push(c);
+                } else {
+                    kept.push(c);
+                }
+            }
+            *g = kept;
             if !cookie.name.is_empty() && !is_expired(&cookie, now) {
+                for old in replaced {
+                    events.push((true, "overwrite", old));
+                }
+                events.push((false, "explicit", cookie.clone()));
                 g.push(cookie);
+            } else {
+                for old in replaced {
+                    events.push((true, "expired", old));
+                }
             }
             self.save_locked(&g);
         }
+        self.emit_changes(events);
     }
 
     pub fn clear(&self) {
+        let mut events = Vec::new();
         if let Ok(mut g) = self.cookies.lock() {
-            g.clear();
+            for c in g.drain(..) {
+                events.push((true, "explicit", c));
+            }
             self.save_locked(&g);
         }
+        self.emit_changes(events);
     }
 
     pub fn ingest_set_cookie(&self, url: &ParsedUrl, raw: &str) {
@@ -434,14 +548,33 @@ impl CookieJar {
                 }
             }
         }
+        if same_site
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("no_restriction"))
+            && !secure
+        {
+            return;
+        }
         let expires_epoch = if max_age_set { max_age_exp } else { expires_attr };
         let expired = expires_epoch.is_some_and(|exp| exp <= now);
         if expired {
+            let mut events = Vec::new();
             if let Ok(mut g) = self.cookies.lock() {
-                g.retain(|c| !(c.domain == domain && c.path == path && c.name == name));
-                self.evict_expired(&mut g, now);
+                let mut kept = Vec::with_capacity(g.len());
+                for c in g.drain(..) {
+                    if c.domain == domain && c.path == path && c.name == name {
+                        events.push((true, "expired", c));
+                    } else {
+                        kept.push(c);
+                    }
+                }
+                *g = kept;
+                for c in self.evict_expired(&mut g, now) {
+                    events.push((true, "expired", c));
+                }
                 self.save_locked(&g);
             }
+            self.emit_changes(events);
         } else {
             self.set(StoredCookie {
                 domain,
@@ -457,10 +590,18 @@ impl CookieJar {
         }
     }
 
-    fn evict_expired(&self, list: &mut Vec<StoredCookie>, now: u64) -> bool {
-        let before = list.len();
-        list.retain(|c| !is_expired(c, now));
-        list.len() != before
+    fn evict_expired(&self, list: &mut Vec<StoredCookie>, now: u64) -> Vec<StoredCookie> {
+        let mut expired = Vec::new();
+        let mut kept = Vec::with_capacity(list.len());
+        for c in list.drain(..) {
+            if is_expired(&c, now) {
+                expired.push(c);
+            } else {
+                kept.push(c);
+            }
+        }
+        *list = kept;
+        expired
     }
 
     fn save_locked(&self, list: &[StoredCookie]) {
@@ -498,6 +639,7 @@ fn cookie_to_json(c: &StoredCookie) -> Value {
         "hostOnly": c.host_only,
         "sameSite": c.same_site.as_deref().unwrap_or("unspecified"),
         "session": c.expires_epoch.is_none(),
+        "storeId": "0",
     });
     if let Some(exp) = c.expires_epoch {
         obj["expirationDate"] = json!(exp as f64);
@@ -650,6 +792,179 @@ fn is_same_origin(a: &ParsedUrl, b: &ParsedUrl) -> bool {
     a.scheme == b.scheme && a.host.eq_ignore_ascii_case(&b.host) && a.effective_port() == b.effective_port()
 }
 
+fn registrable_site(host: &str) -> String {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    let bare = h.trim_matches(|c| c == '[' || c == ']');
+    if bare.is_empty() || bare == "localhost" || bare.parse::<IpAddr>().is_ok() {
+        return h;
+    }
+    let labels: Vec<&str> = h.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() <= 2 {
+        return labels.join(".");
+    }
+    let last2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    let is_multipart_tld = matches!(
+        last2.as_str(),
+        "co.uk" | "org.uk" | "ac.uk" | "gov.uk"
+            | "com.au" | "net.au" | "org.au"
+            | "co.jp" | "ne.jp" | "or.jp"
+            | "com.cn" | "net.cn" | "org.cn"
+            | "com.vn" | "net.vn" | "org.vn" | "edu.vn" | "gov.vn"
+            | "co.kr" | "com.br" | "com.mx" | "co.in" | "co.nz"
+            | "com.sg" | "com.tw" | "com.hk" | "com.my" | "com.tr"
+            | "com.ua" | "com.ar" | "co.za" | "co.il" | "com.pl"
+            | "co.id" | "or.id" | "web.id" | "go.id" | "ac.id"
+    );
+    let take = if is_multipart_tld && labels.len() >= 3 { 3 } else { 2 };
+    labels[labels.len() - take..].join(".")
+}
+
+fn is_same_site(a: &ParsedUrl, b: &ParsedUrl) -> bool {
+    a.scheme.eq_ignore_ascii_case(&b.scheme)
+        && !a.host.is_empty()
+        && !b.host.is_empty()
+        && registrable_site(&a.host) == registrable_site(&b.host)
+}
+
+fn same_site_allows(
+    c: &StoredCookie,
+    url: &ParsedUrl,
+    initiator: Option<&ParsedUrl>,
+    is_top_nav: bool,
+    is_safe_method: bool,
+) -> bool {
+    let same_site = initiator.is_none_or(|init| is_same_site(init, url));
+    match c.same_site.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        Some("strict") => same_site,
+        Some("none") | Some("no_restriction") => c.secure && url.scheme.eq_ignore_ascii_case("https"),
+        _ => same_site || (is_top_nav && is_safe_method),
+    }
+}
+
+fn build_fetch_metadata_headers(
+    url: &ParsedUrl,
+    method: &str,
+    initiator: Option<&str>,
+    resource_type: &str,
+    extra_headers: &[(String, String)],
+    removed_req: &HashSet<String>,
+) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    let init_parsed = initiator.and_then(ParsedUrl::parse);
+    let rt = resource_type.to_ascii_lowercase();
+    if let Some(ref init) = init_parsed {
+        if matches!(init.scheme.as_str(), "http" | "https")
+            && !(init.scheme == "https" && url.scheme == "http")
+            && should_inject_default("referer", extra_headers, removed_req)
+        {
+            let referer = sanitize_hdr_val(init.raw.split('#').next().unwrap_or(&init.raw));
+            if !referer.is_empty() {
+                out.push(("Referer", referer));
+            }
+        }
+        if !init.host.is_empty()
+            && matches!(init.scheme.as_str(), "http" | "https" | "chrome-extension")
+            && should_inject_default("origin", extra_headers, removed_req)
+        {
+            let is_get_or_head = method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD");
+            let is_xhr_fetch = matches!(rt.as_str(), "fetch" | "xhr" | "xmlhttprequest");
+            if !is_get_or_head || (is_xhr_fetch && !is_same_origin(init, url)) {
+                let origin = sanitize_hdr_val(&init.origin());
+                if !origin.is_empty() {
+                    out.push(("Origin", origin));
+                }
+            }
+        }
+    }
+    if should_inject_default("sec-fetch-site", extra_headers, removed_req) {
+        let site = match init_parsed.as_ref() {
+            None => "none",
+            Some(init) if init.host.is_empty() => "none",
+            Some(init) if is_same_origin(init, url) => "same-origin",
+            Some(init) if is_same_site(init, url) => "same-site",
+            Some(_) => "cross-site",
+        };
+        out.push(("Sec-Fetch-Site", site.to_string()));
+    }
+    if should_inject_default("sec-fetch-mode", extra_headers, removed_req) {
+        let mode = match rt.as_str() {
+            "main_frame" | "sub_frame" | "document" => "navigate",
+            "xmlhttprequest" | "xhr" | "fetch" | "font" => "cors",
+            _ => "no-cors",
+        };
+        out.push(("Sec-Fetch-Mode", mode.to_string()));
+    }
+    if should_inject_default("sec-fetch-dest", extra_headers, removed_req) {
+        let dest = match rt.as_str() {
+            "main_frame" | "sub_frame" | "document" => "document",
+            "script" => "script",
+            "stylesheet" | "style" => "style",
+            "image" => "image",
+            "font" => "font",
+            "media" | "video" | "audio" => "media",
+            _ => "empty",
+        };
+        out.push(("Sec-Fetch-Dest", dest.to_string()));
+    }
+    out
+}
+
+type WebRequestSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
+
+fn web_request_sink() -> &'static Mutex<Option<WebRequestSink>> {
+    static SINK: OnceLock<Mutex<Option<WebRequestSink>>> = OnceLock::new();
+    SINK.get_or_init(|| Mutex::new(None))
+}
+
+#[allow(dead_code)]
+pub fn set_web_request_sink(sink: Option<Arc<dyn Fn(&str, Value) + Send + Sync>>) {
+    if let Ok(mut g) = web_request_sink().lock() {
+        *g = sink;
+    }
+}
+
+fn next_web_request_id() -> String {
+    static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed).to_string()
+}
+
+fn now_epoch_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
+}
+
+fn headers_to_wr_json(headers: &[(String, String)]) -> Value {
+    Value::Array(
+        headers
+            .iter()
+            .map(|(k, v)| json!({ "name": k, "value": v }))
+            .collect(),
+    )
+}
+
+fn net_err_name(code: i32) -> &'static str {
+    match code {
+        ERR_DNS => "net::ERR_NAME_NOT_RESOLVED",
+        ERR_TIMEOUT => "net::ERR_TIMED_OUT",
+        ERR_TLS => "net::ERR_CERT_AUTHORITY_INVALID",
+        ERR_BLOCKED => "net::ERR_BLOCKED_BY_CLIENT",
+        _ => "net::ERR_FAILED",
+    }
+}
+
+fn emit_web_request(ext: Option<&ExtRuntime>, event: &str, build_details: impl FnOnce() -> Value) {
+    let Some(ext_rt) = ext else { return };
+    if !ext_rt.has_web_request_listeners(event) {
+        return;
+    }
+    let sink = web_request_sink().lock().ok().and_then(|g| g.clone());
+    if let Some(cb) = sink {
+        cb(event, build_details());
+    }
+}
+
 fn apply_header_ops(headers: &mut Vec<(String, String)>, ops: &[DnrHeaderOp]) {
     for op in ops {
         let name = op.header.trim();
@@ -667,7 +982,9 @@ fn apply_header_ops(headers: &mut Vec<(String, String)>, ops: &[DnrHeaderOp]) {
             }
             "append" => {
                 let val = op.value.clone().unwrap_or_default();
-                if let Some((_, existing)) = headers.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                if name.eq_ignore_ascii_case("set-cookie") {
+                    headers.push(("set-cookie".to_string(), val));
+                } else if let Some((_, existing)) = headers.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
                     if !existing.is_empty() && !val.is_empty() {
                         existing.push_str(", ");
                     }
@@ -984,7 +1301,7 @@ fn resolve_doh_wire(doh_url: &str, host: &str, jar: &CookieJar) -> Result<DohAns
     let empty_removed = HashSet::new();
     let query_qtype = |qtype: u16| -> Result<DohAnswer, NetErr> {
         let wire = build_dns_query(host, qtype).ok_or(NetErr { code: ERR_DNS })?;
-        let (resp, _) = winhttp_once(&parsed, "POST", Some(&wire), &hdrs, &empty_removed, &[], jar, false, false, None, Some(6_000))?;
+        let (resp, _) = winhttp_once(&parsed, "POST", Some(&wire), &hdrs, &empty_removed, &[], jar, false, false, None, Some(6_000), None, "other")?;
         if resp.status != 200 {
             return Err(NetErr { code: ERR_DNS });
         }
@@ -1313,6 +1630,7 @@ pub fn fetch(
     let mut body = req.body.clone();
     let mut redirected = false;
     let init_parsed = initiator.and_then(ParsedUrl::parse);
+    let req_id = next_web_request_id();
 
     for _ in 0..=MAX_REDIRECTS {
         let parsed = ParsedUrl::parse(&cur_url).ok_or(NetErr { code: ERR_CONNECT })?;
@@ -1372,6 +1690,9 @@ pub fn fetch(
                 let ext_rt = ext.ok_or(NetErr { code: 404 })?;
                 let ext_id = &parsed.host;
                 let rel = percent_decode(parsed.path.trim_start_matches('/'));
+                if !ext_rt.can_access_resource(ext_id, &rel, initiator) {
+                    return Err(NetErr { code: 403 });
+                }
                 let (raw_bytes, mime) = ext_rt.read_file(ext_id, &rel).ok_or(NetErr { code: 404 })?;
                 let bytes = if mime == "text/css" || rel.to_ascii_lowercase().ends_with(".css") {
                     ext_rt.localize_css(ext_id, &String::from_utf8_lossy(&raw_bytes)).into_bytes()
@@ -1395,17 +1716,53 @@ pub fn fetch(
             _ => return Err(NetErr { code: ERR_CONNECT }),
         }
 
+        emit_web_request(ext, "onBeforeRequest", || {
+            let mut obj = json!({
+                "requestId": req_id,
+                "url": cur_url,
+                "method": method,
+                "type": resource_type,
+                "timeStamp": now_epoch_ms(),
+            });
+            if let Some(init) = initiator {
+                obj["initiator"] = json!(init);
+            }
+            obj
+        });
+
         let mut req_headers = req.headers.clone();
         let mut removed_req: HashSet<String> = HashSet::new();
         let mut resp_header_ops: Vec<DnrHeaderOp> = Vec::new();
         if let Some(ext_rt) = ext {
-            let decision = ext_rt.evaluate_dnr(&cur_url, initiator, resource_type);
+            let decision = ext_rt.evaluate_dnr_ext(&cur_url, initiator, resource_type, None, &method);
             match decision.verdict {
                 DnrVerdict::Block => {
                     on_blocked();
+                    emit_web_request(ext, "onErrorOccurred", || {
+                        json!({
+                            "requestId": req_id,
+                            "url": cur_url,
+                            "method": method,
+                            "type": resource_type,
+                            "timeStamp": now_epoch_ms(),
+                            "error": net_err_name(ERR_BLOCKED),
+                        })
+                    });
                     return Err(NetErr { code: ERR_BLOCKED });
                 }
                 DnrVerdict::Redirect(next) => {
+                    emit_web_request(ext, "onBeforeRedirect", || {
+                        json!({
+                            "requestId": req_id,
+                            "url": cur_url,
+                            "method": method,
+                            "type": resource_type,
+                            "timeStamp": now_epoch_ms(),
+                            "statusCode": 307,
+                            "redirectUrl": next,
+                            "responseHeaders": [],
+                        })
+                    });
                     cur_url = next;
                     redirected = true;
                     continue;
@@ -1414,6 +1771,16 @@ pub fn fetch(
                 DnrVerdict::None => {
                     if adblock && resource_type != "main_frame" && is_blocked(&cur_url) {
                         on_blocked();
+                        emit_web_request(ext, "onErrorOccurred", || {
+                            json!({
+                                "requestId": req_id,
+                                "url": cur_url,
+                                "method": method,
+                                "type": resource_type,
+                                "timeStamp": now_epoch_ms(),
+                                "error": net_err_name(ERR_BLOCKED),
+                            })
+                        });
                         return Err(NetErr { code: ERR_BLOCKED });
                     }
                 }
@@ -1447,6 +1814,29 @@ pub fn fetch(
                     cached.final_url = parsed.raw;
                     cached.redirected = redirected;
                     apply_resp_header_ops(&mut cached, &resp_header_ops);
+                    emit_web_request(ext, "onHeadersReceived", || {
+                        json!({
+                            "requestId": req_id,
+                            "url": cached.final_url,
+                            "method": method,
+                            "type": resource_type,
+                            "timeStamp": now_epoch_ms(),
+                            "statusCode": cached.status,
+                            "responseHeaders": headers_to_wr_json(&cached.headers),
+                        })
+                    });
+                    emit_web_request(ext, "onCompleted", || {
+                        json!({
+                            "requestId": req_id,
+                            "url": cached.final_url,
+                            "method": method,
+                            "type": resource_type,
+                            "timeStamp": now_epoch_ms(),
+                            "statusCode": cached.status,
+                            "responseHeaders": headers_to_wr_json(&cached.headers),
+                            "fromCache": true,
+                        })
+                    });
                     return Ok(cached);
                 }
                 Some(CacheLookup::Stale { etag, last_modified }) => {
@@ -1469,7 +1859,44 @@ pub fn fetch(
             }
         }
 
-        let connect_ip = doh_fallback_target(&parsed, jar)?;
+        emit_web_request(ext, "onBeforeSendHeaders", || {
+            let mut sent_hdrs = req_headers.clone();
+            for (k, v) in build_fetch_metadata_headers(
+                &parsed,
+                &method,
+                initiator,
+                resource_type,
+                &req_headers,
+                &removed_req,
+            ) {
+                sent_hdrs.push((k.to_string(), v));
+            }
+            json!({
+                "requestId": req_id,
+                "url": cur_url,
+                "method": method,
+                "type": resource_type,
+                "timeStamp": now_epoch_ms(),
+                "requestHeaders": headers_to_wr_json(&sent_hdrs),
+            })
+        });
+
+        let connect_ip = match doh_fallback_target(&parsed, jar) {
+            Ok(ip) => ip,
+            Err(e) => {
+                emit_web_request(ext, "onErrorOccurred", || {
+                    json!({
+                        "requestId": req_id,
+                        "url": cur_url,
+                        "method": method,
+                        "type": resource_type,
+                        "timeStamp": now_epoch_ms(),
+                        "error": net_err_name(e.code),
+                    })
+                });
+                return Err(e);
+            }
+        };
 
         match winhttp_once(
             &parsed,
@@ -1483,24 +1910,88 @@ pub fn fetch(
             redirected,
             connect_ip.as_deref(),
             None,
+            initiator,
+            resource_type,
         ) {
-            Ok((mut resp, Some(loc))) => match req.redirect {
-                RedirectMode::Manual => {
-                    apply_resp_header_ops(&mut resp, &resp_header_ops);
-                    return Ok(resp);
-                }
-                RedirectMode::Error => return Err(NetErr { code: ERR_CONNECT }),
-                RedirectMode::Follow => {
-                    let next = parsed.resolve(&loc).ok_or(NetErr { code: ERR_CONNECT })?;
-                    cur_url = next.raw;
-                    redirected = true;
-                    if matches!(resp.status, 301 | 302 | 303) && !matches!(method.as_str(), "GET" | "HEAD") {
-                        method = "GET".into();
-                        body = None;
+            Ok((mut resp, Some(loc))) => {
+                apply_resp_header_ops(&mut resp, &resp_header_ops);
+                emit_web_request(ext, "onHeadersReceived", || {
+                    json!({
+                        "requestId": req_id,
+                        "url": cur_url,
+                        "method": method,
+                        "type": resource_type,
+                        "timeStamp": now_epoch_ms(),
+                        "statusCode": resp.status,
+                        "responseHeaders": headers_to_wr_json(&resp.headers),
+                    })
+                });
+                match req.redirect {
+                    RedirectMode::Manual => {
+                        emit_web_request(ext, "onCompleted", || {
+                            json!({
+                                "requestId": req_id,
+                                "url": resp.final_url,
+                                "method": method,
+                                "type": resource_type,
+                                "timeStamp": now_epoch_ms(),
+                                "statusCode": resp.status,
+                                "responseHeaders": headers_to_wr_json(&resp.headers),
+                                "fromCache": false,
+                            })
+                        });
+                        return Ok(resp);
+                    }
+                    RedirectMode::Error => {
+                        emit_web_request(ext, "onErrorOccurred", || {
+                            json!({
+                                "requestId": req_id,
+                                "url": cur_url,
+                                "method": method,
+                                "type": resource_type,
+                                "timeStamp": now_epoch_ms(),
+                                "error": net_err_name(ERR_CONNECT),
+                            })
+                        });
+                        return Err(NetErr { code: ERR_CONNECT });
+                    }
+                    RedirectMode::Follow => {
+                        let Some(next) = parsed.resolve(&loc) else {
+                            emit_web_request(ext, "onErrorOccurred", || {
+                                json!({
+                                    "requestId": req_id,
+                                    "url": cur_url,
+                                    "method": method,
+                                    "type": resource_type,
+                                    "timeStamp": now_epoch_ms(),
+                                    "error": net_err_name(ERR_CONNECT),
+                                })
+                            });
+                            return Err(NetErr { code: ERR_CONNECT });
+                        };
+                        emit_web_request(ext, "onBeforeRedirect", || {
+                            json!({
+                                "requestId": req_id,
+                                "url": cur_url,
+                                "method": method,
+                                "type": resource_type,
+                                "timeStamp": now_epoch_ms(),
+                                "statusCode": resp.status,
+                                "redirectUrl": next.raw,
+                                "responseHeaders": headers_to_wr_json(&resp.headers),
+                            })
+                        });
+                        cur_url = next.raw;
+                        redirected = true;
+                        if matches!(resp.status, 301 | 302 | 303) && !matches!(method.as_str(), "GET" | "HEAD") {
+                            method = "GET".into();
+                            body = None;
+                        }
                     }
                 }
-            },
+            }
             Ok((mut resp, None)) => {
+                let mut from_cache = false;
                 if use_cache {
                     if sent_conditional && resp.status == 304 {
                         if let Some(mut cached) = http_cache()
@@ -1510,8 +2001,8 @@ pub fn fetch(
                         {
                             cached.final_url = parsed.raw;
                             cached.redirected = redirected;
-                            apply_resp_header_ops(&mut cached, &resp_header_ops);
-                            return Ok(cached);
+                            resp = cached;
+                            from_cache = true;
                         }
                     } else if resp.status == 200 {
                         if let Ok(mut c) = http_cache().lock() {
@@ -1520,11 +2011,56 @@ pub fn fetch(
                     }
                 }
                 apply_resp_header_ops(&mut resp, &resp_header_ops);
+                emit_web_request(ext, "onHeadersReceived", || {
+                    json!({
+                        "requestId": req_id,
+                        "url": resp.final_url,
+                        "method": method,
+                        "type": resource_type,
+                        "timeStamp": now_epoch_ms(),
+                        "statusCode": resp.status,
+                        "responseHeaders": headers_to_wr_json(&resp.headers),
+                    })
+                });
+                emit_web_request(ext, "onCompleted", || {
+                    json!({
+                        "requestId": req_id,
+                        "url": resp.final_url,
+                        "method": method,
+                        "type": resource_type,
+                        "timeStamp": now_epoch_ms(),
+                        "statusCode": resp.status,
+                        "responseHeaders": headers_to_wr_json(&resp.headers),
+                        "fromCache": from_cache,
+                    })
+                });
                 return Ok(resp);
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                emit_web_request(ext, "onErrorOccurred", || {
+                    json!({
+                        "requestId": req_id,
+                        "url": cur_url,
+                        "method": method,
+                        "type": resource_type,
+                        "timeStamp": now_epoch_ms(),
+                        "error": net_err_name(e.code),
+                    })
+                });
+                return Err(e);
+            }
         }
     }
+    emit_web_request(ext, "onErrorOccurred", || {
+        json!({
+            "requestId": req_id,
+            "url": cur_url,
+            "method": method,
+            "type": resource_type,
+            "timeStamp": now_epoch_ms(),
+            "error": "net::ERR_TOO_MANY_REDIRECTS",
+        })
+    });
     Err(NetErr { code: ERR_CONNECT })
 }
 
@@ -1541,6 +2077,8 @@ fn winhttp_once(
     redirected: bool,
     connect_host_override: Option<&str>,
     timeout_ms: Option<i32>,
+    initiator: Option<&str>,
+    resource_type: &str,
 ) -> Result<(HttpResponse, Option<String>), NetErr> {
     unsafe {
         let session = shared_session()?;
@@ -1584,8 +2122,14 @@ fn winhttp_once(
                 hdr_block.push_str(&format!("Host: {}:{port}\r\n", url.host));
             }
         }
+        let init_parsed = initiator.and_then(ParsedUrl::parse);
+        let is_top_nav = resource_type.eq_ignore_ascii_case("main_frame");
+        let is_safe_method = matches!(
+            method.to_ascii_uppercase().as_str(),
+            "GET" | "HEAD" | "OPTIONS" | "TRACE"
+        );
         if send_creds {
-            let cookie_hdr = jar.header_for(url);
+            let cookie_hdr = jar.header_for_inner(url, true, init_parsed.as_ref(), is_top_nav, is_safe_method);
             if !cookie_hdr.is_empty() && should_inject_default("cookie", extra_headers, removed_req) {
                 hdr_block.push_str(&format!("Cookie: {cookie_hdr}\r\n"));
             }
@@ -1609,6 +2153,16 @@ fn winhttp_once(
         }
         if should_inject_default("sec-ch-ua-platform", extra_headers, removed_req) {
             hdr_block.push_str("Sec-CH-UA-Platform: \"Windows\"\r\n");
+        }
+        for (k, v) in build_fetch_metadata_headers(
+            url,
+            method,
+            initiator,
+            resource_type,
+            extra_headers,
+            removed_req,
+        ) {
+            hdr_block.push_str(&format!("{k}: {v}\r\n"));
         }
         for (k, v) in extra_headers {
             if k.eq_ignore_ascii_case("accept-encoding") {
@@ -1851,6 +2405,7 @@ fn emit_ws(cb: &Arc<Mutex<Box<dyn Fn(WsEvent) + Send>>>, evt: WsEvent) {
     }
 }
 
+#[cfg(test)]
 pub fn spawn_websocket(
     url: &str,
     protocols: &[String],
@@ -1858,7 +2413,19 @@ pub fn spawn_websocket(
     cookie: Option<&str>,
     on_event: Box<dyn Fn(WsEvent) + Send>,
 ) -> mpsc::Sender<WsOut> {
-    let parsed = match ParsedUrl::parse(url) {
+    spawn_websocket_with_ext(url, protocols, origin, cookie, on_event, None, None)
+}
+
+pub fn spawn_websocket_with_ext(
+    url: &str,
+    protocols: &[String],
+    origin: Option<&str>,
+    cookie: Option<&str>,
+    on_event: Box<dyn Fn(WsEvent) + Send>,
+    ext: Option<Arc<ExtRuntime>>,
+    tab_id: Option<u64>,
+) -> mpsc::Sender<WsOut> {
+    let mut parsed = match ParsedUrl::parse(url) {
         Some(p) if !p.host.is_empty() && matches!(p.scheme.as_str(), "ws" | "wss") => p,
         _ => {
             on_event(WsEvent::Error("Invalid WebSocket URL".into()));
@@ -1866,7 +2433,52 @@ pub fn spawn_websocket(
             return tx;
         }
     };
-    if NET_ADBLOCK.load(Ordering::Relaxed) && is_blocked(&parsed.raw) {
+    let mut dnr_allowed = false;
+    let mut dnr_req_ops: Vec<DnrHeaderOp> = Vec::new();
+    if let Some(ref ext_rt) = ext {
+        let mut cur_url = parsed.raw.clone();
+        let mut redirected_ok = false;
+        for _ in 0..=MAX_REDIRECTS {
+            let decision = ext_rt.evaluate_dnr_ext(&cur_url, origin, "websocket", tab_id, "GET");
+            match decision.verdict {
+                DnrVerdict::Block => {
+                    record_blocked();
+                    on_event(WsEvent::Error("WebSocket blocked".into()));
+                    let (tx, _rx) = mpsc::channel();
+                    return tx;
+                }
+                DnrVerdict::Redirect(next) => match ParsedUrl::parse(&next) {
+                    Some(p) if !p.host.is_empty() && matches!(p.scheme.as_str(), "ws" | "wss") => {
+                        cur_url = p.raw.clone();
+                        parsed = p;
+                        continue;
+                    }
+                    _ => {
+                        on_event(WsEvent::Error("Invalid WebSocket redirect URL".into()));
+                        let (tx, _rx) = mpsc::channel();
+                        return tx;
+                    }
+                },
+                DnrVerdict::Allow => {
+                    dnr_allowed = true;
+                    dnr_req_ops = decision.req_headers;
+                    redirected_ok = true;
+                    break;
+                }
+                DnrVerdict::None => {
+                    dnr_req_ops = decision.req_headers;
+                    redirected_ok = true;
+                    break;
+                }
+            }
+        }
+        if !redirected_ok {
+            on_event(WsEvent::Error("Too many WebSocket redirects".into()));
+            let (tx, _rx) = mpsc::channel();
+            return tx;
+        }
+    }
+    if !dnr_allowed && NET_ADBLOCK.load(Ordering::Relaxed) && is_blocked(&parsed.raw) {
         record_blocked();
         on_event(WsEvent::Error("WebSocket blocked".into()));
         let (tx, _rx) = mpsc::channel();
@@ -1945,14 +2557,25 @@ pub fn spawn_websocket(
                     hdrs.push_str(&format!("Host: {}:{port}\r\n", parsed.host));
                 }
             }
+            let mut ws_hdrs: Vec<(String, String)> = Vec::new();
             if let Some(o) = &origin_hdr {
-                hdrs.push_str(&format!("Origin: {o}\r\n"));
+                ws_hdrs.push(("Origin".into(), o.clone()));
             }
             if let Some(c) = &cookie_hdr {
-                hdrs.push_str(&format!("Cookie: {c}\r\n"));
+                ws_hdrs.push(("Cookie".into(), c.clone()));
             }
             if !proto_hdr.is_empty() {
-                hdrs.push_str(&format!("Sec-WebSocket-Protocol: {proto_hdr}\r\n"));
+                ws_hdrs.push(("Sec-WebSocket-Protocol".into(), proto_hdr.clone()));
+            }
+            if !dnr_req_ops.is_empty() {
+                apply_header_ops(&mut ws_hdrs, &dnr_req_ops);
+            }
+            for (k, v) in &ws_hdrs {
+                let sk = sanitize_hdr_val(k);
+                let sv = sanitize_hdr_val(v);
+                if !sk.is_empty() {
+                    hdrs.push_str(&format!("{sk}: {sv}\r\n"));
+                }
             }
             if !hdrs.is_empty() {
                 let _ = WinHttpAddRequestHeaders(
@@ -2274,13 +2897,27 @@ struct NativeDl {
     active: AtomicBool,
     jar: Option<Arc<CookieJar>>,
     referer: Option<String>,
+    ext: Option<Arc<ExtRuntime>>,
+    tab_id: Option<u64>,
 }
 
 #[derive(Clone)]
 pub struct DlOp(Arc<NativeDl>);
 
 impl DlOp {
+    #[cfg(test)]
     pub fn start(url: &str, suggested: Option<&str>, jar: Option<Arc<CookieJar>>, referer: Option<String>) -> Self {
+        Self::start_with_ext(url, suggested, jar, referer, None, None)
+    }
+
+    pub fn start_with_ext(
+        url: &str,
+        suggested: Option<&str>,
+        jar: Option<Arc<CookieJar>>,
+        referer: Option<String>,
+        ext: Option<Arc<ExtRuntime>>,
+        tab_id: Option<u64>,
+    ) -> Self {
         let fname = suggested
             .filter(|s| !s.is_empty())
             .map(sanitize_name)
@@ -2311,6 +2948,8 @@ impl DlOp {
             active: AtomicBool::new(true),
             jar,
             referer,
+            ext,
+            tab_id,
         });
         spawn_dl(dl.clone(), false);
         Self(dl)
@@ -2337,6 +2976,8 @@ impl DlOp {
             active: AtomicBool::new(false),
             jar: None,
             referer: None,
+            ext: None,
+            tab_id: None,
         });
         match write_bytes_dl(&dl, &bytes, "") {
             Ok(()) => dl.state.store(DL_DONE, Ordering::Release),
@@ -2506,7 +3147,7 @@ fn write_bytes_dl(dl: &NativeDl, bytes: &[u8], source_host: &str) -> Result<(), 
 }
 
 fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
-    let parsed = ParsedUrl::parse(&dl.url).ok_or("Alamat tidak valid")?;
+    let mut parsed = ParsedUrl::parse(&dl.url).ok_or("Alamat tidak valid")?;
     match parsed.scheme.as_str() {
         "data" => {
             dl.can_resume.store(false, Ordering::Relaxed);
@@ -2528,6 +3169,41 @@ fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
         _ => {
             dl.can_resume.store(false, Ordering::Relaxed);
             return Err("Alamat tidak valid");
+        }
+    }
+    let mut dnr_req_ops: Vec<DnrHeaderOp> = Vec::new();
+    if let Some(ref ext_rt) = dl.ext {
+        let mut cur_url = parsed.raw.clone();
+        let mut resolved_ok = false;
+        for _ in 0..=MAX_REDIRECTS {
+            let decision = ext_rt.evaluate_dnr_ext(&cur_url, dl.referer.as_deref(), "other", dl.tab_id, "GET");
+            match decision.verdict {
+                DnrVerdict::Block => {
+                    record_blocked();
+                    dl.can_resume.store(false, Ordering::Relaxed);
+                    return Err("Unduhan diblokir");
+                }
+                DnrVerdict::Redirect(next) => match ParsedUrl::parse(&next) {
+                    Some(p) if matches!(p.scheme.as_str(), "http" | "https") => {
+                        cur_url = p.raw.clone();
+                        parsed = p;
+                        continue;
+                    }
+                    _ => {
+                        dl.can_resume.store(false, Ordering::Relaxed);
+                        return Err("Alamat tidak valid");
+                    }
+                },
+                DnrVerdict::Allow | DnrVerdict::None => {
+                    dnr_req_ops = decision.req_headers;
+                    resolved_ok = true;
+                    break;
+                }
+            }
+        }
+        if !resolved_ok {
+            dl.can_resume.store(false, Ordering::Relaxed);
+            return Err("Koneksi terputus");
         }
     }
     let empty_jar = CookieJar::default();
@@ -2580,15 +3256,27 @@ fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
         if offset > 0 {
             hdrs.push_str(&format!("Range: bytes={offset}-\r\n"));
         }
+        let mut dl_hdrs: Vec<(String, String)> = Vec::new();
         if let Some(jar) = &dl.jar {
-            let cookie_hdr = jar.header_for(&parsed);
+            let init_parsed = dl.referer.as_deref().and_then(ParsedUrl::parse);
+            let cookie_hdr = jar.header_for_inner(&parsed, true, init_parsed.as_ref(), true, true);
             if !cookie_hdr.is_empty() {
-                hdrs.push_str(&format!("Cookie: {cookie_hdr}\r\n"));
+                dl_hdrs.push(("Cookie".into(), cookie_hdr));
             }
         }
         if let Some(ref_url) = &dl.referer {
             if !ref_url.is_empty() {
-                hdrs.push_str(&format!("Referer: {ref_url}\r\n"));
+                dl_hdrs.push(("Referer".into(), ref_url.clone()));
+            }
+        }
+        if !dnr_req_ops.is_empty() {
+            apply_header_ops(&mut dl_hdrs, &dnr_req_ops);
+        }
+        for (k, v) in &dl_hdrs {
+            let sk = sanitize_hdr_val(k);
+            let sv = sanitize_hdr_val(v);
+            if !sk.is_empty() {
+                hdrs.push_str(&format!("{sk}: {sv}\r\n"));
             }
         }
         if !hdrs.is_empty() {
@@ -3029,6 +3717,8 @@ mod tests {
             active: AtomicBool::new(active),
             jar: None,
             referer: None,
+            ext: None,
+            tab_id: None,
         }))
     }
 
@@ -3271,5 +3961,203 @@ mod tests {
         let before = blocked_total();
         let _ = spawn_websocket("wss://doubleclick.net/pixel", &[], None, None, Box::new(|_| {}));
         assert!(blocked_total() > before);
+    }
+
+    #[test]
+    fn same_site_cookie_enforcement() {
+        let jar = CookieJar::new(None);
+        let target = ParsedUrl::parse("https://app.example.com/path").unwrap();
+        let http_target = ParsedUrl::parse("http://app.example.com/path").unwrap();
+        let same_site_init = ParsedUrl::parse("https://sub.example.com/home").unwrap();
+        let cross_site_init = ParsedUrl::parse("https://evil.org/attack").unwrap();
+
+        jar.ingest_set_cookie(&target, "bad_none=1; SameSite=None; Path=/");
+        assert!(!jar.header_for(&target).contains("bad_none="));
+
+        jar.ingest_set_cookie(&target, "s_strict=1; SameSite=Strict; Path=/");
+        jar.ingest_set_cookie(&target, "s_lax=2; SameSite=Lax; Path=/");
+        jar.ingest_set_cookie(&target, "s_default=3; Path=/");
+        jar.ingest_set_cookie(&target, "s_none=4; SameSite=None; Secure; Path=/");
+
+        let h_none_init = jar.header_for_inner(&target, true, None, true, true);
+        assert!(h_none_init.contains("s_strict=1"));
+        assert!(h_none_init.contains("s_lax=2"));
+        assert!(h_none_init.contains("s_default=3"));
+        assert!(h_none_init.contains("s_none=4"));
+
+        let h_same_site = jar.header_for_inner(&target, true, Some(&same_site_init), false, false);
+        assert!(h_same_site.contains("s_strict=1"));
+        assert!(h_same_site.contains("s_lax=2"));
+        assert!(h_same_site.contains("s_default=3"));
+        assert!(h_same_site.contains("s_none=4"));
+
+        let h_cross_nav_get = jar.header_for_inner(&target, true, Some(&cross_site_init), true, true);
+        assert!(!h_cross_nav_get.contains("s_strict=1"));
+        assert!(h_cross_nav_get.contains("s_lax=2"));
+        assert!(h_cross_nav_get.contains("s_default=3"));
+        assert!(h_cross_nav_get.contains("s_none=4"));
+
+        let h_cross_nav_post = jar.header_for_inner(&target, true, Some(&cross_site_init), true, false);
+        assert!(!h_cross_nav_post.contains("s_strict=1"));
+        assert!(!h_cross_nav_post.contains("s_lax=2"));
+        assert!(!h_cross_nav_post.contains("s_default=3"));
+        assert!(h_cross_nav_post.contains("s_none=4"));
+
+        let h_cross_sub = jar.header_for_inner(&target, true, Some(&cross_site_init), false, true);
+        assert!(!h_cross_sub.contains("s_strict=1"));
+        assert!(!h_cross_sub.contains("s_lax=2"));
+        assert!(!h_cross_sub.contains("s_default=3"));
+        assert!(h_cross_sub.contains("s_none=4"));
+
+        let h_http = jar.header_for_inner(&http_target, true, Some(&cross_site_init), false, true);
+        assert!(!h_http.contains("s_none=4"));
+    }
+
+    #[test]
+    fn fetch_metadata_referer_origin_and_sec_fetch_headers() {
+        let find = |hdrs: &[(&str, String)], key: &str| -> Option<String> {
+            hdrs.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.clone())
+        };
+        let empty = HashSet::new();
+
+        let dst_https = ParsedUrl::parse("https://app.example.com/api").unwrap();
+        let dst_http = ParsedUrl::parse("http://app.example.com/api").unwrap();
+        let dst_sub = ParsedUrl::parse("https://api.example.com/v1").unwrap();
+
+        let h1 = build_fetch_metadata_headers(
+            &dst_https,
+            "GET",
+            Some("https://app.example.com/page?a=1#frag"),
+            "main_frame",
+            &[],
+            &empty,
+        );
+        assert_eq!(find(&h1, "referer").as_deref(), Some("https://app.example.com/page?a=1"));
+        assert_eq!(find(&h1, "origin"), None);
+        assert_eq!(find(&h1, "sec-fetch-site").as_deref(), Some("same-origin"));
+        assert_eq!(find(&h1, "sec-fetch-mode").as_deref(), Some("navigate"));
+        assert_eq!(find(&h1, "sec-fetch-dest").as_deref(), Some("document"));
+
+        let h_down = build_fetch_metadata_headers(
+            &dst_http,
+            "GET",
+            Some("https://app.example.com/secure"),
+            "image",
+            &[],
+            &empty,
+        );
+        assert_eq!(find(&h_down, "referer"), None);
+        assert_eq!(find(&h_down, "sec-fetch-site").as_deref(), Some("cross-site"));
+        assert_eq!(find(&h_down, "sec-fetch-mode").as_deref(), Some("no-cors"));
+        assert_eq!(find(&h_down, "sec-fetch-dest").as_deref(), Some("image"));
+
+        let h_xhr = build_fetch_metadata_headers(
+            &dst_https,
+            "GET",
+            Some("https://other.org/index.html#x"),
+            "xmlhttprequest",
+            &[],
+            &empty,
+        );
+        assert_eq!(find(&h_xhr, "origin").as_deref(), Some("https://other.org"));
+        assert_eq!(find(&h_xhr, "sec-fetch-site").as_deref(), Some("cross-site"));
+        assert_eq!(find(&h_xhr, "sec-fetch-mode").as_deref(), Some("cors"));
+        assert_eq!(find(&h_xhr, "sec-fetch-dest").as_deref(), Some("empty"));
+
+        let h_post = build_fetch_metadata_headers(
+            &dst_sub,
+            "POST",
+            Some("https://app.example.com/form"),
+            "script",
+            &[],
+            &empty,
+        );
+        assert_eq!(find(&h_post, "origin").as_deref(), Some("https://app.example.com"));
+        assert_eq!(find(&h_post, "sec-fetch-site").as_deref(), Some("same-site"));
+        assert_eq!(find(&h_post, "sec-fetch-dest").as_deref(), Some("script"));
+
+        let h_none = build_fetch_metadata_headers(&dst_https, "GET", None, "font", &[], &empty);
+        assert_eq!(find(&h_none, "referer"), None);
+        assert_eq!(find(&h_none, "origin"), None);
+        assert_eq!(find(&h_none, "sec-fetch-site").as_deref(), Some("none"));
+        assert_eq!(find(&h_none, "sec-fetch-mode").as_deref(), Some("cors"));
+        assert_eq!(find(&h_none, "sec-fetch-dest").as_deref(), Some("font"));
+
+        let mut removed = HashSet::new();
+        removed.insert("referer".to_string());
+        let caller = vec![("Sec-Fetch-Site".to_string(), "custom".to_string())];
+        let h_skip = build_fetch_metadata_headers(
+            &dst_https,
+            "GET",
+            Some("https://app.example.com/a"),
+            "stylesheet",
+            &caller,
+            &removed,
+        );
+        assert_eq!(find(&h_skip, "referer"), None);
+        assert_eq!(find(&h_skip, "sec-fetch-site"), None);
+        assert_eq!(find(&h_skip, "sec-fetch-dest").as_deref(), Some("style"));
+    }
+
+    #[test]
+    fn cookie_jar_on_change_and_ext_remove_path_scoping() {
+        let jar = CookieJar::new(None);
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let events_c = Arc::clone(&events);
+        let jar_c = Arc::clone(&jar);
+        jar.set_on_change(Arc::new(move |ev| {
+            let _ = jar_c.ext_get("https://example.com/", "sid");
+            events_c.lock().unwrap().push(ev);
+        }));
+
+        let root_url = ParsedUrl::parse("https://example.com/").unwrap();
+        let admin_url = ParsedUrl::parse("https://example.com/admin/panel").unwrap();
+        jar.ingest_set_cookie(&root_url, "sid=root; Path=/");
+        jar.ingest_set_cookie(&admin_url, "sid=admin; Path=/admin");
+        jar.set_from_document("https://example.com/", "sid=root2; Path=/");
+        jar.ext_set(&json!({
+            "url": "https://example.com/",
+            "name": "extk",
+            "value": "1",
+            "path": "/"
+        }));
+
+        let removed = jar.ext_remove("https://example.com/", "sid").expect("removed root sid");
+        assert_eq!(removed["name"], "sid");
+        assert_eq!(removed["value"], "root2");
+        assert_eq!(removed["path"], "/");
+        assert_eq!(removed["storeId"], "0");
+        assert_eq!(jar.ext_get("https://example.com/admin/panel", "sid").unwrap()["value"], "admin");
+        assert!(jar.ext_get("https://example.com/", "sid").is_none());
+
+        jar.clear();
+        assert!(jar.ext_get_all(None, None, None).is_empty());
+
+        let log = events.lock().unwrap();
+        assert!(log.iter().any(|e| e["removed"] == false && e["cause"] == "explicit" && e["cookie"]["storeId"] == "0"));
+        assert!(log.iter().any(|e| e["removed"] == true && e["cause"] == "overwrite" && e["cookie"]["value"] == "root"));
+        assert!(log.iter().any(|e| e["removed"] == true && e["cause"] == "explicit" && e["cookie"]["value"] == "root2"));
+        assert!(log.iter().any(|e| e["removed"] == true && e["cause"] == "explicit" && e["cookie"]["value"] == "admin"));
+    }
+
+    #[test]
+    fn dnr_append_set_cookie_adds_separate_headers() {
+        let mut hdrs = vec![
+            ("set-cookie".to_string(), "a=1; Path=/".to_string()),
+            ("vary".to_string(), "Accept-Encoding".to_string()),
+        ];
+        let ops = vec![
+            DnrHeaderOp { header: "Set-Cookie".into(), operation: "append".into(), value: Some("b=2; Path=/".into()) },
+            DnrHeaderOp { header: "set-cookie".into(), operation: "append".into(), value: Some("c=3; Path=/".into()) },
+            DnrHeaderOp { header: "Vary".into(), operation: "append".into(), value: Some("Origin".into()) },
+        ];
+        apply_header_ops(&mut hdrs, &ops);
+        let cookies: Vec<&str> = hdrs
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(cookies, vec!["a=1; Path=/", "b=2; Path=/", "c=3; Path=/"]);
+        assert_eq!(header_value(&hdrs, "vary").as_deref(), Some("Accept-Encoding, Origin"));
     }
 }

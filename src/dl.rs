@@ -460,10 +460,22 @@ impl App {
                 use std::os::windows::process::CommandExt;
                 let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", d.path.display())).spawn();
             }
-            // Berkas yang ditahan pemeriksaan keamanan diputuskan di panel bawaan mesin.
             (5, _, _) => {
-                if let Some(v) = self.tabs.iter().find_map(|t| t.view.as_ref()) {
-                    v.downloads();
+                use std::os::windows::process::CommandExt;
+                let target = if d.path.exists() {
+                    Some(d.path.clone())
+                } else if !d.path.as_os_str().is_empty() {
+                    let part = crate::web::net::crdownload_path(&d.path);
+                    part.exists().then_some(part)
+                } else {
+                    None
+                };
+                if let Some(p) = target {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .raw_arg(format!("/select,\"{}\"", p.display()))
+                        .spawn();
+                } else {
+                    self.modals.push(Modal::Msg(tr("Berkasnya sudah tidak ada di folder unduhan.").into()));
                 }
             }
             (4, _, _) => {

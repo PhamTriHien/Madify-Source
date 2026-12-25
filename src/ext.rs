@@ -106,21 +106,25 @@ impl App {
         self.exts.iter().enumerate().filter(|(_, e)| !e.gone)
     }
 
-    /// Samakan ekstensi di mesin web dengan daftar kita. Butuh satu tab situs yang menyala.
+    /// Samakan ekstensi di mesin web dengan daftar kita.
     pub(super) fn sync_exts(&mut self) {
         if self.exts.is_empty() || self.private {
             return;
         }
-        let Some(v) = self.tabs.iter().filter(|t| t.burn.is_none()).find_map(|t| t.view.as_ref()) else { return };
+        let Some(env) = self.env.clone() else { return };
         self.arm_scripts();
-        v.sync_exts(self.exts.iter().map(|e| (e.id.clone(), crx::folder(&self.dir, &e.id), e.on, e.gone)).collect());
+        engine::sync_exts_env(
+            &env,
+            self.exts.iter().map(|e| (e.id.clone(), crx::folder(&self.dir, &e.id), e.on, e.gone)).collect(),
+        );
         let old = self.has_stale();
         for e in self.exts.iter_mut().filter(|e| e.stale) {
             e.stale = false;
             if !e.gone {
-                v.reload_ext(e.id.clone(), &crx::folder(&self.dir, &e.id), e.on, true);
+                engine::reload_ext_env(&env, e.id.clone(), &crx::folder(&self.dir, &e.id), e.on, true);
             }
         }
+        self.ext_synced = true;
         if old {
             self.save_exts();
         }
@@ -271,6 +275,7 @@ impl App {
             ExtEv::Blur(h) => {
                 if self.ext_pop.as_ref().is_some_and(|p| p.hwnd.0 as isize == h) {
                     self.ext_pop = None;
+                    self.ext_pop_closed = Some(Instant::now());
                 }
             }
             ExtEv::Size(w, h) => self.size_ext(w, h),
@@ -390,11 +395,8 @@ impl App {
             }
             Err(e) => return self.modals.push(Modal::Msg(format!("{}\n\n{e}", tr("Ekstensi tidak bisa dimuat ulang.")))),
         }
-        // Tanpa tab situs, mesin web memuatnya lagi saat situs pertama dibuka (lihat `sync_exts`),
-        // atau membaca folder barunya saat dinyalakan nanti.
-        let view = self.tabs.iter().filter(|t| t.burn.is_none()).find_map(|t| t.view.as_ref());
-        match view {
-            Some(v) => v.reload_ext(id.into(), &folder, self.exts[i].on, false),
+        match self.env.clone() {
+            Some(env) => engine::reload_ext_env(&env, id.into(), &folder, self.exts[i].on, false),
             None => {
                 crx::nudge(&folder);
                 self.exts[i].stale = true;
@@ -423,7 +425,11 @@ impl App {
         false
     }
 
-    fn open_ext(&mut self, id: &str) {
+    pub(super) fn open_ext(&mut self, id: &str) {
+        if self.ext_pop_closed.is_some_and(|t| t.elapsed() < Duration::from_millis(250)) {
+            self.ext_pop_closed = None;
+            return;
+        }
         let Some((on, info_click, info_popup, info_options)) = self
             .exts
             .iter()
@@ -437,9 +443,6 @@ impl App {
         }
         if self.env.is_some() && !self.ext_synced {
             self.sync_exts();
-            if self.tabs.iter().any(|t| t.burn.is_none() && t.view.is_some()) {
-                self.ext_synced = true;
-            }
         }
         let tid = self.tabs.get(self.active).map_or(0, |t| t.id);
         let rt_popup = engine::ext_popup(id, Some(tid));
@@ -449,7 +452,15 @@ impl App {
         };
         if click {
             if self.env.is_none() {
-                return self.open_page(Page::Extensions);
+                self.pending_ext_click = Some(id.to_string());
+                if !self.env_creating {
+                    self.env_creating = true;
+                    if let Err(e) = self.start_env() {
+                        self.pending_ext_click = None;
+                        self.env_failed(&e);
+                    }
+                }
+                return;
             }
             engine::dispatch_action_click(id, tid);
             return;

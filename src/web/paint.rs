@@ -1,7 +1,7 @@
 use crate::gfx::{Canvas, Image, Surface};
 use crate::web::css::{
-    BackgroundImage, BgRepeat, BgSize, Color, GradientStop, ObjectFit, Overflow, Position,
-    TextDeco, Visibility,
+    parse_color, BackgroundImage, BgRepeat, BgSize, Color, GradientStop, ObjectFit, Overflow,
+    Position, TextDeco, Visibility,
 };
 use crate::web::dom::{CanvasBuffer, NodeId};
 use crate::web::font::WebFontRegistry;
@@ -25,8 +25,8 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, DrawTextW, EnumFontFamiliesExW,
     SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
     DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOCLIP, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, FW_BOLD,
-    FW_NORMAL, HDC, HFONT, LOGFONTW, OUT_DEFAULT_PRECIS, TEXTMETRICW, TRANSPARENT,
+    DT_NOCLIP, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, HDC, HFONT,
+    LOGFONTW, OUT_DEFAULT_PRECIS, TEXTMETRICW, TRANSPARENT,
 };
 
 const MAX_D2D_DIM: u32 = 2048;
@@ -78,10 +78,10 @@ fn installed_fonts() -> &'static HashSet<String> {
 fn measure_with_gdi(
     dc: HDC,
     webfonts: &WebFontRegistry,
-    fonts: &RefCell<HashMap<(String, u16, bool, bool), HFONT>>,
+    fonts: &RefCell<HashMap<(String, u16, u16, bool), HFONT>>,
     text: &str,
     font_px: f32,
-    bold: bool,
+    weight: u16,
     italic: bool,
     mono: bool,
     families: &[String],
@@ -89,8 +89,9 @@ fn measure_with_gdi(
     if text.is_empty() {
         return (0.0, font_px * 1.2);
     }
-    let face = resolve_face(webfonts, families, mono, bold, italic);
-    let key = (face, font_px.round().clamp(8.0, MAX_FONT_PX) as u16, bold, italic);
+    let w = weight.clamp(100, 900);
+    let face = resolve_face(webfonts, families, mono, w, italic, text);
+    let key = (face, font_px.round().clamp(8.0, MAX_FONT_PX) as u16, w, italic);
     let font = {
         let mut cache = fonts.borrow_mut();
         *cache.entry(key.clone()).or_insert_with(|| unsafe {
@@ -134,7 +135,7 @@ impl TextMetrics for SmartMetrics<'_> {
             &fc.measure_fonts,
             text,
             font_px,
-            bold,
+            if bold { 700 } else { 400 },
             italic,
             mono,
             families,
@@ -153,11 +154,12 @@ fn resolve_face(
     webfonts: &WebFontRegistry,
     families: &[String],
     mono: bool,
-    bold: bool,
+    weight: u16,
     italic: bool,
+    sample_text: &str,
 ) -> String {
     for fam in families {
-        if let Some(gdi) = webfonts.resolve(fam, bold, italic) {
+        if let Some(gdi) = webfonts.resolve_ext(fam, weight, italic, sample_text) {
             return gdi.to_string();
         }
     }
@@ -197,7 +199,7 @@ fn resolve_face(
 unsafe fn make_font(
     face: &str,
     px: f32,
-    bold: bool,
+    weight: u16,
     italic: bool,
     underline: bool,
     strike: bool,
@@ -208,7 +210,7 @@ unsafe fn make_font(
         0,
         0,
         0,
-        if bold { FW_BOLD.0 as i32 } else { FW_NORMAL.0 as i32 },
+        weight.clamp(100, 900) as i32,
         italic as u32,
         underline as u32,
         strike as u32,
@@ -223,8 +225,8 @@ unsafe fn make_font(
 
 pub struct FontCache {
     pub webfonts: WebFontRegistry,
-    fonts: HashMap<(String, u16, bool, bool, bool, bool), HFONT>,
-    measure_fonts: RefCell<HashMap<(String, u16, bool, bool), HFONT>>,
+    fonts: HashMap<(String, u16, u16, bool, bool, bool), HFONT>,
+    measure_fonts: RefCell<HashMap<(String, u16, u16, bool), HFONT>>,
     scratch_dc: HDC,
     dw: Option<DWriteTextMeasurer>,
     svg_cache: HashMap<(u64, u32, u32), (u32, u32, Vec<u32>)>,
@@ -252,18 +254,35 @@ impl FontCache {
         SmartMetrics::with_font_cache(self)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn get(
         &mut self,
         families: &[String],
         px: f32,
-        bold: bool,
+        weight: u16,
         italic: bool,
         mono: bool,
         underline: bool,
         strike: bool,
     ) -> HFONT {
-        let face = resolve_face(&self.webfonts, families, mono, bold, italic);
-        let key = (face, px.round().clamp(8.0, MAX_FONT_PX) as u16, bold, italic, underline, strike);
+        self.get_for_text(families, px, weight, italic, mono, underline, strike, "")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_for_text(
+        &mut self,
+        families: &[String],
+        px: f32,
+        weight: u16,
+        italic: bool,
+        mono: bool,
+        underline: bool,
+        strike: bool,
+        sample_text: &str,
+    ) -> HFONT {
+        let w = weight.clamp(100, 900);
+        let face = resolve_face(&self.webfonts, families, mono, w, italic, sample_text);
+        let key = (face, px.round().clamp(8.0, MAX_FONT_PX) as u16, w, italic, underline, strike);
         *self.fonts.entry(key.clone()).or_insert_with(|| unsafe {
             make_font(&key.0, key.1 as f32, key.2, key.3, key.4, key.5)
         })
@@ -334,12 +353,20 @@ pub struct InspectorOverlay<'a> {
     pub height: i32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputCaret {
+    pub node: NodeId,
+    pub caret: usize,
+    pub sel_anchor: Option<usize>,
+}
+
 struct PaintEnv<'a> {
     images: &'a HashMap<String, Rc<Image>>,
     vw: f32,
     vh: f32,
     canvases: Option<&'a HashMap<NodeId, CanvasBuffer>>,
     media_states: Option<&'a HashMap<NodeId, (bool, f64, f64, bool)>>,
+    caret: Option<&'a InputCaret>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -361,6 +388,49 @@ pub fn render_page_ext(
     fonts: &mut FontCache,
     canvases: Option<&HashMap<NodeId, CanvasBuffer>>,
     media_states: Option<&HashMap<NodeId, (bool, f64, f64, bool)>>,
+) {
+    render_page_ext_caret(
+        c,
+        root,
+        images,
+        vw,
+        vh,
+        scroll_x,
+        scroll_y,
+        total_w,
+        total_h,
+        selection,
+        find_matches,
+        find_bar,
+        quick_tip,
+        paper_rgb,
+        fonts,
+        canvases,
+        media_states,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_page_ext_caret(
+    c: &Canvas,
+    root: &LayoutBox,
+    images: &HashMap<String, Rc<Image>>,
+    vw: i32,
+    vh: i32,
+    scroll_x: f32,
+    scroll_y: f32,
+    total_w: f32,
+    total_h: f32,
+    selection: Option<(f32, f32)>,
+    find_matches: &[(RectF, bool)],
+    find_bar: Option<&FindOverlay<'_>>,
+    quick_tip: Option<&QuickTip<'_>>,
+    paper_rgb: u32,
+    fonts: &mut FontCache,
+    canvases: Option<&HashMap<NodeId, CanvasBuffer>>,
+    media_states: Option<&HashMap<NodeId, (bool, f64, f64, bool)>>,
+    caret: Option<&InputCaret>,
 ) {
     let bg = if root.style.background.is_visible() {
         root.style.background.rgb()
@@ -389,6 +459,7 @@ pub fn render_page_ext(
         vh: vh as f32,
         canvases,
         media_states,
+        caret,
     };
     paint_box(c, &env, root, scroll_x, scroll_y, 0.0, true, false, None, fonts);
 
@@ -1072,7 +1143,7 @@ fn draw_video_box(
 
     if time_w > 0 {
         let label = format!("{} / {}", format_media_time(pos), format_media_time(dur));
-        let font = fonts.get(&[], 11.0, false, false, false, false, false);
+        let font = fonts.get(&[], 11.0, 400, false, false, false, false);
         let trc = RECT {
             left: track_r + 6,
             top: bar.top,
@@ -1138,7 +1209,7 @@ fn draw_audio_box(
     }
     if time_w > 0 {
         let label = format!("{} / {}", format_media_time(pos), format_media_time(dur));
-        let font = fonts.get(&[], 11.0, false, false, false, false, false);
+        let font = fonts.get(&[], 11.0, 400, false, false, false, false);
         let trc = RECT {
             left: track_r + 6,
             top: r.top,
@@ -1179,7 +1250,10 @@ fn paint_box_contents(
     };
     let rad = b.style.border_radius.round() as i32;
     let self_visible = b.style.visibility == Visibility::Visible;
-    let is_bg_box = !matches!(b.kind, BoxKind::TextRun { .. } | BoxKind::Hr);
+    let is_bg_box = !matches!(
+        b.kind,
+        BoxKind::TextRun { .. } | BoxKind::Hr | BoxKind::Input { input_kind: 1, .. }
+    );
 
     if self_visible {
         if is_bg_box {
@@ -1206,7 +1280,9 @@ fn paint_box_contents(
         }
 
         let bw = &b.style.border_width;
-        if !matches!(b.kind, BoxKind::Hr) && (bw.top > 0.0 || bw.right > 0.0 || bw.bottom > 0.0 || bw.left > 0.0) {
+        if !matches!(b.kind, BoxKind::Hr | BoxKind::Input { input_kind: 1, .. })
+            && (bw.top > 0.0 || bw.right > 0.0 || bw.bottom > 0.0 || bw.left > 0.0)
+        {
             let has_side_colors = b.style.border_colors.iter().any(|col| col.is_visible());
             let side_col = |idx: usize| {
                 if has_side_colors {
@@ -1253,14 +1329,15 @@ fn paint_box_contents(
                 if b.style.background.is_visible() {
                     c.shade(&r, b.style.background.argb());
                 }
-                let font = fonts.get(
+                let font = fonts.get_for_text(
                     &b.style.font_family,
                     b.style.font_size,
-                    b.style.font_bold,
+                    b.style.font_weight,
                     b.style.font_italic,
                     b.style.font_mono,
                     b.style.text_deco == TextDeco::Underline,
                     b.style.text_deco == TextDeco::LineThrough,
+                    text,
                 );
                 let own_ell = (b.style.clips_overflow() && b.style.text_overflow_ellipsis).then_some(r.right);
                 if let Some(ell_r) = ellipsis_right.or(own_ell).filter(|&er| r.right > er) {
@@ -1283,7 +1360,7 @@ fn paint_box_contents(
                 } else {
                     c.ring(&r, 3, 1, 0xffcc_ccd2, 0xffcc_ccd2);
                     if !alt.is_empty() {
-                        let font = fonts.get(&[], 12.0, false, false, false, false, false);
+                        let font = fonts.get(&[], 12.0, 400, false, false, false, false);
                         draw_text_raw(c, alt, &RECT { left: r.left + 4, right: r.right - 4, ..r }, font, Color { r: 100, g: 100, b: 110, a: 255 });
                     }
                 }
@@ -1327,36 +1404,14 @@ fn paint_box_contents(
             BoxKind::Audio { node, .. } => {
                 draw_audio_box(c, env, *node, &r, fonts);
             }
-            BoxKind::Input { value, placeholder, password, focused, multiline } => {
-                let border = if *focused { 0xff0b_57d0 } else { 0xff88_8892 };
-                c.round(&r, 4, 0xffff_ffff);
-                c.ring(&r, 4, if *focused { 2 } else { 1 }, border, border);
-                let shown = if value.is_empty() {
-                    placeholder.as_str()
-                } else if *password {
-                    &"•".repeat(value.chars().count())
-                } else {
-                    value.as_str()
-                };
-                let fg = if value.is_empty() {
-                    Color { r: 130, g: 130, b: 140, a: 255 }
-                } else {
-                    Color::BLACK
-                };
-                let font = fonts.get(&b.style.font_family, b.style.font_size, false, false, false, false, false);
-                if *multiline {
-                    let inner = RECT { left: r.left + 8, top: r.top + 6, right: r.right - 8, bottom: r.bottom - 6 };
-                    draw_text_flags(c, shown, &inner, font, fg, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-                } else {
-                    let inner = RECT { left: r.left + 8, top: r.top + 2, right: r.right - 8, bottom: r.bottom - 2 };
-                    draw_text_raw(c, shown, &inner, font, fg);
-                }
+            BoxKind::Input { value, placeholder, password, focused, multiline, input_kind } => {
+                draw_input_box(c, env, b, value, placeholder, *password, *focused, *multiline, *input_kind, &r, rad, fonts);
             }
             BoxKind::Button { label } => {
                 let bg = if b.style.background.is_visible() { b.style.background.argb() } else { 0xffef_eff2 };
                 c.round(&r, rad.max(4), bg);
                 c.ring(&r, rad.max(4), 1, 0xff9a_9aa4, 0xff9a_9aa4);
-                let font = fonts.get(&b.style.font_family, b.style.font_size, b.style.font_bold, false, false, false, false);
+                let font = fonts.get_for_text(&b.style.font_family, b.style.font_size, b.style.font_weight, b.style.font_italic, b.style.font_mono, false, false, label);
                 draw_text_raw_center(c, label, &r, font, b.style.color);
             }
             BoxKind::Checkbox { checked, radio } => {
@@ -1373,7 +1428,7 @@ fn paint_box_contents(
                     c.round(&sq, 3, if *checked { 0xff0b_57d0 } else { 0xffff_ffff });
                     c.ring(&sq, 3, 1, edge, edge);
                     if *checked {
-                        let font = fonts.get(&[], 11.0, true, false, false, false, false);
+                        let font = fonts.get(&[], 11.0, 700, false, false, false, false);
                         draw_text_raw_center(c, "✓", &sq, font, Color::WHITE);
                     }
                 }
@@ -1381,7 +1436,7 @@ fn paint_box_contents(
             BoxKind::Select { selected_label } => {
                 c.round(&r, 4, 0xffff_ffff);
                 c.ring(&r, 4, 1, 0xff88_8892, 0xff88_8892);
-                let font = fonts.get(&b.style.font_family, b.style.font_size, false, false, false, false, false);
+                let font = fonts.get_for_text(&b.style.font_family, b.style.font_size, b.style.font_weight, b.style.font_italic, b.style.font_mono, false, false, selected_label);
                 let label_rc = RECT {
                     left: r.left + 8,
                     top: r.top + 2,
@@ -1524,7 +1579,7 @@ fn draw_find_bar(c: &Canvas, fb: &FindOverlay<'_>, vw: i32, vh: i32, has_v: bool
     };
     c.round(&bar, 6, 0xf5ff_ffff);
     c.ring(&bar, 6, 1, 0xffd0_d7de, 0xffd0_d7de);
-    let font = fonts.get(&[], 13.0, false, false, false, false, false);
+    let font = fonts.get(&[], 13.0, 400, false, false, false, false);
     let query_rc = RECT {
         left: bar.left + 10,
         top: bar.top,
@@ -1579,11 +1634,11 @@ fn draw_quick_tip(c: &Canvas, tip: &QuickTip<'_>, vw: i32, vh: i32, fonts: &mut 
         return;
     }
     let max_tw = 320.min((vw - 36).max(60));
-    let head_font = fonts.get(&[], 11.0, true, false, false, false, false);
-    let main_font = fonts.get(&[], 13.5, true, false, false, false, false);
-    let phon_font = fonts.get(&[], 11.5, false, true, false, false, false);
-    let pos_font = fonts.get(&[], 11.0, true, true, false, false, false);
-    let term_font = fonts.get(&[], 12.0, false, false, false, false, false);
+    let head_font = fonts.get(&[], 11.0, 700, false, false, false, false);
+    let main_font = fonts.get(&[], 13.5, 700, false, false, false, false);
+    let phon_font = fonts.get(&[], 11.5, 400, true, false, false, false);
+    let pos_font = fonts.get(&[], 11.0, 700, true, false, false, false);
+    let term_font = fonts.get(&[], 12.0, 400, false, false, false, false);
 
     let has_lang = !tip.src_lang.is_empty() || !tip.dst_lang.is_empty();
     let lang_line = if has_lang {
@@ -1769,8 +1824,8 @@ pub fn render_inspector_overlay(
     c.shade(&RECT { left: 0, top, right: vw, bottom: top + 1 }, border);
     c.shade(&RECT { left: 0, top: top + 25, right: vw, bottom: top + 26 }, border);
 
-    let ui_font = fonts.get(&[], 11.5, false, false, false, false, false);
-    let mono_font = fonts.get(&[], 11.5, false, false, true, false, false);
+    let ui_font = fonts.get(&[], 11.5, 400, false, false, false, false);
+    let mono_font = fonts.get(&[], 11.5, 400, false, true, false, false);
     let net_label = format!("Network ({})", ov.network.len());
     draw_text_flags(
         c,
@@ -1854,6 +1909,235 @@ pub fn render_inspector_overlay(
         fg,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
     );
+}
+
+fn char_prefix(s: &str, count: usize) -> &str {
+    if count == 0 {
+        return "";
+    }
+    match s.char_indices().nth(count) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
+fn measure_text_wh(c: &Canvas, text: &str, font: HFONT) -> (i32, i32) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let mut buf: Vec<u16> = text.encode_utf16().collect();
+    let mut rc = RECT::default();
+    unsafe {
+        let old = SelectObject(c.dc, font.into());
+        DrawTextW(c.dc, &mut buf, &mut rc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(c.dc, old);
+    }
+    (rc.right.max(0), rc.bottom.max(0))
+}
+
+fn draw_caret_bar(c: &Canvas, x: i32, top: i32, bottom: i32) {
+    if bottom <= top {
+        return;
+    }
+    c.shade(&RECT { left: x, top, right: x + 1, bottom }, 0xff11_1111);
+    c.shade(&RECT { left: x + 1, top, right: x + 2, bottom }, 0x8011_1111);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_input_box(
+    c: &Canvas,
+    env: &PaintEnv<'_>,
+    b: &LayoutBox,
+    value: &str,
+    placeholder: &str,
+    password: bool,
+    focused: bool,
+    multiline: bool,
+    input_kind: u8,
+    r: &RECT,
+    rad: i32,
+    fonts: &mut FontCache,
+) {
+    if input_kind == 1 {
+        let (min_v, max_v) = placeholder
+            .split_once(':')
+            .and_then(|(a, bm)| Some((a.trim().parse::<f32>().ok()?, bm.trim().parse::<f32>().ok()?)))
+            .filter(|(a, bm)| a.is_finite() && bm.is_finite() && bm > a)
+            .unwrap_or((0.0, 100.0));
+        let cur_v = value
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .unwrap_or((min_v + max_v) * 0.5);
+        let ratio = ((cur_v - min_v) / (max_v - min_v)).clamp(0.0, 1.0);
+        let thumb_d = (r.bottom - r.top - 8).clamp(12, 18);
+        let thumb_r = thumb_d / 2;
+        let cy = (r.top + r.bottom) / 2;
+        let track_l = r.left + thumb_r;
+        let track_r = (r.right - thumb_r).max(track_l + 4);
+        let track = RECT { left: track_l, top: cy - 3, right: track_r, bottom: cy + 3 };
+        c.round(&track, 3, 0xffd0_d7de);
+        let thumb_cx = track_l + ((track_r - track_l) as f32 * ratio).round() as i32;
+        if thumb_cx > track_l {
+            let fill_rc = RECT { left: track_l, top: cy - 3, right: thumb_cx.min(track_r), bottom: cy + 3 };
+            c.round(&fill_rc, 3, 0xff0b_57d0);
+        }
+        let knob = RECT {
+            left: thumb_cx - thumb_r,
+            top: cy - thumb_r,
+            right: thumb_cx - thumb_r + thumb_d,
+            bottom: cy - thumb_r + thumb_d,
+        };
+        if focused {
+            let halo = RECT {
+                left: knob.left - 2,
+                top: knob.top - 2,
+                right: knob.right + 2,
+                bottom: knob.bottom + 2,
+            };
+            c.round(&halo, thumb_r + 2, 0x330b_57d0);
+        }
+        c.round(&knob, thumb_r, 0xff0b_57d0);
+        c.ring(&knob, thumb_r, 1, 0xffff_ffff, 0xffff_ffff);
+        return;
+    }
+    if input_kind == 2 {
+        let border = if focused { 0xff0b_57d0 } else { 0xff88_8892 };
+        let cr = rad.max(4);
+        c.round(r, cr, 0xffff_ffff);
+        c.ring(r, cr, if focused { 2 } else { 1 }, border, border);
+        let inset = 4;
+        let swatch = RECT {
+            left: r.left + inset,
+            top: r.top + inset,
+            right: (r.right - inset).max(r.left + inset + 2),
+            bottom: (r.bottom - inset).max(r.top + inset + 2),
+        };
+        let col = parse_color(value.trim()).unwrap_or(Color::BLACK);
+        let sr = (cr - 2).max(2);
+        c.round(&swatch, sr, col.argb());
+        c.ring(&swatch, sr, 1, 0x2200_0000, 0x2200_0000);
+        return;
+    }
+
+    let border = if focused { 0xff0b_57d0 } else { 0xff88_8892 };
+    c.round(r, 4, 0xffff_ffff);
+    c.ring(r, 4, if focused { 2 } else { 1 }, border, border);
+    let masked = if password && !value.is_empty() {
+        Some("•".repeat(value.chars().count()))
+    } else {
+        None
+    };
+    let disp = masked.as_deref().unwrap_or(value);
+    let shown = if value.is_empty() { placeholder } else { disp };
+    let fg = if value.is_empty() {
+        Color { r: 130, g: 130, b: 140, a: 255 }
+    } else {
+        Color::BLACK
+    };
+    let font = fonts.get_for_text(
+        &b.style.font_family,
+        b.style.font_size,
+        b.style.font_weight,
+        b.style.font_italic,
+        b.style.font_mono,
+        false,
+        false,
+        shown,
+    );
+    let inner = if multiline {
+        RECT { left: r.left + 8, top: r.top + 6, right: r.right - 8, bottom: r.bottom - 6 }
+    } else {
+        RECT { left: r.left + 8, top: r.top + 2, right: r.right - 8, bottom: r.bottom - 2 }
+    };
+    if inner.right <= inner.left || inner.bottom <= inner.top {
+        return;
+    }
+    let active_caret = if focused {
+        env.caret.filter(|ic| ic.node == b.node)
+    } else {
+        None
+    };
+    let line_h = measure_text_wh(c, "Ag", font).1.max((b.style.font_size * 1.2).round() as i32);
+    let clip_st = c.save_state();
+    c.clip_rect(inner.left, inner.top, inner.right - inner.left, inner.bottom - inner.top);
+    let mut caret_pos: Option<(i32, i32, i32)> = None;
+
+    if multiline {
+        if let Some(ic) = active_caret {
+            let total_chars = disp.chars().count();
+            let cpos = ic.caret.min(total_chars);
+            let sel = ic.sel_anchor.and_then(|a| {
+                let a = a.min(total_chars);
+                (a != cpos).then_some((a.min(cpos), a.max(cpos)))
+            });
+            let mut char_off = 0usize;
+            for (line_idx, raw_line) in disp.split('\n').enumerate() {
+                let vis_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                let raw_len = raw_line.chars().count();
+                let vis_len = vis_line.chars().count();
+                let line_end = char_off + raw_len;
+                let ly = inner.top + line_idx as i32 * line_h;
+                let lb = (ly + line_h).min(inner.bottom);
+                if ly < inner.bottom && lb > inner.top {
+                    if let Some((lo, hi)) = sel {
+                        if lo <= line_end && hi >= char_off {
+                            let s_lo = lo.saturating_sub(char_off).min(vis_len);
+                            let s_hi = hi.saturating_sub(char_off).min(vis_len);
+                            let sx1 = (inner.left + measure_text_wh(c, char_prefix(vis_line, s_lo), font).0)
+                                .clamp(inner.left, inner.right);
+                            let mut sx2 = (inner.left + measure_text_wh(c, char_prefix(vis_line, s_hi), font).0)
+                                .clamp(inner.left, inner.right);
+                            if hi > line_end && sx2 == sx1 {
+                                sx2 = (sx1 + 6).min(inner.right);
+                            }
+                            if sx2 > sx1 {
+                                c.shade(&RECT { left: sx1, top: ly, right: sx2, bottom: lb }, 0x4d33_99ff);
+                            }
+                        }
+                    }
+                    if caret_pos.is_none() && cpos >= char_off && cpos <= line_end {
+                        let col = (cpos - char_off).min(vis_len);
+                        let cx = (inner.left + measure_text_wh(c, char_prefix(vis_line, col), font).0)
+                            .clamp(inner.left, (inner.right - 2).max(inner.left));
+                        caret_pos = Some((cx, ly, lb));
+                    }
+                }
+                char_off = line_end + 1;
+            }
+        }
+        draw_text_flags(c, shown, &inner, font, fg, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+    } else {
+        if let Some(ic) = active_caret {
+            let total_chars = disp.chars().count();
+            let cpos = ic.caret.min(total_chars);
+            let ch_h = line_h.min((inner.bottom - inner.top).max(4));
+            let cy_top = inner.top + ((inner.bottom - inner.top - ch_h) / 2).max(0);
+            let cy_bot = (cy_top + ch_h).min(inner.bottom);
+            if let Some(anchor) = ic.sel_anchor {
+                let a = anchor.min(total_chars);
+                if a != cpos {
+                    let (lo, hi) = (a.min(cpos), a.max(cpos));
+                    let x1 = (inner.left + measure_text_wh(c, char_prefix(disp, lo), font).0)
+                        .clamp(inner.left, inner.right);
+                    let x2 = (inner.left + measure_text_wh(c, char_prefix(disp, hi), font).0)
+                        .clamp(inner.left, inner.right);
+                    if x2 > x1 {
+                        c.shade(&RECT { left: x1, top: cy_top, right: x2, bottom: cy_bot }, 0x4d33_99ff);
+                    }
+                }
+            }
+            let cx = (inner.left + measure_text_wh(c, char_prefix(disp, cpos), font).0)
+                .clamp(inner.left, (inner.right - 2).max(inner.left));
+            caret_pos = Some((cx, cy_top, cy_bot));
+        }
+        draw_text_raw(c, shown, &inner, font, fg);
+    }
+    if let Some((cx, ct, cb)) = caret_pos {
+        draw_caret_bar(c, cx, ct, cb);
+    }
+    c.restore_state(clip_st);
 }
 
 fn draw_text_flags(c: &Canvas, s: &str, r: &RECT, font: HFONT, col: Color, flags: DRAW_TEXT_FORMAT) {

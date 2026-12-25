@@ -285,7 +285,6 @@ pub enum Modal {
     ImportMenu,
     ImportFile,
     ExportMarks,
-    AskEngineRestart,
     RowMenu(usize),
     ExtMenu,
     TranslateMenu,
@@ -385,6 +384,7 @@ struct Tab {
     tidied: Option<Instant>,
     media: Vec<crate::media::MediaItem>,
     media_yt: String,
+    pending_script_open: bool,
 }
 
 impl Tab {
@@ -458,6 +458,7 @@ pub struct App {
     private: bool,
     set: Settings,
     marks: Vec<Bookmark>,
+    next_mark_id: u64,
     /// Folder yang sedang dibuka di halaman Bookmark; kosong untuk tingkat teratas.
     mark_dir: String,
     /// Bookmark yang sedang dipindah atau foldernya diganti nama lewat dialog.
@@ -556,6 +557,7 @@ pub struct App {
     asked: Option<Instant>,
     exts: Vec<ext::Ext>,
     ext_pop: Option<ext::ExtPop>,
+    ext_pop_closed: Option<Instant>,
     /// Ekstensi yang boleh mengambil suara tab di mesin yang sedang menyala.
     pub(super) grab: String,
     /// Mesin yang sedang menyala tidak menyimpan cache web ke disk.
@@ -564,6 +566,7 @@ pub struct App {
     ext_busy: Option<String>,
     /// Daftar ekstensi sudah dicocokkan dengan mesin yang sedang menyala.
     ext_synced: bool,
+    pending_ext_click: Option<String>,
     ext_asked: Option<Instant>,
     ext_tx: std::sync::mpsc::Sender<crate::crx::Msg>,
     ext_rx: std::sync::mpsc::Receiver<crate::crx::Msg>,
@@ -683,10 +686,14 @@ impl App {
         set.engine = set.engine.min(ENGINES.len() - 1);
         engine::ADBLOCK.set(set.adblock);
         engine::sync_adblock();
-        let marks = load(&dir, "bookmark.json").unwrap_or_else(|| {
+        let loaded_marks = load::<Vec<Bookmark>>(&dir, "bookmark.json");
+        let had_marks_file = loaded_marks.is_some();
+        let marks = loaded_marks.unwrap_or_else(|| {
             [("Google", "https://www.google.com/"), ("YouTube", "https://www.youtube.com/"), ("Gmail", "https://mail.google.com/")]
-                .map(|(t, u)| Bookmark { url: u.into(), title: t.into(), ..Default::default() })
-                .to_vec()
+                .into_iter()
+                .enumerate()
+                .map(|(i, (t, u))| Bookmark { id: (i as u64) + 10, url: u.into(), title: t.into(), ..Default::default() })
+                .collect()
         });
         let tog = [set.adblock, set.bookmark_bar, set.restore, set.live_wall, set.updates, set.side_tabs, set.ram_cache, set.drive_sync, set.bar_home, set.side_slim, set.compact].map(|b| b as u8 as f32);
         let (ext_tx, ext_rx) = std::sync::mpsc::channel();
@@ -694,6 +701,7 @@ impl App {
         let (media_tx, media_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             hwnd, edit, popup, private, set, marks,
+            next_mark_id: 10,
             mark_dir: String::new(),
             mark_for: 0,
             history: if private { vec![] } else { load(&dir, "riwayat.json").unwrap_or_default() },
@@ -773,9 +781,12 @@ impl App {
             upd: None,
             asked: None,
             exts: vec![],
-            ext_pop: None, grab: String::new(), lean: false,
+            ext_pop: None,
+            ext_pop_closed: None,
+            grab: String::new(), lean: false,
             ext_busy: None,
             ext_synced: false,
+            pending_ext_click: None,
             ext_asked: None,
             ext_tx,
             ext_rx,
@@ -784,6 +795,9 @@ impl App {
             media_tx,
             media_rx,
         };
+        if app.ensure_mark_ids() && had_marks_file {
+            app.save_marks();
+        }
         lang::set(app.set.lang);
         engine::set_translate_cfg(&app.set.tr_lang, app.set.tr_quick);
         app.load_dls();
@@ -1003,6 +1017,7 @@ impl App {
             translated: false, translating: false, tidy: 0, tidied: None,
             media: Vec::new(),
             media_yt: String::new(),
+            pending_script_open: false,
         });
         self.tabs.len() - 1
     }
@@ -1199,6 +1214,7 @@ impl App {
 
     fn env_failed(&mut self, e: &windows::core::Error) {
         self.env_creating = false;
+        self.pending_ext_click = None;
         for t in &mut self.tabs {
             t.creating = false;
             t.loading = false;
@@ -1316,7 +1332,35 @@ impl App {
             Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "pengaturan.json", &self.set);
         }
     }
+    pub(super) fn alloc_mark_id(&mut self) -> u64 {
+        let id = self.next_mark_id.max(10);
+        self.next_mark_id = id + 1;
+        id
+    }
+
+    fn ensure_mark_ids(&mut self) -> bool {
+        let mut max_id = self.next_mark_id.saturating_sub(1).max(9);
+        for m in &self.marks {
+            if m.id > max_id {
+                max_id = m.id;
+            }
+        }
+        self.next_mark_id = max_id + 1;
+        let mut migrated = false;
+        let mut seen = std::collections::HashSet::new();
+        for m in &mut self.marks {
+            if m.id < 10 || !seen.insert(m.id) {
+                m.id = self.next_mark_id;
+                self.next_mark_id += 1;
+                seen.insert(m.id);
+                migrated = true;
+            }
+        }
+        migrated
+    }
+
     fn save_marks(&mut self) {
+        self.ensure_mark_ids();
         if !self.private {
             Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "bookmark.json", &self.marks);
         }
@@ -1484,8 +1528,14 @@ impl App {
                 self.env = Some(env);
                 self.sync_ext_bookmarks();
                 self.sync_ext_history();
+                self.sync_ext_tabs();
                 if let Some(env) = &self.env {
                     env.ext.sync_downloads(self.dl_snaps());
+                }
+                self.sync_exts();
+                if let Some(eid) = self.pending_ext_click.take() {
+                    let active_tid = self.tabs.get(self.active).map_or(0, |t| t.id);
+                    engine::dispatch_action_click(&eid, active_tid);
                 }
                 for i in 0..self.tabs.len() {
                     if std::mem::take(&mut self.tabs[i].creating) {
@@ -1608,8 +1658,16 @@ impl App {
                 // Tautan dari Tab Bara tetap di Tab Bara, dengan sisa waktu yang sama.
                 let burn = self.index(id).and_then(|i| self.tabs[i].burn);
                 self.open_with(&u, burn);
+                if let Some(v) = &self.tabs[self.active].view {
+                    v.set_opened_by_script(true);
+                } else {
+                    self.tabs[self.active].pending_script_open = true;
+                }
             }
-            Ev::CloseTab(engine::POP_ID) => self.ext_pop = None,
+            Ev::CloseTab(engine::POP_ID) => {
+                self.ext_pop = None;
+                self.focus_content();
+            }
             Ev::CloseTab(id) => {
                 if let Some(i) = self.index(id) {
                     self.close(i, false);
@@ -1999,6 +2057,10 @@ impl App {
                 if let (Some(i), Some((title, ua, items))) = (self.index(id), crate::media::parse_dom_message(&raw)) {
                     let was_empty = self.tabs[i].media.is_empty();
                     let referer = self.tabs[i].url.clone();
+                    let origin = crate::web::url::ParsedUrl::parse(&referer)
+                        .map(|u| u.origin())
+                        .filter(|o| !o.is_empty() && !o.ends_with(':'))
+                        .unwrap_or_default();
                     let page_title = if title.is_empty() { self.tabs[i].title.clone() } else { title };
                     let prev_hls: std::collections::HashSet<String> = self.tabs[i]
                         .media
@@ -2007,6 +2069,13 @@ impl App {
                         .map(|m| m.canonical.clone())
                         .collect();
                     crate::media::enrich_from_dom(&mut self.tabs[i].media, &page_title, &ua, &items, &referer);
+                    if !origin.is_empty() {
+                        for m in &mut self.tabs[i].media {
+                            if m.origin.is_empty() {
+                                m.origin = origin.clone();
+                            }
+                        }
+                    }
                     let new_hls: Vec<crate::media::MediaItem> = self.tabs[i]
                         .media
                         .iter()
@@ -2016,7 +2085,20 @@ impl App {
                     if was_empty && !self.tabs[i].media.is_empty() && i == self.active {
                         self.sync();
                     }
-                    for hls in new_hls {
+                    for mut hls in new_hls {
+                        if hls.origin.is_empty() && !origin.is_empty() {
+                            hls.origin = origin.clone();
+                        }
+                        if hls.cookie.is_empty() {
+                            if let Some(v) = &self.tabs[i].view {
+                                let url = hls.url.clone();
+                                v.cookies_for(&url, move |cookie| {
+                                    hls.cookie = cookie;
+                                    post(Ev::MediaProbeReady(id, hls));
+                                });
+                                continue;
+                            }
+                        }
                         post(Ev::MediaProbeReady(id, hls));
                     }
                 }
@@ -2334,13 +2416,16 @@ impl App {
                 v.show(false);
                 let t = &mut self.tabs[i];
                 v.mute(t.muted);
+                if std::mem::take(&mut t.pending_script_open) {
+                    v.set_opened_by_script(true);
+                }
                 let normal = t.burn.is_none();
                 let url = t.url.clone();
                 t.creating = false;
                 t.shown = false;
                 t.view = Some(v);
                 // Ekstensi disiapkan sebelum halaman pertama dimuat.
-                if normal && (!std::mem::replace(&mut self.ext_synced, true) || self.has_stale()) {
+                if normal && (!self.ext_synced || self.has_stale()) {
                     self.sync_exts();
                 }
                 self.arm_scripts();
@@ -2389,7 +2474,7 @@ impl App {
             .enumerate()
             .map(|(i, m)| {
                 serde_json::json!({
-                    "id": format!("{}", i + 10),
+                    "id": m.id.to_string(),
                     "title": m.title,
                     "url": m.url,
                     "folder": m.folder,
@@ -2531,14 +2616,236 @@ impl App {
                 let idx = tab_id.and_then(|id| self.index(id)).unwrap_or(self.active);
                 if let Some(v) = self.tabs.get(idx).and_then(|t| t.view.as_ref()) { v.forward(); }
             }
-            HostCmd::WindowCreate { url, incognito } => {
-                if incognito { self.modals.push(Modal::Private); }
-                else { self.open_new(url.as_deref().unwrap_or("madify://home")); }
+            HostCmd::TabDuplicate { tab_id, reply_id } => {
+                let Some(idx) = self.index(tab_id) else {
+                    if reply_id != 0 {
+                        engine::resolve_host_rpc_reply(reply_id, Err("tab not found".into()));
+                    }
+                    return;
+                };
+                let (u, burn) = {
+                    let t = &self.tabs[idx];
+                    (t.page.info().map_or_else(|| t.url.clone(), |p| p.1.into()), t.burn)
+                };
+                let i = self.add_tab(&u, "");
+                self.tabs[i].burn = burn;
+                let t = self.tabs.remove(i);
+                let at = (idx + 1).min(self.tabs.len());
+                self.tabs.insert(at, t);
+                let created_id = self.tabs[at].id;
+                self.activate(at);
+                self.sync_ext_tabs();
+                if reply_id != 0 {
+                    let res = self
+                        .index(created_id)
+                        .map(|ni| crate::web::ext_runtime::tab_to_json(&self.tab_snap(ni)))
+                        .ok_or_else(|| "tab not found".to_string());
+                    engine::resolve_host_rpc_reply(reply_id, res);
+                }
+            }
+            HostCmd::TabMove { tab_id, index, reply_id } => {
+                let Some(old_idx) = self.index(tab_id) else {
+                    if reply_id != 0 {
+                        engine::resolve_host_rpc_reply(reply_id, Err("tab not found".into()));
+                    }
+                    return;
+                };
+                let last = self.tabs.len().saturating_sub(1);
+                let new_idx = if index < 0 { last } else { (index as usize).min(last) };
+                let active_id = self.tabs[self.active].id;
+                if old_idx != new_idx {
+                    let t = self.tabs.remove(old_idx);
+                    self.tabs.insert(new_idx, t);
+                    self.active = self.index(active_id).unwrap_or(0);
+                    self.save_all();
+                    self.sync_ext_tabs();
+                    engine::broadcast_tab_moved(tab_id, old_idx, new_idx);
+                } else {
+                    self.sync_ext_tabs();
+                }
+                if reply_id != 0 {
+                    let res = self
+                        .index(tab_id)
+                        .map(|ni| crate::web::ext_runtime::tab_to_json(&self.tab_snap(ni)))
+                        .ok_or_else(|| "tab not found".to_string());
+                    engine::resolve_host_rpc_reply(reply_id, res);
+                }
+            }
+            HostCmd::TabDiscard { tab_id, reply_id } => {
+                let idx_opt = match tab_id {
+                    Some(id) => self.index(id),
+                    None => self
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, t)| *i != self.active && t.view.as_ref().is_some_and(|v| !v.suspended))
+                        .min_by_key(|(_, t)| t.seen)
+                        .map(|(i, _)| i),
+                };
+                let res = match idx_opt {
+                    Some(idx) => {
+                        if let Some(v) = self.tabs[idx].view.as_mut() {
+                            v.suspend();
+                        }
+                        let mut obj = crate::web::ext_runtime::tab_to_json(&self.tab_snap(idx));
+                        obj["discarded"] = serde_json::Value::Bool(true);
+                        Ok(obj)
+                    }
+                    None => Err("tab not found".into()),
+                };
+                if reply_id != 0 {
+                    engine::resolve_host_rpc_reply(reply_id, res);
+                }
+            }
+            HostCmd::TabGetZoom { tab_id, reply_id } => {
+                let idx_opt = match tab_id {
+                    Some(id) => self.index(id),
+                    None => (!self.tabs.is_empty()).then_some(self.active),
+                };
+                let res = match idx_opt {
+                    Some(idx) => {
+                        let z = self.tabs[idx].view.as_ref().map_or(1.0, |v| v.zoom_now());
+                        Ok(serde_json::json!(z))
+                    }
+                    None => Err("tab not found".into()),
+                };
+                if reply_id != 0 {
+                    engine::resolve_host_rpc_reply(reply_id, res);
+                }
+            }
+            HostCmd::TabSetZoom { tab_id, zoom, reply_id } => {
+                let idx_opt = match tab_id {
+                    Some(id) => self.index(id),
+                    None => (!self.tabs.is_empty()).then_some(self.active),
+                };
+                let res = match idx_opt {
+                    Some(idx) => {
+                        let tid = self.tabs[idx].id;
+                        if let Some(v) = self.tabs[idx].view.as_ref() {
+                            let target = if zoom <= 0.0 { 1.0 } else { zoom.clamp(0.4, 3.0) };
+                            let old = v.zoom_now();
+                            if (target - 1.0).abs() < 1e-6 {
+                                v.zoom(0.0);
+                            } else if (target - old).abs() > 1e-6 {
+                                v.zoom(target - old);
+                            }
+                            let new_z = v.zoom_now();
+                            if (new_z - old).abs() > 1e-6 {
+                                engine::broadcast_tab_zoom(tid, old, new_z);
+                            }
+                            Ok(serde_json::Value::Null)
+                        } else {
+                            Err("tab view not ready".into())
+                        }
+                    }
+                    None => Err("tab not found".into()),
+                };
+                if reply_id != 0 {
+                    engine::resolve_host_rpc_reply(reply_id, res);
+                }
+            }
+            HostCmd::WindowCreate { urls, incognito, reply_id } => {
+                if incognito {
+                    let first_url = urls.first().cloned();
+                    let spawn_res = std::env::current_exe().and_then(|e| {
+                        let mut cmd = std::process::Command::new(e);
+                        cmd.arg("--private").arg(format!("--profile={}", self.current_profile()));
+                        if let Some(u) = &first_url {
+                            cmd.arg(u);
+                        }
+                        cmd.spawn()
+                    });
+                    let reply = match spawn_res {
+                        Ok(_) => {
+                            let tab_urls: Vec<String> = if urls.is_empty() {
+                                vec!["madify://home".into()]
+                            } else {
+                                urls
+                            };
+                            let tabs: Vec<serde_json::Value> = tab_urls
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, url)| {
+                                    serde_json::json!({
+                                        "id": 0,
+                                        "index": index,
+                                        "windowId": 2,
+                                        "active": index == 0,
+                                        "highlighted": index == 0,
+                                        "selected": index == 0,
+                                        "pinned": false,
+                                        "incognito": true,
+                                        "url": url,
+                                        "title": "",
+                                        "status": "loading",
+                                    })
+                                })
+                                .collect();
+                            Ok(serde_json::json!({
+                                "id": 2,
+                                "focused": true,
+                                "incognito": true,
+                                "alwaysOnTop": false,
+                                "type": "normal",
+                                "state": "normal",
+                                "tabs": tabs,
+                            }))
+                        }
+                        Err(e) => {
+                            self.modals.push(Modal::Msg(format!("{}\n\n{e}", tr("Jendela privat gagal dibuka."))));
+                            Err(e.to_string())
+                        }
+                    };
+                    if reply_id != 0 {
+                        engine::resolve_host_rpc_reply(reply_id, reply);
+                    }
+                } else {
+                    let targets: Vec<String> = if urls.is_empty() {
+                        vec!["madify://home".into()]
+                    } else {
+                        urls
+                    };
+                    let mut created_ids = Vec::with_capacity(targets.len());
+                    for u in &targets {
+                        self.open_new(u);
+                        created_ids.push(self.tabs[self.active].id);
+                    }
+                    self.sync_ext_tabs();
+                    if reply_id != 0 {
+                        let tabs: Vec<serde_json::Value> = created_ids
+                            .iter()
+                            .filter_map(|&id| self.index(id))
+                            .map(|idx| crate::web::ext_runtime::tab_to_json(&self.tab_snap(idx)))
+                            .collect();
+                        engine::resolve_host_rpc_reply(
+                            reply_id,
+                            Ok(serde_json::json!({
+                                "id": 1,
+                                "focused": true,
+                                "incognito": false,
+                                "alwaysOnTop": false,
+                                "type": "normal",
+                                "state": "normal",
+                                "tabs": tabs,
+                            })),
+                        );
+                    }
+                }
             }
             HostCmd::OpenOptions { ext_id } => {
                 if let Some(env) = &self.env {
                     let (_, opts) = env.ext.popup_or_options(&ext_id);
                     if !opts.is_empty() { self.open_new(&format!("chrome-extension://{ext_id}/{opts}")); }
+                }
+            }
+            HostCmd::OpenPopup { ext_id } => {
+                self.open_ext(&ext_id);
+            }
+            HostCmd::ReloadExt { ext_id } => {
+                if let Some(env) = self.env.clone() {
+                    if let Some(on) = self.exts.iter().find(|e| e.id == ext_id && !e.gone).map(|e| e.on) {
+                        engine::reload_ext_env(&env, ext_id.clone(), &crate::crx::folder(&self.dir, &ext_id), on, true);
+                    }
                 }
             }
             HostCmd::ActionClicked { ext_id } => {
@@ -2558,13 +2865,53 @@ impl App {
                     .and_then(|t| t.view.as_ref())
                     .map(View::cookie_jar)
                     .or_else(|| self.env.as_ref().map(|e| e.jar.clone()));
-                let low = url.trim_start().to_ascii_lowercase();
-                let supported = low.starts_with("http://")
+                let trimmed = url.trim_start();
+                let low = trimmed.to_ascii_lowercase();
+                if low.starts_with("blob:") {
+                    let resolved = self
+                        .tabs
+                        .get(tab_idx)
+                        .and_then(|t| t.view.as_ref())
+                        .and_then(|v| v.resolve_blob(trimmed))
+                        .or_else(|| self.tabs.iter().filter_map(|t| t.view.as_ref()).find_map(|v| v.resolve_blob(trimmed)));
+                    if let Some((bytes, mime)) = resolved {
+                        let suggested = blob_filename(filename.as_deref(), &mime);
+                        let op = engine::DlOp::start_bytes(trimmed, suggested.as_deref(), bytes);
+                        if let Some(i) = self.index(tab_id) {
+                            self.tabs[i].downloads += 1;
+                        }
+                        let dl_id = self.dl_new(tab_id, op);
+                        if reply_id != 0 {
+                            engine::resolve_host_rpc_reply(reply_id, Ok(serde_json::json!(dl_id)));
+                        }
+                    } else if reply_id != 0 {
+                        engine::resolve_host_rpc_reply(reply_id, Err("blob url not found".into()));
+                    }
+                } else if low.starts_with("chrome-extension://") {
+                    let rest = &trimmed[19..];
+                    let (ext_id, raw_rel) = rest.split_once('/').unwrap_or((rest, ""));
+                    let rel = raw_rel.split(['?', '#']).next().unwrap_or(raw_rel);
+                    if let Some((bytes, _mime)) = self.env.as_ref().and_then(|e| e.ext.read_file(ext_id, rel)) {
+                        let fallback = rel.rsplit('/').next().filter(|s| !s.is_empty());
+                        let suggested = filename.as_deref().filter(|s| !s.is_empty()).or(fallback);
+                        let op = engine::DlOp::start_bytes(trimmed, suggested, bytes);
+                        if let Some(i) = self.index(tab_id) {
+                            self.tabs[i].downloads += 1;
+                        }
+                        let dl_id = self.dl_new(tab_id, op);
+                        if reply_id != 0 {
+                            engine::resolve_host_rpc_reply(reply_id, Ok(serde_json::json!(dl_id)));
+                        }
+                    } else if reply_id != 0 {
+                        engine::resolve_host_rpc_reply(reply_id, Err("extension resource not found".into()));
+                    }
+                } else if low.starts_with("http://")
                     || low.starts_with("https://")
                     || low.starts_with("data:")
-                    || low.starts_with("file:");
-                if supported {
-                    let op = engine::DlOp::start(&url, filename.as_deref(), jar, referer);
+                    || low.starts_with("file:")
+                {
+                    let ext = self.env.as_ref().map(|e| e.ext.clone());
+                    let op = engine::DlOp::start_with_ext(&url, filename.as_deref(), jar, referer, ext, Some(tab_id));
                     if let Some(i) = self.index(tab_id) {
                         self.tabs[i].downloads += 1;
                     }
@@ -2578,20 +2925,19 @@ impl App {
             }
             HostCmd::InjectScript { ext_id, tab_id, js, world, reply_id } => {
                 let idx_opt = if tab_id == 0 { Some(self.active) } else { self.index(tab_id) };
-                let res = match idx_opt.and_then(|i| self.tabs.get(i)).and_then(|t| t.view.as_ref()) {
-                    Some(v) => v
-                        .eval_ext_js_result(&ext_id, &js, &world)
-                        .map(|val| serde_json::json!([{ "result": val }])),
-                    None => Err("tab view not ready".into()),
-                };
-                if reply_id != 0 {
-                    engine::resolve_host_rpc_reply(reply_id, res);
+                match idx_opt.and_then(|i| self.tabs.get(i)).and_then(|t| t.view.as_ref()) {
+                    Some(v) => v.eval_ext_js_async(&ext_id, &js, &world, reply_id),
+                    None => {
+                        if reply_id != 0 {
+                            engine::resolve_host_rpc_reply(reply_id, Err("tab view not ready".into()));
+                        }
+                    }
                 }
             }
-            HostCmd::InjectCss { ext_id, tab_id, css } => {
+            HostCmd::InjectCss { ext_id, tab_id, css, css_key } => {
                 let idx = if tab_id == 0 { Some(self.active) } else { self.index(tab_id) };
                 if let Some(v) = idx.and_then(|i| self.tabs.get(i)).and_then(|t| t.view.as_ref()) {
-                    v.inject_ext_css(&ext_id, &css);
+                    v.inject_ext_css(&ext_id, &css, &css_key);
                 }
             }
             HostCmd::RemoveCss { ext_id, tab_id, css_key } => {
@@ -2602,6 +2948,9 @@ impl App {
             }
             HostCmd::StorageChanged { ext_id, area, changes } => {
                 engine::broadcast_storage_changed(&ext_id, &area, &changes);
+            }
+            HostCmd::PermissionsChanged { ext_id, added, permissions } => {
+                engine::broadcast_permissions_changed(&ext_id, added, &permissions);
             }
             HostCmd::Notify { title, message } => {
                 self.modals.push(Modal::Msg(format!("{title}\n\n{message}")));
@@ -2622,9 +2971,18 @@ impl App {
                     }
                 } else {
                     let idx = if let Some(existing) = self.marks.iter().position(|m| m.url == url) {
+                        if !title.is_empty() {
+                            self.marks[existing].title = title.clone();
+                        }
+                        if !folder.is_empty() {
+                            self.marks[existing].folder = folder.clone();
+                        }
+                        self.save_marks();
                         existing
                     } else {
-                        self.marks.push(Bookmark { url: url.clone(), title: title.clone(), folder: folder.clone() });
+                        let id = self.alloc_mark_id();
+                        let title_val = if title.is_empty() { host_of(&url).to_string() } else { title.clone() };
+                        self.marks.push(Bookmark { id, url: url.clone(), title: title_val, folder: folder.clone() });
                         self.save_marks();
                         self.load_icons();
                         self.marks.len() - 1
@@ -2632,7 +2990,7 @@ impl App {
                     let m = &self.marks[idx];
                     let parent_id = if m.folder.is_empty() { "1".to_string() } else { format!("folder:{}", m.folder) };
                     Ok(serde_json::json!({
-                        "id": format!("{}", idx + 10),
+                        "id": m.id.to_string(),
                         "parentId": parent_id,
                         "index": idx,
                         "title": m.title,
@@ -2646,7 +3004,7 @@ impl App {
             HostCmd::BookmarkRemove { id, reply_id } => {
                 let res = if self.private {
                     Err("cannot modify bookmarks in private mode".into())
-                } else if let Some(idx) = id.parse::<usize>().ok().and_then(|n| n.checked_sub(10)).filter(|&i| i < self.marks.len()) {
+                } else if let Some(idx) = self.marks.iter().position(|b| b.id.to_string() == id) {
                     self.marks.remove(idx);
                     self.save_marks();
                     Ok(serde_json::Value::Null)
@@ -2802,18 +3160,21 @@ impl App {
                 self.focus_content();
             }
             Cmd::Star => {
-                let t = &self.tabs[self.active];
-                if t.page == Page::Web && !self.private {
-                    let b = Bookmark { url: t.url.clone(), title: t.label().into(), ..Default::default() };
-                    match self.marks.iter().position(|m| m.url == b.url) {
+                let (page, url, title) = {
+                    let t = &self.tabs[self.active];
+                    (t.page, t.url.clone(), t.label().to_string())
+                };
+                if page == Page::Web && !self.private {
+                    match self.marks.iter().position(|m| m.url == url) {
                         Some(i) => {
                             self.marks.remove(i);
                         }
                         None => {
-                            if let Some(bytes) = self.fav_bytes.get(host_of(&b.url)) {
-                                let _ = std::fs::write(store::icon_file(&self.dir, host_of(&b.url)), bytes);
+                            if let Some(bytes) = self.fav_bytes.get(host_of(&url)) {
+                                let _ = std::fs::write(store::icon_file(&self.dir, host_of(&url)), bytes);
                             }
-                            self.marks.push(b);
+                            let id = self.alloc_mark_id();
+                            self.marks.push(Bookmark { id, url, title, folder: String::new() });
                         }
                     }
                     self.save_marks();
@@ -2840,9 +3201,18 @@ impl App {
                         Cmd::Print => v.print(),
                         Cmd::Find => v.find_toggle(),
                         Cmd::Inspect => v.toggle_inspector(),
-                        Cmd::ZoomIn => v.zoom(0.1),
-                        Cmd::ZoomOut => v.zoom(-0.1),
-                        _ => v.zoom(0.0),
+                        _ => {
+                            let old = v.zoom_now();
+                            match c {
+                                Cmd::ZoomIn => v.zoom(0.1),
+                                Cmd::ZoomOut => v.zoom(-0.1),
+                                _ => v.zoom(0.0),
+                            }
+                            let new_z = v.zoom_now();
+                            if (new_z - old).abs() > 1e-6 {
+                                engine::broadcast_tab_zoom(t.id, old, new_z);
+                            }
+                        }
                     },
                     _ => self.modals.push(Modal::Msg(tr("Buka halaman web dulu untuk memakai fitur ini.").into())),
                 }
@@ -3003,7 +3373,12 @@ impl App {
         }
         let mut have: std::collections::HashSet<String> = self.marks.iter().map(|m| m.url.clone()).collect();
         let before = self.marks.len();
-        self.marks.extend(marks.into_iter().flatten().filter(|b| have.insert(b.url.clone())));
+        for mut b in marks.into_iter().flatten() {
+            if have.insert(b.url.clone()) {
+                b.id = self.alloc_mark_id();
+                self.marks.push(b);
+            }
+        }
         self.save_marks();
         self.load_icons();
         let marks = self.marks.len() - before;
@@ -3470,6 +3845,33 @@ fn run_modal(m: Modal) {
         }
         _ => {}
     }
+}
+
+fn blob_filename(suggested: Option<&str>, mime: &str) -> Option<String> {
+    if let Some(s) = suggested.filter(|s| !s.is_empty()) {
+        return Some(s.to_string());
+    }
+    let m = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let ext = match m.as_str() {
+        "text/plain" => "txt",
+        "text/html" => "html",
+        "text/css" => "css",
+        "text/csv" => "csv",
+        "application/json" => "json",
+        "application/javascript" | "text/javascript" => "js",
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        "audio/mpeg" => "mp3",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        _ => return None,
+    };
+    Some(format!("download.{ext}"))
 }
 
 /// Dipanggil sesudah jendela utama tertutup.
