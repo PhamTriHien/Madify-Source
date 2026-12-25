@@ -1904,6 +1904,22 @@ fn intrinsic_width(
     img_sizes: &HashMap<String, (u32, u32)>,
     avail_w: f32,
 ) -> f32 {
+    intrinsic_width_inner(doc, styles, id, metrics, img_sizes, avail_w, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn intrinsic_width_inner(
+    doc: &Document,
+    styles: &[ComputedStyle],
+    id: NodeId,
+    metrics: &dyn TextMetrics,
+    img_sizes: &HashMap<String, (u32, u32)>,
+    avail_w: f32,
+    depth: usize,
+) -> f32 {
+    if depth > MAX_LAYOUT_DEPTH {
+        return 0.0;
+    }
     let st = &styles[id.0];
     let pad_b = st.padding.left + st.padding.right + st.border_width.left + st.border_width.right;
     if let Some(e) = doc.elem(id) {
@@ -2008,7 +2024,7 @@ fn intrinsic_width(
                                         + cst.border_width.right;
                                     if cst.box_sizing_border { px.max(cpb) } else { px + cpb }
                                 }
-                                _ => intrinsic_width(doc, styles, c, metrics, img_sizes, avail_w),
+                                _ => intrinsic_width_inner(doc, styles, c, metrics, img_sizes, avail_w, depth + 1),
                             }
                         };
                         sum += cw;
@@ -2033,7 +2049,7 @@ fn intrinsic_width(
                     if !matches!(doc.nodes[c.0].kind, NodeKind::Element(_)) || styles[c.0].display == Display::None {
                         return None;
                     }
-                    Some(intrinsic_width(doc, styles, c, metrics, img_sizes, avail_w))
+                    Some(intrinsic_width_inner(doc, styles, c, metrics, img_sizes, avail_w, depth + 1))
                 })
                 .fold(0.0f32, f32::max)
         }
@@ -2057,7 +2073,7 @@ fn intrinsic_width(
                         if cst.display == Display::None || matches!(cst.position, Position::Absolute | Position::Fixed) {
                             continue;
                         }
-                        let cw = intrinsic_width(doc, styles, c, metrics, img_sizes, avail_w);
+                        let cw = intrinsic_width_inner(doc, styles, c, metrics, img_sizes, avail_w, depth + 1);
                         let is_leaf_inline = matches!(
                             ce.tag.as_str(),
                             "img" | "svg" | "video" | "audio" | "canvas" | "iframe" | "input" | "select" | "textarea" | "button"
@@ -5634,5 +5650,26 @@ mod tests {
         let deep_styles = css::compute_styles(&deep_doc, &[], false, 800.0, 600.0, None, None);
         let (_deep_root, deep_h) = build_layout(&deep_doc, &deep_styles, 800.0, 600.0, 1.0, None, &FixedMetrics, &empty_imgs);
         assert!(deep_h.is_finite());
+    }
+
+    #[test]
+    fn pass6_wave1b_intrinsic_width_depth_guard() {
+        let mut doc = html::parse_html(
+            r#"<html><body><div id="ib" style="display:inline-block"></div><div id="fl" style="display:flex"></div></body></html>"#,
+        );
+        for host_id in ["ib", "fl"] {
+            let mut cur = doc.get_element_by_id(host_id).unwrap();
+            for _ in 0..500 {
+                let next = doc.create_element("div", Vec::new());
+                doc.append_child(cur, next);
+                cur = next;
+            }
+            let txt = doc.create_text("Leaf");
+            doc.append_child(cur, txt);
+        }
+        let styles = css::compute_styles(&doc, &[], false, 800.0, 600.0, None, None);
+        let empty_imgs = HashMap::new();
+        let (_root, total_h) = build_layout(&doc, &styles, 800.0, 600.0, 1.0, None, &FixedMetrics, &empty_imgs);
+        assert!(total_h.is_finite());
     }
 }

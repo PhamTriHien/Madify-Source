@@ -401,6 +401,9 @@ fn validate_sfnt(sfnt: &[u8]) -> Result<(), String> {
 
 fn decode_woff_via_dwrite(raw: &[u8]) -> Result<Vec<u8>, String> {
     let sfnt = crate::web::os_d2d::unpack_woff_to_sfnt(raw)?;
+    if sfnt.len() > MAX_FONT_BYTES {
+        return Err("unpacked SFNT exceeds limit".into());
+    }
     if sfnt.len() < 4 || !matches!(&sfnt[..4], [0, 1, 0, 0] | b"OTTO" | b"true" | b"typ1") {
         return Err("unpacked SFNT has invalid signature".into());
     }
@@ -440,7 +443,12 @@ pub fn decode_to_sfnt(raw: &[u8]) -> Result<Vec<u8>, String> {
         return Err("WOFF directory truncated".into());
     }
 
-    let mut tables: Vec<([u8; 4], u32, Vec<u8>)> = Vec::with_capacity(num_tables);
+    let data_start = 12usize.saturating_add(num_tables.saturating_mul(16));
+    let mut total_out_bytes = data_start;
+    if total_out_bytes > MAX_FONT_BYTES {
+        return Err("WOFF cumulative SFNT size exceeds limit".into());
+    }
+    let mut entries: Vec<([u8; 4], usize, usize, usize, u32)> = Vec::with_capacity(num_tables);
     for i in 0..num_tables {
         let rec = 44 + i * 20;
         let tag = [raw[rec], raw[rec + 1], raw[rec + 2], raw[rec + 3]];
@@ -452,10 +460,24 @@ pub fn decode_to_sfnt(raw: &[u8]) -> Result<Vec<u8>, String> {
         if comp_end > raw.len() || orig_len > MAX_FONT_BYTES {
             return Err("WOFF table out of bounds".into());
         }
-        let slice = &raw[off..comp_end];
+        let padded = orig_len
+            .checked_add(3)
+            .map(|v| v & !3)
+            .ok_or("WOFF table size overflow")?;
+        total_out_bytes = total_out_bytes
+            .checked_add(padded)
+            .filter(|&n| n <= MAX_FONT_BYTES)
+            .ok_or("WOFF cumulative SFNT size exceeds limit")?;
+        entries.push((tag, off, comp_len, orig_len, orig_checksum));
+    }
+
+    let mut tables: Vec<([u8; 4], u32, Vec<u8>)> = Vec::with_capacity(num_tables);
+    for (tag, off, comp_len, orig_len, orig_checksum) in entries {
+        let slice = &raw[off..off + comp_len];
         let payload = if comp_len < orig_len {
             let dec = match inflate_zlib(slice) {
                 Ok(dec) => dec,
+                Err(e) if e.contains("max decompressed size") => return Err(e),
                 Err(_) => return decode_woff_via_dwrite(raw),
             };
             if dec.len() != orig_len {
@@ -473,8 +495,7 @@ pub fn decode_to_sfnt(raw: &[u8]) -> Result<Vec<u8>, String> {
 
     let (search_range, entry_selector, range_shift) = sfnt_search_params(num_tables);
 
-    let data_start = 12 + num_tables * 16;
-    let mut out = Vec::with_capacity(total_sfnt.max(data_start));
+    let mut out = Vec::with_capacity(total_out_bytes);
     out.extend_from_slice(&flavor.to_be_bytes());
     out.extend_from_slice(&(num_tables as u16).to_be_bytes());
     out.extend_from_slice(&search_range.to_be_bytes());
@@ -1264,5 +1285,54 @@ mod tests {
         assert_eq!(sfnt_search_params(1024), (16384, 10, 0));
         assert_eq!(sfnt_search_params(4096), (u16::MAX, 12, 0));
         assert_eq!(sfnt_search_params(32768), (u16::MAX, 15, 0));
+    }
+
+    #[test]
+    fn rejects_woff_cumulative_decompression_bomb() {
+        let comp = zlib_stored(b"bomb");
+        let num_tables = 5u16;
+        let per_table_orig = (4 * 1024 * 1024) as u32;
+        let data_off = (44 + (num_tables as usize) * 20) as u32;
+        let total_len = data_off + comp.len() as u32;
+        let mut woff = Vec::with_capacity(total_len as usize);
+        woff.extend_from_slice(b"wOFF");
+        woff.extend_from_slice(&[0, 1, 0, 0]);
+        woff.extend_from_slice(&total_len.to_be_bytes());
+        woff.extend_from_slice(&num_tables.to_be_bytes());
+        woff.extend_from_slice(&0u16.to_be_bytes());
+        woff.extend_from_slice(&1024u32.to_be_bytes());
+        woff.extend_from_slice(&1u16.to_be_bytes());
+        woff.extend_from_slice(&0u16.to_be_bytes());
+        woff.extend_from_slice(&[0u8; 20]);
+        for i in 0..num_tables {
+            woff.extend_from_slice(&[b't', b'b', b'l', b'0' + i as u8]);
+            woff.extend_from_slice(&data_off.to_be_bytes());
+            woff.extend_from_slice(&(comp.len() as u32).to_be_bytes());
+            woff.extend_from_slice(&per_table_orig.to_be_bytes());
+            woff.extend_from_slice(&0u32.to_be_bytes());
+        }
+        woff.extend_from_slice(&comp);
+        let err = decode_to_sfnt(&woff).unwrap_err();
+        assert!(err.contains("cumulative"), "unexpected error: {err}");
+
+        let mut mismatch = Vec::new();
+        let single_off = (44 + 20) as u32;
+        mismatch.extend_from_slice(b"wOFF");
+        mismatch.extend_from_slice(&[0, 1, 0, 0]);
+        mismatch.extend_from_slice(&(single_off + comp.len() as u32).to_be_bytes());
+        mismatch.extend_from_slice(&1u16.to_be_bytes());
+        mismatch.extend_from_slice(&0u16.to_be_bytes());
+        mismatch.extend_from_slice(&1024u32.to_be_bytes());
+        mismatch.extend_from_slice(&1u16.to_be_bytes());
+        mismatch.extend_from_slice(&0u16.to_be_bytes());
+        mismatch.extend_from_slice(&[0u8; 20]);
+        mismatch.extend_from_slice(b"name");
+        mismatch.extend_from_slice(&single_off.to_be_bytes());
+        mismatch.extend_from_slice(&(comp.len() as u32).to_be_bytes());
+        mismatch.extend_from_slice(&((comp.len() + 64) as u32).to_be_bytes());
+        mismatch.extend_from_slice(&0u32.to_be_bytes());
+        mismatch.extend_from_slice(&comp);
+        let err2 = decode_to_sfnt(&mismatch).unwrap_err();
+        assert!(err2.contains("length mismatch"), "unexpected error: {err2}");
     }
 }

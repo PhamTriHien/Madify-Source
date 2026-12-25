@@ -5,6 +5,7 @@ use crate::web::url::ParsedUrl;
 
 pub const MAX_MUTATIONS: usize = 4096;
 const MAX_DOM_REC_DEPTH: usize = 256;
+const MAX_SEL_DEPTH: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeId(pub usize);
@@ -667,12 +668,16 @@ impl Document {
     }
 
     fn collect_text(&self, id: NodeId, out: &mut String) {
-        match &self.nodes[id.0].kind {
-            NodeKind::Text(t) => out.push_str(t),
-            NodeKind::Comment(_) => {}
-            _ => {
-                for &c in &self.nodes[id.0].children {
-                    self.collect_text(c, out);
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            let Some(node) = self.nodes.get(cur.0) else { continue };
+            match &node.kind {
+                NodeKind::Text(t) => out.push_str(t),
+                NodeKind::Comment(_) => {}
+                _ => {
+                    for &c in node.children.iter().rev() {
+                        stack.push(c);
+                    }
                 }
             }
         }
@@ -887,6 +892,7 @@ impl Document {
             has_use,
             &external_defs,
             &mut out,
+            0,
         );
         out
     }
@@ -903,12 +909,16 @@ impl Document {
         need_xlink_ns: bool,
         external_defs: &[(NodeId, String)],
         out: &mut String,
+        depth: usize,
     ) {
+        if depth > MAX_DOM_REC_DEPTH {
+            return;
+        }
         let Some(node) = self.nodes.get(id.0) else { return };
         match &node.kind {
             NodeKind::Document | NodeKind::Fragment | NodeKind::ShadowRoot { .. } => {
                 for &c in &node.children {
-                    self.serialize_svg_node_styled(c, false, in_defs, styles, root_hex, override_color, false, &[], out);
+                    self.serialize_svg_node_styled(c, false, in_defs, styles, root_hex, override_color, false, &[], out, depth + 1);
                 }
             }
             NodeKind::Text(t) => escape_attr(t, out),
@@ -1046,6 +1056,7 @@ impl Document {
                                 false,
                                 &[],
                                 out,
+                                depth + 1,
                             );
                         }
                         out.push_str("</defs>");
@@ -1062,6 +1073,7 @@ impl Document {
                             false,
                             &[],
                             out,
+                            depth + 1,
                         );
                     }
                     out.push_str("</");
@@ -1743,7 +1755,7 @@ impl Document {
             }
             if groups
                 .iter()
-                .any(|chain| self.matches_chain_with_scope(id, chain, None, None, None, Some(scope)))
+                .any(|chain| self.matches_chain_with_scope(id, chain, None, None, None, Some(scope), 0))
             {
                 out.push(id);
             }
@@ -1763,12 +1775,29 @@ impl Document {
         focused: Option<NodeId>,
         active: Option<NodeId>,
     ) -> bool {
+        self.matches_selector_with_state_depth(id, selector, hovered, focused, active, 0)
+    }
+
+    fn matches_selector_with_state_depth(
+        &self,
+        id: NodeId,
+        selector: &str,
+        hovered: Option<NodeId>,
+        focused: Option<NodeId>,
+        active: Option<NodeId>,
+        depth: usize,
+    ) -> bool {
+        if depth >= MAX_SEL_DEPTH {
+            return false;
+        }
         split_selector_list(selector).into_iter().any(|g| {
             let chain = parse_selector_chain(g.trim());
-            !chain.is_empty() && self.matches_chain_with_scope(id, &chain, hovered, focused, active, None)
+            !chain.is_empty()
+                && self.matches_chain_with_scope(id, &chain, hovered, focused, active, None, depth)
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn matches_chain_with_scope(
         &self,
         id: NodeId,
@@ -1777,8 +1806,9 @@ impl Document {
         focused: Option<NodeId>,
         active: Option<NodeId>,
         scope: Option<NodeId>,
+        depth: usize,
     ) -> bool {
-        self.matches_chain_at(id, chain, chain.len(), hovered, focused, active, scope)
+        self.matches_chain_at(id, chain, chain.len(), hovered, focused, active, scope, depth)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1791,28 +1821,30 @@ impl Document {
         focused: Option<NodeId>,
         active: Option<NodeId>,
         scope: Option<NodeId>,
+        depth: usize,
     ) -> bool {
-        if len == 0 {
+        if len == 0 || depth >= MAX_SEL_DEPTH {
             return false;
         }
         let (comb, comp) = &chain[len - 1];
-        if !self.matches_compound(id, comp, hovered, focused, active, scope) {
+        if !self.matches_compound(id, comp, hovered, focused, active, scope, depth) {
             return false;
         }
         if len == 1 {
             return true;
         }
+        let next_depth = depth + 1;
         match comb.unwrap_or(' ') {
-            '>' => self.nodes[id.0]
-                .parent
-                .is_some_and(|p| self.matches_chain_at(p, chain, len - 1, hovered, focused, active, scope)),
-            '+' => self
-                .prev_element_sibling(id)
-                .is_some_and(|prev| self.matches_chain_at(prev, chain, len - 1, hovered, focused, active, scope)),
+            '>' => self.nodes[id.0].parent.is_some_and(|p| {
+                self.matches_chain_at(p, chain, len - 1, hovered, focused, active, scope, next_depth)
+            }),
+            '+' => self.prev_element_sibling(id).is_some_and(|prev| {
+                self.matches_chain_at(prev, chain, len - 1, hovered, focused, active, scope, next_depth)
+            }),
             '~' => {
                 let mut cur = self.prev_element_sibling(id);
                 while let Some(prev) = cur {
-                    if self.matches_chain_at(prev, chain, len - 1, hovered, focused, active, scope) {
+                    if self.matches_chain_at(prev, chain, len - 1, hovered, focused, active, scope, next_depth) {
                         return true;
                     }
                     cur = self.prev_element_sibling(prev);
@@ -1822,7 +1854,7 @@ impl Document {
             _ => {
                 let mut cur = self.nodes[id.0].parent;
                 while let Some(anc) = cur {
-                    if self.matches_chain_at(anc, chain, len - 1, hovered, focused, active, scope) {
+                    if self.matches_chain_at(anc, chain, len - 1, hovered, focused, active, scope, next_depth) {
                         return true;
                     }
                     cur = self.nodes[anc.0].parent;
@@ -1832,6 +1864,7 @@ impl Document {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn matches_compound(
         &self,
         id: NodeId,
@@ -1840,6 +1873,7 @@ impl Document {
         focused: Option<NodeId>,
         active: Option<NodeId>,
         scope: Option<NodeId>,
+        depth: usize,
     ) -> bool {
         let Some(e) = self.elem(id) else { return false };
         if let Some(tag) = &comp.tag {
@@ -1906,7 +1940,7 @@ impl Document {
             }
         }
         for pseudo in &comp.pseudos {
-            if !self.matches_pseudo(id, pseudo, hovered, focused, active, scope) {
+            if !self.matches_pseudo(id, pseudo, hovered, focused, active, scope, depth) {
                 return false;
             }
         }
@@ -1932,6 +1966,7 @@ impl Document {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn matches_pseudo(
         &self,
         id: NodeId,
@@ -1940,8 +1975,9 @@ impl Document {
         focused: Option<NodeId>,
         active: Option<NodeId>,
         scope: Option<NodeId>,
+        depth: usize,
     ) -> bool {
-        if pseudo.starts_with(':') {
+        if depth >= MAX_SEL_DEPTH || pseudo.starts_with(':') {
             return false;
         }
         let (name_raw, arg) = match pseudo.find('(') {
@@ -1964,12 +2000,16 @@ impl Document {
             "focus-within" => focused.is_some_and(|f| f == id || self.is_ancestor(id, f)),
             "focus-visible" => focused == Some(id),
             "not" => {
+                if depth + 1 >= MAX_SEL_DEPTH {
+                    return false;
+                }
                 let Some(inner) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
                     return false;
                 };
                 !split_selector_list(inner).into_iter().any(|s| {
                     let t = s.trim();
-                    !t.is_empty() && self.matches_selector_with_state(id, t, hovered, focused, active)
+                    !t.is_empty()
+                        && self.matches_selector_with_state_depth(id, t, hovered, focused, active, depth + 1)
                 })
             }
             "is" | "where" => {
@@ -1978,7 +2018,8 @@ impl Document {
                 };
                 split_selector_list(inner).into_iter().any(|s| {
                     let t = s.trim();
-                    !t.is_empty() && self.matches_selector_with_state(id, t, hovered, focused, active)
+                    !t.is_empty()
+                        && self.matches_selector_with_state_depth(id, t, hovered, focused, active, depth + 1)
                 })
             }
             "has" => {
@@ -1998,7 +2039,7 @@ impl Document {
                     if rel.starts_with('+') || rel.starts_with('~') {
                         let mut cur = self.next_element_sibling(id);
                         while let Some(sib) = cur {
-                            if self.matches_chain_with_scope(sib, &chain, hovered, focused, active, Some(id)) {
+                            if self.matches_chain_with_scope(sib, &chain, hovered, focused, active, Some(id), depth + 1) {
                                 return true;
                             }
                             if rel.starts_with('+') {
@@ -2010,7 +2051,7 @@ impl Document {
                     } else {
                         self.iter_elements(id).into_iter().any(|cand| {
                             cand != id
-                                && self.matches_chain_with_scope(cand, &chain, hovered, focused, active, Some(id))
+                                && self.matches_chain_with_scope(cand, &chain, hovered, focused, active, Some(id), depth + 1)
                         })
                     }
                 })
@@ -2689,31 +2730,32 @@ fn matches_nth(expr: &str, idx: usize) -> bool {
     if cleaned == "even" {
         return idx % 2 == 0;
     }
-    let i = idx as i32;
+    let i = idx as i64;
     if let Some((a_str, b_str)) = cleaned.split_once('n') {
         let a = match a_str {
-            "" | "+" => 1,
-            "-" => -1,
+            "" | "+" => 1i32,
+            "-" => -1i32,
             s => match s.parse::<i32>() {
                 Ok(v) => v,
                 Err(_) => return false,
             },
         };
         let b = if b_str.is_empty() {
-            0
+            0i32
         } else {
             match b_str.parse::<i32>() {
                 Ok(v) => v,
                 Err(_) => return false,
             }
         };
-        if a == 0 {
-            return i == b;
+        let diff = i - (b as i64);
+        let a64 = a as i64;
+        if a64 == 0 {
+            return diff == 0;
         }
-        let diff = i - b;
-        diff % a == 0 && diff / a >= 0
+        diff % a64 == 0 && diff / a64 >= 0
     } else {
-        cleaned.parse::<i32>().is_ok_and(|n| n > 0 && i == n)
+        cleaned.parse::<i32>().is_ok_and(|n| n > 0 && i == n as i64)
     }
 }
 
@@ -3780,5 +3822,51 @@ mod tests {
         }
         let deep_clone = deep_doc.clone_node(root_div, true);
         assert!(deep_doc.outer_html(deep_clone).starts_with("<div>"));
+    }
+
+    #[test]
+    fn pass6_wave1b_nth_overflow_selector_depth_svg_depth_and_iter_text() {
+        let doc = html::parse_html("<html><body><div id='p'><span id='s'>x</span></div></body></html>");
+        let span = doc.get_element_by_id("s").unwrap();
+        assert!(!doc.matches_selector(span, ":nth-child(-1n-2147483647)"));
+        assert!(!doc.matches_selector(span, ":nth-child(-1n-2147483648)"));
+        assert!(doc.matches_selector(span, ":nth-child(0n+1)"));
+
+        let deep_is = format!("{}div{}", ":is(".repeat(500), ")".repeat(500));
+        let p_div = doc.get_element_by_id("p").unwrap();
+        assert!(!doc.matches_selector(p_div, &deep_is));
+
+        let mut deep_doc = Document::new();
+        let mut cur = deep_doc.create_element("div", Vec::new());
+        let root_div = cur;
+        deep_doc.append_child(deep_doc.root, root_div);
+        for _ in 0..500 {
+            let next = deep_doc.create_element("div", Vec::new());
+            deep_doc.append_child(cur, next);
+            cur = next;
+        }
+        let leaf_span = deep_doc.create_element("span", Vec::new());
+        deep_doc.append_child(cur, leaf_span);
+        let leaf_txt = deep_doc.create_text("deep-leaf");
+        deep_doc.append_child(leaf_span, leaf_txt);
+
+        let deep_chain = format!("{}span", "div>".repeat(500));
+        assert!(!deep_doc.matches_selector(leaf_span, &deep_chain));
+        assert_eq!(deep_doc.text_content(root_div), "deep-leaf");
+
+        let mut svg_doc = Document::new();
+        let svg_root = svg_doc.create_element("svg", vec![("viewBox".to_string(), "0 0 16 16".to_string())]);
+        svg_doc.append_child(svg_doc.root, svg_root);
+        let mut sg = svg_root;
+        for _ in 0..500 {
+            let g = svg_doc.create_element("g", Vec::new());
+            svg_doc.append_child(sg, g);
+            sg = g;
+        }
+        let rect = svg_doc.create_element("rect", vec![("width".to_string(), "4".to_string())]);
+        svg_doc.append_child(sg, rect);
+        let svg_styles = crate::web::css::compute_styles(&svg_doc, &[], false, 800.0, 600.0, None, None);
+        let xml = svg_doc.serialize_svg_xml_styled(svg_root, &svg_styles);
+        assert!(xml.starts_with("<svg ") && xml.ends_with("</svg>"));
     }
 }

@@ -3,6 +3,41 @@ use std::collections::HashMap;
 const MAX_REGEX_STEPS: usize = 200_000;
 const MAX_GROUPS: usize = 64;
 const MAX_REGEX_DEPTH: usize = 128;
+const MAX_REGEX_REC_DEPTH: usize = 256;
+
+struct ExecBudget {
+    steps: usize,
+    rec_depth: usize,
+}
+
+impl ExecBudget {
+    fn new() -> Self {
+        Self {
+            steps: 0,
+            rec_depth: 0,
+        }
+    }
+
+    fn tick(&mut self) -> Result<(), String> {
+        self.steps += 1;
+        if self.steps > MAX_REGEX_STEPS {
+            return Err("regex step limit exceeded".into());
+        }
+        Ok(())
+    }
+
+    fn enter(&mut self) -> Result<(), String> {
+        if self.rec_depth >= MAX_REGEX_REC_DEPTH {
+            return Err("regex recursion limit exceeded".into());
+        }
+        self.rec_depth += 1;
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.rec_depth = self.rec_depth.saturating_sub(1);
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RegexFlags {
@@ -356,7 +391,7 @@ impl JsRegex {
         if start_char > chars.len() {
             return Ok(None);
         }
-        let mut steps = 0usize;
+        let mut budget = ExecBudget::new();
         let max_start = if self.flags.sticky {
             start_char
         } else {
@@ -372,9 +407,10 @@ impl JsRegex {
                 start,
                 &mut caps,
                 &[],
-                &mut steps,
+                &mut budget,
                 &mut matched_end,
             )?;
+            debug_assert_eq!(budget.rec_depth, 0);
             if hit {
                 if let Some(end) = matched_end {
                     let mut groups = Vec::with_capacity(self.group_count + 1);
@@ -490,94 +526,269 @@ impl JsRegex {
         Ok(out)
     }
 
+    fn match_deterministic(
+        &self,
+        mut node: &Node,
+        chars: &[char],
+        pos: usize,
+        caps: &[Option<(usize, usize)>],
+        budget: &mut ExecBudget,
+    ) -> Result<Option<usize>, String> {
+        while let Node::NonCap(inner) = node {
+            node = inner;
+        }
+        match node {
+            Node::Lit(target) => {
+                budget.tick()?;
+                if pos < chars.len() && char_eq(chars[pos], *target, self.flags.ignore_case) {
+                    Ok(Some(pos + 1))
+                } else {
+                    Ok(None)
+                }
+            }
+            Node::Surrogate => {
+                budget.tick()?;
+                Ok(None)
+            }
+            Node::Any => {
+                budget.tick()?;
+                if pos < chars.len() && (self.flags.dot_all || !is_line_terminator(chars[pos])) {
+                    Ok(Some(pos + 1))
+                } else {
+                    Ok(None)
+                }
+            }
+            Node::AnchorStart => {
+                budget.tick()?;
+                if pos == 0 || (self.flags.multiline && is_line_terminator(chars[pos - 1])) {
+                    Ok(Some(pos))
+                } else {
+                    Ok(None)
+                }
+            }
+            Node::AnchorEnd => {
+                budget.tick()?;
+                if pos == chars.len() || (self.flags.multiline && is_line_terminator(chars[pos])) {
+                    Ok(Some(pos))
+                } else {
+                    Ok(None)
+                }
+            }
+            Node::WordBound => {
+                budget.tick()?;
+                Ok(is_word_boundary(chars, pos).then_some(pos))
+            }
+            Node::NonWordBound => {
+                budget.tick()?;
+                Ok((!is_word_boundary(chars, pos)).then_some(pos))
+            }
+            Node::Class { negated, items } => {
+                budget.tick()?;
+                if pos < chars.len()
+                    && match_class(chars[pos], items, *negated, self.flags.ignore_case)
+                {
+                    Ok(Some(pos + 1))
+                } else {
+                    Ok(None)
+                }
+            }
+            Node::BackRef(idx) => {
+                budget.tick()?;
+                let Some(Some((s, e))) = caps.get(*idx).copied() else {
+                    return Ok(Some(pos));
+                };
+                let len = e - s;
+                if pos + len > chars.len() {
+                    return Ok(None);
+                }
+                for i in 0..len {
+                    if !char_eq(chars[pos + i], chars[s + i], self.flags.ignore_case) {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(pos + len))
+            }
+            Node::Seq(nodes) => {
+                let mut cur = pos;
+                for item in nodes {
+                    let Some(next) = self.match_deterministic(item, chars, cur, caps, budget)?
+                    else {
+                        return Ok(None);
+                    };
+                    cur = next;
+                }
+                Ok(Some(cur))
+            }
+            Node::Alt(branches) => {
+                for br in branches {
+                    if let Some(next) = self.match_deterministic(br, chars, pos, caps, budget)? {
+                        return Ok(Some(next));
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn advance_seq_deterministic(
+        &self,
+        nodes: &[Node],
+        mut idx: usize,
+        chars: &[char],
+        mut pos: usize,
+        caps: &[Option<(usize, usize)>],
+        budget: &mut ExecBudget,
+    ) -> Result<Option<(usize, usize)>, String> {
+        while idx < nodes.len() {
+            if deterministic_len(&nodes[idx]).is_none() {
+                break;
+            }
+            let Some(next_pos) = self.match_deterministic(&nodes[idx], chars, pos, caps, budget)?
+            else {
+                return Ok(None);
+            };
+            pos = next_pos;
+            idx += 1;
+        }
+        Ok(Some((idx, pos)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_cont<'a>(
         &'a self,
         chars: &[char],
-        pos: usize,
+        mut pos: usize,
         caps: &mut Vec<Option<(usize, usize)>>,
-        cont: &[Cont<'a>],
-        steps: &mut usize,
+        mut cont: &[Cont<'a>],
+        budget: &mut ExecBudget,
         matched_end: &mut Option<usize>,
     ) -> Result<bool, String> {
-        let Some((head, tail)) = cont.split_first() else {
-            *matched_end = Some(pos);
-            return Ok(true);
-        };
-        match head {
-            Cont::Seq(nodes, idx) => {
-                if *idx >= nodes.len() {
-                    self.run_cont(chars, pos, caps, tail, steps, matched_end)
-                } else {
-                    let mut next = Vec::with_capacity(tail.len() + 1);
-                    if *idx + 1 < nodes.len() {
-                        next.push(Cont::Seq(nodes, *idx + 1));
+        budget.enter()?;
+        let res = loop {
+            let Some((head, tail)) = cont.split_first() else {
+                *matched_end = Some(pos);
+                break Ok(true);
+            };
+            match head {
+                Cont::Seq(nodes, idx) => {
+                    let advanced = match self.advance_seq_deterministic(
+                        nodes, *idx, chars, pos, caps, budget,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => break Err(e),
+                    };
+                    let Some((ci, new_pos)) = advanced else {
+                        break Ok(false);
+                    };
+                    pos = new_pos;
+                    if ci >= nodes.len() {
+                        cont = tail;
+                    } else if ci + 1 < nodes.len() {
+                        let mut next = Vec::with_capacity(tail.len() + 1);
+                        next.push(Cont::Seq(nodes, ci + 1));
+                        next.extend_from_slice(tail);
+                        break self.run_node(
+                            &nodes[ci],
+                            chars,
+                            pos,
+                            caps,
+                            &next,
+                            budget,
+                            matched_end,
+                        );
+                    } else {
+                        break self.run_node(
+                            &nodes[ci],
+                            chars,
+                            pos,
+                            caps,
+                            tail,
+                            budget,
+                            matched_end,
+                        );
                     }
-                    next.extend_from_slice(tail);
-                    self.run_node(&nodes[*idx], chars, pos, caps, &next, steps, matched_end)
+                }
+                Cont::EndGroup(index) => {
+                    let prev = caps[*index];
+                    if let Some((s, _)) = prev {
+                        caps[*index] = Some((s, pos));
+                    }
+                    let ok = match self.run_cont(chars, pos, caps, tail, budget, matched_end) {
+                        Ok(ok) => ok,
+                        Err(e) => {
+                            caps[*index] = prev;
+                            break Err(e);
+                        }
+                    };
+                    if !ok {
+                        caps[*index] = prev;
+                    }
+                    break Ok(ok);
+                }
+                Cont::AssertEnd(target) => {
+                    if pos == *target {
+                        cont = tail;
+                    } else {
+                        break Ok(false);
+                    }
+                }
+                Cont::Repeat {
+                    inner,
+                    min,
+                    max,
+                    greedy,
+                    count,
+                    start_pos,
+                } => {
+                    break self.run_repeat(
+                        inner,
+                        *min,
+                        *max,
+                        *greedy,
+                        *count,
+                        *start_pos,
+                        chars,
+                        pos,
+                        caps,
+                        tail,
+                        budget,
+                        matched_end,
+                    );
                 }
             }
-            Cont::EndGroup(index) => {
-                let prev = caps[*index];
-                if let Some((s, _)) = prev {
-                    caps[*index] = Some((s, pos));
-                }
-                let ok = self.run_cont(chars, pos, caps, tail, steps, matched_end)?;
-                if !ok {
-                    caps[*index] = prev;
-                }
-                Ok(ok)
-            }
-            Cont::AssertEnd(target) => {
-                if pos == *target {
-                    self.run_cont(chars, pos, caps, tail, steps, matched_end)
-                } else {
-                    Ok(false)
-                }
-            }
-            Cont::Repeat {
-                inner,
-                min,
-                max,
-                greedy,
-                count,
-                start_pos,
-            } => self.run_repeat(
-                inner,
-                *min,
-                *max,
-                *greedy,
-                *count,
-                *start_pos,
-                chars,
-                pos,
-                caps,
-                tail,
-                steps,
-                matched_end,
-            ),
-        }
+        };
+        budget.leave();
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
     fn run_node<'a>(
         &'a self,
-        node: &'a Node,
+        mut node: &'a Node,
         chars: &[char],
         pos: usize,
         caps: &mut Vec<Option<(usize, usize)>>,
         cont: &[Cont<'a>],
-        steps: &mut usize,
+        budget: &mut ExecBudget,
         matched_end: &mut Option<usize>,
     ) -> Result<bool, String> {
-        *steps += 1;
-        if *steps > MAX_REGEX_STEPS {
-            return Err("regex step limit exceeded".into());
+        budget.enter()?;
+        if let Err(e) = budget.tick() {
+            budget.leave();
+            return Err(e);
         }
-        match node {
+        while let Node::NonCap(inner) = node {
+            if let Err(e) = budget.tick() {
+                budget.leave();
+                return Err(e);
+            }
+            node = inner;
+        }
+        let res = match node {
             Node::Lit(target) => {
                 if pos < chars.len() && char_eq(chars[pos], *target, self.flags.ignore_case) {
-                    self.run_cont(chars, pos + 1, caps, cont, steps, matched_end)
+                    self.run_cont(chars, pos + 1, caps, cont, budget, matched_end)
                 } else {
                     Ok(false)
                 }
@@ -585,7 +796,7 @@ impl JsRegex {
             Node::Surrogate => Ok(false),
             Node::Any => {
                 if pos < chars.len() && (self.flags.dot_all || !is_line_terminator(chars[pos])) {
-                    self.run_cont(chars, pos + 1, caps, cont, steps, matched_end)
+                    self.run_cont(chars, pos + 1, caps, cont, budget, matched_end)
                 } else {
                     Ok(false)
                 }
@@ -593,7 +804,7 @@ impl JsRegex {
             Node::AnchorStart => {
                 let ok = pos == 0 || (self.flags.multiline && is_line_terminator(chars[pos - 1]));
                 if ok {
-                    self.run_cont(chars, pos, caps, cont, steps, matched_end)
+                    self.run_cont(chars, pos, caps, cont, budget, matched_end)
                 } else {
                     Ok(false)
                 }
@@ -602,21 +813,21 @@ impl JsRegex {
                 let ok = pos == chars.len()
                     || (self.flags.multiline && is_line_terminator(chars[pos]));
                 if ok {
-                    self.run_cont(chars, pos, caps, cont, steps, matched_end)
+                    self.run_cont(chars, pos, caps, cont, budget, matched_end)
                 } else {
                     Ok(false)
                 }
             }
             Node::WordBound => {
                 if is_word_boundary(chars, pos) {
-                    self.run_cont(chars, pos, caps, cont, steps, matched_end)
+                    self.run_cont(chars, pos, caps, cont, budget, matched_end)
                 } else {
                     Ok(false)
                 }
             }
             Node::NonWordBound => {
                 if !is_word_boundary(chars, pos) {
-                    self.run_cont(chars, pos, caps, cont, steps, matched_end)
+                    self.run_cont(chars, pos, caps, cont, budget, matched_end)
                 } else {
                     Ok(false)
                 }
@@ -625,32 +836,48 @@ impl JsRegex {
                 if pos < chars.len()
                     && match_class(chars[pos], items, *negated, self.flags.ignore_case)
                 {
-                    self.run_cont(chars, pos + 1, caps, cont, steps, matched_end)
+                    self.run_cont(chars, pos + 1, caps, cont, budget, matched_end)
                 } else {
                     Ok(false)
                 }
             }
             Node::Seq(nodes) => {
-                if nodes.is_empty() {
-                    self.run_cont(chars, pos, caps, cont, steps, matched_end)
-                } else if nodes.len() == 1 {
-                    self.run_node(&nodes[0], chars, pos, caps, cont, steps, matched_end)
-                } else {
-                    let mut next = Vec::with_capacity(cont.len() + 1);
-                    next.push(Cont::Seq(nodes, 1));
-                    next.extend_from_slice(cont);
-                    self.run_node(&nodes[0], chars, pos, caps, &next, steps, matched_end)
+                match self.advance_seq_deterministic(nodes, 0, chars, pos, caps, budget) {
+                    Err(e) => Err(e),
+                    Ok(None) => Ok(false),
+                    Ok(Some((ci, new_pos))) if ci >= nodes.len() => {
+                        self.run_cont(chars, new_pos, caps, cont, budget, matched_end)
+                    }
+                    Ok(Some((ci, new_pos))) if ci + 1 < nodes.len() => {
+                        let mut next = Vec::with_capacity(cont.len() + 1);
+                        next.push(Cont::Seq(nodes, ci + 1));
+                        next.extend_from_slice(cont);
+                        self.run_node(&nodes[ci], chars, new_pos, caps, &next, budget, matched_end)
+                    }
+                    Ok(Some((ci, new_pos))) => {
+                        self.run_node(&nodes[ci], chars, new_pos, caps, cont, budget, matched_end)
+                    }
                 }
             }
             Node::Alt(branches) => {
                 let saved = caps.clone();
+                let mut out = Ok(false);
                 for br in branches {
-                    if self.run_node(br, chars, pos, caps, cont, steps, matched_end)? {
-                        return Ok(true);
+                    match self.run_node(br, chars, pos, caps, cont, budget, matched_end) {
+                        Ok(true) => {
+                            out = Ok(true);
+                            break;
+                        }
+                        Ok(false) => {
+                            *caps = saved.clone();
+                        }
+                        Err(e) => {
+                            out = Err(e);
+                            break;
+                        }
                     }
-                    *caps = saved.clone();
                 }
-                Ok(false)
+                out
             }
             Node::Group { index, inner } => {
                 let prev = caps[*index];
@@ -658,69 +885,95 @@ impl JsRegex {
                 let mut next = Vec::with_capacity(cont.len() + 1);
                 next.push(Cont::EndGroup(*index));
                 next.extend_from_slice(cont);
-                let ok = self.run_node(inner, chars, pos, caps, &next, steps, matched_end)?;
-                if !ok {
+                let out = self.run_node(inner, chars, pos, caps, &next, budget, matched_end);
+                if !matches!(out, Ok(true)) {
                     caps[*index] = prev;
                 }
-                Ok(ok)
+                out
             }
-            Node::NonCap(inner) => {
-                self.run_node(inner, chars, pos, caps, cont, steps, matched_end)
-            }
+            Node::NonCap(_) => unreachable!(),
             Node::Lookahead { positive, inner } => {
                 let saved = caps.clone();
                 let mut dummy_end = None;
-                let hit = self.run_node(inner, chars, pos, caps, &[], steps, &mut dummy_end)?;
-                if !*positive || !hit {
-                    *caps = saved;
-                }
-                if hit == *positive {
-                    self.run_cont(chars, pos, caps, cont, steps, matched_end)
-                } else {
-                    Ok(false)
+                match self.run_node(inner, chars, pos, caps, &[], budget, &mut dummy_end) {
+                    Err(e) => {
+                        *caps = saved;
+                        Err(e)
+                    }
+                    Ok(hit) => {
+                        if !*positive || !hit {
+                            *caps = saved;
+                        }
+                        if hit == *positive {
+                            self.run_cont(chars, pos, caps, cont, budget, matched_end)
+                        } else {
+                            Ok(false)
+                        }
+                    }
                 }
             }
             Node::Lookbehind { positive, inner } => {
                 let saved = caps.clone();
                 let (min_len, max_len) = node_len_bounds(inner);
                 let mut hit = false;
+                let mut err = None;
                 if min_len <= pos {
                     let max_s = pos - min_len;
                     let min_s = max_len.map_or(0, |m| pos.saturating_sub(m));
                     let assert_cont = [Cont::AssertEnd(pos)];
                     for s in min_s..=max_s {
                         let mut dummy_end = None;
-                        if self.run_node(inner, chars, s, caps, &assert_cont, steps, &mut dummy_end)? {
-                            hit = true;
-                            break;
+                        match self.run_node(
+                            inner,
+                            chars,
+                            s,
+                            caps,
+                            &assert_cont,
+                            budget,
+                            &mut dummy_end,
+                        ) {
+                            Ok(true) => {
+                                hit = true;
+                                break;
+                            }
+                            Ok(false) => {
+                                *caps = saved.clone();
+                            }
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
                         }
-                        *caps = saved.clone();
                     }
                 }
-                if !*positive || !hit {
+                if let Some(e) = err {
                     *caps = saved;
-                }
-                if hit == *positive {
-                    self.run_cont(chars, pos, caps, cont, steps, matched_end)
+                    Err(e)
                 } else {
-                    Ok(false)
-                }
-            }
-            Node::BackRef(idx) => {
-                let Some(Some((s, e))) = caps.get(*idx).copied() else {
-                    return self.run_cont(chars, pos, caps, cont, steps, matched_end);
-                };
-                let len = e - s;
-                if pos + len > chars.len() {
-                    return Ok(false);
-                }
-                for i in 0..len {
-                    if !char_eq(chars[pos + i], chars[s + i], self.flags.ignore_case) {
-                        return Ok(false);
+                    if !*positive || !hit {
+                        *caps = saved;
+                    }
+                    if hit == *positive {
+                        self.run_cont(chars, pos, caps, cont, budget, matched_end)
+                    } else {
+                        Ok(false)
                     }
                 }
-                self.run_cont(chars, pos + len, caps, cont, steps, matched_end)
             }
+            Node::BackRef(idx) => match caps.get(*idx).copied() {
+                Some(Some((s, e))) => {
+                    let len = e - s;
+                    if pos + len <= chars.len()
+                        && (0..len)
+                            .all(|i| char_eq(chars[pos + i], chars[s + i], self.flags.ignore_case))
+                    {
+                        self.run_cont(chars, pos + len, caps, cont, budget, matched_end)
+                    } else {
+                        Ok(false)
+                    }
+                }
+                _ => self.run_cont(chars, pos, caps, cont, budget, matched_end),
+            },
             Node::Repeat {
                 inner,
                 min,
@@ -737,10 +990,12 @@ impl JsRegex {
                 pos,
                 caps,
                 cont,
-                steps,
+                budget,
                 matched_end,
             ),
-        }
+        };
+        budget.leave();
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -756,11 +1011,12 @@ impl JsRegex {
         pos: usize,
         caps: &mut Vec<Option<(usize, usize)>>,
         cont: &[Cont<'a>],
-        steps: &mut usize,
+        budget: &mut ExecBudget,
         matched_end: &mut Option<usize>,
     ) -> Result<bool, String> {
-        if is_simple_atom(inner) {
-            return self.run_simple_repeat(
+        budget.enter()?;
+        let res = if is_simple_atom(inner) {
+            self.run_simple_repeat(
                 inner,
                 min,
                 max,
@@ -770,19 +1026,28 @@ impl JsRegex {
                 pos,
                 caps,
                 cont,
-                steps,
+                budget,
                 matched_end,
-            );
-        }
-        *steps += 1;
-        if *steps > MAX_REGEX_STEPS {
-            return Err("regex step limit exceeded".into());
-        }
-        if count > min && pos == prev_start {
-            return self.run_cont(chars, pos, caps, cont, steps, matched_end);
-        }
-        let can_more = max.is_none_or(|m| count < m);
-        if count < min {
+            )
+        } else if deterministic_len(inner).is_some() {
+            self.run_deterministic_repeat(
+                inner,
+                min,
+                max,
+                greedy,
+                count,
+                chars,
+                pos,
+                caps,
+                cont,
+                budget,
+                matched_end,
+            )
+        } else if let Err(e) = budget.tick() {
+            Err(e)
+        } else if count > min && pos == prev_start {
+            self.run_cont(chars, pos, caps, cont, budget, matched_end)
+        } else if count < min {
             let mut next = Vec::with_capacity(cont.len() + 1);
             next.push(Cont::Repeat {
                 inner,
@@ -793,44 +1058,133 @@ impl JsRegex {
                 start_pos: pos,
             });
             next.extend_from_slice(cont);
-            return self.run_node(inner, chars, pos, caps, &next, steps, matched_end);
-        }
-        if !can_more {
-            return self.run_cont(chars, pos, caps, cont, steps, matched_end);
-        }
-        let saved = caps.clone();
-        if greedy {
-            let mut next = Vec::with_capacity(cont.len() + 1);
-            next.push(Cont::Repeat {
-                inner,
-                min,
-                max,
-                greedy,
-                count: count + 1,
-                start_pos: pos,
-            });
-            next.extend_from_slice(cont);
-            if self.run_node(inner, chars, pos, caps, &next, steps, matched_end)? {
-                return Ok(true);
-            }
-            *caps = saved;
-            self.run_cont(chars, pos, caps, cont, steps, matched_end)
+            self.run_node(inner, chars, pos, caps, &next, budget, matched_end)
+        } else if !max.is_none_or(|m| count < m) {
+            self.run_cont(chars, pos, caps, cont, budget, matched_end)
         } else {
-            if self.run_cont(chars, pos, caps, cont, steps, matched_end)? {
+            let saved = caps.clone();
+            if greedy {
+                let mut next = Vec::with_capacity(cont.len() + 1);
+                next.push(Cont::Repeat {
+                    inner,
+                    min,
+                    max,
+                    greedy,
+                    count: count + 1,
+                    start_pos: pos,
+                });
+                next.extend_from_slice(cont);
+                match self.run_node(inner, chars, pos, caps, &next, budget, matched_end) {
+                    Ok(true) => Ok(true),
+                    Ok(false) => {
+                        *caps = saved;
+                        self.run_cont(chars, pos, caps, cont, budget, matched_end)
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                match self.run_cont(chars, pos, caps, cont, budget, matched_end) {
+                    Ok(true) => Ok(true),
+                    Ok(false) => {
+                        *caps = saved;
+                        let mut next = Vec::with_capacity(cont.len() + 1);
+                        next.push(Cont::Repeat {
+                            inner,
+                            min,
+                            max,
+                            greedy,
+                            count: count + 1,
+                            start_pos: pos,
+                        });
+                        next.extend_from_slice(cont);
+                        self.run_node(inner, chars, pos, caps, &next, budget, matched_end)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        budget.leave();
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_deterministic_repeat<'a>(
+        &'a self,
+        inner: &'a Node,
+        min: usize,
+        max: Option<usize>,
+        greedy: bool,
+        count: usize,
+        chars: &[char],
+        pos: usize,
+        caps: &mut Vec<Option<(usize, usize)>>,
+        cont: &[Cont<'a>],
+        budget: &mut ExecBudget,
+        matched_end: &mut Option<usize>,
+    ) -> Result<bool, String> {
+        let mut cur = pos;
+        let mut matched = count;
+        while matched < min {
+            budget.tick()?;
+            let Some(next) = self.match_deterministic(inner, chars, cur, caps, budget)? else {
+                return Ok(false);
+            };
+            if next == cur {
+                matched = min;
+                break;
+            }
+            cur = next;
+            matched += 1;
+        }
+        if greedy {
+            let mut positions = vec![cur];
+            while max.is_none_or(|m| matched < m) {
+                budget.tick()?;
+                let Some(next) = self.match_deterministic(inner, chars, cur, caps, budget)? else {
+                    break;
+                };
+                if next == cur {
+                    break;
+                }
+                cur = next;
+                matched += 1;
+                positions.push(cur);
+            }
+            if cont.is_empty() {
+                *matched_end = Some(*positions.last().unwrap());
                 return Ok(true);
             }
-            *caps = saved;
-            let mut next = Vec::with_capacity(cont.len() + 1);
-            next.push(Cont::Repeat {
-                inner,
-                min,
-                max,
-                greedy,
-                count: count + 1,
-                start_pos: pos,
-            });
-            next.extend_from_slice(cont);
-            self.run_node(inner, chars, pos, caps, &next, steps, matched_end)
+            let saved = (positions.len() > 1).then(|| caps.clone());
+            for &end_pos in positions.iter().rev() {
+                budget.tick()?;
+                if self.run_cont(chars, end_pos, caps, cont, budget, matched_end)? {
+                    return Ok(true);
+                }
+                if let Some(ref s) = saved {
+                    *caps = s.clone();
+                }
+            }
+            Ok(false)
+        } else {
+            let saved = caps.clone();
+            loop {
+                budget.tick()?;
+                if self.run_cont(chars, cur, caps, cont, budget, matched_end)? {
+                    return Ok(true);
+                }
+                *caps = saved.clone();
+                if max.is_some_and(|m| matched >= m) {
+                    return Ok(false);
+                }
+                let Some(next) = self.match_deterministic(inner, chars, cur, caps, budget)? else {
+                    return Ok(false);
+                };
+                if next == cur {
+                    return Ok(false);
+                }
+                cur = next;
+                matched += 1;
+            }
         }
     }
 
@@ -862,16 +1216,13 @@ impl JsRegex {
         pos: usize,
         caps: &mut Vec<Option<(usize, usize)>>,
         cont: &[Cont<'a>],
-        steps: &mut usize,
+        budget: &mut ExecBudget,
         matched_end: &mut Option<usize>,
     ) -> Result<bool, String> {
         let mut cur = pos;
         let mut matched = count;
         while matched < min {
-            *steps += 1;
-            if *steps > MAX_REGEX_STEPS {
-                return Err("regex step limit exceeded".into());
-            }
+            budget.tick()?;
             if !self.matches_simple_atom(inner, chars, cur) {
                 return Ok(false);
             }
@@ -881,10 +1232,7 @@ impl JsRegex {
         if greedy {
             let mut positions = vec![cur];
             while max.is_none_or(|m| matched < m) && cur < chars.len() {
-                *steps += 1;
-                if *steps > MAX_REGEX_STEPS {
-                    return Err("regex step limit exceeded".into());
-                }
+                budget.tick()?;
                 if self.matches_simple_atom(inner, chars, cur) {
                     cur += 1;
                     matched += 1;
@@ -899,11 +1247,8 @@ impl JsRegex {
             }
             let saved = (positions.len() > 1).then(|| caps.clone());
             for &end_pos in positions.iter().rev() {
-                *steps += 1;
-                if *steps > MAX_REGEX_STEPS {
-                    return Err("regex step limit exceeded".into());
-                }
-                if self.run_cont(chars, end_pos, caps, cont, steps, matched_end)? {
+                budget.tick()?;
+                if self.run_cont(chars, end_pos, caps, cont, budget, matched_end)? {
                     return Ok(true);
                 }
                 if let Some(ref s) = saved {
@@ -914,11 +1259,8 @@ impl JsRegex {
         } else {
             let saved = caps.clone();
             loop {
-                *steps += 1;
-                if *steps > MAX_REGEX_STEPS {
-                    return Err("regex step limit exceeded".into());
-                }
-                if self.run_cont(chars, cur, caps, cont, steps, matched_end)? {
+                budget.tick()?;
+                if self.run_cont(chars, cur, caps, cont, budget, matched_end)? {
                     return Ok(true);
                 }
                 *caps = saved.clone();
@@ -1465,6 +1807,42 @@ fn is_simple_atom(node: &Node) -> bool {
         Node::Lit(_) | Node::Surrogate | Node::Any | Node::Class { .. } => true,
         Node::NonCap(inner) => is_simple_atom(inner),
         _ => false,
+    }
+}
+
+fn deterministic_len(mut node: &Node) -> Option<Option<usize>> {
+    while let Node::NonCap(inner) = node {
+        node = inner;
+    }
+    match node {
+        Node::Lit(_) | Node::Surrogate | Node::Any | Node::Class { .. } => Some(Some(1)),
+        Node::AnchorStart | Node::AnchorEnd | Node::WordBound | Node::NonWordBound => Some(Some(0)),
+        Node::BackRef(_) => Some(None),
+        Node::Seq(nodes) => {
+            let mut total: Option<usize> = Some(0);
+            for n in nodes {
+                let len = deterministic_len(n)?;
+                total = total.zip(len).and_then(|(a, b)| a.checked_add(b));
+            }
+            Some(total)
+        }
+        Node::Alt(branches) => {
+            if branches.is_empty() {
+                return Some(Some(0));
+            }
+            let fixed = deterministic_len(&branches[0])??;
+            for b in &branches[1..] {
+                if deterministic_len(b)? != Some(fixed) {
+                    return None;
+                }
+            }
+            Some(Some(fixed))
+        }
+        Node::NonCap(_) => unreachable!(),
+        Node::Group { .. }
+        | Node::Lookahead { .. }
+        | Node::Lookbehind { .. }
+        | Node::Repeat { .. } => None,
     }
 }
 
@@ -2261,5 +2639,34 @@ mod tests {
 
         let sequential = "(?:a)".repeat(200);
         assert!(JsRegex::compile(&sequential, RegexFlags::default()).is_ok());
+    }
+
+    #[test]
+    fn deep_runtime_repeat_and_long_seq_do_not_overflow_stack() {
+        let ab_5000 = "ab".repeat(5_000);
+        let re_ab = JsRegex::compile(r"(?:ab)*", RegexFlags::default()).unwrap();
+        let m_ab = re_ab.exec_at(&ab_5000, 0).unwrap().unwrap();
+        assert_eq!((m_ab.start, m_ab.end), (0, ab_5000.len()));
+
+        let ab_lazy_in = format!("{ab_5000}c");
+        let re_ab_lazy = JsRegex::compile(r"(?:ab)*?c", RegexFlags::default()).unwrap();
+        let m_lazy = re_ab_lazy.exec_at(&ab_lazy_in, 0).unwrap().unwrap();
+        assert_eq!((m_lazy.start, m_lazy.end), (0, ab_lazy_in.len()));
+
+        let a_5000 = "a".repeat(5_000);
+        let re_seq = JsRegex::compile(&a_5000, RegexFlags::default()).unwrap();
+        let m_seq = re_seq.exec_at(&a_5000, 0).unwrap().unwrap();
+        assert_eq!((m_seq.start, m_seq.end), (0, a_5000.len()));
+
+        let re_cap_rep = JsRegex::compile(r"(a)*", RegexFlags::default()).unwrap();
+        let cap_res = re_cap_rep.exec_at(&a_5000, 0);
+        assert!(cap_res.is_err());
+
+        let re_ambig = JsRegex::compile(r"^(?:a|ab)*$", RegexFlags::default()).unwrap();
+        assert!(re_ambig.is_match("ab"));
+        assert!(re_ambig.is_match("aab"));
+
+        let re_nested = JsRegex::compile(r"(?:a+)+b", RegexFlags::default()).unwrap();
+        let _ = re_nested.exec_at(&a_5000, 0);
     }
 }

@@ -3140,14 +3140,18 @@ impl App {
                     env.ext.sync_downloads(self.dl_snaps());
                 }
             }
-            HostCmd::CreateOffscreen { ext_id, url } => {
+            HostCmd::CreateOffscreen { ext_id, url, reply_id } => {
                 if let Some(env) = self.env.clone() {
-                    engine::create_offscreen_env(&env, ext_id, url);
+                    engine::create_offscreen_env(&env, ext_id, url, reply_id);
+                } else if reply_id != 0 {
+                    engine::resolve_host_rpc_reply(reply_id, Err("engine not ready".into()));
                 }
             }
-            HostCmd::CloseOffscreen { ext_id } => {
+            HostCmd::CloseOffscreen { ext_id, reply_id } => {
                 if let Some(env) = self.env.clone() {
-                    engine::close_offscreen_env(&env, &ext_id);
+                    engine::close_offscreen_env(&env, &ext_id, reply_id);
+                } else if reply_id != 0 {
+                    engine::resolve_host_rpc_reply(reply_id, Err("engine not ready".into()));
                 }
             }
         }

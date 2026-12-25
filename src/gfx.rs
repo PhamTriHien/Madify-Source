@@ -612,7 +612,10 @@ fn parse_svg_len(val: &str) -> Option<f32> {
     if s.is_empty() || s.ends_with('%') {
         return None;
     }
-    let num = if s.len() >= 2 && s[s.len() - 2..].eq_ignore_ascii_case("px") {
+    let num = if s.len() >= 2
+        && s.is_char_boundary(s.len() - 2)
+        && s[s.len() - 2..].eq_ignore_ascii_case("px")
+    {
         s[..s.len() - 2].trim()
     } else {
         s
@@ -775,5 +778,16 @@ mod tests {
         assert_eq!(img_2x.size(), (240, 160));
         let img_bad_scale = from_svg_scaled(svg, f32::NAN).expect("fallback 1x svg");
         assert_eq!(img_bad_scale.size(), (120, 80));
+    }
+
+    #[test]
+    fn svg_non_ascii_width_does_not_panic() {
+        startup();
+        assert_eq!(parse_svg_len("あ"), None);
+        assert_eq!(parse_svg_len("あpx"), None);
+        assert_eq!(parse_svg_len("10px"), Some(10.0));
+        let svg = r##"<svg width="あ" height="10"><rect width="10" height="10" fill="red"/></svg>"##;
+        assert_eq!(parse_svg_intrinsic_size(svg), (16, 16));
+        let _ = Image::from_web_bytes(svg.as_bytes(), "image/svg+xml");
     }
 }

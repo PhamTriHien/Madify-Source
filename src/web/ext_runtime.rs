@@ -84,8 +84,8 @@ pub enum HostCmd {
     HistoryDeleteUrl { url: String },
     HistoryDeleteAll,
     DownloadAct { id: u64, act: u8 },
-    CreateOffscreen { ext_id: String, url: String },
-    CloseOffscreen { ext_id: String },
+    CreateOffscreen { ext_id: String, url: String, reply_id: u64 },
+    CloseOffscreen { ext_id: String, reply_id: u64 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -589,6 +589,9 @@ impl ExtRuntime {
             }
             if let Some(ext) = g.exts.get_mut(id) {
                 ext.on = *on;
+                if !*on {
+                    ext.offscreen_doc = None;
+                }
                 continue;
             }
             match load_ext_from_dir(id, dir, &data_dir, &locale, *on) {
@@ -640,6 +643,9 @@ impl ExtRuntime {
             let newly_activated = if let Some(ext) = g.exts.get_mut(&id) {
                 let was_on = ext.on;
                 ext.on = on;
+                if !on {
+                    ext.offscreen_doc = None;
+                }
                 if was_on && !on {
                     g.wr_listeners_v2.retain(|l| l.ext_id != id);
                 }
@@ -842,8 +848,22 @@ impl ExtRuntime {
     pub fn has_bg_action(&self, ext_id: &str) -> bool {
         let Ok(g) = self.inner.lock() else { return false };
         g.exts.get(ext_id).filter(|e| e.on).is_some_and(|e| {
-            !e.service_worker.is_empty() || !e.bg_page.is_empty() || !e.bg_scripts.is_empty()
+            let has_bg = !e.service_worker.is_empty()
+                || !e.bg_page.is_empty()
+                || !e.bg_scripts.is_empty();
+            let has_action = e.manifest["action"].is_object()
+                || e.manifest["browser_action"].is_object()
+                || e.manifest["page_action"].is_object();
+            has_bg && has_action
         })
+    }
+
+    pub fn clear_offscreen_doc(&self, ext_id: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            if let Some(ext) = g.exts.get_mut(ext_id) {
+                ext.offscreen_doc = None;
+            }
+        }
     }
 
     pub fn badge_for(&self, ext_id: &str, tab_id: Option<u64>) -> Option<(String, u32, u32)> {
@@ -1750,6 +1770,8 @@ impl ExtRuntime {
                     .as_bool()
                     .or_else(|| details["allFrames"].as_bool())
                     .unwrap_or(false);
+                let frame_id = json_opt_i64(args.get("frameId"))
+                    .or_else(|| json_opt_i64(details.get("frameId")));
                 let ext = g.exts.get(ext_id).unwrap();
                 let mut js = String::new();
                 if let Some(f) = args["file"].as_str().or_else(|| details["file"].as_str()) {
@@ -1770,7 +1792,7 @@ impl ExtRuntime {
                     js,
                     world: "ISOLATED".into(),
                     all_frames,
-                    frame_ids: None,
+                    frame_ids: frame_id.map(|f| vec![f]),
                     reply_id,
                 });
                 if reply_id != 0 { return Ok(None); }
@@ -2686,7 +2708,8 @@ impl ExtRuntime {
                     "reasons": args.get("reasons").cloned().unwrap_or_else(|| json!([])),
                     "justification": args["justification"].as_str().unwrap_or(""),
                 }));
-                emit_host(HostCmd::CreateOffscreen { ext_id: ext_id.into(), url });
+                emit_host(HostCmd::CreateOffscreen { ext_id: ext_id.into(), url, reply_id });
+                if reply_id != 0 { return Ok(None); }
                 Ok(Value::Null)
             }
             "offscreen.closeDocument" => {
@@ -2694,7 +2717,8 @@ impl ExtRuntime {
                 if ext.offscreen_doc.take().is_none() {
                     return Err("No current offscreen document.".into());
                 }
-                emit_host(HostCmd::CloseOffscreen { ext_id: ext_id.into() });
+                emit_host(HostCmd::CloseOffscreen { ext_id: ext_id.into(), reply_id });
+                if reply_id != 0 { return Ok(None); }
                 Ok(Value::Null)
             }
             "offscreen.hasDocument" => Ok(Value::Bool(g.exts.get(ext_id).unwrap().offscreen_doc.is_some())),
@@ -6576,18 +6600,18 @@ mod tests {
         }
         std::fs::write(
             ext_sw.join("manifest.json"),
-            r#"{"manifest_version":3,"name":"SW","version":"1.0","background":{"service_worker":"sw.js"},"permissions":["alarms","offscreen","scripting","webNavigation","webRequest"]}"#,
+            r#"{"manifest_version":3,"name":"SW","version":"1.0","action":{},"background":{"service_worker":"sw.js"},"permissions":["alarms","offscreen","scripting","webNavigation","webRequest"]}"#,
         ).unwrap();
         std::fs::write(ext_sw.join("sw.js"), "console.log(1);").unwrap();
         std::fs::write(ext_sw.join("inject.js"), "window.__mv2 = true;").unwrap();
         std::fs::write(
             ext_bg_page.join("manifest.json"),
-            r#"{"manifest_version":2,"name":"BgPage","version":"1.0","background":{"page":"bg.html"}}"#,
+            r#"{"manifest_version":2,"name":"BgPage","version":"1.0","browser_action":{},"background":{"page":"bg.html"}}"#,
         ).unwrap();
         std::fs::write(ext_bg_page.join("bg.html"), "<script>1</script>").unwrap();
         std::fs::write(
             ext_bg_scripts.join("manifest.json"),
-            r#"{"manifest_version":2,"name":"BgScripts","version":"1.0","background":{"scripts":["bg.js"]}}"#,
+            r#"{"manifest_version":2,"name":"BgScripts","version":"1.0","page_action":{},"background":{"scripts":["bg.js"]}}"#,
         ).unwrap();
         std::fs::write(ext_bg_scripts.join("bg.js"), "1;").unwrap();
         std::fs::write(
@@ -6596,7 +6620,7 @@ mod tests {
         ).unwrap();
         std::fs::write(
             ext_disabled.join("manifest.json"),
-            r#"{"manifest_version":3,"name":"Dis","version":"1.0","background":{"service_worker":"sw.js"}}"#,
+            r#"{"manifest_version":3,"name":"Dis","version":"1.0","action":{},"background":{"service_worker":"sw.js"}}"#,
         ).unwrap();
 
         let rt = ExtRuntime::new(tmp.clone(), "vi-VN", CookieJar::new(None));
@@ -6654,13 +6678,13 @@ mod tests {
         let mut cmds = Vec::new();
         rt.handle_rpc("ext_sw", "offscreen.createDocument", json!({"url":"offscreen.html","reasons":["DOM_PARSER"],"justification":"parse"}), &mut |c| cmds.push(c)).unwrap();
         assert_eq!(cmds.len(), 1);
-        assert!(matches!(&cmds[0], HostCmd::CreateOffscreen { ext_id, url } if ext_id == "ext_sw" && url == "chrome-extension://ext_sw/offscreen.html"));
+        assert!(matches!(&cmds[0], HostCmd::CreateOffscreen { ext_id, url, reply_id: 0 } if ext_id == "ext_sw" && url == "chrome-extension://ext_sw/offscreen.html"));
         cmds.clear();
         assert!(rt.handle_rpc("ext_sw", "offscreen.createDocument", json!({"url":"dup.html"}), &mut |c| cmds.push(c)).is_err());
         assert!(cmds.is_empty());
         rt.handle_rpc("ext_sw", "offscreen.closeDocument", json!({}), &mut |c| cmds.push(c)).unwrap();
         assert_eq!(cmds.len(), 1);
-        assert!(matches!(&cmds[0], HostCmd::CloseOffscreen { ext_id } if ext_id == "ext_sw"));
+        assert!(matches!(&cmds[0], HostCmd::CloseOffscreen { ext_id, reply_id: 0 } if ext_id == "ext_sw"));
         cmds.clear();
         assert!(rt.handle_rpc("ext_sw", "offscreen.closeDocument", json!({}), &mut |c| cmds.push(c)).is_err());
         assert!(cmds.is_empty());
@@ -6757,6 +6781,137 @@ mod tests {
         assert_eq!(rt.handle_rpc("ext_sw", "i18n.getAcceptLanguages", json!({}), &mut |_| {}).unwrap(), json!(["pt-BR", "pt"]));
         rt.set_locale("");
         assert_eq!(rt.handle_rpc("ext_sw", "i18n.getAcceptLanguages", json!({}), &mut |_| {}).unwrap(), json!(["en"]));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pass6_wave1c_offscreen_deferred_disable_mv2_frame_and_bg_action() {
+        let tmp = std::env::temp_dir().join(format!("madify-p6-w1c-{}", std::process::id()));
+        let ext_action = tmp.join("ext_action");
+        let ext_bg_opts = tmp.join("ext_bg_opts");
+        let ext_action_only = tmp.join("ext_action_only");
+        let _ = std::fs::remove_dir_all(&tmp);
+        for d in [&ext_action, &ext_bg_opts, &ext_action_only] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            ext_action.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"WithAction","version":"1.0","action":{},"background":{"service_worker":"sw.js"},"permissions":["offscreen"]}"#,
+        ).unwrap();
+        std::fs::write(ext_action.join("sw.js"), "1;").unwrap();
+        std::fs::write(
+            ext_bg_opts.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"BgOptsNoAction","version":"1.0","options_page":"options.html","background":{"service_worker":"sw.js"}}"#,
+        ).unwrap();
+        std::fs::write(ext_bg_opts.join("sw.js"), "1;").unwrap();
+        std::fs::write(
+            ext_action_only.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"ActionNoBg","version":"1.0","action":{}}"#,
+        ).unwrap();
+
+        let rt = ExtRuntime::new(tmp.clone(), "en-US", CookieJar::new(None));
+        rt.sync_with_events(vec![
+            ("ext_action".into(), ext_action.clone(), true, false),
+            ("ext_bg_opts".into(), ext_bg_opts.clone(), true, false),
+            ("ext_action_only".into(), ext_action_only.clone(), true, false),
+        ]);
+
+        assert!(rt.has_bg_action("ext_action"));
+        assert!(!rt.has_bg_action("ext_bg_opts"));
+        assert!(!rt.has_bg_action("ext_action_only"));
+
+        let mut cmds = Vec::new();
+        let create_deferred = rt
+            .handle_rpc_with_reply(
+                "ext_action",
+                "offscreen.createDocument",
+                json!({"url":"offscreen.html","reasons":["DOM_PARSER"],"justification":"parse"}),
+                None,
+                41,
+                &mut |c| cmds.push(c),
+            )
+            .unwrap();
+        assert_eq!(create_deferred, None);
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(
+            &cmds[0],
+            HostCmd::CreateOffscreen { ext_id, url, reply_id: 41 }
+            if ext_id == "ext_action" && url == "chrome-extension://ext_action/offscreen.html"
+        ));
+        assert_eq!(rt.handle_rpc("ext_action", "offscreen.hasDocument", json!({}), &mut |_| {}).unwrap(), true);
+
+        rt.clear_offscreen_doc("ext_action");
+        assert_eq!(rt.handle_rpc("ext_action", "offscreen.hasDocument", json!({}), &mut |_| {}).unwrap(), false);
+
+        cmds.clear();
+        let create_sync = rt
+            .handle_rpc_with_reply(
+                "ext_action",
+                "offscreen.createDocument",
+                json!({"url":"offscreen.html"}),
+                None,
+                0,
+                &mut |c| cmds.push(c),
+            )
+            .unwrap();
+        assert_eq!(create_sync, Some(Value::Null));
+        assert!(matches!(&cmds[0], HostCmd::CreateOffscreen { ext_id, reply_id: 0, .. } if ext_id == "ext_action"));
+
+        cmds.clear();
+        let close_deferred = rt
+            .handle_rpc_with_reply("ext_action", "offscreen.closeDocument", json!({}), None, 42, &mut |c| cmds.push(c))
+            .unwrap();
+        assert_eq!(close_deferred, None);
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(&cmds[0], HostCmd::CloseOffscreen { ext_id, reply_id: 42 } if ext_id == "ext_action"));
+        assert_eq!(rt.handle_rpc("ext_action", "offscreen.hasDocument", json!({}), &mut |_| {}).unwrap(), false);
+
+        rt.handle_rpc("ext_action", "offscreen.createDocument", json!({"url":"offscreen.html"}), &mut |_| {}).unwrap();
+        assert_eq!(rt.handle_rpc("ext_action", "offscreen.hasDocument", json!({}), &mut |_| {}).unwrap(), true);
+        rt.sync_with_events(vec![("ext_action".into(), ext_action.clone(), false, false)]);
+        rt.sync_with_events(vec![("ext_action".into(), ext_action.clone(), true, false)]);
+        assert_eq!(rt.handle_rpc("ext_action", "offscreen.hasDocument", json!({}), &mut |_| {}).unwrap(), false);
+
+        rt.handle_rpc("ext_action", "offscreen.createDocument", json!({"url":"offscreen.html"}), &mut |_| {}).unwrap();
+        assert_eq!(rt.handle_rpc("ext_action", "offscreen.hasDocument", json!({}), &mut |_| {}).unwrap(), true);
+        rt.sync(&[("ext_action".into(), ext_action.clone(), false, false)]);
+        rt.sync(&[("ext_action".into(), ext_action, true, false)]);
+        assert_eq!(rt.handle_rpc("ext_action", "offscreen.hasDocument", json!({}), &mut |_| {}).unwrap(), false);
+
+        rt.handle_rpc("ext_action", "offscreen.createDocument", json!({"url":"offscreen.html"}), &mut |_| {}).unwrap();
+        cmds.clear();
+        let close_sync = rt
+            .handle_rpc_with_reply("ext_action", "offscreen.closeDocument", json!({}), None, 0, &mut |c| cmds.push(c))
+            .unwrap();
+        assert_eq!(close_sync, Some(Value::Null));
+        assert!(matches!(&cmds[0], HostCmd::CloseOffscreen { ext_id, reply_id: 0 } if ext_id == "ext_action"));
+
+        cmds.clear();
+        rt.handle_rpc(
+            "ext_action",
+            "tabs.executeScript",
+            json!({"tabId":10,"frameId":5,"code":"1 + 2"}),
+            &mut |c| cmds.push(c),
+        ).unwrap();
+        assert!(matches!(
+            &cmds[0],
+            HostCmd::InjectScript { tab_id: 10, js, frame_ids: Some(ids), .. }
+            if js == "1 + 2" && ids == &[5]
+        ));
+
+        cmds.clear();
+        rt.handle_rpc(
+            "ext_action",
+            "tabs.executeScript",
+            json!({"tabId":10,"details":{"frameId":7,"code":"3 + 4"}}),
+            &mut |c| cmds.push(c),
+        ).unwrap();
+        assert!(matches!(
+            &cmds[0],
+            HostCmd::InjectScript { tab_id: 10, js, frame_ids: Some(ids), .. }
+            if js == "3 + 4" && ids == &[7]
+        ));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

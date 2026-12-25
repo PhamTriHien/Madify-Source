@@ -3,6 +3,18 @@ use crate::web::url::ParsedUrl;
 use std::collections::HashMap;
 
 const MAX_CSS_DEPTH: usize = 64;
+const MAX_GRID_TRACKS: usize = 512;
+
+fn strip_prefix_ascii_ci<'a>(s: &'a str, pfx: &str) -> Option<&'a str> {
+    (s.len() >= pfx.len() && s.is_char_boundary(pfx.len()) && s[..pfx.len()].eq_ignore_ascii_case(pfx))
+        .then(|| &s[pfx.len()..])
+}
+
+fn strip_suffix_ascii_ci<'a>(s: &'a str, sfx: &str) -> Option<&'a str> {
+    let split = s.len().checked_sub(sfx.len())?;
+    (s.is_char_boundary(split) && s[split..].eq_ignore_ascii_case(sfx))
+        .then(|| &s[..split])
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Display {
@@ -631,15 +643,11 @@ fn register_layer(order: &mut Vec<String>, full_name: &str) {
 }
 
 fn parse_import_url(header: &str) -> Option<String> {
-    if header.len() < 7 || !header[..7].eq_ignore_ascii_case("@import") {
-        return None;
-    }
-    let rest = header[7..].trim();
+    let rest = strip_prefix_ascii_ci(header, "@import")?.trim();
     if rest.is_empty() {
         return None;
     }
-    let url = if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("url(") {
-        let inner = &rest[4..];
+    let url = if let Some(inner) = strip_prefix_ascii_ci(rest, "url(") {
         let end = find_matching_paren(inner)?;
         unquote(inner[..end].trim()).trim().to_string()
     } else if rest.starts_with('"') || rest.starts_with('\'') {
@@ -653,10 +661,7 @@ fn parse_import_url(header: &str) -> Option<String> {
 }
 
 fn parse_layer_header(header: &str) -> Option<&str> {
-    if header.len() < 6 || !header[..6].eq_ignore_ascii_case("@layer") {
-        return None;
-    }
-    let rest = &header[6..];
+    let rest = strip_prefix_ascii_ci(header, "@layer")?;
     if rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace() {
         Some(rest.trim())
     } else {
@@ -1176,8 +1181,8 @@ fn split_pseudo_element(sel: &str) -> (&str, Option<PseudoKind>) {
         ("::after", PseudoKind::After),
         (":after", PseudoKind::After),
     ] {
-        if s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
-            let base = s[..s.len() - suffix.len()].trim();
+        if let Some(base) = strip_suffix_ascii_ci(s, suffix) {
+            let base = base.trim();
             let base = if base.is_empty() { "*" } else { base };
             return (base, Some(kind));
         }
@@ -1368,7 +1373,7 @@ pub fn compute_pseudo_styles_ext(
             let ordered: Vec<&Decl> = matched.iter().map(|(_, _, d)| *d).collect();
             for d in &ordered {
                 if d.prop.starts_with("--") {
-                    if var_refs_name(&d.val, &d.prop) {
+                    if var_refs_name(&d.val, &d.prop, 0) {
                         if let Some(resolved) = resolve_vars(&d.val, &parent_style.vars, 0) {
                             st.vars.insert(d.prop.clone(), resolved);
                         }
@@ -1528,7 +1533,7 @@ fn compute_subtree(
 
             for d in ua_normal.iter().chain(after_pres.iter()) {
                 if d.prop.starts_with("--") {
-                    if var_refs_name(&d.val, &d.prop) {
+                    if var_refs_name(&d.val, &d.prop, 0) {
                         if let Some(resolved) = resolve_vars(&d.val, &parent_style.vars, 0) {
                             st.vars.insert(d.prop.clone(), resolved);
                         }
@@ -1610,7 +1615,10 @@ fn apply_presentational_attrs(doc: &Document, id: NodeId, st: &mut ComputedStyle
     }
 }
 
-fn var_refs_name(val: &str, name: &str) -> bool {
+fn var_refs_name(val: &str, name: &str, depth: usize) -> bool {
+    if depth >= 16 {
+        return false;
+    }
     let bytes = val.as_bytes();
     let mut i = 0usize;
     while i + 4 <= bytes.len() {
@@ -1620,7 +1628,9 @@ fn var_refs_name(val: &str, name: &str) -> bool {
             if let Some(end) = find_matching_paren(&val[i + 4..]) {
                 let inner = &val[i + 4..i + 4 + end];
                 let (vname, fallback) = split_first_top_level_comma(inner);
-                if vname.trim() == name || fallback.is_some_and(|fb| var_refs_name(fb, name)) {
+                if vname.trim() == name
+                    || fallback.is_some_and(|fb| var_refs_name(fb, name, depth + 1))
+                {
                     return true;
                 }
                 i += 4 + end + 1;
@@ -3248,29 +3258,63 @@ fn parse_overflow(vl: &str) -> Overflow {
 }
 
 fn parse_grid_tracks(v: &str, em: f32, rem: f32, vw: f32, vh: f32, depth: usize) -> Vec<GridTrack> {
-    if depth >= MAX_CSS_DEPTH {
-        return Vec::new();
+    let mut out = Vec::new();
+    parse_grid_tracks_into(v, em, rem, vw, vh, depth, &mut out);
+    out
+}
+
+fn parse_grid_tracks_into(
+    v: &str,
+    em: f32,
+    rem: f32,
+    vw: f32,
+    vh: f32,
+    depth: usize,
+    out: &mut Vec<GridTrack>,
+) {
+    if depth >= MAX_CSS_DEPTH || out.len() >= MAX_GRID_TRACKS {
+        return;
     }
     let vl = v.trim();
     if vl.eq_ignore_ascii_case("none") {
-        return Vec::new();
+        return;
     }
-    let mut out = Vec::new();
     for tok in split_ws_top_level(vl) {
+        if out.len() >= MAX_GRID_TRACKS {
+            break;
+        }
         let tl = tok.to_ascii_lowercase();
         if let Some(inner) = tl.strip_prefix("repeat(").and_then(|r| r.strip_suffix(')')) {
             let parts = split_top_level(inner, ',');
             if parts.len() == 2 {
                 let count_s = parts[0].trim();
-                let sub = parse_grid_tracks(parts[1].trim(), em, rem, vw, vh, depth + 1);
-                if let Some(first) = sub.first() {
-                    if count_s == "auto-fill" {
-                        out.push(GridTrack::AutoFill(Box::new(first.clone())));
-                    } else if count_s == "auto-fit" {
-                        out.push(GridTrack::AutoFit(Box::new(first.clone())));
-                    } else if let Ok(n) = count_s.parse::<usize>() {
-                        for _ in 0..n.min(64) {
-                            out.extend(sub.iter().cloned());
+                if count_s == "auto-fill" || count_s == "auto-fit" {
+                    let mut sub = Vec::new();
+                    parse_grid_tracks_into(parts[1].trim(), em, rem, vw, vh, depth + 1, &mut sub);
+                    if let Some(first) = sub.into_iter().next() {
+                        if count_s == "auto-fill" {
+                            out.push(GridTrack::AutoFill(Box::new(first)));
+                        } else {
+                            out.push(GridTrack::AutoFit(Box::new(first)));
+                        }
+                    }
+                } else if let Ok(n) = count_s.parse::<usize>() {
+                    let reps = n.min(64);
+                    if reps > 0 {
+                        let start = out.len();
+                        parse_grid_tracks_into(parts[1].trim(), em, rem, vw, vh, depth + 1, out);
+                        let unit_len = out.len() - start;
+                        if unit_len > 0 {
+                            for _ in 1..reps {
+                                if out.len() >= MAX_GRID_TRACKS {
+                                    break;
+                                }
+                                let take = unit_len.min(MAX_GRID_TRACKS - out.len());
+                                for idx in start..start + take {
+                                    let item = out[idx].clone();
+                                    out.push(item);
+                                }
+                            }
                         }
                     }
                 }
@@ -3286,7 +3330,6 @@ fn parse_grid_tracks(v: &str, em: f32, rem: f32, vw: f32, vh: f32, depth: usize)
             out.push(parse_single_track(&tl, em, rem, vw, vh));
         }
     }
-    out
 }
 
 fn parse_single_track(tok: &str, em: f32, rem: f32, vw: f32, vh: f32) -> GridTrack {
@@ -3789,11 +3832,7 @@ fn parse_background_image(v: &str, current: Color) -> Option<BackgroundImage> {
 }
 
 fn strip_css_fn<'a>(tok: &'a str, name: &str) -> Option<&'a str> {
-    let t = tok.trim();
-    if t.len() <= name.len() || !t[..name.len()].eq_ignore_ascii_case(name) {
-        return None;
-    }
-    let after = &t[name.len()..];
+    let after = strip_prefix_ascii_ci(tok.trim(), name)?;
     let close = find_matching_paren(after)?;
     (close + 1 == after.len()).then_some(&after[..close])
 }
@@ -4401,6 +4440,9 @@ pub fn parse_color(s: &str) -> Option<Color> {
         return Some(Color::TRANSPARENT);
     }
     if let Some(hex) = t.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return None;
+        }
         return match hex.len() {
             3 => {
                 let d = |i| u8::from_str_radix(&hex[i..i + 1], 16).ok().map(|v| v * 17);
@@ -5057,5 +5099,42 @@ mod tests {
         let deep_repeat = format!("{}1fr{}", "repeat(2, ".repeat(100), ")".repeat(100));
         let tracks = parse_grid_tracks(&deep_repeat, 16.0, 16.0, 800.0, 600.0, 0);
         assert!(tracks.is_empty());
+    }
+
+    #[test]
+    fn pass6_wave1b_utf8_safety_grid_repeat_oom_and_var_depth() {
+        let css_src = r#"
+            @import ああ;
+            @日本語;
+            @layer 日本語 {
+                .日本語 { color: #á; }
+                [aria-label="Tìm kiếm"] { background: ああ; color: #éé; }
+            }
+        "#;
+        let sheet = parse_css(css_src);
+        let doc = html::parse_html(
+            r##"<html><body><div id="jp" class="日本語" aria-label="Tìm kiếm" style="background: ああ; color: #éé;">Hi</div></body></html>"##,
+        );
+        let styles = compute_styles(&doc, &[sheet], false, 800.0, 600.0, None, None);
+        assert!(styles[doc.get_element_by_id("jp").unwrap().0].opacity.is_finite());
+        assert_eq!(parse_color("#á"), None);
+        assert_eq!(parse_color("#éé"), None);
+        assert_eq!(parse_color("#aá"), None);
+        assert_eq!(split_pseudo_element(".日本語"), (".日本語", None));
+        assert_eq!(split_pseudo_element("[aria-label=\"Tìm kiếm\"]"), ("[aria-label=\"Tìm kiếm\"]", None));
+        assert_eq!(strip_css_fn("ああ", "url("), None);
+        assert_eq!(parse_import_url("@import ああ"), None);
+        assert_eq!(parse_layer_header("@日本語"), None);
+
+        let nested_repeat = "repeat(64, repeat(64, repeat(64, repeat(64, repeat(64, 1fr)))))";
+        let tracks = parse_grid_tracks(nested_repeat, 16.0, 16.0, 800.0, 600.0, 0);
+        assert_eq!(tracks.len(), MAX_GRID_TRACKS);
+
+        let deep_var = format!("{}red{}", "var(--b, ".repeat(300), ")".repeat(300));
+        assert!(!var_refs_name(&deep_var, "--a", 0));
+        assert!(var_refs_name(&deep_var, "--b", 0));
+        let var_sheet = parse_css(&format!("#jp {{ --a: {deep_var}; }}"));
+        let styles_var = compute_styles(&doc, &[var_sheet], false, 800.0, 600.0, None, None);
+        assert!(styles_var[doc.get_element_by_id("jp").unwrap().0].opacity.is_finite());
     }
 }

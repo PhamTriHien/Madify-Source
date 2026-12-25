@@ -202,6 +202,8 @@ struct DeferredExtBatch {
 }
 
 struct PendingScriptEval {
+    tab_id: u64,
+    ext_id: String,
     remaining: usize,
     results: Vec<(i64, Value)>,
     first_err: Option<String>,
@@ -277,6 +279,7 @@ pub struct EngineEnv {
     offscreen_ws_txs: RefCell<HashMap<(String, u64), mpsc::Sender<WsOut>>>,
     pending_async_replies: RefCell<HashMap<u64, (Option<u64>, bool, (String, String), PromiseHandle)>>,
     deferred_ext_msgs: RefCell<VecDeque<DeferredExtBatch>>,
+    deferred_host_replies: RefCell<VecDeque<(u64, Result<Value, String>)>>,
     host_rpc_waiters: RefCell<HashMap<u64, JsTarget>>,
     pending_script_evals: RefCell<HashMap<u64, PendingScriptEval>>,
     script_eval_tokens: RefCell<HashMap<u64, (u64, i64)>>,
@@ -877,7 +880,9 @@ fn register_host_rpc_waiters(env: &Env, target: &JsTarget, cmds: &[HostCmd]) {
             | HostCmd::InjectScript { reply_id, .. }
             | HostCmd::BookmarkCreate { reply_id, .. }
             | HostCmd::BookmarkRemove { reply_id, .. }
-            | HostCmd::CaptureVisibleTab { reply_id, .. } => *reply_id,
+            | HostCmd::CaptureVisibleTab { reply_id, .. }
+            | HostCmd::CreateOffscreen { reply_id, .. }
+            | HostCmd::CloseOffscreen { reply_id, .. } => *reply_id,
             _ => 0,
         };
         if rid != 0 {
@@ -900,6 +905,7 @@ fn cleanup_tab_ext_state(env: &Env, tab_id: u64) {
     };
     for (pid, eid) in dead_ports {
         let _ = with_bg(env, &eid, |bg| bg.dispatch_port_disconnect(pid));
+        let _ = with_offscreen(env, &eid, |eng| eng.dispatch_port_disconnect(pid));
         let ext_prefix = format!("chrome-extension://{eid}/");
         PAGES.with(|map| {
             let pages: Vec<Rc<RefCell<PageState>>> = map.borrow().values().cloned().collect();
@@ -919,6 +925,70 @@ fn cleanup_tab_ext_state(env: &Env, tab_id: u64) {
     }
     env.pending_async_replies.borrow_mut().retain(|_, (tid, _, _, _)| *tid != Some(tab_id));
     env.host_rpc_waiters.borrow_mut().retain(|_, t| !matches!(t, JsTarget::Page(tid) | JsTarget::ContentScript(tid, _) | JsTarget::SubFrame(tid, _) | JsTarget::SubFrameWorld(tid, _, _) if *tid == tab_id));
+    cancel_pending_script_evals(env, Some(tab_id), None, None);
+}
+
+fn cancel_pending_script_evals(
+    env: &Env,
+    match_tab: Option<u64>,
+    match_frame: Option<i64>,
+    match_ext: Option<&str>,
+) {
+    let settled: Vec<(u64, Result<Value, String>)> = {
+        let mut evals = env.pending_script_evals.borrow_mut();
+        let mut toks = env.script_eval_tokens.borrow_mut();
+        let mut dead_tokens: Vec<(u64, u64)> = Vec::new();
+        for (&tok, &(outer_rid, fid)) in toks.iter() {
+            let matches = match evals.get(&outer_rid) {
+                Some(entry) => {
+                    match_tab.is_none_or(|t| entry.tab_id == t)
+                        && match_frame.is_none_or(|f| fid == f)
+                        && match_ext.is_none_or(|e| entry.ext_id == e)
+                }
+                None => true,
+            };
+            if matches {
+                dead_tokens.push((tok, outer_rid));
+            }
+        }
+        let mut done_rids: Vec<u64> = Vec::new();
+        for (tok, outer_rid) in dead_tokens {
+            toks.remove(&tok);
+            if let Some(entry) = evals.get_mut(&outer_rid) {
+                entry.remaining = entry.remaining.saturating_sub(1);
+                if entry.remaining == 0 {
+                    done_rids.push(outer_rid);
+                }
+            }
+        }
+        done_rids.sort_unstable();
+        done_rids.dedup();
+        let mut out = Vec::with_capacity(done_rids.len());
+        for rid in done_rids {
+            if let Some(mut entry) = evals.remove(&rid) {
+                entry.results.sort_by_key(|(f, _)| *f);
+                let final_res = if entry.results.is_empty() {
+                    if let Some(e) = entry.first_err {
+                        Err(e)
+                    } else {
+                        Err("Target frame closed".into())
+                    }
+                } else {
+                    let arr = entry
+                        .results
+                        .into_iter()
+                        .map(|(f, v)| json!({ "frameId": f, "result": v }))
+                        .collect();
+                    Ok(Value::Array(arr))
+                };
+                out.push((rid, final_res));
+            }
+        }
+        out
+    };
+    for (rid, res) in settled {
+        resolve_host_rpc_reply_env(env, rid, res);
+    }
 }
 
 fn is_domain_match(host: &str, domain: &str) -> bool {
@@ -1198,6 +1268,7 @@ pub fn create_env(dir: &Path, dns: &str, _grab: &str, _lean: bool, private: bool
         offscreen_ws_txs: RefCell::new(HashMap::new()),
         pending_async_replies: RefCell::new(HashMap::new()),
         deferred_ext_msgs: RefCell::new(VecDeque::new()),
+        deferred_host_replies: RefCell::new(VecDeque::new()),
         host_rpc_waiters: RefCell::new(HashMap::new()),
         pending_script_evals: RefCell::new(HashMap::new()),
         script_eval_tokens: RefCell::new(HashMap::new()),
@@ -1875,8 +1946,28 @@ impl PageState {
             out
         };
         let active_ids: HashSet<NodeId> = iframe_specs.iter().map(|(id, _, _, _)| *id).collect();
+        let removed_frames: Vec<(NodeId, i64)> = self
+            .subframes
+            .iter()
+            .filter(|(id, _)| !active_ids.contains(id))
+            .map(|(&nid, sf)| (nid, sf.frame_id))
+            .collect();
         self.subframes.retain(|id, _| active_ids.contains(id));
         self.requested_iframes.retain(|id, _| active_ids.contains(id));
+        if !removed_frames.is_empty() {
+            let tab_id = self.tab_id;
+            let removed_nodes: HashSet<NodeId> = removed_frames.iter().map(|(nid, _)| *nid).collect();
+            self.env.host_rpc_waiters.borrow_mut().retain(|_, t| {
+                !matches!(
+                    t,
+                    JsTarget::SubFrame(tid, nid) | JsTarget::SubFrameWorld(tid, nid, _)
+                        if *tid == tab_id && removed_nodes.contains(nid)
+                )
+            });
+            for (_, removed_fid) in removed_frames {
+                cancel_pending_script_evals(&self.env, Some(tab_id), Some(removed_fid), None);
+            }
+        }
         if let Some((sf_nid, _)) = self.focused_subframe {
             if !active_ids.contains(&sf_nid) {
                 self.focused_subframe = None;
@@ -1886,7 +1977,41 @@ impl PageState {
 
         for (nid, srcdoc_opt, src_opt, sandbox) in iframe_specs {
             if let Some(sf) = self.subframes.get_mut(&nid) {
+                let prev_opaque = sf.sandbox.opaque_origin();
+                let next_opaque = sandbox.opaque_origin();
                 sf.sandbox = sandbox;
+                if prev_opaque != next_opaque {
+                    let (sf_jar, sf_ls, sf_ss) = if next_opaque {
+                        (CookieJar::new(None), OriginStorage::new(None), OriginStorage::new(None))
+                    } else {
+                        (self.jar.clone(), self.local_storage.clone(), self.session_storage.clone())
+                    };
+                    sf.jar = sf_jar.clone();
+                    sf.local_storage = sf_ls.clone();
+                    sf.session_storage = sf_ss.clone();
+                    sf.js.set_cookie_jar(sf_jar.clone());
+                    sf.js.set_local_storage(sf_ls.clone());
+                    sf.js.set_session_storage(sf_ss.clone());
+                    let orig_val = if next_opaque {
+                        "null".to_string()
+                    } else {
+                        ParsedUrl::parse(&sf.url)
+                            .map(|u| u.origin())
+                            .unwrap_or_else(|| "null".to_string())
+                    };
+                    let orig_js = format!(
+                        r#"try {{ Object.defineProperty(window, "origin", {{ value: {o}, configurable: true }}); Object.defineProperty(location, "origin", {{ value: {o}, configurable: true }}); }} catch (_) {{}}"#,
+                        o = json!(orig_val),
+                    );
+                    let _ = sf.js.eval(&orig_js);
+                    for w in sf.ext_worlds.values_mut() {
+                        w.set_cookie_jar(sf_jar.clone());
+                        w.set_local_storage(sf_ls.clone());
+                        w.set_session_storage(sf_ss.clone());
+                        let _ = w.eval(&orig_js);
+                    }
+                    sf.dirty = true;
+                }
             }
             if let Some(srcdoc) = srcdoc_opt {
                 let key = format!("srcdoc:{:016x}", fnv1a_bytes(&[srcdoc.as_bytes()]));
@@ -5833,15 +5958,20 @@ fn with_offscreen<R>(env: &Env, ext_id: &str, f: impl FnOnce(&mut JsEngine) -> R
     Some(res)
 }
 
-pub fn create_offscreen_env(env: &Env, ext_id: String, url: String) {
+pub fn create_offscreen_env(env: &Env, ext_id: String, url: String, reply_id: u64) {
     let rel = ParsedUrl::parse(&url)
         .filter(|u| u.scheme == "chrome-extension")
         .map(|u| percent_decode(u.path.trim_start_matches('/')))
         .unwrap_or_else(|| url.trim_start_matches('/').to_string());
-    let Some((bytes, _)) = env.ext.read_file(&ext_id, &rel) else {
-        return;
-    };
-    let Ok(html_src) = String::from_utf8(bytes) else {
+    let Some(html_src) = env
+        .ext
+        .read_file(&ext_id, &rel)
+        .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
+    else {
+        env.ext.clear_offscreen_doc(&ext_id);
+        if reply_id != 0 {
+            resolve_host_rpc_reply_env(env, reply_id, Err("Failed to load offscreen document".into()));
+        }
         return;
     };
     let page_url = if url.starts_with("chrome-extension://") {
@@ -5925,23 +6055,65 @@ pub fn create_offscreen_env(env: &Env, ext_id: String, url: String) {
     eng.set_ready_state("complete");
     eng.dispatch_window_event("load");
     let out = drain_engine_outputs(&mut eng);
-    close_offscreen_env(env, &ext_id);
+    close_offscreen_env(env, &ext_id, 0);
     if used_modules {
         env.offscreen_modules.borrow_mut().insert(ext_id.clone(), mg);
     }
     env.offscreen_engines.borrow_mut().insert(ext_id.clone(), eng);
     flush_offscreen_outputs(env, &ext_id, out);
+    if reply_id != 0 {
+        resolve_host_rpc_reply_env(env, reply_id, Ok(Value::Null));
+    }
     rearm_loop_timer(env);
 }
 
-pub fn close_offscreen_env(env: &Env, ext_id: &str) {
+pub fn close_offscreen_env(env: &Env, ext_id: &str, reply_id: u64) {
     env.offscreen_engines.borrow_mut().remove(ext_id);
     env.offscreen_modules.borrow_mut().remove(ext_id);
     env.offscreen_ws_txs.borrow_mut().retain(|(eid, _), _| eid != ext_id);
-    env.host_rpc_waiters.borrow_mut().retain(|_, t| !matches!(t, JsTarget::Offscreen(eid) if eid == ext_id));
+    env.host_rpc_waiters
+        .borrow_mut()
+        .retain(|_, t| !matches!(t, JsTarget::Offscreen(eid) if eid == ext_id));
     env.pending_async_replies
         .borrow_mut()
         .retain(|_, (tab, _, (eid, wk), _)| !(tab.is_none() && eid == ext_id && wk == "__OFFSCREEN__"));
+    let dead_ports: Vec<u64> = {
+        let mut po = env.port_owners.borrow_mut();
+        let ids: Vec<u64> = po
+            .iter()
+            .filter_map(|(&pid, ((eid, wk), tid, _))| {
+                (tid.is_none() && eid == ext_id && wk == "__OFFSCREEN__").then_some(pid)
+            })
+            .collect();
+        for &pid in &ids {
+            po.remove(&pid);
+        }
+        ids
+    };
+    if !dead_ports.is_empty() {
+        let ext_prefix = format!("chrome-extension://{ext_id}/");
+        for pid in dead_ports {
+            let _ = with_bg(env, ext_id, |bg| bg.dispatch_port_disconnect(pid));
+            PAGES.with(|map| {
+                let pages: Vec<Rc<RefCell<PageState>>> = map.borrow().values().cloned().collect();
+                for p in pages {
+                    if let Ok(mut st) = p.try_borrow_mut() {
+                        if !st.url.starts_with(&ext_prefix) {
+                            continue;
+                        }
+                        st.js.dispatch_port_disconnect(pid);
+                        st.flush_js_all();
+                        if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                            st.relayout();
+                        }
+                    }
+                }
+            });
+        }
+    }
+    if reply_id != 0 {
+        resolve_host_rpc_reply_env(env, reply_id, Ok(Value::Null));
+    }
     rearm_loop_timer(env);
 }
 
@@ -5980,90 +6152,185 @@ fn resolve_subframe_ext_reply(
 
 pub fn resolve_host_rpc_reply(reply_id: u64, res: Result<Value, String>) {
     let Some(env) = ACTIVE_ENV.with(|e| e.borrow().clone()) else { return };
+    resolve_host_rpc_reply_env(&env, reply_id, res);
+}
+
+fn resolve_host_rpc_reply_env(env: &Env, reply_id: u64, res: Result<Value, String>) {
     let Some(target) = env.host_rpc_waiters.borrow_mut().remove(&reply_id) else { return };
+    let mut defer_target: Option<JsTarget> = None;
+    let mut deferred_res: Option<Result<Value, String>> = None;
     match target {
         JsTarget::Page(tab_id) => {
+            let mut delivered = false;
+            let mut any_busy = false;
+            let mut res_slot = Some(res);
             PAGES.with(|map| {
-                let pages: Vec<Rc<RefCell<PageState>>> = map.borrow().values().cloned().collect();
-                for p in pages {
-                    if let Ok(mut st) = p.try_borrow_mut() {
-                        if st.tab_id == tab_id {
-                            st.js.resolve_host_rpc(reply_id, res);
-                            st.flush_js_all();
-                            if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                                st.relayout();
+                let entries: Vec<(isize, Rc<RefCell<PageState>>)> =
+                    map.borrow().iter().map(|(&k, p)| (k, p.clone())).collect();
+                for (k, p) in entries {
+                    match p.try_borrow_mut() {
+                        Ok(mut st) => {
+                            if st.tab_id == tab_id {
+                                if let Some(r) = res_slot.take() {
+                                    st.js.resolve_host_rpc(reply_id, r);
+                                }
+                                delivered = true;
+                                st.flush_js_all();
+                                if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                                    st.relayout();
+                                }
+                                break;
                             }
-                            break;
+                        }
+                        Err(_) => {
+                            let matches_tid = PAGE_META.with(|pm| {
+                                pm.borrow().get(&k).is_none_or(|(pt, _)| *pt == tab_id)
+                            });
+                            if matches_tid {
+                                any_busy = true;
+                            }
                         }
                     }
                 }
             });
+            if !delivered && any_busy {
+                defer_target = Some(JsTarget::Page(tab_id));
+                deferred_res = res_slot;
+            }
         }
         JsTarget::ContentScript(tab_id, wk) => {
+            let mut delivered = false;
+            let mut any_busy = false;
+            let mut res_slot = Some(res);
             PAGES.with(|map| {
-                let pages: Vec<Rc<RefCell<PageState>>> = map.borrow().values().cloned().collect();
-                for p in pages {
-                    if let Ok(mut st) = p.try_borrow_mut() {
-                        if st.tab_id == tab_id {
-                            if let Some(w) = st.ext_worlds.get_mut(&wk) {
-                                w.resolve_host_rpc(reply_id, res);
+                let entries: Vec<(isize, Rc<RefCell<PageState>>)> =
+                    map.borrow().iter().map(|(&k, p)| (k, p.clone())).collect();
+                for (k, p) in entries {
+                    match p.try_borrow_mut() {
+                        Ok(mut st) => {
+                            if st.tab_id == tab_id {
+                                if let Some(w) = st.ext_worlds.get_mut(&wk) {
+                                    if let Some(r) = res_slot.take() {
+                                        w.resolve_host_rpc(reply_id, r);
+                                    }
+                                }
+                                delivered = true;
+                                st.flush_js_all();
+                                if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                                    st.relayout();
+                                }
+                                break;
                             }
-                            st.flush_js_all();
-                            if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                                st.relayout();
+                        }
+                        Err(_) => {
+                            let matches_tid = PAGE_META.with(|pm| {
+                                pm.borrow().get(&k).is_none_or(|(pt, _)| *pt == tab_id)
+                            });
+                            if matches_tid {
+                                any_busy = true;
                             }
-                            break;
                         }
                     }
                 }
             });
+            if !delivered && any_busy {
+                defer_target = Some(JsTarget::ContentScript(tab_id, wk));
+                deferred_res = res_slot;
+            }
         }
         JsTarget::SubFrame(tab_id, sf_node) => {
+            let mut delivered = false;
+            let mut any_busy = false;
+            let mut res_slot = Some(res);
             PAGES.with(|map| {
-                let pages: Vec<Rc<RefCell<PageState>>> = map.borrow().values().cloned().collect();
-                for p in pages {
-                    if let Ok(mut st) = p.try_borrow_mut() {
-                        if st.tab_id == tab_id {
-                            if let Some(sf) = st.subframes.get_mut(&sf_node) {
-                                sf.js.resolve_host_rpc(reply_id, res);
-                                sf.dirty = true;
-                            }
-                            st.flush_subframe_messages(sf_node);
-                            st.flush_js_all();
-                            break;
-                        }
-                    }
-                }
-            });
-        }
-        JsTarget::SubFrameWorld(tab_id, sf_node, wk) => {
-            PAGES.with(|map| {
-                let pages: Vec<Rc<RefCell<PageState>>> = map.borrow().values().cloned().collect();
-                for p in pages {
-                    if let Ok(mut st) = p.try_borrow_mut() {
-                        if st.tab_id == tab_id {
-                            if let Some(sf) = st.subframes.get_mut(&sf_node) {
-                                if let Some(w) = sf.ext_worlds.get_mut(&wk) {
-                                    w.resolve_host_rpc(reply_id, res);
+                let entries: Vec<(isize, Rc<RefCell<PageState>>)> =
+                    map.borrow().iter().map(|(&k, p)| (k, p.clone())).collect();
+                for (k, p) in entries {
+                    match p.try_borrow_mut() {
+                        Ok(mut st) => {
+                            if st.tab_id == tab_id {
+                                if let Some(sf) = st.subframes.get_mut(&sf_node) {
+                                    if let Some(r) = res_slot.take() {
+                                        sf.js.resolve_host_rpc(reply_id, r);
+                                    }
                                     sf.dirty = true;
                                 }
+                                delivered = true;
+                                st.flush_subframe_messages(sf_node);
+                                st.flush_js_all();
+                                break;
                             }
-                            st.flush_subframe_messages(sf_node);
-                            st.flush_js_all();
-                            break;
+                        }
+                        Err(_) => {
+                            let matches_tid = PAGE_META.with(|pm| {
+                                pm.borrow().get(&k).is_none_or(|(pt, _)| *pt == tab_id)
+                            });
+                            if matches_tid {
+                                any_busy = true;
+                            }
                         }
                     }
                 }
             });
+            if !delivered && any_busy {
+                defer_target = Some(JsTarget::SubFrame(tab_id, sf_node));
+                deferred_res = res_slot;
+            }
+        }
+        JsTarget::SubFrameWorld(tab_id, sf_node, wk) => {
+            let mut delivered = false;
+            let mut any_busy = false;
+            let mut res_slot = Some(res);
+            PAGES.with(|map| {
+                let entries: Vec<(isize, Rc<RefCell<PageState>>)> =
+                    map.borrow().iter().map(|(&k, p)| (k, p.clone())).collect();
+                for (k, p) in entries {
+                    match p.try_borrow_mut() {
+                        Ok(mut st) => {
+                            if st.tab_id == tab_id {
+                                if let Some(sf) = st.subframes.get_mut(&sf_node) {
+                                    if let Some(w) = sf.ext_worlds.get_mut(&wk) {
+                                        if let Some(r) = res_slot.take() {
+                                            w.resolve_host_rpc(reply_id, r);
+                                        }
+                                        sf.dirty = true;
+                                    }
+                                }
+                                delivered = true;
+                                st.flush_subframe_messages(sf_node);
+                                st.flush_js_all();
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            let matches_tid = PAGE_META.with(|pm| {
+                                pm.borrow().get(&k).is_none_or(|(pt, _)| *pt == tab_id)
+                            });
+                            if matches_tid {
+                                any_busy = true;
+                            }
+                        }
+                    }
+                }
+            });
+            if !delivered && any_busy {
+                defer_target = Some(JsTarget::SubFrameWorld(tab_id, sf_node, wk));
+                deferred_res = res_slot;
+            }
         }
         JsTarget::Background(eid) => {
-            let _ = with_bg(&env, &eid, |bg| bg.resolve_host_rpc(reply_id, res));
+            let _ = with_bg(env, &eid, |bg| bg.resolve_host_rpc(reply_id, res));
         }
         JsTarget::Offscreen(eid) => {
-            let _ = with_offscreen(&env, &eid, |eng| eng.resolve_host_rpc(reply_id, res));
+            let _ = with_offscreen(env, &eid, |eng| eng.resolve_host_rpc(reply_id, res));
         }
     }
-    rearm_loop_timer(&env);
+    if let (Some(t), Some(r)) = (defer_target, deferred_res) {
+        env.host_rpc_waiters.borrow_mut().insert(reply_id, t);
+        env.deferred_host_replies.borrow_mut().push_back((reply_id, r));
+        wake_engine();
+    }
+    rearm_loop_timer(env);
 }
 
 const NO_RECEIVER_ERR: &str = "Could not establish connection. Receiving end does not exist.";
@@ -6542,6 +6809,11 @@ fn drain_deferred_ext_msgs_global(env: &Env) {
             None,
         );
     }
+    let replies: Vec<(u64, Result<Value, String>)> =
+        env.deferred_host_replies.borrow_mut().drain(..).collect();
+    for (reply_id, res) in replies {
+        resolve_host_rpc_reply_env(env, reply_id, res);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6706,7 +6978,7 @@ fn route_ext_messages_inner(
                 let mut agg_res = RuntimeMsgResult::NoListeners;
                 let iso_key = (ext_id.clone(), "ISOLATED".to_string());
                 let mut busy_target = false;
-                if from_tab == Some(tab_id) {
+                if from_tab == Some(tab_id) && (caller_js.is_some() || caller_worlds.is_some()) {
                     if frame_id.is_some_and(|fid| fid > 0) {
                         busy_target = true;
                     } else {
@@ -6808,7 +7080,7 @@ fn route_ext_messages_inner(
                 let iso_key = (ext_id.clone(), "ISOLATED".to_string());
                 let mut found = false;
                 let mut busy_target = false;
-                if from_tab == Some(tab_id) {
+                if from_tab == Some(tab_id) && (caller_js.is_some() || caller_worlds.is_some()) {
                     if let Some(ws) = caller_worlds.as_deref_mut() {
                         if let Some(w) = ws.get_mut(&iso_key) {
                             found = true;
@@ -7034,7 +7306,7 @@ fn route_ext_messages_inner(
                 if from_bg {
                     if let Some((wk, ot, is_page_js)) = owner {
                         if let Some(tid) = ot {
-                            if Some(tid) == from_tab {
+                            if from_tab == Some(tid) && (caller_js.is_some() || caller_worlds.is_some()) {
                                 if is_page_js {
                                     if let Some(js) = caller_js.as_deref_mut() {
                                         js.dispatch_port_message(port_id, &message);
@@ -7084,6 +7356,8 @@ fn route_ext_messages_inner(
                             }
                         } else if wk.1 == "__OFFSCREEN__" {
                             let _ = with_offscreen(env, &wk.0, |eng| eng.dispatch_port_message(port_id, &message));
+                        } else {
+                            let _ = with_bg(env, &wk.0, |bg| bg.dispatch_port_message(port_id, &message));
                         }
                     }
                 } else {
@@ -7161,7 +7435,7 @@ fn route_ext_messages_inner(
                 if from_bg {
                     if let Some((wk, ot, is_page_js)) = owner {
                         if let Some(tid) = ot {
-                            if Some(tid) == from_tab {
+                            if from_tab == Some(tid) && (caller_js.is_some() || caller_worlds.is_some()) {
                                 if is_page_js {
                                     if let Some(js) = caller_js.as_deref_mut() {
                                         js.dispatch_port_disconnect(port_id);
@@ -7212,6 +7486,8 @@ fn route_ext_messages_inner(
                             }
                         } else if wk.1 == "__OFFSCREEN__" {
                             let _ = with_offscreen(env, &wk.0, |eng| eng.dispatch_port_disconnect(port_id));
+                        } else {
+                            let _ = with_bg(env, &wk.0, |bg| bg.dispatch_port_disconnect(port_id));
                         }
                     }
                 } else {
@@ -7335,11 +7611,18 @@ fn route_ext_messages_inner(
                 };
                 let same_tab_target = {
                     let mut waiters = env.host_rpc_waiters.borrow_mut();
-                    let matches_caller = waiters.get(&final_reply_id).is_some_and(|t| match t {
-                        JsTarget::Page(tid) | JsTarget::ContentScript(tid, _) => Some(*tid) == from_tab,
-                        JsTarget::Background(_) | JsTarget::Offscreen(_) | JsTarget::SubFrame(_, _) | JsTarget::SubFrameWorld(_, _, _) => false,
+                    let can_deliver_inline = waiters.get(&final_reply_id).is_some_and(|t| match t {
+                        JsTarget::Page(tid) => Some(*tid) == from_tab && caller_js.is_some(),
+                        JsTarget::ContentScript(tid, wk) => {
+                            Some(*tid) == from_tab
+                                && caller_worlds.as_deref().is_some_and(|ws| ws.contains_key(wk))
+                        }
+                        JsTarget::Background(_)
+                        | JsTarget::Offscreen(_)
+                        | JsTarget::SubFrame(_, _)
+                        | JsTarget::SubFrameWorld(_, _, _) => false,
                     });
-                    if matches_caller { waiters.remove(&final_reply_id) } else { None }
+                    if can_deliver_inline { waiters.remove(&final_reply_id) } else { None }
                 };
                 match same_tab_target {
                     Some(JsTarget::Page(_)) => {
@@ -7354,7 +7637,7 @@ fn route_ext_messages_inner(
                             }
                         }
                     }
-                    _ => resolve_host_rpc_reply(final_reply_id, wrapped),
+                    _ => resolve_host_rpc_reply_env(env, final_reply_id, wrapped),
                 }
             }
         }
@@ -7603,6 +7886,24 @@ pub fn sync_exts_env(env: &Env, want: Vec<(String, PathBuf, bool, bool)>) {
         | JsTarget::SubFrameWorld(_, _, (eid, _)) => enabled.contains(eid),
         JsTarget::Page(_) | JsTarget::SubFrame(_, _) => true,
     });
+    let disabled_ext_ids: Vec<String> = {
+        let mut ids: HashSet<String> = env
+            .pending_script_evals
+            .borrow()
+            .values()
+            .filter(|e| !enabled.contains(&e.ext_id))
+            .map(|e| e.ext_id.clone())
+            .collect();
+        for (id, _, on, gone) in &want {
+            if *gone || !*on {
+                ids.insert(id.clone());
+            }
+        }
+        ids.into_iter().collect()
+    };
+    for eid in &disabled_ext_ids {
+        cancel_pending_script_evals(env, None, None, Some(eid));
+    }
     PAGES.with(|map| {
         let pages: Vec<Rc<RefCell<PageState>>> = map.borrow().values().cloned().collect();
         for p in pages {
@@ -7644,6 +7945,7 @@ pub fn reload_ext_env(env: &Env, id: String, dir: &Path, on: bool, quiet: bool) 
             | JsTarget::SubFrameWorld(_, _, (eid, _)) => eid != &id,
             JsTarget::Page(_) | JsTarget::SubFrame(_, _) => true,
         });
+        cancel_pending_script_evals(env, None, None, Some(&id));
         PAGES.with(|map| {
             let pages: Vec<Rc<RefCell<PageState>>> = map.borrow().values().cloned().collect();
             for p in pages {
@@ -7854,6 +8156,7 @@ pub fn shutdown() {
             env.offscreen_modules.borrow_mut().clear();
             env.offscreen_ws_txs.borrow_mut().clear();
             env.deferred_ext_msgs.borrow_mut().clear();
+            env.deferred_host_replies.borrow_mut().clear();
             env.host_rpc_waiters.borrow_mut().clear();
             env.pending_script_evals.borrow_mut().clear();
             env.script_eval_tokens.borrow_mut().clear();
@@ -9163,6 +9466,8 @@ impl View {
                     env_c.pending_script_evals.borrow_mut().insert(
                         reply_id,
                         PendingScriptEval {
+                            tab_id: st.tab_id,
+                            ext_id: ext_id.to_string(),
                             remaining: pending_tokens.len(),
                             results: imm_results,
                             first_err,
@@ -9197,7 +9502,7 @@ impl View {
             (final_opt, env_c)
         };
         if let Some(res) = immediate_final {
-            resolve_host_rpc_reply(reply_id, res);
+            resolve_host_rpc_reply_env(&env, reply_id, res);
         }
         rearm_loop_timer(&env);
     }
@@ -9764,6 +10069,7 @@ impl View {
         st.images.retain(|k, _| active_srcs.contains(k));
         st.images.shrink_to_fit();
         st.svg_scales.retain(|k, _| active_srcs.contains(k));
+        st.requested_images.retain(|u| active_srcs.contains(u));
         {
             let mut lb = st.layout_bridge.borrow_mut();
             lb.image_bitmaps.retain(|k, _| active_srcs.contains(k));
@@ -13320,7 +13626,28 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                         } else {
                             false
                         };
-                        st.focused_subframe_sel_all = false;
+                        if !handled_sf
+                            || matches!(
+                                VIRTUAL_KEY(vk),
+                                VK_LEFT
+                                    | VK_RIGHT
+                                    | VK_UP
+                                    | VK_DOWN
+                                    | VK_HOME
+                                    | VK_END
+                                    | VK_ESCAPE
+                                    | VK_RETURN
+                                    | VK_BACK
+                                    | VK_DELETE
+                            )
+                        {
+                            if st.focused_subframe_sel_all {
+                                st.focused_subframe_sel_all = false;
+                                if let Some(sf) = st.subframes.get_mut(&sf_nid) {
+                                    sf.dirty = true;
+                                }
+                            }
+                        }
                         if handled_sf {
                             st.flush_subframe_messages(sf_nid);
                             if let Some(form) = submit_form_id {
@@ -14103,16 +14430,18 @@ mod tests {
 
         let tmp_root = std::env::temp_dir().join(format!("madify_w3a_{}", std::process::id()));
         let ext_dir = tmp_root.join("ext_off");
+        let no_act_dir = tmp_root.join("ext_no_action");
         let _ = std::fs::remove_dir_all(&tmp_root);
         std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::create_dir_all(&no_act_dir).unwrap();
         std::fs::write(
             ext_dir.join("manifest.json"),
-            r#"{"manifest_version":3,"name":"OffTest","version":"1.0","background":{"service_worker":"sw.js"},"permissions":["offscreen"]}"#,
+            r#"{"manifest_version":3,"name":"OffTest","version":"1.0","action":{},"background":{"service_worker":"sw.js"},"permissions":["offscreen"]}"#,
         )
         .unwrap();
         std::fs::write(
             ext_dir.join("sw.js"),
-            r#"globalThis.gotFromOff = null; chrome.runtime.onMessage.addListener((m, s, send) => { if (m && m.fromOff) { globalThis.gotFromOff = m.val; send({ ack: m.val + 1 }); } });"#,
+            r#"globalThis.gotFromOff = null; globalThis.offPortDisc = false; chrome.runtime.onMessage.addListener((m, s, send) => { if (m && m.fromOff) { globalThis.gotFromOff = m.val; send({ ack: m.val + 1 }); } }); chrome.runtime.onConnect.addListener(p => { if (p.name === 'from_off') { p.onDisconnect.addListener(() => { globalThis.offPortDisc = true; }); } });"#,
         )
         .unwrap();
         std::fs::write(
@@ -14122,9 +14451,15 @@ mod tests {
         .unwrap();
         std::fs::write(
             ext_dir.join("offscreen.js"),
-            r#"globalThis.offReady = document.getElementById('root').textContent; chrome.runtime.onMessage.addListener((m, s, send) => { if (m && m.ping) { send({ pong: m.ping + 1 }); } });"#,
+            r#"globalThis.offReady = document.getElementById('root').textContent; chrome.runtime.onMessage.addListener((m, s, send) => { if (m && m.ping) { send({ pong: m.ping + 1 }); } }); chrome.runtime.onConnect.addListener(p => { if (p.name === 'bg_ch') { p.onMessage.addListener(m => { p.postMessage({ echo: m.v + 1 }); }); } });"#,
         )
         .unwrap();
+        std::fs::write(
+            no_act_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"NoAction","version":"1.0","background":{"service_worker":"sw.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(no_act_dir.join("sw.js"), "").unwrap();
         let jar = CookieJar::new(None);
         let ls = OriginStorage::new(None);
         let ext = ExtRuntime::new(tmp_root.clone(), "en", jar.clone());
@@ -14144,6 +14479,7 @@ mod tests {
             offscreen_ws_txs: RefCell::new(HashMap::new()),
             pending_async_replies: RefCell::new(HashMap::new()),
             deferred_ext_msgs: RefCell::new(VecDeque::new()),
+            deferred_host_replies: RefCell::new(VecDeque::new()),
             host_rpc_waiters: RefCell::new(HashMap::new()),
             pending_script_evals: RefCell::new(HashMap::new()),
             script_eval_tokens: RefCell::new(HashMap::new()),
@@ -14154,11 +14490,42 @@ mod tests {
             net_tx,
         });
         ACTIVE_ENV.with(|s| *s.borrow_mut() = Some(env.clone()));
-        sync_exts_env(&env, vec![("ext_off".into(), ext_dir.clone(), true, false)]);
+        sync_exts_env(
+            &env,
+            vec![
+                ("ext_off".into(), ext_dir.clone(), true, false),
+                ("ext_no_action".into(), no_act_dir.clone(), true, false),
+            ],
+        );
         assert!(ext_has_bg_action("ext_off"));
+        assert!(!ext_has_bg_action("ext_no_action"));
         assert!(!ext_has_bg_action("missing_ext"));
 
-        create_offscreen_env(&env, "ext_off".into(), "chrome-extension://ext_off/offscreen.html".into());
+        let mut cmds = Vec::new();
+        assert_eq!(
+            env.ext
+                .handle_rpc_with_reply(
+                    "ext_off",
+                    "offscreen.createDocument",
+                    json!({ "url": "missing.html" }),
+                    None,
+                    8101,
+                    &mut |c| cmds.push(c),
+                )
+                .unwrap(),
+            None
+        );
+        register_host_rpc_waiters(&env, &JsTarget::Background("ext_off".into()), &cmds);
+        assert!(env.host_rpc_waiters.borrow().contains_key(&8101));
+        create_offscreen_env(&env, "ext_off".into(), "chrome-extension://ext_off/missing.html".into(), 8101);
+        assert!(!env.offscreen_engines.borrow().contains_key("ext_off"));
+        assert!(!env.host_rpc_waiters.borrow().contains_key(&8101));
+        assert_eq!(
+            env.ext.handle_rpc("ext_off", "offscreen.hasDocument", json!({}), &mut |_| {}).unwrap(),
+            json!(false)
+        );
+
+        create_offscreen_env(&env, "ext_off".into(), "chrome-extension://ext_off/offscreen.html".into(), 0);
         assert!(env.offscreen_engines.borrow().contains_key("ext_off"));
         let ready_txt = with_offscreen(&env, "ext_off", |eng| eng.eval("globalThis.offReady").unwrap().to_str_val()).unwrap();
         assert_eq!(ready_txt, "hi");
@@ -14171,9 +14538,17 @@ mod tests {
         let sw_reply = with_bg(&env, "ext_off", |bg| bg.eval("globalThis.swReply").unwrap().to_str_val()).unwrap();
         assert_eq!(sw_reply, "42");
 
+        let _ = with_bg(&env, "ext_off", |bg| {
+            let _ = bg.eval(
+                "globalThis.bgPortReply = 0; const p = chrome.runtime.connect({ name: 'bg_ch' }); p.onMessage.addListener(m => { globalThis.bgPortReply = m.echo; }); p.postMessage({ v: 7 });",
+            );
+        });
+        let bg_port_reply = with_bg(&env, "ext_off", |bg| bg.eval("globalThis.bgPortReply").unwrap().to_str_val()).unwrap();
+        assert_eq!(bg_port_reply, "8");
+
         let _ = with_offscreen(&env, "ext_off", |eng| {
             let _ = eng.eval(
-                "globalThis.offAck = 0; chrome.runtime.sendMessage({ fromOff: true, val: 9 }).then(r => { globalThis.offAck = r.ack; });",
+                "globalThis.offAck = 0; chrome.runtime.sendMessage({ fromOff: true, val: 9 }).then(r => { globalThis.offAck = r.ack; }); chrome.runtime.connect({ name: 'from_off' });",
             );
         });
         let sw_got = with_bg(&env, "ext_off", |bg| bg.eval("globalThis.gotFromOff").unwrap().to_str_val()).unwrap();
@@ -14181,8 +14556,70 @@ mod tests {
         let off_ack = with_offscreen(&env, "ext_off", |eng| eng.eval("globalThis.offAck").unwrap().to_str_val()).unwrap();
         assert_eq!(off_ack, "10");
 
-        close_offscreen_env(&env, "ext_off");
+        close_offscreen_env(&env, "ext_off", 0);
         assert!(!env.offscreen_engines.borrow().contains_key("ext_off"));
+        let off_disc = with_bg(&env, "ext_off", |bg| bg.eval("globalThis.offPortDisc").unwrap().to_str_val()).unwrap();
+        assert_eq!(off_disc, "true");
+
+        let _ = with_bg(&env, "ext_off", |bg| {
+            let _ = bg.eval(
+                "globalThis.cancelErr = ''; chrome.tabs.getZoom(77).catch(e => { globalThis.cancelErr = e.message; });",
+            );
+        });
+        let err_rid = *env.host_rpc_waiters.borrow().keys().next().unwrap();
+        env.pending_script_evals.borrow_mut().insert(
+            err_rid,
+            PendingScriptEval {
+                tab_id: 77,
+                ext_id: "ext_off".into(),
+                remaining: 1,
+                results: Vec::new(),
+                first_err: None,
+            },
+        );
+        env.script_eval_tokens.borrow_mut().insert(99001, (err_rid, 2));
+        cancel_pending_script_evals(&env, Some(77), Some(2), None);
+        assert!(env.pending_script_evals.borrow().is_empty());
+        assert!(env.script_eval_tokens.borrow().is_empty());
+        assert!(!env.host_rpc_waiters.borrow().contains_key(&err_rid));
+        let cancel_err = with_bg(&env, "ext_off", |bg| bg.eval("globalThis.cancelErr").unwrap().to_str_val()).unwrap();
+        assert_eq!(cancel_err, "Target frame closed");
+
+        let _ = with_bg(&env, "ext_off", |bg| {
+            let _ = bg.eval(
+                "globalThis.cancelRes = ''; chrome.tabs.getZoom(78).then(r => { globalThis.cancelRes = (Array.isArray(r) && r.length === 1 && r[0].frameId === 0) ? r[0].result : 'bad'; });",
+            );
+        });
+        let ok_rid = *env.host_rpc_waiters.borrow().keys().next().unwrap();
+        env.pending_script_evals.borrow_mut().insert(
+            ok_rid,
+            PendingScriptEval {
+                tab_id: 78,
+                ext_id: "ext_off".into(),
+                remaining: 1,
+                results: vec![(0, json!("ok"))],
+                first_err: None,
+            },
+        );
+        env.script_eval_tokens.borrow_mut().insert(99002, (ok_rid, 3));
+        cancel_pending_script_evals(&env, Some(78), None, None);
+        assert!(env.pending_script_evals.borrow().is_empty());
+        assert!(env.script_eval_tokens.borrow().is_empty());
+        let cancel_res = with_bg(&env, "ext_off", |bg| bg.eval("globalThis.cancelRes").unwrap().to_str_val()).unwrap();
+        assert_eq!(cancel_res, "ok");
+
+        let _ = with_bg(&env, "ext_off", |bg| {
+            let _ = bg.eval(
+                "globalThis.defReply = ''; chrome.tabs.getZoom(79).then(r => { globalThis.defReply = String(r); });",
+            );
+        });
+        let def_rid = *env.host_rpc_waiters.borrow().keys().next().unwrap();
+        env.deferred_host_replies.borrow_mut().push_back((def_rid, Ok(json!("deferred_ok"))));
+        drain_deferred_ext_msgs_global(&env);
+        assert!(env.deferred_host_replies.borrow().is_empty());
+        let def_reply = with_bg(&env, "ext_off", |bg| bg.eval("globalThis.defReply").unwrap().to_str_val()).unwrap();
+        assert_eq!(def_reply, "deferred_ok");
+
         ACTIVE_ENV.with(|s| *s.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

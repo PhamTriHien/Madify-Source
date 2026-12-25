@@ -1040,7 +1040,7 @@ fn parse_http_date(raw: &str) -> Option<u64> {
             let d = dmy.next()?.parse::<u32>().ok()?;
             let m = parse_month(dmy.next()?)?;
             let y_raw = dmy.next()?.parse::<i64>().ok()?;
-            let y = if y_raw < 100 {
+            let y = if (0..100).contains(&y_raw) {
                 if y_raw >= 70 { y_raw + 1900 } else { y_raw + 2000 }
             } else {
                 y_raw
@@ -1059,7 +1059,7 @@ fn parse_http_date(raw: &str) -> Option<u64> {
         let y = toks[4].parse::<i64>().ok()?;
         (d, m, y, toks[3])
     };
-    if !(1..=12).contains(&month) || year < 1900 || day == 0 || day > days_in_month(year, month) {
+    if !(1..=12).contains(&month) || !(1970..=9999).contains(&year) || day == 0 || day > days_in_month(year, month) {
         return None;
     }
     let (hour, min, sec) = parse_hms(hms)?;
@@ -1874,6 +1874,12 @@ fn doh_fallback_target(parsed: &ParsedUrl, jar: &CookieJar) -> Result<Option<Str
 
 const HTTP_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 const HTTP_CACHE_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CACHE_TTL_SECS: u64 = 31_536_000;
+
+fn safe_instant_add_secs(now: Instant, secs: u64) -> Instant {
+    let d = Duration::from_secs(secs.min(MAX_CACHE_TTL_SECS));
+    now.checked_add(d).unwrap_or(now)
+}
 
 #[derive(Default)]
 struct CacheDirectives {
@@ -2277,7 +2283,7 @@ impl HttpCache {
                 resp: resp.clone(),
                 etag,
                 last_modified,
-                expires_at: fresh_dur.map(|d| now + d),
+                expires_at: fresh_dur.map(|d| safe_instant_add_secs(now, d.as_secs())),
                 no_cache: cc.no_cache,
                 vary,
                 last_used: seq,
@@ -2311,9 +2317,9 @@ impl HttpCache {
         let entry = self.entries.get_mut(url)?;
         merge_304_headers(&mut entry.resp, headers_304);
         if let Some(max_age) = cc.max_age {
-            entry.expires_at = Some(now + max_age);
+            entry.expires_at = Some(safe_instant_add_secs(now, max_age.as_secs()));
         } else if let Some(exp_dur) = parse_expires_duration(headers_304, now_epoch_secs()) {
-            entry.expires_at = Some(now + exp_dur);
+            entry.expires_at = Some(safe_instant_add_secs(now, exp_dur.as_secs()));
         }
         if has_cc {
             entry.no_cache = cc.no_cache;
@@ -6248,5 +6254,75 @@ mod tests {
         let bytes_arr = capped["raw"][0]["bytes"].as_array().unwrap();
         assert_eq!(bytes_arr.len(), 1024 * 1024);
         assert_eq!(bytes_arr[0], json!(0x5A));
+    }
+
+    #[test]
+    fn http_cache_clamps_huge_max_age_and_far_future_expires_without_panic() {
+        let now = Instant::now();
+        let mut cache = HttpCache::new(4096);
+
+        let url_max = "https://example.com/huge-max-age";
+        let resp_max = make_resp(
+            url_max,
+            200,
+            vec![("cache-control", "max-age=18446744073709551615"), ("etag", "\"v1\"")],
+            b"huge-max-age",
+        );
+        cache.store_with_req(url_max, &[], &resp_max, CacheMode::Default, now);
+        assert!(matches!(
+            cache.lookup(url_max, now + Duration::from_secs(60)),
+            CacheLookup::Fresh(r) if r.body == b"huge-max-age"
+        ));
+        assert!(matches!(
+            cache.lookup(url_max, now + Duration::from_secs(MAX_CACHE_TTL_SECS + 1)),
+            CacheLookup::Stale { .. }
+        ));
+
+        let url_exp = "https://example.com/far-future-expires";
+        let resp_exp = make_resp(
+            url_exp,
+            200,
+            vec![("expires", "Fri, 31 Dec 9999 23:59:59 GMT")],
+            b"far-future",
+        );
+        cache.store_with_req(url_exp, &[], &resp_exp, CacheMode::Default, now);
+        assert!(matches!(
+            cache.lookup(url_exp, now + Duration::from_secs(60)),
+            CacheLookup::Fresh(r) if r.body == b"far-future"
+        ));
+        assert!(matches!(
+            cache.lookup(url_exp, now + Duration::from_secs(MAX_CACHE_TTL_SECS + 1)),
+            CacheLookup::Miss
+        ));
+
+        let reval_max = cache.revalidate_304(
+            url_max,
+            &[],
+            &[("cache-control".into(), "max-age=18446744073709551615".into())],
+            now,
+        );
+        assert!(reval_max.is_some());
+        assert!(matches!(
+            cache.lookup(url_max, now + Duration::from_secs(MAX_CACHE_TTL_SECS + 1)),
+            CacheLookup::Stale { .. }
+        ));
+
+        let reval_exp = cache.revalidate_304(
+            url_max,
+            &[],
+            &[("expires".into(), "Fri, 31 Dec 9999 23:59:59 GMT".into())],
+            now,
+        );
+        assert!(reval_exp.is_some());
+        assert!(matches!(
+            cache.lookup(url_max, now + Duration::from_secs(MAX_CACHE_TTL_SECS + 1)),
+            CacheLookup::Stale { .. }
+        ));
+
+        assert_eq!(parse_http_date("Thu, 01 Jan 9223372036854775807 00:00:00 GMT"), None);
+        assert_eq!(parse_http_date("Thu, 01 Jan 10000 00:00:00 GMT"), None);
+        assert_eq!(parse_http_date("Wed, 31 Dec 1969 23:59:59 GMT"), None);
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert!(parse_http_date("Fri, 31 Dec 9999 23:59:59 GMT").is_some());
     }
 }

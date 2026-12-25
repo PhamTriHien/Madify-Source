@@ -29,6 +29,7 @@ const SYM_HAS_INSTANCE: u64 = 3;
 const SYM_ASYNC_ITERATOR: u64 = 4;
 const SYM_SPECIES: u64 = 5;
 const SYM_TO_PRIMITIVE: u64 = 6;
+const SYM_UNSCOPABLES: u64 = 7;
 
 static PRNG_SEQ: AtomicU64 = AtomicU64::new(1);
 static PORT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -638,6 +639,7 @@ pub struct JsObject {
     weak_map: Option<Rc<RefCell<Vec<(WeakKey, JsVal)>>>>,
     weak_set: Option<Rc<RefCell<Vec<WeakKey>>>>,
     resp_data: Option<Rc<HttpResponse>>,
+    resp_body_stream: Option<JsVal>,
     form_data_store: Option<Rc<RefCell<Vec<(String, FormEntry)>>>>,
     extra_doc: Option<(Rc<RefCell<Document>>, NodeId)>,
     ev_listeners: Option<HashMap<String, Vec<EventListener>>>,
@@ -1041,7 +1043,7 @@ pub struct Scope {
     parent: Option<EnvRef>,
     is_fn_scope: bool,
     class_id: Option<u64>,
-    with_obj: Option<Rc<RefCell<JsObject>>>,
+    with_obj: Option<JsVal>,
 }
 pub type EnvRef = Rc<RefCell<Scope>>;
 
@@ -1053,7 +1055,7 @@ impl Scope {
     fn new_fn(parent: EnvRef) -> EnvRef {
         Rc::new(RefCell::new(Self { vars: HashMap::new(), consts: HashMap::new(), lexical_vars: HashSet::new(), parent: Some(parent), is_fn_scope: true, class_id: None, with_obj: None }))
     }
-    fn new_with(parent: EnvRef, obj: Rc<RefCell<JsObject>>) -> EnvRef {
+    fn new_with(parent: EnvRef, obj: JsVal) -> EnvRef {
         Rc::new(RefCell::new(Self { vars: HashMap::new(), consts: HashMap::new(), lexical_vars: HashSet::new(), parent: Some(parent), is_fn_scope: false, class_id: None, with_obj: Some(obj) }))
     }
     fn enclosing_class_id(&self) -> Option<u64> {
@@ -1827,6 +1829,7 @@ impl JsEngine {
             let tokens = lex_spanned_at(source, 0)?;
             let stmts = Parser::with_source(tokens, source).parse_program()?;
             let mod_env = Scope::new_fn(self.global.clone());
+            mod_env.borrow_mut().define("__madify_import_meta_url".into(), JsVal::Str(url.to_string()), true);
             hoist_decls(&mod_env, &stmts, None);
             let base = ParsedUrl::parse(url);
             let ns = make_obj_ctx(&self.ctx);
@@ -2944,6 +2947,50 @@ fn blob_http_response(url: String, bytes: Vec<u8>, mime: String) -> HttpResponse
     }
 }
 
+fn is_response_unusable(resp_o: &Rc<RefCell<JsObject>>) -> bool {
+    let g = resp_o.borrow();
+    if g.props.get("bodyUsed").is_some_and(JsVal::is_truthy) {
+        return true;
+    }
+    if let Some(JsVal::Obj(so)) = &g.resp_body_stream {
+        if let Some(st) = &so.borrow().readable_stream {
+            if st.borrow().locked {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn consume_response_body(ctx: &mut JsCtx, resp_o: &Rc<RefCell<JsObject>>) -> bool {
+    if is_response_unusable(resp_o) {
+        return false;
+    }
+    let existing_stream = {
+        let mut g = resp_o.borrow_mut();
+        g.props.insert("bodyUsed".into(), JsVal::Bool(true));
+        g.resp_body_stream.clone()
+    };
+    if let Some(JsVal::Obj(so)) = existing_stream {
+        if let Some(st) = so.borrow().readable_stream.clone() {
+            let (reads, closed_p) = {
+                let mut sg = st.borrow_mut();
+                sg.status = StreamStatus::Closed;
+                sg.queue.clear();
+                (sg.pending_reads.drain(..).collect::<Vec<_>>(), sg.reader_closed.clone())
+            };
+            for p in reads {
+                let res = make_gen_result(ctx, JsVal::Undef, true);
+                ctx.resolve_promise(&p, res);
+            }
+            if let Some(cp) = closed_p {
+                ctx.resolve_promise(&cp, JsVal::Undef);
+            }
+        }
+    }
+    true
+}
+
 fn make_response_obj(resp: HttpResponse, protos: &Intrinsics) -> JsVal {
     let ok = (200..300).contains(&resp.status);
     let url_s = resp.final_url.clone();
@@ -2954,7 +3001,6 @@ fn make_response_obj(resp: HttpResponse, protos: &Intrinsics) -> JsVal {
     let resp_rc = Rc::new(resp);
     let o = JsObject::with_proto(protos.response_proto.clone());
     let o_weak = Rc::downgrade(&o);
-    let body_stream_slot: Rc<RefCell<Option<JsVal>>> = Rc::new(RefCell::new(None));
     let resp_for_body = resp_rc.clone();
     {
         let mut p = o.borrow_mut();
@@ -2967,11 +3013,16 @@ fn make_response_obj(resp: HttpResponse, protos: &Intrinsics) -> JsVal {
         p.props.insert("type".into(), JsVal::Str("basic".into()));
         p.props.insert("bodyUsed".into(), JsVal::Bool(false));
         p.getters.insert("body".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
-            if let Some(existing) = body_stream_slot.borrow().clone() {
+            let Some(resp_o) = o_weak.upgrade() else {
+                return Ok(JsVal::Null);
+            };
+            if let Some(existing) = resp_o.borrow().resp_body_stream.clone() {
                 return Ok(existing);
             }
-            let stream = make_readable_stream_from_bytes(c, resp_for_body.body.clone(), Some(o_weak.clone()));
-            *body_stream_slot.borrow_mut() = Some(stream.clone());
+            let used = resp_o.borrow().props.get("bodyUsed").is_some_and(JsVal::is_truthy);
+            let bytes = if used { Vec::new() } else { resp_for_body.body.clone() };
+            let stream = make_readable_stream_from_bytes(c, bytes, Some(o_weak.clone()));
+            resp_o.borrow_mut().resp_body_stream = Some(stream.clone());
             Ok(stream)
         }))));
         p.resp_data = Some(resp_rc);
@@ -6741,6 +6792,28 @@ fn install_core_protos(protos: &Intrinsics) {
             let elems = read_elems(c, &this)?;
             Ok(make_array_iterator(c, elems))
         }));
+        let unscopables = JsObject::new();
+        {
+            let mut ug = unscopables.borrow_mut();
+            for k in [
+                "at",
+                "copyWithin",
+                "entries",
+                "fill",
+                "find",
+                "findIndex",
+                "findLast",
+                "findLastIndex",
+                "flat",
+                "flatMap",
+                "includes",
+                "keys",
+                "values",
+            ] {
+                ug.props.insert(k.into(), JsVal::Bool(true));
+            }
+        }
+        set_non_enum_sym(ap, SYM_UNSCOPABLES, JsVal::Obj(unscopables));
     }
 
     // String.prototype
@@ -7373,15 +7446,13 @@ fn install_core_protos(protos: &Intrinsics) {
             if !ms.is_finite() { return f64::NAN; }
             ((ms.trunc() as i64).div_euclid(86_400_000) + 4).rem_euclid(7) as f64
         };
-        let compose_ms = |y: i64, m: i64, d: i64, h: i64, min: i64, sec: i64, millis: i64| -> f64 {
-            let year = y + m.div_euclid(12);
-            let month = (m.rem_euclid(12) + 1) as u32;
-            let days = days_from_civil(year, month, 1) + (d - 1);
-            (days * 86_400_000 + h * 3_600_000 + min * 60_000 + sec * 1_000 + millis) as f64
+        let compose_ms = |y: f64, m: f64, d: f64, h: f64, min: f64, sec: f64, millis: f64| -> f64 {
+            make_time_ms(y, m, d, h, min, sec, millis)
         };
         let set_ms = |this: &JsVal, ms: f64| -> JsVal {
-            if let JsVal::Obj(o) = this { o.borrow_mut().props.insert("__madify_date_ms".into(), JsVal::Num(ms)); }
-            JsVal::Num(ms)
+            let clipped = time_clip(ms);
+            if let JsVal::Obj(o) = this { o.borrow_mut().props.insert("__madify_date_ms".into(), JsVal::Num(clipped)); }
+            JsVal::Num(clipped)
         };
         set_non_enum(dp, "getTime", nf(|_, this, _| Ok(JsVal::Num(date_ms_of(&this)))));
         set_non_enum(dp, "valueOf", nf(|_, this, _| Ok(JsVal::Num(date_ms_of(&this)))));
@@ -7434,7 +7505,7 @@ fn install_core_protos(protos: &Intrinsics) {
                 let nm = a.get(1).map_or((m - 1) as f64, JsVal::to_num);
                 let nd = a.get(2).map_or(d as f64, JsVal::to_num);
                 if [ny, nm, nd].iter().any(|x| !x.is_finite()) { return Ok(set_ms(&this, f64::NAN)); }
-                Ok(set_ms(&this, compose_ms(ny as i64, nm as i64, nd as i64, h, min, sec, ms)))
+                Ok(set_ms(&this, compose_ms(ny, nm, nd, h as f64, min as f64, sec as f64, ms as f64)))
             }));
         }
         for name in ["setMonth", "setUTCMonth"] {
@@ -7443,7 +7514,7 @@ fn install_core_protos(protos: &Intrinsics) {
                 let nm = a.first().map_or((m - 1) as f64, JsVal::to_num);
                 let nd = a.get(1).map_or(d as f64, JsVal::to_num);
                 if [nm, nd].iter().any(|x| !x.is_finite()) { return Ok(set_ms(&this, f64::NAN)); }
-                Ok(set_ms(&this, compose_ms(y, nm as i64, nd as i64, h, min, sec, ms)))
+                Ok(set_ms(&this, compose_ms(y as f64, nm, nd, h as f64, min as f64, sec as f64, ms as f64)))
             }));
         }
         for name in ["setDate", "setUTCDate"] {
@@ -7451,7 +7522,7 @@ fn install_core_protos(protos: &Intrinsics) {
                 let Some((y, m, d, h, min, sec, ms)) = date_parts_of(&this) else { return Ok(JsVal::Num(f64::NAN)) };
                 let nd = a.first().map_or(d as f64, JsVal::to_num);
                 if !nd.is_finite() { return Ok(set_ms(&this, f64::NAN)); }
-                Ok(set_ms(&this, compose_ms(y, m as i64 - 1, nd as i64, h, min, sec, ms)))
+                Ok(set_ms(&this, compose_ms(y as f64, (m - 1) as f64, nd, h as f64, min as f64, sec as f64, ms as f64)))
             }));
         }
         for name in ["setHours", "setUTCHours"] {
@@ -7462,7 +7533,7 @@ fn install_core_protos(protos: &Intrinsics) {
                 let nsec = a.get(2).map_or(sec as f64, JsVal::to_num);
                 let nms = a.get(3).map_or(ms as f64, JsVal::to_num);
                 if [nh, nmin, nsec, nms].iter().any(|x| !x.is_finite()) { return Ok(set_ms(&this, f64::NAN)); }
-                Ok(set_ms(&this, compose_ms(y, m as i64 - 1, d as i64, nh as i64, nmin as i64, nsec as i64, nms as i64)))
+                Ok(set_ms(&this, compose_ms(y as f64, (m - 1) as f64, d as f64, nh, nmin, nsec, nms)))
             }));
         }
         for name in ["setMinutes", "setUTCMinutes"] {
@@ -7472,7 +7543,7 @@ fn install_core_protos(protos: &Intrinsics) {
                 let nsec = a.get(1).map_or(sec as f64, JsVal::to_num);
                 let nms = a.get(2).map_or(ms as f64, JsVal::to_num);
                 if [nmin, nsec, nms].iter().any(|x| !x.is_finite()) { return Ok(set_ms(&this, f64::NAN)); }
-                Ok(set_ms(&this, compose_ms(y, m as i64 - 1, d as i64, h, nmin as i64, nsec as i64, nms as i64)))
+                Ok(set_ms(&this, compose_ms(y as f64, (m - 1) as f64, d as f64, h as f64, nmin, nsec, nms)))
             }));
         }
         for name in ["setSeconds", "setUTCSeconds"] {
@@ -7481,7 +7552,7 @@ fn install_core_protos(protos: &Intrinsics) {
                 let nsec = a.first().map_or(sec as f64, JsVal::to_num);
                 let nms = a.get(1).map_or(ms as f64, JsVal::to_num);
                 if [nsec, nms].iter().any(|x| !x.is_finite()) { return Ok(set_ms(&this, f64::NAN)); }
-                Ok(set_ms(&this, compose_ms(y, m as i64 - 1, d as i64, h, min, nsec as i64, nms as i64)))
+                Ok(set_ms(&this, compose_ms(y as f64, (m - 1) as f64, d as f64, h as f64, min as f64, nsec, nms)))
             }));
         }
         for name in ["setMilliseconds", "setUTCMilliseconds"] {
@@ -7489,7 +7560,7 @@ fn install_core_protos(protos: &Intrinsics) {
                 let Some((y, m, d, h, min, sec, ms)) = date_parts_of(&this) else { return Ok(JsVal::Num(f64::NAN)) };
                 let nms = a.first().map_or(ms as f64, JsVal::to_num);
                 if !nms.is_finite() { return Ok(set_ms(&this, f64::NAN)); }
-                Ok(set_ms(&this, compose_ms(y, m as i64 - 1, d as i64, h, min, sec, nms as i64)))
+                Ok(set_ms(&this, compose_ms(y as f64, (m - 1) as f64, d as f64, h as f64, min as f64, sec as f64, nms)))
             }));
         }
     }
@@ -7501,7 +7572,10 @@ fn install_core_protos(protos: &Intrinsics) {
             let pr = c.new_promise();
             let txt = match this {
                 JsVal::Obj(o) => {
-                    o.borrow_mut().props.insert("bodyUsed".into(), JsVal::Bool(true));
+                    if !consume_response_body(c, &o) {
+                        c.reject_promise(&pr, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Body is unusable"));
+                        return Ok(JsVal::Promise(pr));
+                    }
                     o.borrow().resp_data.as_ref().map(|r| String::from_utf8_lossy(&r.body).into_owned()).unwrap_or_default()
                 }
                 _ => String::new(),
@@ -7513,7 +7587,10 @@ fn install_core_protos(protos: &Intrinsics) {
             let pr = c.new_promise();
             let txt = match this {
                 JsVal::Obj(o) => {
-                    o.borrow_mut().props.insert("bodyUsed".into(), JsVal::Bool(true));
+                    if !consume_response_body(c, &o) {
+                        c.reject_promise(&pr, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Body is unusable"));
+                        return Ok(JsVal::Promise(pr));
+                    }
                     o.borrow().resp_data.as_ref().map(|r| String::from_utf8_lossy(&r.body).into_owned()).unwrap_or_default()
                 }
                 _ => String::new(),
@@ -7541,7 +7618,10 @@ fn install_core_protos(protos: &Intrinsics) {
             let pr = c.new_promise();
             let bytes = match this {
                 JsVal::Obj(o) => {
-                    o.borrow_mut().props.insert("bodyUsed".into(), JsVal::Bool(true));
+                    if !consume_response_body(c, &o) {
+                        c.reject_promise(&pr, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Body is unusable"));
+                        return Ok(JsVal::Promise(pr));
+                    }
                     o.borrow().resp_data.as_ref().map(|r| r.body.clone()).unwrap_or_default()
                 }
                 _ => Vec::new(),
@@ -7554,7 +7634,10 @@ fn install_core_protos(protos: &Intrinsics) {
             let pr = c.new_promise();
             let (bytes, ct) = match this {
                 JsVal::Obj(o) => {
-                    o.borrow_mut().props.insert("bodyUsed".into(), JsVal::Bool(true));
+                    if !consume_response_body(c, &o) {
+                        c.reject_promise(&pr, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Body is unusable"));
+                        return Ok(JsVal::Promise(pr));
+                    }
                     o.borrow().resp_data.as_ref().map(|r| (r.body.clone(), r.content_type.clone())).unwrap_or_default()
                 }
                 _ => (Vec::new(), String::new()),
@@ -7564,10 +7647,13 @@ fn install_core_protos(protos: &Intrinsics) {
             Ok(JsVal::Promise(pr))
         }));
         set_non_enum(rsp, "clone", nf(|c, this, _| {
-            let resp = match this {
-                JsVal::Obj(o) => o.borrow().resp_data.as_ref().map(|r| (**r).clone()),
-                _ => None,
+            let JsVal::Obj(o) = this else {
+                return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Illegal invocation")));
             };
+            if is_response_unusable(&o) {
+                return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Response body is already used")));
+            }
+            let resp = o.borrow().resp_data.as_ref().map(|r| (**r).clone());
             match resp {
                 Some(r) => Ok(make_response_obj(r, &c.protos)),
                 None => Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Illegal invocation"))),
@@ -8868,6 +8954,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         sp.props.insert("asyncIterator".into(), JsVal::Symbol(SYM_ASYNC_ITERATOR, Some("Symbol.asyncIterator".into())));
         sp.props.insert("species".into(), JsVal::Symbol(SYM_SPECIES, Some("Symbol.species".into())));
         sp.props.insert("toPrimitive".into(), JsVal::Symbol(SYM_TO_PRIMITIVE, Some("Symbol.toPrimitive".into())));
+        sp.props.insert("unscopables".into(), JsVal::Symbol(SYM_UNSCOPABLES, Some("Symbol.unscopables".into())));
         sp.props.insert("for".into(), nf(|c, _, a| {
             let key = a.first().map(JsVal::to_str_val).unwrap_or_default();
             let id = if let Some(&existing) = c.sym_registry.get(&key) {
@@ -13562,7 +13649,10 @@ fn is_deferred_rpc(method: &str) -> bool {
         method,
         "tabs.create"
             | "tabs.update"
+            | "tabs.executeScript"
             | "scripting.executeScript"
+            | "offscreen.createDocument"
+            | "offscreen.closeDocument"
             | "downloads.download"
             | "bookmarks.create"
             | "bookmarks.remove"
@@ -13889,6 +13979,35 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
             (Some(w), Some(JsVal::Obj(o))) => json!({ "windowId": w.to_json(), "options": JsVal::Obj(o.clone()).to_json() }),
             (Some(w), _) => json!({ "windowId": w.to_json() }),
             _ => json!({}),
+        }
+    }));
+    tabs.borrow_mut().props.insert("executeScript".into(), mk_rpc(rt.clone(), eid_s.clone(), "tabs.executeScript", |a| {
+        if a.len() >= 2 {
+            let details_val = js_val_to_int_json(&a[1]);
+            let mut out = match details_val.clone() {
+                Value::Object(m) => m,
+                _ => serde_json::Map::new(),
+            };
+            if !matches!(a[0], JsVal::Undef | JsVal::Null) {
+                out.insert("tabId".into(), js_val_to_int_json(&a[0]));
+            }
+            if details_val.is_object() {
+                out.insert("details".into(), details_val);
+            }
+            Value::Object(out)
+        } else {
+            match a.first() {
+                Some(v) => {
+                    let details_val = js_val_to_int_json(v);
+                    if let Value::Object(mut m) = details_val.clone() {
+                        m.insert("details".into(), details_val);
+                        Value::Object(m)
+                    } else {
+                        json!({})
+                    }
+                }
+                None => json!({}),
+            }
         }
     }));
     let et = eid_s.clone();
@@ -15177,6 +15296,7 @@ struct ReadableStreamState {
     pending_reads: VecDeque<PromiseHandle>,
     locked: bool,
     reader_closed: Option<PromiseHandle>,
+    source_this: JsVal,
     pull_fn: Option<JsVal>,
     cancel_fn: Option<JsVal>,
     pulling: bool,
@@ -15189,6 +15309,7 @@ struct WritableStreamState {
     status: StreamStatus,
     locked: bool,
     writer_closed: Option<PromiseHandle>,
+    sink_this: JsVal,
     write_fn: Option<JsVal>,
     close_fn: Option<JsVal>,
     abort_fn: Option<JsVal>,
@@ -15289,7 +15410,7 @@ fn make_readable_controller(ctx: &JsCtx, state: Rc<RefCell<ReadableStreamState>>
 }
 
 fn readable_maybe_pull(ctx: &mut JsCtx, state: &Rc<RefCell<ReadableStreamState>>) {
-    let pull_fn = {
+    let (pull_fn, source_this) = {
         let mut g = state.borrow_mut();
         if !matches!(g.status, StreamStatus::Open) || g.pull_fn.is_none() || g.pending_reads.is_empty() {
             return;
@@ -15300,11 +15421,11 @@ fn readable_maybe_pull(ctx: &mut JsCtx, state: &Rc<RefCell<ReadableStreamState>>
         }
         g.pulling = true;
         g.pull_again = false;
-        g.pull_fn.clone()
+        (g.pull_fn.clone(), g.source_this.clone())
     };
     let Some(pf) = pull_fn else { return };
     let ctrl = make_readable_controller(ctx, state.clone());
-    match call_val(ctx, &pf, JsVal::Undef, vec![ctrl]) {
+    match call_val(ctx, &pf, source_this, vec![ctrl]) {
         Ok(JsVal::Promise(p)) => {
             let st_ok = state.clone();
             let st_err = state.clone();
@@ -15314,7 +15435,7 @@ fn readable_maybe_pull(ctx: &mut JsCtx, state: &Rc<RefCell<ReadableStreamState>>
                     let again = {
                         let mut g = st_ok.borrow_mut();
                         g.pulling = false;
-                        let a = g.pull_again || (!g.pending_reads.is_empty() && g.queue.is_empty() && matches!(g.status, StreamStatus::Open));
+                        let a = g.pull_again && matches!(g.status, StreamStatus::Open);
                         g.pull_again = false;
                         a
                     };
@@ -15391,16 +15512,23 @@ fn readable_read_one(ctx: &mut JsCtx, state: &Rc<RefCell<ReadableStreamState>>) 
 }
 
 fn readable_cancel(ctx: &mut JsCtx, state: &Rc<RefCell<ReadableStreamState>>, reason: JsVal) -> PromiseHandle {
-    let (cancel_fn, reads, closed_p, existing_err) = {
+    let (cancel_fn, source_this, reads, closed_p, existing_err) = {
         let mut g = state.borrow_mut();
+        if let Some(resp_o) = g.owner_resp.as_ref().and_then(Weak::upgrade) {
+            resp_o.borrow_mut().props.insert("bodyUsed".into(), JsVal::Bool(true));
+        }
         match &g.status {
-            StreamStatus::Errored(e) => (None, Vec::new(), None, Some(e.clone())),
-            StreamStatus::Closed => (None, Vec::new(), None, None),
+            StreamStatus::Errored(e) => (None, JsVal::Undef, Vec::new(), None, Some(e.clone())),
+            StreamStatus::Closed => {
+                g.queue.clear();
+                (None, JsVal::Undef, Vec::new(), g.reader_closed.clone(), None)
+            }
             StreamStatus::Open => {
                 g.status = StreamStatus::Closed;
                 g.queue.clear();
                 (
                     g.cancel_fn.take(),
+                    g.source_this.clone(),
                     g.pending_reads.drain(..).collect::<Vec<_>>(),
                     g.reader_closed.clone(),
                     None,
@@ -15421,7 +15549,7 @@ fn readable_cancel(ctx: &mut JsCtx, state: &Rc<RefCell<ReadableStreamState>>, re
         ctx.resolve_promise(&cp, JsVal::Undef);
     }
     if let Some(cf) = cancel_fn {
-        match call_val(ctx, &cf, JsVal::Undef, vec![reason]) {
+        match call_val(ctx, &cf, source_this, vec![reason]) {
             Ok(JsVal::Promise(p)) => {
                 let op1 = out_p.clone();
                 let op2 = out_p.clone();
@@ -15506,19 +15634,33 @@ fn make_readable_reader(ctx: &mut JsCtx, state: Rc<RefCell<ReadableStreamState>>
             if rel_rel.replace(true) {
                 return Ok(JsVal::Undef);
             }
-            let pending = {
+            let (pending, prev_closed) = {
                 let mut s = st_rel.borrow_mut();
                 s.locked = false;
-                s.reader_closed = None;
-                s.pending_reads.drain(..).collect::<Vec<_>>()
+                let pc = s.reader_closed.take();
+                (s.pending_reads.drain(..).collect::<Vec<_>>(), pc)
             };
+            let rel_err = make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Reader lock was released");
             for p in pending {
-                c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Reader lock released"));
+                c.reject_promise(&p, rel_err.clone());
             }
-            let new_closed = c.new_promise();
-            new_closed.0.borrow_mut().handled = true;
-            c.reject_promise(&new_closed, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Reader lock released"));
-            *cs_rel.borrow_mut() = new_closed;
+            let cur_closed = cs_rel.borrow().clone();
+            let was_pending = matches!(cur_closed.0.borrow().state, PromiseState::Pending(_));
+            if was_pending {
+                cur_closed.0.borrow_mut().handled = true;
+                c.reject_promise(&cur_closed, rel_err);
+            } else {
+                if let Some(pc) = prev_closed {
+                    if matches!(pc.0.borrow().state, PromiseState::Pending(_)) {
+                        pc.0.borrow_mut().handled = true;
+                        c.reject_promise(&pc, rel_err.clone());
+                    }
+                }
+                let new_closed = c.new_promise();
+                new_closed.0.borrow_mut().handled = true;
+                c.reject_promise(&new_closed, rel_err);
+                *cs_rel.borrow_mut() = new_closed;
+            }
             Ok(JsVal::Undef)
         }));
         g.getters.insert("closed".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
@@ -15719,6 +15861,7 @@ fn make_readable_stream_from_bytes(
         pending_reads: VecDeque::new(),
         locked: false,
         reader_closed: None,
+        source_this: JsVal::Undef,
         pull_fn: None,
         cancel_fn: None,
         pulling: false,
@@ -15799,7 +15942,7 @@ where
 
 fn writable_write_chunk(ctx: &mut JsCtx, state: &Rc<RefCell<WritableStreamState>>, chunk: JsVal) -> PromiseHandle {
     writable_enqueue_op(ctx, state, move |c, st| {
-        let write_fn = {
+        let (write_fn, sink_this) = {
             let g = st.borrow();
             match &g.status {
                 StreamStatus::Errored(e) => return Err(JsErr::Throw(e.clone())),
@@ -15810,12 +15953,12 @@ fn writable_write_chunk(ctx: &mut JsCtx, state: &Rc<RefCell<WritableStreamState>
                         "Cannot write to a closed WritableStream",
                     )));
                 }
-                StreamStatus::Open => g.write_fn.clone(),
+                StreamStatus::Open => (g.write_fn.clone(), g.sink_this.clone()),
             }
         };
         let Some(wf) = write_fn else { return Ok(JsVal::Undef) };
         let ctrl = make_writable_controller(c, st.clone());
-        match call_val(c, &wf, JsVal::Undef, vec![chunk.clone(), ctrl]) {
+        match call_val(c, &wf, sink_this, vec![chunk.clone(), ctrl]) {
             Ok(JsVal::Promise(p)) => {
                 let st_err = st.clone();
                 let wrapped = c.new_promise();
@@ -15845,14 +15988,14 @@ fn writable_write_chunk(ctx: &mut JsCtx, state: &Rc<RefCell<WritableStreamState>
 
 fn writable_close_stream(ctx: &mut JsCtx, state: &Rc<RefCell<WritableStreamState>>) -> PromiseHandle {
     writable_enqueue_op(ctx, state, |c, st| {
-        let (close_fn, closed_p) = {
+        let (close_fn, sink_this, closed_p) = {
             let mut g = st.borrow_mut();
             match &g.status {
                 StreamStatus::Errored(e) => return Err(JsErr::Throw(e.clone())),
                 StreamStatus::Closed => return Ok(JsVal::Undef),
                 StreamStatus::Open => {
                     g.status = StreamStatus::Closed;
-                    (g.close_fn.take(), g.writer_closed.clone())
+                    (g.close_fn.take(), g.sink_this.clone(), g.writer_closed.clone())
                 }
             }
         };
@@ -15862,7 +16005,7 @@ fn writable_close_stream(ctx: &mut JsCtx, state: &Rc<RefCell<WritableStreamState
             }
         };
         if let Some(cf) = close_fn {
-            match call_val(c, &cf, JsVal::Undef, Vec::new()) {
+            match call_val(c, &cf, sink_this, Vec::new()) {
                 Ok(JsVal::Promise(p)) => {
                     let st_err = st.clone();
                     let wrapped = c.new_promise();
@@ -15918,7 +16061,7 @@ fn writable_close_stream(ctx: &mut JsCtx, state: &Rc<RefCell<WritableStreamState
 }
 
 fn writable_abort_stream(ctx: &mut JsCtx, state: &Rc<RefCell<WritableStreamState>>, reason: JsVal) -> PromiseHandle {
-    let (abort_fn, closed_p) = {
+    let (abort_fn, sink_this, closed_p) = {
         let mut g = state.borrow_mut();
         if matches!(g.status, StreamStatus::Closed) {
             let p = ctx.new_promise();
@@ -15926,14 +16069,14 @@ fn writable_abort_stream(ctx: &mut JsCtx, state: &Rc<RefCell<WritableStreamState
             return p;
         }
         g.status = StreamStatus::Errored(reason.clone());
-        (g.abort_fn.take(), g.writer_closed.clone())
+        (g.abort_fn.take(), g.sink_this.clone(), g.writer_closed.clone())
     };
     if let Some(cp) = closed_p {
         ctx.reject_promise(&cp, reason.clone());
     }
     let out_p = ctx.new_promise();
     if let Some(af) = abort_fn {
-        match call_val(ctx, &af, JsVal::Undef, vec![reason]) {
+        match call_val(ctx, &af, sink_this, vec![reason]) {
             Ok(JsVal::Promise(p)) => {
                 let o1 = out_p.clone();
                 let o2 = out_p.clone();
@@ -16028,15 +16171,29 @@ fn make_writable_writer(ctx: &mut JsCtx, state: Rc<RefCell<WritableStreamState>>
             if rel_rel.replace(true) {
                 return Ok(JsVal::Undef);
             }
-            {
+            let prev_closed = {
                 let mut s = st_rel.borrow_mut();
                 s.locked = false;
-                s.writer_closed = None;
+                s.writer_closed.take()
+            };
+            let rel_err = make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Writer lock was released");
+            let cur_closed = cs_rel.borrow().clone();
+            let was_pending = matches!(cur_closed.0.borrow().state, PromiseState::Pending(_));
+            if was_pending {
+                cur_closed.0.borrow_mut().handled = true;
+                c.reject_promise(&cur_closed, rel_err);
+            } else {
+                if let Some(pc) = prev_closed {
+                    if matches!(pc.0.borrow().state, PromiseState::Pending(_)) {
+                        pc.0.borrow_mut().handled = true;
+                        c.reject_promise(&pc, rel_err.clone());
+                    }
+                }
+                let new_closed = c.new_promise();
+                new_closed.0.borrow_mut().handled = true;
+                c.reject_promise(&new_closed, rel_err);
+                *cs_rel.borrow_mut() = new_closed;
             }
-            let new_closed = c.new_promise();
-            new_closed.0.borrow_mut().handled = true;
-            c.reject_promise(&new_closed, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Writer lock released"));
-            *cs_rel.borrow_mut() = new_closed;
             Ok(JsVal::Undef)
         }));
         g.getters.insert("ready".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
@@ -16099,10 +16256,32 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
             Ok(JsVal::Promise(readable_pipe_to(c, &this, &dest, opts)))
         }));
         set_non_enum(&rs_proto, "pipeThrough", nf(|c, this, a| {
+            let state = match &this {
+                JsVal::Obj(o) => o.borrow().readable_stream.clone(),
+                _ => None,
+            }.ok_or_else(|| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Illegal invocation")))?;
             let transform = a.first().cloned().unwrap_or(JsVal::Undef);
             let opts = a.get(1);
             let writable = get_prop(c, &transform, "writable")?;
             let readable = get_prop(c, &transform, "readable")?;
+            if state.borrow().locked {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "TypeError",
+                    "ReadableStream is locked",
+                )));
+            }
+            let w_locked = match &writable {
+                JsVal::Obj(wo) => wo.borrow().writable_stream.as_ref().map(|ws| ws.borrow().locked),
+                _ => None,
+            }.unwrap_or_else(|| get_prop(c, &writable, "locked").map(|v| v.is_truthy()).unwrap_or(false));
+            if w_locked {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "TypeError",
+                    "WritableStream is locked",
+                )));
+            }
             let pipe_p = readable_pipe_to(c, &this, &writable, opts);
             pipe_p.0.borrow_mut().handled = true;
             Ok(readable)
@@ -16190,11 +16369,12 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
     }
     let rs_proto_c = rs_proto.clone();
     let rs_cls = make_native_class(Some("ReadableStream"), rs_proto, fn_proto, move |c, _, a| {
-        let (start_fn, pull_fn, cancel_fn) = match a.first() {
-            Some(JsVal::Obj(src)) => {
-                let s = get_prop(c, &JsVal::Obj(src.clone()), "start").ok().filter(is_callable);
-                let p = get_prop(c, &JsVal::Obj(src.clone()), "pull").ok().filter(is_callable);
-                let x = get_prop(c, &JsVal::Obj(src.clone()), "cancel").ok().filter(is_callable);
+        let source_this = a.first().cloned().unwrap_or(JsVal::Undef);
+        let (start_fn, pull_fn, cancel_fn) = match &source_this {
+            JsVal::Obj(_) | JsVal::Proxy(_) | JsVal::Func(_) | JsVal::Class(_) => {
+                let s = get_prop(c, &source_this, "start").ok().filter(is_callable);
+                let p = get_prop(c, &source_this, "pull").ok().filter(is_callable);
+                let x = get_prop(c, &source_this, "cancel").ok().filter(is_callable);
                 (s, p, x)
             }
             _ => (None, None, None),
@@ -16209,6 +16389,7 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
             pending_reads: VecDeque::new(),
             locked: false,
             reader_closed: None,
+            source_this: source_this.clone(),
             pull_fn,
             cancel_fn,
             pulling: false,
@@ -16218,7 +16399,7 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
         }));
         if let Some(sf) = start_fn {
             let ctrl = make_readable_controller(c, state.clone());
-            match call_val(c, &sf, a.first().cloned().unwrap_or(JsVal::Undef), vec![ctrl])? {
+            match call_val(c, &sf, source_this, vec![ctrl])? {
                 JsVal::Promise(p) => {
                     let st_err = state.clone();
                     c.promise_then(
@@ -16285,22 +16466,21 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
     }
     let ws_proto_c = ws_proto.clone();
     let ws_cls = make_native_class(Some("WritableStream"), ws_proto, fn_proto, move |c, _, a| {
-        let (start_fn, write_fn, close_fn, abort_fn) = match a.first() {
-            Some(JsVal::Obj(sink)) => {
-                let sv = JsVal::Obj(sink.clone());
-                (
-                    get_prop(c, &sv, "start").ok().filter(is_callable),
-                    get_prop(c, &sv, "write").ok().filter(is_callable),
-                    get_prop(c, &sv, "close").ok().filter(is_callable),
-                    get_prop(c, &sv, "abort").ok().filter(is_callable),
-                )
-            }
+        let sink_this = a.first().cloned().unwrap_or(JsVal::Undef);
+        let (start_fn, write_fn, close_fn, abort_fn) = match &sink_this {
+            JsVal::Obj(_) | JsVal::Proxy(_) | JsVal::Func(_) | JsVal::Class(_) => (
+                get_prop(c, &sink_this, "start").ok().filter(is_callable),
+                get_prop(c, &sink_this, "write").ok().filter(is_callable),
+                get_prop(c, &sink_this, "close").ok().filter(is_callable),
+                get_prop(c, &sink_this, "abort").ok().filter(is_callable),
+            ),
             _ => (None, None, None, None),
         };
         let state = Rc::new(RefCell::new(WritableStreamState {
             status: StreamStatus::Open,
             locked: false,
             writer_closed: None,
+            sink_this: sink_this.clone(),
             write_fn,
             close_fn,
             abort_fn,
@@ -16308,7 +16488,7 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
         }));
         if let Some(sf) = start_fn {
             let ctrl = make_writable_controller(c, state.clone());
-            match call_val(c, &sf, a.first().cloned().unwrap_or(JsVal::Undef), vec![ctrl])? {
+            match call_val(c, &sf, sink_this, vec![ctrl])? {
                 JsVal::Promise(p) => {
                     let st_err = state.clone();
                     let ready_p = c.new_promise();
@@ -16355,6 +16535,7 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
             pending_reads: VecDeque::new(),
             locked: false,
             reader_closed: None,
+            source_this: JsVal::Undef,
             pull_fn: None,
             cancel_fn: None,
             pulling: false,
@@ -16486,6 +16667,7 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
             status: StreamStatus::Open,
             locked: false,
             writer_closed: None,
+            sink_this: JsVal::Undef,
             write_fn: Some(write_cb),
             close_fn: Some(close_cb),
             abort_fn: Some(abort_cb),
@@ -18796,16 +18978,26 @@ fn is_thenable(ctx: &mut JsCtx, v: &JsVal) -> bool {
 
 fn make_with_scope(ctx: &JsCtx, env: &EnvRef, v: JsVal) -> Result<EnvRef, JsErr> {
     match v {
-        JsVal::Obj(o) => Ok(Scope::new_with(env.clone(), o)),
         JsVal::Null | JsVal::Undef => Err(JsErr::Throw(make_error_obj_with_proto(
             ctx.protos.error_proto.clone(),
             "TypeError",
             "Cannot convert undefined or null to object",
         ))),
+        JsVal::Obj(_) | JsVal::Proxy(_) | JsVal::Arr(_) | JsVal::Func(_) | JsVal::Class(_) => {
+            Ok(Scope::new_with(env.clone(), v))
+        }
         other => {
-            let o = make_obj_ctx(ctx);
+            let proto = match &other {
+                JsVal::Str(_) => ctx.protos.string_proto.clone(),
+                JsVal::Num(_) => ctx.protos.number_proto.clone(),
+                JsVal::Bool(_) => ctx.protos.boolean_proto.clone(),
+                JsVal::Symbol(_, _) => ctx.protos.symbol_proto.clone(),
+                JsVal::BigInt(_) => ctx.protos.bigint_proto.clone(),
+                _ => ctx.protos.object_proto.clone(),
+            };
+            let o = JsObject::with_proto(proto);
             o.borrow_mut().props.insert("__madify_prim".into(), other);
-            Ok(Scope::new_with(env.clone(), o))
+            Ok(Scope::new_with(env.clone(), JsVal::Obj(o)))
         }
     }
 }
@@ -20264,7 +20456,33 @@ fn unwind_async(ctx: &mut JsCtx, task: &mut AsyncTask, mut why: PendingUnwind) -
                     TryState::InFinally(_) => {}
                 }
             }
-            AsyncFrame::Block { .. } | AsyncFrame::YieldStar { .. } | AsyncFrame::YieldAwait | AsyncFrame::ClosingIter { .. } => {}
+            AsyncFrame::YieldStar { iter_obj, awaiting, returning, .. } => {
+                if !awaiting && !returning {
+                    match get_prop(ctx, &iter_obj, "return") {
+                        Ok(ret_fn) if is_callable(&ret_fn) => match call_val(ctx, &ret_fn, iter_obj, Vec::new()) {
+                            Ok(ret_val) if task.async_gen.is_some() && is_thenable(ctx, &ret_val) => {
+                                task.frames.push(AsyncFrame::ClosingIter { pending: why });
+                                return UnwindResult::Suspend(ret_val);
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                if !matches!(why, PendingUnwind::Throw(_)) {
+                                    why = PendingUnwind::Throw(e.to_js_with_proto(&ctx.protos.error_proto));
+                                    continue;
+                                }
+                            }
+                        },
+                        Ok(_) => {}
+                        Err(e) => {
+                            if !matches!(why, PendingUnwind::Throw(_)) {
+                                why = PendingUnwind::Throw(e.to_js_with_proto(&ctx.protos.error_proto));
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            AsyncFrame::Block { .. } | AsyncFrame::YieldAwait | AsyncFrame::ClosingIter { .. } => {}
         }
     }
     match why {
@@ -20603,6 +20821,9 @@ fn exec_stmt(ctx: &mut JsCtx, env: &EnvRef, stmt: &Stmt, this_val: JsVal, bound_
         }
         Stmt::ClassDecl { name, super_expr, members } => {
             let cls = build_class(ctx, env, name, super_expr.as_ref(), members)?;
+            if Rc::ptr_eq(env, &ctx.global) {
+                preserve_global_prop_for_lexical(ctx, name);
+            }
             {
                 let mut eg = env.borrow_mut();
                 if Rc::ptr_eq(env, &ctx.global) {
@@ -20787,6 +21008,25 @@ fn collect_pat_names(pat: &Pattern, out: &mut Vec<String>) {
     }
 }
 
+fn preserve_global_prop_for_lexical(ctx: &JsCtx, name: &str) {
+    let old_val = {
+        let eg = ctx.global.borrow();
+        if !eg.lexical_vars.contains(name) {
+            eg.vars.get(name).cloned()
+        } else {
+            None
+        }
+    };
+    if let Some(v) = old_val {
+        if let Some(win) = &ctx.win_obj {
+            let mut wg = win.borrow_mut();
+            if !wg.props.contains_key(name) {
+                wg.props.insert(name.to_string(), v);
+            }
+        }
+    }
+}
+
 fn bind_pattern(ctx: &mut JsCtx, env: &EnvRef, pat: &Pattern, val: JsVal, is_const: bool, is_var: bool, bs: Option<Rc<JsClass>>) -> Result<(), JsErr> {
     match pat {
         Pattern::Ident(name) => {
@@ -20804,6 +21044,9 @@ fn bind_pattern(ctx: &mut JsCtx, env: &EnvRef, pat: &Pattern, val: JsVal, is_con
                         return Ok(());
                     }
                 }
+            }
+            if !is_var && Rc::ptr_eq(env, &ctx.global) {
+                preserve_global_prop_for_lexical(ctx, name);
             }
             let mut eg = env.borrow_mut();
             if !is_var && Rc::ptr_eq(env, &ctx.global) {
@@ -21293,7 +21536,15 @@ fn eval_expr(ctx: &mut JsCtx, env: &EnvRef, expr: &Expr, this_val: JsVal, bs: Op
         Expr::Super => Ok(bs.map(JsVal::Class).unwrap_or(JsVal::Undef)),
         Expr::ImportMeta => {
             let o = make_obj_ctx(ctx);
-            let url = ctx.current_module_url.as_deref().unwrap_or(&ctx.page_url).to_string();
+            let url = env
+                .borrow()
+                .get("__madify_import_meta_url")
+                .and_then(|v| match v {
+                    JsVal::Str(s) => Some(s),
+                    _ => None,
+                })
+                .or_else(|| ctx.current_module_url.clone())
+                .unwrap_or_else(|| ctx.page_url.clone());
             o.borrow_mut().props.insert("url".into(), JsVal::Str(url));
             Ok(JsVal::Obj(o))
         }
@@ -21855,6 +22106,18 @@ fn delete_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<bool,
     Ok(true)
 }
 
+fn obj_has_prop_chain(o: &Rc<RefCell<JsObject>>, prop: &str) -> bool {
+    let mut cur = Some(o.clone());
+    while let Some(c) = cur {
+        let g = c.borrow();
+        if g.props.contains_key(prop) || g.getters.contains_key(prop) || g.setters.contains_key(prop) {
+            return true;
+        }
+        cur = g.proto.clone();
+    }
+    false
+}
+
 fn has_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<bool, JsErr> {
     if let JsVal::Proxy(p) = target {
         return proxy_has(ctx, p, key);
@@ -21871,6 +22134,30 @@ fn has_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<bool, Js
                 found
             }
             JsVal::Arr(a) => a.borrow().get_sym(*sid).is_some() || ctx.protos.array_proto.borrow().sym_props.contains_key(sid),
+            JsVal::Func(f) => {
+                let in_own = if let JsFunc::User { own, .. } = f.as_ref() {
+                    own.borrow().as_ref().is_some_and(|own_obj| {
+                        let mut cur = Some(own_obj.clone());
+                        while let Some(c) = cur {
+                            if c.borrow().sym_props.contains_key(sid) { return true; }
+                            cur = c.borrow().proto.clone();
+                        }
+                        false
+                    })
+                } else {
+                    false
+                };
+                in_own || ctx.protos.function_proto.borrow().sym_props.contains_key(sid)
+            }
+            JsVal::Class(cls) => {
+                let mut cur = Some(cls.statics.clone());
+                let mut found = false;
+                while let Some(c) = cur {
+                    if c.borrow().sym_props.contains_key(sid) { found = true; break; }
+                    cur = c.borrow().proto.clone();
+                }
+                found
+            }
             _ => proto_of_val(ctx, target)?.is_some_and(|p| p.borrow().sym_props.contains_key(sid)),
         });
     }
@@ -21922,9 +22209,29 @@ fn has_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<bool, Js
             found
         }
         JsVal::Arr(a) => {
-            prop == "length" || prop.parse::<usize>().is_ok_and(|i| i < a.borrow().elems.len())
+            prop == "length"
+                || prop.parse::<usize>().is_ok_and(|i| i < a.borrow().elems.len())
                 || a.borrow().get_prop(&prop).is_some()
-                || ctx.protos.array_proto.borrow().props.contains_key(&prop)
+                || obj_has_prop_chain(&ctx.protos.array_proto, &prop)
+        }
+        JsVal::Func(f) => {
+            if matches!(prop.as_str(), "length" | "name") {
+                return Ok(true);
+            }
+            if prop == "prototype" && matches!(f.as_ref(), JsFunc::User { is_arrow: false, .. }) {
+                return Ok(true);
+            }
+            if let JsFunc::User { own, .. } = f.as_ref() {
+                if let Some(own_obj) = own.borrow().clone() {
+                    if obj_has_prop_chain(&own_obj, &prop) {
+                        return Ok(true);
+                    }
+                }
+            }
+            obj_has_prop_chain(&ctx.protos.function_proto, &prop)
+        }
+        JsVal::Class(cls) => {
+            matches!(prop.as_str(), "prototype" | "name") || obj_has_prop_chain(&cls.statics, &prop)
         }
         _ => false,
     })
@@ -22146,9 +22453,8 @@ fn read_ident_with_receiver(ctx: &mut JsCtx, env: &EnvRef, name: &str) -> Result
         if let Some(v) = found_val {
             return Ok((v, JsVal::Undef));
         }
-        if let Some(wo) = with_obj {
-            let wo_val = JsVal::Obj(wo);
-            if has_prop_val(ctx, &wo_val, &JsVal::Str(name.to_string()))? {
+        if let Some(wo_val) = with_obj {
+            if with_has_binding(ctx, &wo_val, name)? {
                 let v = get_prop(ctx, &wo_val, name)?;
                 return Ok((v, wo_val));
             }
@@ -22184,6 +22490,25 @@ fn read_ident_with_receiver(ctx: &mut JsCtx, env: &EnvRef, name: &str) -> Result
     Ok((JsVal::Undef, JsVal::Undef))
 }
 
+fn with_has_binding(ctx: &mut JsCtx, with_val: &JsVal, name: &str) -> Result<bool, JsErr> {
+    if !has_prop_val(ctx, with_val, &JsVal::Str(name.to_string()))? {
+        return Ok(false);
+    }
+    let unscopables = get_prop_val(
+        ctx,
+        with_val,
+        &JsVal::Symbol(SYM_UNSCOPABLES, Some("Symbol.unscopables".into())),
+    )?;
+    if matches!(
+        unscopables,
+        JsVal::Obj(_) | JsVal::Proxy(_) | JsVal::Arr(_) | JsVal::Func(_) | JsVal::Class(_)
+    ) && get_prop(ctx, &unscopables, name)?.is_truthy()
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 fn read_ident(ctx: &mut JsCtx, env: &EnvRef, name: &str) -> Result<JsVal, JsErr> {
     read_ident_with_receiver(ctx, env, name).map(|(v, _)| v)
 }
@@ -22191,7 +22516,7 @@ fn read_ident(ctx: &mut JsCtx, env: &EnvRef, name: &str) -> Result<JsVal, JsErr>
 fn write_ident(ctx: &mut JsCtx, env: &EnvRef, name: &str, val: JsVal) -> Result<(), JsErr> {
     let mut cur = env.clone();
     loop {
-        enum Act { CheckWith(Rc<RefCell<JsObject>>, Option<EnvRef>, bool), Next(EnvRef), Break }
+        enum Act { CheckWith(JsVal, Option<EnvRef>, bool), Next(EnvRef), Break }
         let act = {
             let mut g = cur.borrow_mut();
             if g.parent.is_none() {
@@ -22224,9 +22549,8 @@ fn write_ident(ctx: &mut JsCtx, env: &EnvRef, name: &str, val: JsVal) -> Result<
         match act {
             Act::Break => break,
             Act::Next(p) => cur = p,
-            Act::CheckWith(wo, next_p, is_root) => {
-                let wo_val = JsVal::Obj(wo);
-                if has_prop_val(ctx, &wo_val, &JsVal::Str(name.to_string()))? {
+            Act::CheckWith(wo_val, next_p, is_root) => {
+                if with_has_binding(ctx, &wo_val, name)? {
                     return set_prop(ctx, &wo_val, name, val);
                 }
                 if is_root { break; }
@@ -22391,6 +22715,17 @@ fn get_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<JsVal, J
                 let ap = ctx.protos.array_proto.clone();
                 get_obj_prop_sym(ctx, &ap, *sid, target.clone())
             }
+            JsVal::Func(f) => {
+                if let JsFunc::User { own, .. } = f.as_ref() {
+                    if let Some(own_obj) = own.borrow().clone() {
+                        let v = get_obj_prop_sym(ctx, &own_obj, *sid, target.clone())?;
+                        if !matches!(v, JsVal::Undef) { return Ok(v); }
+                    }
+                }
+                let fp = ctx.protos.function_proto.clone();
+                get_obj_prop_sym(ctx, &fp, *sid, target.clone())
+            }
+            JsVal::Class(cls) => get_obj_prop_sym(ctx, &cls.statics, *sid, target.clone()),
             _ => {
                 if let Some(p) = proto_of_val(ctx, target)? {
                     get_obj_prop_sym(ctx, &p, *sid, target.clone())
@@ -22412,6 +22747,16 @@ fn set_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal, val: JsVal) -> Res
                 if !o.borrow().frozen { o.borrow_mut().sym_props.insert(*sid, val); }
             }
             JsVal::Arr(a) => a.borrow_mut().set_sym(*sid, val),
+            JsVal::Func(f) => {
+                if let JsFunc::User { own, .. } = f.as_ref() {
+                    let mut og = own.borrow_mut();
+                    let own_obj = og.get_or_insert_with(|| JsObject::with_proto(ctx.protos.function_proto.clone()));
+                    own_obj.borrow_mut().sym_props.insert(*sid, val);
+                }
+            }
+            JsVal::Class(cls) => {
+                cls.statics.borrow_mut().sym_props.insert(*sid, val);
+            }
             _ => {}
         }
         return Ok(());
@@ -25154,8 +25499,9 @@ mod tests {
             let abInfo = "";
             let blobInfo = "";
             fetch("/bin2").then(async (res) => {
+                const resClone = res.clone();
                 const ab = await res.arrayBuffer();
-                const bl = await res.blob();
+                const bl = await resClone.blob();
                 abInfo = (ab instanceof ArrayBuffer) + ":" + ab.byteLength + ":" + new Uint8Array(ab)[0];
                 blobInfo = (bl instanceof Blob) + ":" + bl.size + ":" + bl.type;
             });
@@ -26500,6 +26846,18 @@ mod tests {
             })();
             "##,
         ).unwrap();
+        let create_rids: Vec<u64> = bg.ctx.host_cmds.iter().filter_map(|c| match c {
+            HostCmd::CreateOffscreen { reply_id, .. } if *reply_id != 0 => Some(*reply_id),
+            _ => None,
+        }).collect();
+        assert_eq!(create_rids.len(), 1);
+        bg.resolve_host_rpc(create_rids[0], Ok(Value::Null));
+        let close_rids: Vec<u64> = bg.ctx.host_cmds.iter().filter_map(|c| match c {
+            HostCmd::CloseOffscreen { reply_id, .. } if *reply_id != 0 => Some(*reply_id),
+            _ => None,
+        }).collect();
+        assert_eq!(close_rids.len(), 1);
+        bg.resolve_host_rpc(close_rids[0], Ok(Value::Null));
         assert_eq!(
             bg.eval("extApiOut").unwrap().to_str_val(),
             "https://site.example/page|1|P4W2|1|sp.html|true|false|true|false"
@@ -27169,6 +27527,339 @@ mod tests {
         let wr_matches = rt.matching_web_request_listeners("onBeforeRequest", "https://example.com/api", "xmlhttprequest", Some(1));
         assert_eq!(wr_matches.len(), 1);
         assert!(wr_matches[0].2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pass6_wave2_date_set_streams_bodyused_with_proxy_importmeta_yieldstar_and_mv2() {
+        let mut js = JsEngine::new(None, "https://page.example/index.html", None, None);
+
+        let date_res = js.eval(
+            r#"
+            const d1 = new Date(0); const r1 = d1.setFullYear(1e15);
+            const d2 = new Date(0); const r2 = d2.setDate(1e15);
+            const d3 = new Date(0); const r3 = d3.setHours(1e15);
+            const d4 = new Date(0); const r4 = d4.setMilliseconds(1e19);
+            const d5 = new Date(0); const r5 = d5.setTime(1e16);
+            const d6 = new Date(0); d6.setUTCFullYear(2025, 0, 15);
+            [
+                Number.isNaN(r1) && Number.isNaN(d1.getTime()),
+                Number.isNaN(r2) && Number.isNaN(d2.getTime()),
+                Number.isNaN(r3) && Number.isNaN(d3.getTime()),
+                Number.isNaN(r4) && Number.isNaN(d4.getTime()),
+                Number.isNaN(r5) && Number.isNaN(d5.getTime()),
+                d6.toISOString(),
+            ].join('|');
+            "#,
+        ).unwrap();
+        assert_eq!(date_res.to_str_val(), "true|true|true|true|true|2025-01-15T00:00:00.000Z");
+
+        js.eval(
+            r#"
+            let pullCount = 0;
+            let savedCtrl = null;
+            let lateVal = '';
+            const asyncPullStream = new ReadableStream({
+                async pull(controller) {
+                    pullCount++;
+                    savedCtrl = controller;
+                    await Promise.resolve();
+                }
+            });
+            const apReader = asyncPullStream.getReader();
+            apReader.read().then(r => { lateVal = r.value; });
+            "#,
+        ).unwrap();
+        assert_eq!(js.eval("pullCount").unwrap().to_num(), 1.0);
+        js.eval("savedCtrl.enqueue('from-later');").unwrap();
+        assert_eq!(js.eval("lateVal").unwrap().to_str_val(), "from-later");
+
+        js.eval(
+            r#"
+            let streamContractOut = '';
+            (async () => {
+                const res1 = new Response('abc');
+                const r1 = res1.body.getReader();
+                let lockedTextErr = '';
+                try { await res1.text(); } catch (e) { lockedTextErr = e.name; }
+                r1.releaseLock();
+
+                const res2 = new Response('hello');
+                const t2 = await res2.text();
+                const rd2 = await res2.body.getReader().read();
+
+                const res3 = new Response('world');
+                const s3 = res3.body;
+                const t3 = await res3.text();
+                const rd3 = await s3.getReader().read();
+
+                const res4 = new Response('dup');
+                const clOk = await res4.clone().text();
+                await res4.text();
+                let cloneErr = '';
+                try { res4.clone(); } catch (e) { cloneErr = e.name; }
+
+                const res5 = new Response('cancelme');
+                await res5.body.cancel();
+                let cancelTextErr = '';
+                try { await res5.text(); } catch (e) { cancelTextErr = e.name; }
+
+                const queuedClosed = new ReadableStream({
+                    start(c) { c.enqueue('q1'); c.enqueue('q2'); c.close(); }
+                });
+                const qcReader = queuedClosed.getReader();
+                let qcClosedResolved = false;
+                const qcClosedP = qcReader.closed.then(() => { qcClosedResolved = true; });
+                await qcReader.cancel();
+                await qcClosedP;
+                const qcAfter = await qcReader.read();
+
+                const openRs = new ReadableStream({ start() {} });
+                const openReader = openRs.getReader();
+                const capturedRClosed = openReader.closed;
+                openReader.releaseLock();
+                let rClosedErr = '';
+                try { await capturedRClosed; } catch (e) { rClosedErr = e.name; }
+
+                const openWs = new WritableStream({ write() {} });
+                const openWriter = openWs.getWriter();
+                const capturedWClosed = openWriter.closed;
+                openWriter.releaseLock();
+                let wClosedErr = '';
+                try { await capturedWClosed; } catch (e) { wClosedErr = e.name; }
+
+                const lockedSrc = new ReadableStream({ start() {} });
+                lockedSrc.getReader();
+                let ptReadErr = '';
+                try { lockedSrc.pipeThrough(new TransformStream()); } catch (e) { ptReadErr = e.name; }
+
+                const freeSrc = new ReadableStream({ start() {} });
+                const lockedTs = new TransformStream();
+                lockedTs.writable.getWriter();
+                let ptWriteErr = '';
+                try { freeSrc.pipeThrough(lockedTs); } catch (e) { ptWriteErr = e.name; }
+
+                const srcObj = {
+                    tag: 'SRC',
+                    n: 0,
+                    pull(c) { this.n++; c.enqueue(this.tag + ':' + this.n); if (this.n === 1) c.close(); },
+                    cancel(reason) { this.cancelled = this.tag + ':' + reason; }
+                };
+                const srcStream = new ReadableStream(srcObj);
+                const sr = srcStream.getReader();
+                const sv = (await sr.read()).value;
+
+                const srcCancelObj = {
+                    tag: 'CSRC',
+                    cancelled: '',
+                    cancel(r) { this.cancelled = this.tag + ':' + r; }
+                };
+                await new ReadableStream(srcCancelObj).cancel('stop');
+
+                const sinkObj = {
+                    tag: 'SINK',
+                    out: [],
+                    write(ch) { this.out.push(this.tag + ':' + ch); },
+                    close() { this.out.push(this.tag + ':closed'); }
+                };
+                const sw = new WritableStream(sinkObj).getWriter();
+                await sw.write('v1');
+                await sw.close();
+
+                const abortSinkObj = {
+                    tag: 'ASINK',
+                    aborted: '',
+                    abort(r) { this.aborted = this.tag + ':' + r; }
+                };
+                await new WritableStream(abortSinkObj).abort('err');
+
+                streamContractOut = [
+                    lockedTextErr, t2, rd2.done, t3, rd3.done,
+                    clOk, cloneErr, res5.bodyUsed, cancelTextErr,
+                    qcClosedResolved, qcAfter.done,
+                    rClosedErr, wClosedErr, ptReadErr, ptWriteErr,
+                    sv, srcCancelObj.cancelled, sinkObj.out.join(','), abortSinkObj.aborted
+                ].join('|');
+            })();
+            "#,
+        ).unwrap();
+        assert_eq!(
+            js.eval("streamContractOut").unwrap().to_str_val(),
+            "TypeError|hello|true|world|true|dup|TypeError|true|TypeError|true|true|TypeError|TypeError|TypeError|TypeError|SRC:1|CSRC:stop|SINK:v1,SINK:closed|ASINK:err"
+        );
+
+        let lex_res = js.eval(
+            r#"
+            window.x = 1;
+            let x = 2;
+            let URL = 99;
+            class Map { static kind() { return 'custom'; } }
+            [
+                window.x === 1 && x === 2,
+                URL === 99 && typeof window.URL === 'function',
+                typeof window.Map === 'function' && window.Map !== Map && Map.kind() === 'custom',
+            ].join('|');
+            "#,
+        ).unwrap();
+        assert_eq!(lex_res.to_str_val(), "true|true|true");
+
+        let with_res = js.eval(
+            r#"
+            const traps = [];
+            const backing = { a: 10, b: 20 };
+            const proxy = new Proxy(backing, {
+                has(t, k) { traps.push('has:' + String(k)); return k in t; },
+                get(t, k, r) {
+                    if (k === Symbol.unscopables) return { b: true };
+                    traps.push('get:' + String(k));
+                    return t[k];
+                },
+                set(t, k, v) { traps.push('set:' + String(k)); t[k] = v; return true; }
+            });
+            const b = 'outer-b';
+            let gotA = 0, gotB = '';
+            with (proxy) {
+                gotA = a;
+                a = 77;
+                gotB = b;
+            }
+            const keys = 'outer-keys';
+            let arrKeys = '', arrLen = 0;
+            with ([1, 2]) {
+                arrKeys = keys;
+                arrLen = length;
+            }
+            function myFn() {}
+            myFn.secret = 'fn-ok';
+            let fnProp = '';
+            with (myFn) { fnProp = secret; }
+            let nullErr = '';
+            try { with (null) {} } catch (e) { nullErr = e.name; }
+            [
+                gotA, backing.a, gotB, arrKeys, arrLen, fnProp, nullErr,
+                traps.includes('has:a') && traps.includes('get:a') && traps.includes('set:a')
+            ].join('|');
+            "#,
+        ).unwrap();
+        assert_eq!(with_res.to_str_val(), "10|77|outer-b|outer-keys|2|fn-ok|TypeError|true");
+
+        let mod_a = js.eval_module(
+            "https://cdn.example/modA.js",
+            r#"
+            export function getUrl() { return import.meta.url; }
+            export class Reader { url() { return import.meta.url; } }
+            "#,
+            &HashMap::new(),
+        ).unwrap();
+        let mut deps = HashMap::new();
+        deps.insert("https://cdn.example/modA.js".to_string(), mod_a.clone());
+        let mod_b = js.eval_module(
+            "https://cdn.example/modB.js",
+            r#"
+            import { getUrl, Reader } from './modA.js';
+            export const crossA = getUrl();
+            export const selfB = import.meta.url;
+            export const fromMethod = new Reader().url();
+            "#,
+            &deps,
+        ).unwrap();
+        js.global.borrow_mut().define("modA".into(), mod_a, false);
+        js.global.borrow_mut().define("modB".into(), mod_b, false);
+        let meta_res = js.eval(
+            "[modA.getUrl(), new modA.Reader().url(), modB.crossA, modB.selfB, modB.fromMethod].join('|')"
+        ).unwrap();
+        assert_eq!(
+            meta_res.to_str_val(),
+            "https://cdn.example/modA.js|https://cdn.example/modA.js|https://cdn.example/modA.js|https://cdn.example/modB.js|https://cdn.example/modA.js"
+        );
+
+        js.eval(
+            r#"
+            let ysOut = '';
+            (async () => {
+                let syncFinallyRan = false;
+                function* syncIterWithFinally() {
+                    try {
+                        yield Promise.reject(new Error('boom'));
+                    } finally {
+                        syncFinallyRan = true;
+                    }
+                }
+                async function* agSync() {
+                    yield* syncIterWithFinally();
+                }
+                let syncErr = '';
+                try {
+                    await agSync().next();
+                } catch (e) {
+                    syncErr = e.message;
+                }
+
+                let asyncReturnRan = false;
+                const asyncIter = {
+                    [Symbol.asyncIterator]() {
+                        return {
+                            next() { return Promise.resolve({ value: Promise.reject(new Error('aboom')), done: false }); },
+                            async return() {
+                                await Promise.resolve();
+                                asyncReturnRan = true;
+                                return { value: undefined, done: true };
+                            }
+                        };
+                    }
+                };
+                async function* agAsync() {
+                    yield* asyncIter;
+                }
+                let asyncErr = '';
+                try {
+                    await agAsync().next();
+                } catch (e) {
+                    asyncErr = e.message;
+                }
+                ysOut = [syncFinallyRan, syncErr, asyncReturnRan, asyncErr].join('|');
+            })();
+            "#,
+        ).unwrap();
+        assert_eq!(js.eval("ysOut").unwrap().to_str_val(), "true|boom|true|aboom");
+
+        let tmp = std::env::temp_dir().join(format!("madify_js_p6w2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ext_dir = tmp.join("p6w2");
+        let _ = std::fs::create_dir_all(&ext_dir);
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":2,"name":"P6W2","version":"1.0","permissions":["tabs","<all_urls>"]}"#,
+        ).unwrap();
+        let ext_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let rt = ExtRuntime::new(tmp.clone(), "en-US", CookieJar::new(None));
+        rt.sync(&[(ext_id.into(), ext_dir, true, false)]);
+        let mut ext_js = JsEngine::new(None, &format!("chrome-extension://{ext_id}/bg.js"), Some(rt), Some(ext_id));
+        ext_js.eval(
+            r#"
+            let execRes1 = '';
+            let execRes2 = '';
+            chrome.tabs.executeScript(3, { code: '1+1', frameId: 2 }).then(r => { execRes1 = String(r[0]); });
+            chrome.tabs.executeScript({ code: '2+2' }, r => { execRes2 = String(r[0]); });
+            "#,
+        ).unwrap();
+        let injects: Vec<(u64, String, Option<Vec<i64>>, u64)> = ext_js.ctx.host_cmds.iter().filter_map(|c| match c {
+            HostCmd::InjectScript { tab_id, js, frame_ids, reply_id, .. } => Some((*tab_id, js.clone(), frame_ids.clone(), *reply_id)),
+            _ => None,
+        }).collect();
+        assert_eq!(injects.len(), 2);
+        assert_eq!(injects[0].0, 3);
+        assert_eq!(injects[0].1, "1+1");
+        assert_eq!(injects[0].2, Some(vec![2]));
+        assert!(injects[0].3 != 0);
+        assert_eq!(injects[1].0, 0);
+        assert_eq!(injects[1].1, "2+2");
+        assert_eq!(injects[1].2, None);
+        assert!(injects[1].3 != 0);
+        ext_js.resolve_host_rpc(injects[0].3, Ok(json!([2])));
+        ext_js.resolve_host_rpc(injects[1].3, Ok(json!([4])));
+        assert_eq!(ext_js.eval("execRes1 + '|' + execRes2").unwrap().to_str_val(), "2|4");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

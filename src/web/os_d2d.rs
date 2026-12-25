@@ -962,7 +962,10 @@ where
 
 fn parse_svg_length(val: &str) -> Option<f64> {
     let trimmed = val.trim();
-    let num = if trimmed.len() >= 2 && trimmed[trimmed.len() - 2..].eq_ignore_ascii_case("px") {
+    let num = if trimmed.len() >= 2
+        && trimmed.is_char_boundary(trimmed.len() - 2)
+        && trimmed[trimmed.len() - 2..].eq_ignore_ascii_case("px")
+    {
         trimmed[..trimmed.len() - 2].trim_end()
     } else {
         trimmed
@@ -1665,5 +1668,16 @@ mod tests {
             .expect("draw_rounded_shadow_bgra");
         assert!(sw > 24 && sh > 24);
         assert!((spx[(sh as usize / 2) * sw as usize + sw as usize / 2] >> 24) > 100);
+    }
+
+    #[test]
+    fn svg_non_ascii_width_does_not_panic() {
+        assert_eq!(parse_svg_length("あ"), None);
+        assert_eq!(parse_svg_length("あpx"), None);
+        assert_eq!(parse_svg_length("10px"), Some(10.0));
+        let svg = r##"<svg width="あ" height="10"><rect width="10" height="10" fill="red"/></svg>"##;
+        let norm = normalize_svg_viewport(svg, 16, 16);
+        assert!(norm.contains("width=\"16\" height=\"16\""));
+        let _ = rasterize_svg(svg, 16, 16);
     }
 }
