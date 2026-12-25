@@ -17,8 +17,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 const MAX_MATCHED_RULES: usize = 200;
+const MAX_ALARM_DELAY_MS: f64 = 31_536_000_000.0;
+const MAX_ALARM_WHEN_MS: f64 = 9_007_199_254_740_991.0;
 
 const UNSUPPORTED_APIS: &[&str] = &["tabCapture", "debugger", "proxy", "nativeMessaging"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameSnap {
+    pub frame_id: i64,
+    pub parent_frame_id: i64,
+    pub url: String,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TabSnap {
@@ -55,7 +64,15 @@ pub enum HostCmd {
     ActionClicked { ext_id: String },
     ActionUpdated,
     Download { url: String, filename: Option<String>, reply_id: u64 },
-    InjectScript { ext_id: String, tab_id: u64, js: String, world: String, reply_id: u64 },
+    InjectScript {
+        ext_id: String,
+        tab_id: u64,
+        js: String,
+        world: String,
+        all_frames: bool,
+        frame_ids: Option<Vec<i64>>,
+        reply_id: u64,
+    },
     InjectCss { ext_id: String, tab_id: u64, css: String, css_key: String },
     RemoveCss { ext_id: String, tab_id: u64, css_key: Option<String> },
     StorageChanged { ext_id: String, area: String, changes: Value },
@@ -67,6 +84,8 @@ pub enum HostCmd {
     HistoryDeleteUrl { url: String },
     HistoryDeleteAll,
     DownloadAct { id: u64, act: u8 },
+    CreateOffscreen { ext_id: String, url: String },
+    CloseOffscreen { ext_id: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -347,6 +366,7 @@ pub struct WebRequestListener {
     pub types: Vec<String>,
     pub tab_id: Option<i64>,
     pub blocking: bool,
+    pub want_request_body: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -444,6 +464,7 @@ struct RuntimeInner {
     next_wr_id: u64,
     wr_listeners_v2: Vec<WebRequestListener>,
     tabs: Vec<TabSnap>,
+    tab_frames: HashMap<u64, Vec<FrameSnap>>,
     bookmarks: Vec<Value>,
     history: Vec<Value>,
     downloads: Vec<Value>,
@@ -471,6 +492,7 @@ impl ExtRuntime {
                 next_wr_id: 1,
                 wr_listeners_v2: Vec::new(),
                 tabs: Vec::new(),
+                tab_frames: HashMap::new(),
                 bookmarks: Vec::new(),
                 history: Vec::new(),
                 downloads: Vec::new(),
@@ -495,7 +517,25 @@ impl ExtRuntime {
 
     pub fn update_tabs(&self, tabs: Vec<TabSnap>) {
         if let Ok(mut g) = self.inner.lock() {
+            let live: HashSet<u64> = tabs.iter().map(|t| t.id).collect();
+            g.tab_frames.retain(|id, _| live.contains(id));
             g.tabs = tabs;
+        }
+    }
+
+    pub fn set_tab_frames(&self, tab_id: u64, frames: Vec<FrameSnap>) {
+        if let Ok(mut g) = self.inner.lock() {
+            if frames.is_empty() {
+                g.tab_frames.remove(&tab_id);
+            } else {
+                g.tab_frames.insert(tab_id, frames);
+            }
+        }
+    }
+
+    pub fn remove_tab_frames(&self, tab_id: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.tab_frames.remove(&tab_id);
         }
     }
 
@@ -799,6 +839,13 @@ impl ExtRuntime {
             .unwrap_or_default()
     }
 
+    pub fn has_bg_action(&self, ext_id: &str) -> bool {
+        let Ok(g) = self.inner.lock() else { return false };
+        g.exts.get(ext_id).filter(|e| e.on).is_some_and(|e| {
+            !e.service_worker.is_empty() || !e.bg_page.is_empty() || !e.bg_scripts.is_empty()
+        })
+    }
+
     pub fn badge_for(&self, ext_id: &str, tab_id: Option<u64>) -> Option<(String, u32, u32)> {
         let g = self.inner.lock().ok()?;
         let e = g.exts.get(ext_id)?;
@@ -1010,6 +1057,7 @@ impl ExtRuntime {
         }
     }
 
+    #[cfg(test)]
     pub fn add_web_request_listener_id(
         &self,
         ext_id: &str,
@@ -1018,6 +1066,20 @@ impl ExtRuntime {
         types: Vec<String>,
         tab_id: Option<i64>,
         blocking: bool,
+    ) -> u64 {
+        self.add_web_request_listener_id_ext(ext_id, event, urls, types, tab_id, blocking, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_web_request_listener_id_ext(
+        &self,
+        ext_id: &str,
+        event: &str,
+        urls: Vec<String>,
+        types: Vec<String>,
+        tab_id: Option<i64>,
+        blocking: bool,
+        want_request_body: bool,
     ) -> u64 {
         let Ok(mut g) = self.inner.lock() else { return 0 };
         let id = g.next_wr_id;
@@ -1030,6 +1092,7 @@ impl ExtRuntime {
             types,
             tab_id,
             blocking,
+            want_request_body,
         });
         id
     }
@@ -1054,6 +1117,13 @@ impl ExtRuntime {
         let Ok(g) = self.inner.lock() else { return false };
         g.wr_listeners_v2.iter().any(|l| {
             l.blocking && l.event == event && g.exts.get(&l.ext_id).is_some_and(|e| e.on)
+        })
+    }
+
+    pub fn wants_web_request_body(&self, event: &str) -> bool {
+        let Ok(g) = self.inner.lock() else { return false };
+        g.wr_listeners_v2.iter().any(|l| {
+            l.want_request_body && l.event == event && g.exts.get(&l.ext_id).is_some_and(|e| e.on)
         })
     }
 
@@ -1341,7 +1411,7 @@ impl ExtRuntime {
                         }),
                     ));
                     if let Some(period) = alarm.period_ms.filter(|&p| p > 0) {
-                        alarm.scheduled_ms = now + period;
+                        alarm.scheduled_ms = now.saturating_add(period);
                     } else {
                         drop_names.push(alarm.name.clone());
                     }
@@ -1671,6 +1741,41 @@ impl ExtRuntime {
                     .to_ascii_lowercase();
                 Ok(Value::String(lang))
             }
+            "tabs.executeScript" => {
+                let details = args.get("details").filter(|v| v.is_object()).unwrap_or(&args);
+                let tab_id = json_opt_tab_id(args.get("tabId"))
+                    .or_else(|| json_opt_tab_id(details.get("tabId")))
+                    .unwrap_or(0);
+                let all_frames = args["allFrames"]
+                    .as_bool()
+                    .or_else(|| details["allFrames"].as_bool())
+                    .unwrap_or(false);
+                let ext = g.exts.get(ext_id).unwrap();
+                let mut js = String::new();
+                if let Some(f) = args["file"].as_str().or_else(|| details["file"].as_str()) {
+                    let Some(bytes) = read_ext_file(&ext.dir, f) else {
+                        return Err(format!("file not found: {f}"));
+                    };
+                    let text = String::from_utf8(bytes)
+                        .map_err(|_| format!("invalid utf-8 in file: {f}"))?;
+                    js.push_str(&text);
+                    js.push('\n');
+                }
+                if let Some(code) = args["code"].as_str().or_else(|| details["code"].as_str()) {
+                    js.push_str(code);
+                }
+                emit_host(HostCmd::InjectScript {
+                    ext_id: ext_id.into(),
+                    tab_id,
+                    js,
+                    world: "ISOLATED".into(),
+                    all_frames,
+                    frame_ids: None,
+                    reply_id,
+                });
+                if reply_id != 0 { return Ok(None); }
+                Ok(json!([]))
+            }
             "windows.getCurrent" | "windows.getLastFocused" | "windows.get" => {
                 let pop = args["populate"].as_bool().unwrap_or(false);
                 Ok(window_json(&g.tabs, pop))
@@ -1696,7 +1801,12 @@ impl ExtRuntime {
                 Ok(window_json(&g.tabs, false))
             }
             "scripting.executeScript" => {
-                let tab_id = args["target"]["tabId"].as_u64().unwrap_or(0);
+                let target = &args["target"];
+                let tab_id = json_opt_tab_id(target.get("tabId")).unwrap_or(0);
+                let all_frames = target["allFrames"].as_bool().unwrap_or(false);
+                let frame_ids = target["frameIds"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| json_opt_i64(Some(v))).collect());
                 let world = args["world"].as_str().unwrap_or("ISOLATED").to_string();
                 let call_args = args["args"].as_array().cloned().unwrap_or_default();
                 let ext = g.exts.get(ext_id).unwrap();
@@ -1723,6 +1833,8 @@ impl ExtRuntime {
                     tab_id,
                     js,
                     world,
+                    all_frames,
+                    frame_ids,
                     reply_id,
                 });
                 if reply_id != 0 { return Ok(None); }
@@ -2155,10 +2267,14 @@ impl ExtRuntime {
                 let name = args["name"].as_str().unwrap_or("").to_string();
                 let info = &args["alarmInfo"];
                 let now = now_ms();
-                let when = info["when"].as_f64().map(|w| w.max(0.0) as u64);
-                let delay = info["delayInMinutes"].as_f64().map(|m| (m.max(0.0) * 60_000.0) as u64);
-                let period = info["periodInMinutes"].as_f64().map(|m| (m.max(0.0) * 60_000.0) as u64);
-                let scheduled_ms = when.or_else(|| delay.map(|d| now + d)).or_else(|| period.map(|p| now + p)).unwrap_or(now);
+                let when = parse_alarm_non_neg(info, "when")?
+                    .map(|w| w.clamp(0.0, MAX_ALARM_WHEN_MS) as u64);
+                let delay = parse_alarm_non_neg(info, "delayInMinutes")?.map(alarm_mins_to_ms);
+                let period = parse_alarm_non_neg(info, "periodInMinutes")?.map(alarm_mins_to_ms);
+                let scheduled_ms = when
+                    .or_else(|| delay.map(|d| now.saturating_add(d)))
+                    .or_else(|| period.map(|p| now.saturating_add(p)))
+                    .unwrap_or(now);
                 let ext = g.exts.get_mut(ext_id).unwrap();
                 ext.alarms.insert(name.clone(), AlarmInfo { name, scheduled_ms, period_ms: period });
                 Ok(Value::Null)
@@ -2453,16 +2569,30 @@ impl ExtRuntime {
                 let tab_id = json_opt_tab_id(args.get("tabId"));
                 let frame_id = json_opt_i64(args.get("frameId")).unwrap_or(0);
                 let frame = tab_id
-                    .filter(|_| frame_id == 0)
                     .and_then(|id| g.tabs.iter().find(|t| t.id == id))
-                    .map(|t| {
-                        json!({
-                            "tabId": t.id,
-                            "frameId": 0,
-                            "parentFrameId": -1,
-                            "url": t.url,
-                            "errorOccurred": false,
-                        })
+                    .and_then(|t| {
+                        if frame_id == 0 {
+                            Some(json!({
+                                "tabId": t.id,
+                                "frameId": 0,
+                                "parentFrameId": -1,
+                                "url": t.url,
+                                "errorOccurred": false,
+                            }))
+                        } else {
+                            g.tab_frames
+                                .get(&t.id)
+                                .and_then(|fs| fs.iter().find(|f| f.frame_id == frame_id))
+                                .map(|f| {
+                                    json!({
+                                        "tabId": t.id,
+                                        "frameId": f.frame_id,
+                                        "parentFrameId": f.parent_frame_id,
+                                        "url": f.url,
+                                        "errorOccurred": false,
+                                    })
+                                })
+                        }
                     });
                 Ok(frame.unwrap_or(Value::Null))
             }
@@ -2470,13 +2600,28 @@ impl ExtRuntime {
                 let frames = json_opt_tab_id(args.get("tabId"))
                     .and_then(|id| g.tabs.iter().find(|t| t.id == id))
                     .map(|t| {
-                        json!([{
+                        let mut out = vec![json!({
                             "tabId": t.id,
                             "frameId": 0,
                             "parentFrameId": -1,
                             "url": t.url,
                             "errorOccurred": false,
-                        }])
+                        })];
+                        if let Some(subs) = g.tab_frames.get(&t.id) {
+                            for f in subs {
+                                if f.frame_id == 0 {
+                                    continue;
+                                }
+                                out.push(json!({
+                                    "tabId": t.id,
+                                    "frameId": f.frame_id,
+                                    "parentFrameId": f.parent_frame_id,
+                                    "url": f.url,
+                                    "errorOccurred": false,
+                                }));
+                            }
+                        }
+                        Value::Array(out)
                     });
                 Ok(frames.unwrap_or(Value::Null))
             }
@@ -2530,12 +2675,18 @@ impl ExtRuntime {
                 if ext.offscreen_doc.is_some() {
                     return Err("Only a single offscreen document may be created.".into());
                 }
-                let url = args["url"].as_str().filter(|s| !s.is_empty()).ok_or("url required")?;
+                let raw_url = args["url"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("url required")?;
+                let url = resolve_ext_url(ext_id, raw_url);
                 ext.offscreen_doc = Some(json!({
                     "url": url,
                     "reasons": args.get("reasons").cloned().unwrap_or_else(|| json!([])),
                     "justification": args["justification"].as_str().unwrap_or(""),
                 }));
+                emit_host(HostCmd::CreateOffscreen { ext_id: ext_id.into(), url });
                 Ok(Value::Null)
             }
             "offscreen.closeDocument" => {
@@ -2543,9 +2694,26 @@ impl ExtRuntime {
                 if ext.offscreen_doc.take().is_none() {
                     return Err("No current offscreen document.".into());
                 }
+                emit_host(HostCmd::CloseOffscreen { ext_id: ext_id.into() });
                 Ok(Value::Null)
             }
             "offscreen.hasDocument" => Ok(Value::Bool(g.exts.get(ext_id).unwrap().offscreen_doc.is_some())),
+            "i18n.getAcceptLanguages" => {
+                let raw = g.locale.trim();
+                let primary = if raw.is_empty() {
+                    "en".to_string()
+                } else {
+                    raw.replace('_', "-")
+                };
+                let mut langs = vec![primary.clone()];
+                if let Some(base) = primary.split('-').next().filter(|s| !s.is_empty()) {
+                    let base_low = base.to_ascii_lowercase();
+                    if !langs.iter().any(|l| l.eq_ignore_ascii_case(&base_low)) {
+                        langs.push(base_low);
+                    }
+                }
+                Ok(json!(langs))
+            }
             _ => Err(format!("501 NOT_IMPLEMENTED: chrome.{method} is not implemented on Madify Engine")),
         };
         out.map(Some)
@@ -2748,6 +2916,23 @@ fn json_opt_tab_id(v: Option<&Value>) -> Option<u64> {
 fn json_opt_i64(v: Option<&Value>) -> Option<i64> {
     let v = v?;
     v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+}
+
+fn parse_alarm_non_neg(info: &Value, key: &str) -> Result<Option<f64>, String> {
+    match info.get(key) {
+        None => Ok(None),
+        Some(v) => match v.as_f64() {
+            Some(n) if n.is_finite() && n >= 0.0 => Ok(Some(n)),
+            _ => Err(format!("invalid alarmInfo.{key}")),
+        },
+    }
+}
+
+fn alarm_mins_to_ms(mins: f64) -> u64 {
+    if !mins.is_finite() || mins < 0.0 {
+        return 0;
+    }
+    (mins * 60_000.0).clamp(0.0, MAX_ALARM_DELAY_MS) as u64
 }
 
 fn normalize_context_menu_type(raw: &str) -> String {
@@ -6373,6 +6558,205 @@ mod tests {
         assert!(rt.handle_rpc("ext_a", "offscreen.createDocument", json!({"url":"second.html","reasons":["CLIPBOARD"],"justification":"dup"}), &mut |_| {}).is_err());
         rt.handle_rpc("ext_a", "offscreen.closeDocument", json!({}), &mut |_| {}).unwrap();
         assert_eq!(rt.handle_rpc("ext_a", "offscreen.hasDocument", json!({}), &mut |_| {}).unwrap(), false);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pass5_wave1c_alarm_clamp_bg_action_offscreen_frames_reqbody_and_i18n() {
+        let tmp = std::env::temp_dir().join(format!("madify-p5-w1c-{}", std::process::id()));
+        let ext_sw = tmp.join("ext_sw");
+        let ext_bg_page = tmp.join("ext_bg_page");
+        let ext_bg_scripts = tmp.join("ext_bg_scripts");
+        let ext_opts = tmp.join("ext_opts");
+        let ext_disabled = tmp.join("ext_disabled");
+        let _ = std::fs::remove_dir_all(&tmp);
+        for d in [&ext_sw, &ext_bg_page, &ext_bg_scripts, &ext_opts, &ext_disabled] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            ext_sw.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"SW","version":"1.0","background":{"service_worker":"sw.js"},"permissions":["alarms","offscreen","scripting","webNavigation","webRequest"]}"#,
+        ).unwrap();
+        std::fs::write(ext_sw.join("sw.js"), "console.log(1);").unwrap();
+        std::fs::write(ext_sw.join("inject.js"), "window.__mv2 = true;").unwrap();
+        std::fs::write(
+            ext_bg_page.join("manifest.json"),
+            r#"{"manifest_version":2,"name":"BgPage","version":"1.0","background":{"page":"bg.html"}}"#,
+        ).unwrap();
+        std::fs::write(ext_bg_page.join("bg.html"), "<script>1</script>").unwrap();
+        std::fs::write(
+            ext_bg_scripts.join("manifest.json"),
+            r#"{"manifest_version":2,"name":"BgScripts","version":"1.0","background":{"scripts":["bg.js"]}}"#,
+        ).unwrap();
+        std::fs::write(ext_bg_scripts.join("bg.js"), "1;").unwrap();
+        std::fs::write(
+            ext_opts.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"OptsOnly","version":"1.0","options_page":"options.html"}"#,
+        ).unwrap();
+        std::fs::write(
+            ext_disabled.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Dis","version":"1.0","background":{"service_worker":"sw.js"}}"#,
+        ).unwrap();
+
+        let rt = ExtRuntime::new(tmp.clone(), "vi-VN", CookieJar::new(None));
+        rt.sync(&[
+            ("ext_sw".into(), ext_sw, true, false),
+            ("ext_bg_page".into(), ext_bg_page, true, false),
+            ("ext_bg_scripts".into(), ext_bg_scripts, true, false),
+            ("ext_opts".into(), ext_opts, true, false),
+            ("ext_disabled".into(), ext_disabled, false, false),
+        ]);
+
+        let before = now_ms();
+        rt.handle_rpc("ext_sw", "alarms.create", json!({"name":"huge_d","alarmInfo":{"delayInMinutes":1e300}}), &mut |_| {}).unwrap();
+        let huge_d = rt.handle_rpc("ext_sw", "alarms.get", json!({"name":"huge_d"}), &mut |_| {}).unwrap();
+        let sched_d = huge_d["scheduledTime"].as_u64().unwrap();
+        assert!(sched_d >= before.saturating_add(MAX_ALARM_DELAY_MS as u64));
+        assert!(sched_d <= now_ms().saturating_add(MAX_ALARM_DELAY_MS as u64));
+
+        rt.handle_rpc("ext_sw", "alarms.create", json!({"name":"huge_p","alarmInfo":{"periodInMinutes":f64::MAX}}), &mut |_| {}).unwrap();
+        let huge_p = rt.handle_rpc("ext_sw", "alarms.get", json!({"name":"huge_p"}), &mut |_| {}).unwrap();
+        assert!(huge_p["scheduledTime"].as_u64().unwrap() >= before.saturating_add(MAX_ALARM_DELAY_MS as u64));
+        assert_eq!(huge_p["periodInMinutes"].as_f64().unwrap(), MAX_ALARM_DELAY_MS / 60_000.0);
+
+        rt.handle_rpc("ext_sw", "alarms.create", json!({"name":"huge_w","alarmInfo":{"when":1e300}}), &mut |_| {}).unwrap();
+        let huge_w = rt.handle_rpc("ext_sw", "alarms.get", json!({"name":"huge_w"}), &mut |_| {}).unwrap();
+        assert_eq!(huge_w["scheduledTime"].as_u64().unwrap(), MAX_ALARM_WHEN_MS as u64);
+
+        assert!(rt.handle_rpc("ext_sw", "alarms.create", json!({"name":"neg_d","alarmInfo":{"delayInMinutes":-1.0}}), &mut |_| {}).is_err());
+        assert!(rt.handle_rpc("ext_sw", "alarms.create", json!({"name":"neg_p","alarmInfo":{"periodInMinutes":-0.5}}), &mut |_| {}).is_err());
+        assert!(rt.handle_rpc("ext_sw", "alarms.create", json!({"name":"neg_w","alarmInfo":{"when":-10.0}}), &mut |_| {}).is_err());
+        assert!(rt.handle_rpc("ext_sw", "alarms.create", json!({"name":"nan_d","alarmInfo":{"delayInMinutes":null}}), &mut |_| {}).is_err());
+        assert!(rt.handle_rpc("ext_sw", "alarms.create", json!({"name":"nan_p","alarmInfo":{"periodInMinutes":null}}), &mut |_| {}).is_err());
+        assert!(rt.handle_rpc("ext_sw", "alarms.create", json!({"name":"nan_w","alarmInfo":{"when":null}}), &mut |_| {}).is_err());
+
+        {
+            let mut g = rt.inner.lock().unwrap();
+            g.last_alarm_check = Instant::now() - Duration::from_secs(1);
+            g.exts.get_mut("ext_sw").unwrap().alarms.insert(
+                "sat_tick".into(),
+                AlarmInfo { name: "sat_tick".into(), scheduled_ms: 0, period_ms: Some(u64::MAX) },
+            );
+        }
+        let fired = rt.tick_alarms();
+        assert!(fired.iter().any(|(id, v)| id == "ext_sw" && v["name"] == "sat_tick"));
+        let after_tick = rt.handle_rpc("ext_sw", "alarms.get", json!({"name":"sat_tick"}), &mut |_| {}).unwrap();
+        assert_eq!(after_tick["scheduledTime"].as_u64().unwrap(), u64::MAX);
+
+        assert!(rt.has_bg_action("ext_sw"));
+        assert!(rt.has_bg_action("ext_bg_page"));
+        assert!(rt.has_bg_action("ext_bg_scripts"));
+        assert!(!rt.has_bg_action("ext_opts"));
+        assert!(!rt.has_bg_action("ext_disabled"));
+        assert!(!rt.has_bg_action("ext_unknown"));
+
+        let mut cmds = Vec::new();
+        rt.handle_rpc("ext_sw", "offscreen.createDocument", json!({"url":"offscreen.html","reasons":["DOM_PARSER"],"justification":"parse"}), &mut |c| cmds.push(c)).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(&cmds[0], HostCmd::CreateOffscreen { ext_id, url } if ext_id == "ext_sw" && url == "chrome-extension://ext_sw/offscreen.html"));
+        cmds.clear();
+        assert!(rt.handle_rpc("ext_sw", "offscreen.createDocument", json!({"url":"dup.html"}), &mut |c| cmds.push(c)).is_err());
+        assert!(cmds.is_empty());
+        rt.handle_rpc("ext_sw", "offscreen.closeDocument", json!({}), &mut |c| cmds.push(c)).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(&cmds[0], HostCmd::CloseOffscreen { ext_id } if ext_id == "ext_sw"));
+        cmds.clear();
+        assert!(rt.handle_rpc("ext_sw", "offscreen.closeDocument", json!({}), &mut |c| cmds.push(c)).is_err());
+        assert!(cmds.is_empty());
+
+        let t10 = TabSnap { id: 10, index: 0, window_id: 1, active: true, url: "https://main.example/index".into(), ..TabSnap::default() };
+        let t11 = TabSnap { id: 11, index: 1, window_id: 1, url: "https://other.example/".into(), ..TabSnap::default() };
+        rt.update_tabs(vec![t10.clone(), t11]);
+        rt.set_tab_frames(10, vec![
+            FrameSnap { frame_id: 2, parent_frame_id: 0, url: "https://sub.example/a".into() },
+            FrameSnap { frame_id: 3, parent_frame_id: 2, url: "https://nested.example/b".into() },
+        ]);
+        rt.set_tab_frames(11, vec![
+            FrameSnap { frame_id: 5, parent_frame_id: 0, url: "https://other-sub.example/".into() },
+        ]);
+
+        let f0 = rt.handle_rpc("ext_sw", "webNavigation.getFrame", json!({"tabId":10,"frameId":0}), &mut |_| {}).unwrap();
+        assert_eq!(f0, json!({"tabId":10,"frameId":0,"parentFrameId":-1,"url":"https://main.example/index","errorOccurred":false}));
+        let f2 = rt.handle_rpc("ext_sw", "webNavigation.getFrame", json!({"tabId":10,"frameId":2}), &mut |_| {}).unwrap();
+        assert_eq!(f2, json!({"tabId":10,"frameId":2,"parentFrameId":0,"url":"https://sub.example/a","errorOccurred":false}));
+        let f3 = rt.handle_rpc("ext_sw", "webNavigation.getFrame", json!({"tabId":10,"frameId":3}), &mut |_| {}).unwrap();
+        assert_eq!(f3, json!({"tabId":10,"frameId":3,"parentFrameId":2,"url":"https://nested.example/b","errorOccurred":false}));
+        assert_eq!(rt.handle_rpc("ext_sw", "webNavigation.getFrame", json!({"tabId":10,"frameId":99}), &mut |_| {}).unwrap(), Value::Null);
+
+        let all_f = rt.handle_rpc("ext_sw", "webNavigation.getAllFrames", json!({"tabId":10}), &mut |_| {}).unwrap();
+        assert_eq!(all_f.as_array().unwrap().len(), 3);
+        assert_eq!(all_f[0]["frameId"], 0);
+        assert_eq!(all_f[1]["frameId"], 2);
+        assert_eq!(all_f[2]["frameId"], 3);
+
+        rt.remove_tab_frames(10);
+        assert_eq!(rt.handle_rpc("ext_sw", "webNavigation.getFrame", json!({"tabId":10,"frameId":2}), &mut |_| {}).unwrap(), Value::Null);
+        assert_eq!(rt.handle_rpc("ext_sw", "webNavigation.getAllFrames", json!({"tabId":10}), &mut |_| {}).unwrap().as_array().unwrap().len(), 1);
+
+        rt.set_tab_frames(10, vec![FrameSnap { frame_id: 2, parent_frame_id: 0, url: "https://sub.example/a".into() }]);
+        rt.update_tabs(vec![t10]);
+        assert!(!rt.inner.lock().unwrap().tab_frames.contains_key(&11));
+        assert!(rt.inner.lock().unwrap().tab_frames.contains_key(&10));
+
+        cmds.clear();
+        rt.handle_rpc(
+            "ext_sw",
+            "scripting.executeScript",
+            json!({"target":{"tabId":10,"allFrames":true,"frameIds":[0, 2]},"func":"() => 42"}),
+            &mut |c| cmds.push(c),
+        ).unwrap();
+        assert!(matches!(&cmds[0], HostCmd::InjectScript { tab_id: 10, all_frames: true, frame_ids: Some(ids), .. } if ids == &[0, 2]));
+
+        cmds.clear();
+        rt.handle_rpc(
+            "ext_sw",
+            "scripting.executeScript",
+            json!({"target":{"tabId":10},"func":"() => 1"}),
+            &mut |c| cmds.push(c),
+        ).unwrap();
+        assert!(matches!(&cmds[0], HostCmd::InjectScript { tab_id: 10, all_frames: false, frame_ids: None, .. }));
+
+        cmds.clear();
+        rt.handle_rpc(
+            "ext_sw",
+            "tabs.executeScript",
+            json!({"tabId":10,"code":"1 + 1","allFrames":true}),
+            &mut |c| cmds.push(c),
+        ).unwrap();
+        assert!(matches!(&cmds[0], HostCmd::InjectScript { tab_id: 10, js, world, all_frames: true, frame_ids: None, .. } if js == "1 + 1" && world == "ISOLATED"));
+
+        cmds.clear();
+        rt.handle_rpc(
+            "ext_sw",
+            "tabs.executeScript",
+            json!({"tabId":10,"file":"inject.js"}),
+            &mut |c| cmds.push(c),
+        ).unwrap();
+        assert!(matches!(&cmds[0], HostCmd::InjectScript { tab_id: 10, js, all_frames: false, frame_ids: None, .. } if js.contains("window.__mv2 = true;")));
+        cmds.clear();
+        assert!(rt.handle_rpc("ext_sw", "tabs.executeScript", json!({"tabId":10,"file":"missing.js"}), &mut |c| cmds.push(c)).is_err());
+        assert!(cmds.is_empty());
+
+        let _l_default = rt.add_web_request_listener_id("ext_sw", "onBeforeRequest", vec!["<all_urls>".into()], vec![], None, false);
+        assert!(!rt.wants_web_request_body("onBeforeRequest"));
+        let l_body = rt.add_web_request_listener_id_ext("ext_sw", "onBeforeRequest", vec!["<all_urls>".into()], vec![], None, true, true);
+        assert!(rt.wants_web_request_body("onBeforeRequest"));
+        assert!(!rt.wants_web_request_body("onCompleted"));
+        let _l_dis = rt.add_web_request_listener_id_ext("ext_disabled", "onHeadersReceived", vec!["<all_urls>".into()], vec![], None, false, true);
+        assert!(!rt.wants_web_request_body("onHeadersReceived"));
+        rt.remove_web_request_listener_by_id(l_body);
+        assert!(!rt.wants_web_request_body("onBeforeRequest"));
+
+        assert_eq!(rt.handle_rpc("ext_sw", "i18n.getAcceptLanguages", json!({}), &mut |_| {}).unwrap(), json!(["vi-VN", "vi"]));
+        rt.set_locale("en-US");
+        assert_eq!(rt.handle_rpc("ext_sw", "i18n.getAcceptLanguages", json!({}), &mut |_| {}).unwrap(), json!(["en-US", "en"]));
+        rt.set_locale("en");
+        assert_eq!(rt.handle_rpc("ext_sw", "i18n.getAcceptLanguages", json!({}), &mut |_| {}).unwrap(), json!(["en"]));
+        rt.set_locale("pt_BR");
+        assert_eq!(rt.handle_rpc("ext_sw", "i18n.getAcceptLanguages", json!({}), &mut |_| {}).unwrap(), json!(["pt-BR", "pt"]));
+        rt.set_locale("");
+        assert_eq!(rt.handle_rpc("ext_sw", "i18n.getAcceptLanguages", json!({}), &mut |_| {}).unwrap(), json!(["en"]));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

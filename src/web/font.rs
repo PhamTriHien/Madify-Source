@@ -6,6 +6,7 @@ use windows::Win32::Graphics::Gdi::{AddFontMemResourceEx, RemoveFontMemResourceE
 
 const MAX_FONT_BYTES: usize = 16 * 1024 * 1024;
 const LF_FACESIZE_MAX: usize = 31;
+const MAX_SFNT_TABLES: usize = 1024;
 
 static NEXT_FONT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -358,11 +359,30 @@ fn read_u32_be(b: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
 }
 
+fn sfnt_search_params(num_tables: usize) -> (u16, u16, u16) {
+    let mut entry_selector = 0usize;
+    let mut pow2 = 1usize;
+    while pow2.saturating_mul(2) <= num_tables {
+        pow2 *= 2;
+        entry_selector += 1;
+    }
+    let search_range = pow2.saturating_mul(16);
+    let range_shift = num_tables.saturating_mul(16).saturating_sub(search_range);
+    (
+        search_range.min(u16::MAX as usize) as u16,
+        entry_selector.min(u16::MAX as usize) as u16,
+        range_shift.min(u16::MAX as usize) as u16,
+    )
+}
+
 fn validate_sfnt(sfnt: &[u8]) -> Result<(), String> {
     if sfnt.len() < 12 {
         return Err("SFNT too short".into());
     }
     let num_tables = read_u16_be(sfnt, 4).unwrap() as usize;
+    if num_tables == 0 || num_tables > MAX_SFNT_TABLES {
+        return Err("SFNT invalid table count".into());
+    }
     let dir_end = 12usize.checked_add(num_tables.saturating_mul(16)).ok_or("SFNT overflow")?;
     if dir_end > sfnt.len() {
         return Err("SFNT directory truncated".into());
@@ -408,6 +428,9 @@ pub fn decode_to_sfnt(raw: &[u8]) -> Result<Vec<u8>, String> {
     }
     let flavor = read_u32_be(raw, 4).unwrap();
     let num_tables = read_u16_be(raw, 12).unwrap() as usize;
+    if num_tables == 0 || num_tables > MAX_SFNT_TABLES {
+        return Err("WOFF invalid table count".into());
+    }
     let total_sfnt = read_u32_be(raw, 16).unwrap() as usize;
     if total_sfnt > MAX_FONT_BYTES {
         return Err("WOFF declares excessive SFNT size".into());
@@ -448,14 +471,7 @@ pub fn decode_to_sfnt(raw: &[u8]) -> Result<Vec<u8>, String> {
         tables.push((tag, orig_checksum, payload));
     }
 
-    let mut entry_selector = 0u16;
-    let mut pow2 = 1u16;
-    while (pow2 * 2) as usize <= num_tables {
-        pow2 *= 2;
-        entry_selector += 1;
-    }
-    let search_range = pow2 * 16;
-    let range_shift = (num_tables as u16).saturating_mul(16).saturating_sub(search_range);
+    let (search_range, entry_selector, range_shift) = sfnt_search_params(num_tables);
 
     let data_start = 12 + num_tables * 16;
     let mut out = Vec::with_capacity(total_sfnt.max(data_start));
@@ -489,6 +505,9 @@ pub fn parse_sfnt_family(sfnt: &[u8]) -> Option<String> {
         return None;
     }
     let num_tables = read_u16_be(sfnt, 4)? as usize;
+    if num_tables == 0 || num_tables > MAX_SFNT_TABLES {
+        return None;
+    }
     let mut name_off = None;
     let mut name_len = 0usize;
     for i in 0..num_tables {
@@ -636,7 +655,7 @@ fn rewrite_sfnt_family_name(sfnt: &[u8], new_family: &str) -> Option<Vec<u8>> {
         return None;
     }
     let num_tables = read_u16_be(sfnt, 4)? as usize;
-    if num_tables == 0 {
+    if num_tables == 0 || num_tables > MAX_SFNT_TABLES {
         return None;
     }
     let dir_end = 12usize.checked_add(num_tables.checked_mul(16)?)?;
@@ -673,16 +692,7 @@ fn rewrite_sfnt_family_name(sfnt: &[u8], new_family: &str) -> Option<Vec<u8>> {
     }
     tables.sort_by_key(|(tag, _, _)| *tag);
 
-    let mut entry_selector = 0u16;
-    let mut pow2 = 1u16;
-    while (pow2 * 2) as usize <= num_tables {
-        pow2 *= 2;
-        entry_selector += 1;
-    }
-    let search_range = pow2 * 16;
-    let range_shift = (num_tables as u16)
-        .saturating_mul(16)
-        .saturating_sub(search_range);
+    let (search_range, entry_selector, range_shift) = sfnt_search_params(num_tables);
 
     let data_start = 12 + num_tables * 16;
     let mut cur_off = data_start;
@@ -1222,5 +1232,37 @@ mod tests {
             assert_eq!(reg.resolve_ext("Roboto", 400, false, "Hello"), Some(f_latin.as_str()));
             assert_eq!(reg.resolve_ext("Roboto", 400, false, "Tiếng Việt"), Some(f_viet.as_str()));
         }
+    }
+
+    #[test]
+    fn rejects_malformed_sfnt_excessive_num_tables() {
+        let name_tbl = build_name_table("Malformed");
+        for num_tables in [0u16, 4096u16, 32768u16] {
+            let dir_end = 12 + (num_tables as usize) * 16;
+            let mut sfnt = vec![0u8; dir_end + name_tbl.len()];
+            sfnt[0..4].copy_from_slice(&[0, 1, 0, 0]);
+            sfnt[4..6].copy_from_slice(&num_tables.to_be_bytes());
+            if num_tables > 0 {
+                sfnt[12..16].copy_from_slice(b"name");
+                sfnt[20..24].copy_from_slice(&(dir_end as u32).to_be_bytes());
+                sfnt[24..28].copy_from_slice(&(name_tbl.len() as u32).to_be_bytes());
+                sfnt[dir_end..dir_end + name_tbl.len()].copy_from_slice(&name_tbl);
+            }
+            assert!(validate_sfnt(&sfnt).is_err());
+            assert!(decode_to_sfnt(&sfnt).is_err());
+            assert!(rewrite_sfnt_family_name(&sfnt, "MDF_TEST").is_none());
+            assert!(parse_sfnt_family(&sfnt).is_none());
+
+            let mut woff = vec![0u8; 44];
+            woff[0..4].copy_from_slice(b"wOFF");
+            woff[4..8].copy_from_slice(&[0, 1, 0, 0]);
+            woff[12..14].copy_from_slice(&num_tables.to_be_bytes());
+            assert!(decode_to_sfnt(&woff).is_err());
+        }
+        assert_eq!(sfnt_search_params(1), (16, 0, 0));
+        assert_eq!(sfnt_search_params(3), (32, 1, 16));
+        assert_eq!(sfnt_search_params(1024), (16384, 10, 0));
+        assert_eq!(sfnt_search_params(4096), (u16::MAX, 12, 0));
+        assert_eq!(sfnt_search_params(32768), (u16::MAX, 15, 0));
     }
 }

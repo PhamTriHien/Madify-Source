@@ -1,5 +1,7 @@
 use crate::web::dom::{Document, NodeId};
 
+const MAX_DOM_DEPTH: usize = 256;
+
 pub fn is_void_tag(tag: &str) -> bool {
     matches!(
         tag,
@@ -246,7 +248,9 @@ fn parse_into(src: &str, doc: &mut Document, open: &mut Vec<NodeId>) {
             }
             i = src[end..].find('>').map(|p| end + p + 1).unwrap_or(src.len());
         } else if !effective_self_close && !is_void_tag(&tag) {
-            open.push(node);
+            if open.len() < MAX_DOM_DEPTH {
+                open.push(node);
+            }
         }
         text_start = i;
     }
@@ -355,7 +359,9 @@ fn auto_close_before(doc: &mut Document, open: &mut Vec<NodeId>, next_tag: &str)
                     if is_table {
                         let tbody = doc.create_element("tbody", Vec::new());
                         doc.append_child(ancestor_id, tbody);
-                        open.push(tbody);
+                        if open.len() < MAX_DOM_DEPTH {
+                            open.push(tbody);
+                        }
                     }
                 }
             }
@@ -386,10 +392,17 @@ fn auto_close_before(doc: &mut Document, open: &mut Vec<NodeId>, next_tag: &str)
                 .iter()
                 .rposition(|&id| doc.elem(id).is_some_and(|e| e.tag == "tr"))
             {
-                if open[pos + 1..].iter().any(|&id| {
-                    doc.elem(id)
-                        .is_some_and(|e| matches!(e.tag.as_str(), "td" | "th"))
-                }) {
+                let blocked = open[pos + 1..].iter().any(|&id| {
+                    doc.elem(id).is_some_and(|e| {
+                        matches!(e.tag.as_str(), "table" | "template" | "svg" | "math")
+                    })
+                });
+                if !blocked
+                    && open[pos + 1..].iter().any(|&id| {
+                        doc.elem(id)
+                            .is_some_and(|e| matches!(e.tag.as_str(), "td" | "th"))
+                    })
+                {
                     open.truncate(pos + 1);
                 }
             }
@@ -400,9 +413,15 @@ fn auto_close_before(doc: &mut Document, open: &mut Vec<NodeId>, next_tag: &str)
                 doc.elem(id)
                     .is_some_and(|e| matches!(e.tag.as_str(), "ul" | "ol"))
             }) {
-                if open[pos + 1..]
-                    .iter()
-                    .any(|&id| doc.elem(id).is_some_and(|e| e.tag == "li"))
+                let blocked = open[pos + 1..].iter().any(|&id| {
+                    doc.elem(id).is_some_and(|e| {
+                        matches!(e.tag.as_str(), "table" | "template" | "svg" | "math")
+                    })
+                });
+                if !blocked
+                    && open[pos + 1..]
+                        .iter()
+                        .any(|&id| doc.elem(id).is_some_and(|e| e.tag == "li"))
                 {
                     open.truncate(pos + 1);
                 }
@@ -962,5 +981,57 @@ mod tests {
         assert_eq!(scoped.parent_of(sbtn), Some(sp));
         assert!(scoped.query_selector(sbtn, "div") == Some(sdiv));
         assert!(scoped.text_content(sp).contains("Tail"));
+    }
+
+    #[test]
+    fn nested_table_and_list_boundaries_and_dom_depth_cap() {
+        let doc = parse_html("<table><tr><td><table><td>inner</td></table></td></tr></table>");
+        let tables = doc.query_selector_all(doc.root, "table");
+        assert_eq!(tables.len(), 2);
+        let tds = doc.query_selector_all(doc.root, "td");
+        assert_eq!(tds.len(), 2);
+        let outer_tr = doc.query_selector(tables[0], "tr").unwrap();
+        let outer_td = tds[0];
+        let inner_table = tables[1];
+        let inner_td = tds[1];
+        assert_eq!(doc.parent_of(outer_td), Some(outer_tr));
+        assert_eq!(doc.parent_of(inner_table), Some(outer_td));
+        assert_eq!(doc.parent_of(inner_td), Some(inner_table));
+        assert_eq!(doc.text_content(inner_td), "inner");
+
+        let list_doc = parse_html("<ul><li><table><li>inside</li></table></li></ul>");
+        let lis = list_doc.query_selector_all(list_doc.root, "li");
+        assert_eq!(lis.len(), 2);
+        let inner_tbl = list_doc.query_selector(list_doc.root, "table").unwrap();
+        assert_eq!(list_doc.parent_of(inner_tbl), Some(lis[0]));
+        assert_eq!(list_doc.parent_of(lis[1]), Some(inner_tbl));
+
+        let tmpl_doc = parse_html("<table><tr><td><template><td>t</td></template></td></tr></table>");
+        let tmpl = tmpl_doc.query_selector(tmpl_doc.root, "template").unwrap();
+        let outer_tds = tmpl_doc.query_selector_all(tmpl_doc.root, "td");
+        assert_eq!(outer_tds.len(), 1);
+        assert_eq!(tmpl_doc.nodes[tmpl.0].children.len(), 1);
+        let inner_tmpl_td = tmpl_doc.nodes[tmpl.0].children[0];
+        assert_eq!(tmpl_doc.elem(inner_tmpl_td).map(|e| e.tag.as_str()), Some("td"));
+        assert_eq!(tmpl_doc.parent_of(inner_tmpl_td), Some(tmpl));
+
+        let deep_html = format!("{}leaf{}", "<div>".repeat(600), "</div>".repeat(600));
+        let deep_doc = parse_html(&deep_html);
+        let divs = deep_doc.query_selector_all(deep_doc.root, "div");
+        assert_eq!(divs.len(), 600);
+        let mut max_depth = 0usize;
+        for id in divs {
+            let mut depth = 0usize;
+            let mut cur = id;
+            while let Some(p) = deep_doc.parent_of(cur) {
+                depth += 1;
+                cur = p;
+            }
+            if depth > max_depth {
+                max_depth = depth;
+            }
+        }
+        assert!(max_depth <= MAX_DOM_DEPTH);
+        assert_eq!(deep_doc.text_content(deep_doc.root), "leaf");
     }
 }

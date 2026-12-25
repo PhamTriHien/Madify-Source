@@ -4,6 +4,7 @@ use crate::web::html;
 use crate::web::url::ParsedUrl;
 
 pub const MAX_MUTATIONS: usize = 4096;
+const MAX_DOM_REC_DEPTH: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeId(pub usize);
@@ -397,6 +398,10 @@ impl Document {
     }
 
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
+        self.clone_node_inner(id, deep, 0)
+    }
+
+    fn clone_node_inner(&mut self, id: NodeId, deep: bool, depth: usize) -> NodeId {
         let new_id = match self.nodes[id.0].kind.clone() {
             NodeKind::Document | NodeKind::Fragment | NodeKind::ShadowRoot { .. } => {
                 self.create_document_fragment()
@@ -413,11 +418,19 @@ impl Document {
             NodeKind::Text(t) => self.create_text(&t),
             NodeKind::Comment(c) => self.create_comment(&c),
         };
-        if deep {
+        if deep && depth < MAX_DOM_REC_DEPTH {
             let kids = self.nodes[id.0].children.clone();
             for c in kids {
-                let cloned = self.clone_node(c, true);
+                let cloned = self.clone_node_inner(c, true, depth + 1);
                 self.append_child(new_id, cloned);
+            }
+            if let Some(&src_frag) = self.template_contents.get(&id) {
+                let dst_frag = self.template_content_id(new_id);
+                let frag_kids = self.nodes[src_frag.0].children.clone();
+                for c in frag_kids {
+                    let cloned = self.clone_node_inner(c, true, depth + 1);
+                    self.append_child(dst_frag, cloned);
+                }
             }
         }
         new_id
@@ -764,7 +777,8 @@ impl Document {
 
     pub fn inner_html(&self, id: NodeId) -> String {
         let mut out = String::new();
-        for &c in &self.nodes[id.0].children {
+        let container = self.template_contents.get(&id).copied().unwrap_or(id);
+        for &c in &self.nodes[container.0].children {
             self.serialize_node(c, &mut out);
         }
         out
@@ -835,6 +849,9 @@ impl Document {
                 continue;
             }
             let Some(target) = self.get_element_by_id(&ref_id) else { continue };
+            if target == id || self.is_ancestor(target, id) {
+                continue;
+            }
             if self.elem(target).is_some_and(|e| matches!(e.tag.as_str(), "script" | "style")) {
                 continue;
             }
@@ -863,6 +880,7 @@ impl Document {
         self.serialize_svg_node_styled(
             id,
             true,
+            false,
             styles,
             &root_hex,
             None,
@@ -878,6 +896,7 @@ impl Document {
         &self,
         id: NodeId,
         is_root: bool,
+        in_defs: bool,
         styles: &[crate::web::css::ComputedStyle],
         root_hex: &str,
         override_color: Option<&str>,
@@ -889,7 +908,7 @@ impl Document {
         match &node.kind {
             NodeKind::Document | NodeKind::Fragment | NodeKind::ShadowRoot { .. } => {
                 for &c in &node.children {
-                    self.serialize_svg_node_styled(c, false, styles, root_hex, override_color, false, &[], out);
+                    self.serialize_svg_node_styled(c, false, in_defs, styles, root_hex, override_color, false, &[], out);
                 }
             }
             NodeKind::Text(t) => escape_attr(t, out),
@@ -899,6 +918,10 @@ impl Document {
                 out.push_str("-->");
             }
             NodeKind::Element(e) => {
+                let wrap_symbol = e.tag == "symbol" && !in_defs;
+                if wrap_symbol {
+                    out.push_str("<defs>");
+                }
                 let tag = if e.tag == "symbol" { "svg" } else { svg_tag_name(&e.tag) };
                 let cur_hex = match override_color {
                     Some(hex) => hex.to_string(),
@@ -1016,6 +1039,7 @@ impl Document {
                             self.serialize_svg_node_styled(
                                 *target_id,
                                 false,
+                                true,
                                 styles,
                                 root_hex,
                                 Some(use_hex.as_str()),
@@ -1026,12 +1050,26 @@ impl Document {
                         }
                         out.push_str("</defs>");
                     }
+                    let child_in_defs = in_defs || e.tag == "defs" || wrap_symbol;
                     for &c in &node.children {
-                        self.serialize_svg_node_styled(c, false, styles, root_hex, override_color, false, &[], out);
+                        self.serialize_svg_node_styled(
+                            c,
+                            false,
+                            child_in_defs,
+                            styles,
+                            root_hex,
+                            override_color,
+                            false,
+                            &[],
+                            out,
+                        );
                     }
                     out.push_str("</");
                     out.push_str(tag);
                     out.push('>');
+                }
+                if wrap_symbol {
+                    out.push_str("</defs>");
                 }
             }
         }
@@ -1103,10 +1141,17 @@ impl Document {
     }
 
     fn serialize_node(&self, id: NodeId, out: &mut String) {
+        self.serialize_node_inner(id, 0, out);
+    }
+
+    fn serialize_node_inner(&self, id: NodeId, depth: usize, out: &mut String) {
+        if depth >= MAX_DOM_REC_DEPTH {
+            return;
+        }
         match &self.nodes[id.0].kind {
             NodeKind::Document | NodeKind::Fragment | NodeKind::ShadowRoot { .. } => {
                 for &c in &self.nodes[id.0].children {
-                    self.serialize_node(c, out);
+                    self.serialize_node_inner(c, depth + 1, out);
                 }
             }
             NodeKind::Text(t) => escape_html(t, out),
@@ -1128,14 +1173,15 @@ impl Document {
                 out.push('>');
                 if !html::is_void_tag(&e.tag) {
                     let raw = matches!(e.tag.as_str(), "script" | "style");
-                    for &c in &self.nodes[id.0].children {
+                    let container = self.template_contents.get(&id).copied().unwrap_or(id);
+                    for &c in &self.nodes[container.0].children {
                         if raw {
                             if let NodeKind::Text(t) = &self.nodes[c.0].kind {
                                 out.push_str(t);
                                 continue;
                             }
                         }
-                        self.serialize_node(c, out);
+                        self.serialize_node_inner(c, depth + 1, out);
                     }
                     out.push_str("</");
                     out.push_str(&e.tag);
@@ -3670,5 +3716,69 @@ mod tests {
         assert!(xml_use.contains("fill=\"#f8fafc\""), "got: {xml_use}");
         assert!(xml_use.contains("href=\"#icon-star\""), "got: {xml_use}");
         assert!(xml_use.contains("xlink:href=\"#icon-star\""), "got: {xml_use}");
+    }
+
+    #[test]
+    fn pass5_wave1b_template_clone_svg_symbol_ancestor_and_depth_guards() {
+        let mut doc = html::parse_html(
+            r##"<html><body>
+                <div id="host"><template id="t"><span class="item">One</span></template></div>
+                <svg id="direct-sym" viewBox="0 0 16 16">
+                    <symbol id="sym-a" viewBox="0 0 16 16"><rect width="16" height="16"/></symbol>
+                    <defs><symbol id="sym-b" viewBox="0 0 16 16"><circle cx="8" cy="8" r="4"/></symbol></defs>
+                    <use href="#sym-a"/>
+                </svg>
+                <div id="app">
+                    <p>Page Body</p>
+                    <svg id="anc-use" viewBox="0 0 16 16"><use href="#app"/></svg>
+                </div>
+            </body></html>"##,
+        );
+
+        let tmpl = doc.get_element_by_id("t").unwrap();
+        let host = doc.get_element_by_id("host").unwrap();
+        let src_frag = doc.template_content_id(tmpl);
+        assert_eq!(doc.inner_html(tmpl), "<span class=\"item\">One</span>");
+        assert_eq!(doc.outer_html(tmpl), "<template id=\"t\"><span class=\"item\">One</span></template>");
+        assert_eq!(doc.inner_html(host), "<template id=\"t\"><span class=\"item\">One</span></template>");
+
+        let cloned = doc.clone_node(tmpl, true);
+        let dst_frag = doc.template_content_id(cloned);
+        assert_ne!(src_frag, dst_frag);
+        assert_eq!(doc.inner_html(cloned), "<span class=\"item\">One</span>");
+        assert_eq!(doc.outer_html(cloned), "<template id=\"t\"><span class=\"item\">One</span></template>");
+        let extra = doc.create_element("b", Vec::new());
+        doc.append_child(dst_frag, extra);
+        assert!(!doc.inner_html(tmpl).contains("<b>"));
+        assert!(doc.inner_html(cloned).contains("<b></b>"));
+
+        let styles = crate::web::css::compute_styles(&doc, &[], false, 800.0, 600.0, None, None);
+        let direct_sym = doc.get_element_by_id("direct-sym").unwrap();
+        let xml_sym = doc.serialize_svg_xml_styled(direct_sym, &styles);
+        assert!(
+            xml_sym.contains("<defs><svg width=\"100%\" height=\"100%\" id=\"sym-a\""),
+            "expected direct <symbol> wrapped in <defs>, got: {xml_sym}"
+        );
+        assert!(
+            !xml_sym.contains("<defs><defs>"),
+            "symbol already in <defs> must not double-wrap: {xml_sym}"
+        );
+
+        let anc_use = doc.get_element_by_id("anc-use").unwrap();
+        let xml_anc = doc.serialize_svg_xml_styled(anc_use, &styles);
+        assert!(!xml_anc.contains("Page Body"), "ancestor DOM leaked into defs: {xml_anc}");
+        assert!(!xml_anc.contains("<defs>"), "ancestor use must be skipped: {xml_anc}");
+
+        let mut deep_doc = Document::new();
+        let mut cur = deep_doc.create_element("div", Vec::new());
+        let root_div = cur;
+        deep_doc.append_child(deep_doc.root, root_div);
+        for _ in 0..320 {
+            let next = deep_doc.create_element("div", Vec::new());
+            deep_doc.append_child(cur, next);
+            cur = next;
+        }
+        let deep_clone = deep_doc.clone_node(root_div, true);
+        assert!(deep_doc.outer_html(deep_clone).starts_with("<div>"));
     }
 }

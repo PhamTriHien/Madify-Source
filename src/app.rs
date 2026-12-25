@@ -1362,7 +1362,7 @@ impl App {
         id
     }
 
-    fn ensure_mark_ids(&mut self) -> bool {
+    pub(super) fn ensure_mark_ids(&mut self) -> bool {
         let mut max_id = self.next_mark_id.saturating_sub(1).max(9);
         for m in &self.marks {
             if m.id > max_id {
@@ -2545,7 +2545,7 @@ impl App {
         crate::engine::sync_tabs_and_events(env, snaps);
     }
 
-    fn sync_ext_bookmarks(&self) {
+    pub(super) fn sync_ext_bookmarks(&self) {
         let Some(env) = &self.env else { return };
         let items = self
             .marks
@@ -2564,7 +2564,7 @@ impl App {
         env.ext.sync_bookmarks(items);
     }
 
-    fn sync_ext_history(&self) {
+    pub(super) fn sync_ext_history(&self) {
         let Some(env) = &self.env else { return };
         let items = self
             .history
@@ -3006,10 +3006,10 @@ impl App {
                     engine::resolve_host_rpc_reply(reply_id, Err("unsupported download url".into()));
                 }
             }
-            HostCmd::InjectScript { ext_id, tab_id, js, world, reply_id } => {
+            HostCmd::InjectScript { ext_id, tab_id, js, world, all_frames, frame_ids, reply_id } => {
                 let idx_opt = if tab_id == 0 { Some(self.active) } else { self.index(tab_id) };
                 match idx_opt.and_then(|i| self.tabs.get(i)).and_then(|t| t.view.as_ref()) {
-                    Some(v) => v.eval_ext_js_async(&ext_id, &js, &world, reply_id),
+                    Some(v) => v.eval_ext_js_async_frames(&ext_id, &js, &world, reply_id, all_frames, frame_ids),
                     None => {
                         if reply_id != 0 {
                             engine::resolve_host_rpc_reply(reply_id, Err("tab view not ready".into()));
@@ -3138,6 +3138,16 @@ impl App {
                 }
                 if let Some(env) = &self.env {
                     env.ext.sync_downloads(self.dl_snaps());
+                }
+            }
+            HostCmd::CreateOffscreen { ext_id, url } => {
+                if let Some(env) = self.env.clone() {
+                    engine::create_offscreen_env(&env, ext_id, url);
+                }
+            }
+            HostCmd::CloseOffscreen { ext_id } => {
+                if let Some(env) = self.env.clone() {
+                    engine::close_offscreen_env(&env, &ext_id);
                 }
             }
         }

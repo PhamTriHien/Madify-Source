@@ -33,6 +33,7 @@ use windows::Win32::Graphics::Gdi::{
 const MAX_D2D_DIM: u32 = 2048;
 const MAX_RASTER_CACHE: usize = 128;
 const MAX_FONT_PX: f32 = 256.0;
+const MAX_PAINT_DEPTH: usize = 64;
 
 fn installed_fonts() -> &'static HashSet<String> {
     static SET: OnceLock<HashSet<String>> = OnceLock::new();
@@ -424,7 +425,7 @@ pub fn render_page_v2(
         ime_preedit: overlay.ime_preedit,
         iframes: Some(overlay.iframes),
     };
-    paint_box(c, &env, root, scroll_x, scroll_y, 0.0, scroll_y, true, false, None, fonts);
+    paint_box(c, &env, root, scroll_x, scroll_y, 0.0, scroll_y, true, false, None, fonts, 0);
 
     for (idx, m) in overlay.find_matches.iter().enumerate() {
         let active = idx == overlay.find_cur;
@@ -543,8 +544,9 @@ fn paint_box(
     has_transform_cb: bool,
     ellipsis_right: Option<i32>,
     fonts: &mut FontCache,
+    depth: usize,
 ) {
-    if b.style.opacity <= 0.001 {
+    if depth > MAX_PAINT_DEPTH || b.style.opacity <= 0.001 {
         return;
     }
     let is_fixed = b.style.position == Position::Fixed;
@@ -615,7 +617,7 @@ fn paint_box(
                 if let Some(m) = mat {
                     tc.concat_transform(&m.0);
                 }
-                paint_box_contents(&tc, env, b, screen_rect, eff_sx, eff_sy, next_sticky, cur_sp_top, as_sc, next_tf_cb, ellipsis_right, fonts);
+                paint_box_contents(&tc, env, b, screen_rect, eff_sx, eff_sy, next_sticky, cur_sp_top, as_sc, next_tf_cb, ellipsis_right, fonts, depth);
             }
             let alpha = (b.style.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
             c.alpha_blend_surface(&tmp, bx, by, tw, th, alpha);
@@ -629,7 +631,7 @@ fn paint_box(
         st
     });
 
-    paint_box_contents(c, env, b, screen_rect, eff_sx, eff_sy, next_sticky, cur_sp_top, as_sc, next_tf_cb, ellipsis_right, fonts);
+    paint_box_contents(c, env, b, screen_rect, eff_sx, eff_sy, next_sticky, cur_sp_top, as_sc, next_tf_cb, ellipsis_right, fonts, depth);
 
     if let Some(st) = tf_state {
         c.restore_state(st);
@@ -649,6 +651,7 @@ fn paint_stacking_path(
     has_transform_cb: bool,
     ellipsis_right: Option<i32>,
     fonts: &mut FontCache,
+    depth: usize,
 ) {
     let mut cur = sc;
     let mut sx = child_sx;
@@ -704,7 +707,7 @@ fn paint_stacking_path(
     }
     if let Some(&last) = path.last() {
         if let Some(target) = cur.children.get(last) {
-            paint_box(c, env, target, sx, sy, st, sp_top, target.style.is_stacking_context(), tf_cb, ell_r, fonts);
+            paint_box(c, env, target, sx, sy, st, sp_top, target.style.is_stacking_context(), tf_cb, ell_r, fonts, depth);
         }
     }
     for s in saved.into_iter().rev() {
@@ -1311,7 +1314,11 @@ fn paint_box_contents(
     has_transform_cb: bool,
     ellipsis_right: Option<i32>,
     fonts: &mut FontCache,
+    depth: usize,
 ) {
+    if depth > MAX_PAINT_DEPTH {
+        return;
+    }
     let r = RECT {
         left: sr.x.round() as i32,
         top: sr.y.round() as i32,
@@ -1635,26 +1642,26 @@ fn paint_box_contents(
     if as_sc {
         let layers = collect_stacking_layers(b);
         for path in &layers.neg {
-            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, child_sp_top, has_transform_cb, next_ell_r, fonts);
+            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, child_sp_top, has_transform_cb, next_ell_r, fonts, depth + 1);
         }
         for ch in &b.children {
             if is_promoted_child(ch) {
                 continue;
             }
-            paint_box(c, env, ch, child_sx, child_sy, next_sticky, child_sp_top, false, has_transform_cb, next_ell_r, fonts);
+            paint_box(c, env, ch, child_sx, child_sy, next_sticky, child_sp_top, false, has_transform_cb, next_ell_r, fonts, depth + 1);
         }
         for path in &layers.zero {
-            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, child_sp_top, has_transform_cb, next_ell_r, fonts);
+            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, child_sp_top, has_transform_cb, next_ell_r, fonts, depth + 1);
         }
         for path in &layers.pos {
-            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, child_sp_top, has_transform_cb, next_ell_r, fonts);
+            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, child_sp_top, has_transform_cb, next_ell_r, fonts, depth + 1);
         }
     } else {
         for ch in &b.children {
             if is_promoted_child(ch) {
                 continue;
             }
-            paint_box(c, env, ch, child_sx, child_sy, next_sticky, child_sp_top, false, has_transform_cb, next_ell_r, fonts);
+            paint_box(c, env, ch, child_sx, child_sy, next_sticky, child_sp_top, false, has_transform_cb, next_ell_r, fonts, depth + 1);
         }
     }
 

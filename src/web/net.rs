@@ -1,6 +1,6 @@
 use crate::store::is_blocked;
 use crate::web::ext_runtime::{DnrHeaderOp, DnrVerdict, ExtRuntime};
-use crate::web::url::{percent_decode, ParsedUrl};
+use crate::web::url::{parse_query, percent_decode, ParsedUrl};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -1298,6 +1298,37 @@ fn headers_to_wr_json(headers: &[(String, String)]) -> Value {
     )
 }
 
+fn build_web_request_body(headers: &[(String, String)], body: &[u8]) -> Value {
+    const MAX_WEB_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+    let is_form = header_value(headers, "content-type")
+        .and_then(|ct| {
+            ct.split(';')
+                .next()
+                .map(|m| m.trim().eq_ignore_ascii_case("application/x-www-form-urlencoded"))
+        })
+        .unwrap_or(false);
+    if is_form && body.len() <= MAX_WEB_REQUEST_BODY_BYTES {
+        if let Ok(text) = std::str::from_utf8(body) {
+            let mut form_map = serde_json::Map::new();
+            for (k, v) in parse_query(text) {
+                match form_map.entry(k) {
+                    serde_json::map::Entry::Occupied(mut occ) => {
+                        if let Some(arr) = occ.get_mut().as_array_mut() {
+                            arr.push(Value::String(v));
+                        }
+                    }
+                    serde_json::map::Entry::Vacant(vac) => {
+                        vac.insert(Value::Array(vec![Value::String(v)]));
+                    }
+                }
+            }
+            return json!({ "formData": Value::Object(form_map) });
+        }
+    }
+    let capped = &body[..body.len().min(MAX_WEB_REQUEST_BODY_BYTES)];
+    json!({ "raw": [{ "bytes": capped }] })
+}
+
 fn parse_wr_headers_json(val: &Value) -> Option<Vec<(String, String)>> {
     let arr = val.as_array()?;
     let mut out = Vec::with_capacity(arr.len());
@@ -2084,6 +2115,32 @@ fn build_effective_cache_headers(
     out
 }
 
+fn merge_304_headers(resp: &mut HttpResponse, headers_304: &[(String, String)]) {
+    let updated_names: Vec<String> = headers_304
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("set-cookie"))
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
+    if updated_names.is_empty() {
+        return;
+    }
+    resp.headers.retain(|(k, _)| {
+        let kl = k.to_ascii_lowercase();
+        !updated_names.iter().any(|u| u == &kl)
+    });
+    for (k, v) in headers_304 {
+        if !k.eq_ignore_ascii_case("set-cookie") {
+            resp.headers.push((k.to_ascii_lowercase(), v.clone()));
+        }
+    }
+    if updated_names.iter().any(|u| u == "content-type") {
+        resp.content_type = header_value(&resp.headers, "content-type").unwrap_or_default();
+    }
+    if updated_names.iter().any(|u| u == "content-disposition") {
+        resp.content_disposition = header_value(&resp.headers, "content-disposition").unwrap_or_default();
+    }
+}
+
 impl HttpCache {
     fn new(max_bytes: usize) -> Self {
         Self {
@@ -2234,20 +2291,25 @@ impl HttpCache {
     fn revalidate_304(
         &mut self,
         url: &str,
+        req_headers: &[(String, String)],
         headers_304: &[(String, String)],
         now: Instant,
     ) -> Option<HttpResponse> {
         let has_cc = headers_304.iter().any(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
         let cc = parse_cache_control(headers_304);
-        if cc.no_store || parse_vary_headers(headers_304).is_none() {
-            self.remove(url);
-            return None;
+        let vary_parsed = parse_vary_headers(headers_304);
+        if cc.no_store || vary_parsed.is_none() {
+            let mut old = self.entries.remove(url)?;
+            self.total_bytes = self.total_bytes.saturating_sub(old.size);
+            merge_304_headers(&mut old.resp, headers_304);
+            return Some(old.resp);
         }
         if !self.entries.contains_key(url) {
             return None;
         }
         let seq = self.next_seq();
         let entry = self.entries.get_mut(url)?;
+        merge_304_headers(&mut entry.resp, headers_304);
         if let Some(max_age) = cc.max_age {
             entry.expires_at = Some(now + max_age);
         } else if let Some(exp_dur) = parse_expires_duration(headers_304, now_epoch_secs()) {
@@ -2261,6 +2323,18 @@ impl HttpCache {
         }
         if let Some(lm) = header_value(headers_304, "last-modified") {
             entry.last_modified = Some(lm);
+        }
+        let has_vary = headers_304.iter().any(|(k, _)| k.eq_ignore_ascii_case("vary"));
+        if has_vary {
+            if let Some(vary_names) = vary_parsed {
+                entry.vary = vary_names
+                    .into_iter()
+                    .map(|h| {
+                        let val = request_header_normalized(req_headers, &h);
+                        (h, val)
+                    })
+                    .collect();
+            }
         }
         entry.last_used = seq;
         Some(entry.resp.clone())
@@ -2456,6 +2530,11 @@ pub fn fetch(
             if let Some(init) = initiator {
                 obj["initiator"] = json!(init);
             }
+            if ext.is_some_and(|ext_rt| ext_rt.wants_web_request_body("onBeforeRequest")) {
+                if let Some(bytes) = body.as_deref().filter(|b| !b.is_empty()) {
+                    obj["requestBody"] = build_web_request_body(&cur_headers, bytes);
+                }
+            }
             obj
         }) {
             if action.get("cancel").and_then(Value::as_bool) == Some(true) {
@@ -2507,6 +2586,11 @@ pub fn fetch(
             });
             if let Some(init) = initiator {
                 obj["initiator"] = json!(init);
+            }
+            if ext.is_some_and(|ext_rt| ext_rt.wants_web_request_body("onBeforeRequest")) {
+                if let Some(bytes) = body.as_deref().filter(|b| !b.is_empty()) {
+                    obj["requestBody"] = build_web_request_body(&cur_headers, bytes);
+                }
             }
             obj
         });
@@ -2977,7 +3061,7 @@ pub fn fetch(
                         if let Some(mut cached) = http_cache()
                             .lock()
                             .ok()
-                            .and_then(|mut c| c.revalidate_304(&parsed.raw, &resp.headers, Instant::now()))
+                            .and_then(|mut c| c.revalidate_304(&parsed.raw, &cache_req_headers, &resp.headers, Instant::now()))
                         {
                             cached.final_url = parsed.raw.clone();
                             cached.redirected = redirected;
@@ -5217,7 +5301,7 @@ mod tests {
         assert!(matches!(stale, CacheLookup::Stale { etag: Some(ref t), .. } if t == "\"v1\""));
 
         let refreshed = cache
-            .revalidate_304(url_a, &[("cache-control".into(), "max-age=120".into())], now + Duration::from_secs(61))
+            .revalidate_304(url_a, &[], &[("cache-control".into(), "max-age=120".into())], now + Duration::from_secs(61))
             .unwrap();
         assert_eq!(refreshed.status, 200);
         assert_eq!(refreshed.body, b"123456");
@@ -6043,5 +6127,126 @@ mod tests {
         assert_eq!(jar.ext_get("https://cookies.example/", "redir_sid").unwrap()["value"], "yes");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_cache_revalidate_304_merges_headers_vary_and_no_store() {
+        let now = Instant::now();
+        let mut cache = HttpCache::new(4096);
+        let url = "https://example.com/resource";
+        let mut resp = make_resp(
+            url,
+            200,
+            vec![
+                ("cache-control", "max-age=10"),
+                ("etag", "\"v1\""),
+                ("content-type", "text/html"),
+                ("content-disposition", "inline"),
+                ("x-keep", "orig"),
+                ("x-update", "old"),
+                ("vary", "accept-encoding"),
+            ],
+            b"cached-body-200",
+        );
+        resp.content_type = "text/html".into();
+        resp.content_disposition = "inline".into();
+        let init_req = vec![("accept-encoding".into(), "gzip".into())];
+        cache.store_with_req(url, &init_req, &resp, CacheMode::Default, now);
+        assert_eq!(cache.total_bytes, b"cached-body-200".len());
+
+        let reval_req = vec![("Accept-Language".into(), "vi-VN".into())];
+        let headers_304 = vec![
+            ("Cache-Control".into(), "max-age=120".into()),
+            ("Content-Type".into(), "text/plain; charset=utf-8".into()),
+            ("Content-Disposition".into(), "attachment; filename=\"doc.txt\"".into()),
+            ("X-Update".into(), "new".into()),
+            ("X-Added".into(), "fresh".into()),
+            ("Set-Cookie".into(), "sid=ephemeral".into()),
+            ("Vary".into(), "Accept-Language".into()),
+        ];
+        let merged = cache
+            .revalidate_304(url, &reval_req, &headers_304, now + Duration::from_secs(15))
+            .expect("304 should return merged 200 response");
+        assert_eq!(merged.status, 200);
+        assert_eq!(merged.body, b"cached-body-200");
+        assert_eq!(merged.content_type, "text/plain; charset=utf-8");
+        assert_eq!(merged.content_disposition, "attachment; filename=\"doc.txt\"");
+        assert_eq!(header_value(&merged.headers, "x-keep").as_deref(), Some("orig"));
+        assert_eq!(header_value(&merged.headers, "x-update").as_deref(), Some("new"));
+        assert_eq!(merged.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("x-update")).count(), 1);
+        assert_eq!(header_value(&merged.headers, "x-added").as_deref(), Some("fresh"));
+        assert!(merged.headers.iter().all(|(k, _)| !k.eq_ignore_ascii_case("set-cookie")));
+
+        assert!(matches!(
+            cache.lookup_with_mode(url, &reval_req, CacheMode::Default, now + Duration::from_secs(20)),
+            CacheLookup::Fresh(r) if r.body == b"cached-body-200" && r.content_type == "text/plain; charset=utf-8"
+        ));
+        assert!(matches!(
+            cache.lookup_with_mode(
+                url,
+                &[("Accept-Language".into(), "en-US".into())],
+                CacheMode::Default,
+                now + Duration::from_secs(20),
+            ),
+            CacheLookup::Miss
+        ));
+
+        let evicted = cache
+            .revalidate_304(
+                url,
+                &reval_req,
+                &[
+                    ("Cache-Control".into(), "no-store".into()),
+                    ("X-Evicted".into(), "yes".into()),
+                ],
+                now + Duration::from_secs(25),
+            )
+            .expect("304 no-store must still return 200 body");
+        assert_eq!(evicted.status, 200);
+        assert_eq!(evicted.body, b"cached-body-200");
+        assert_eq!(header_value(&evicted.headers, "x-evicted").as_deref(), Some("yes"));
+        assert_eq!(cache.total_bytes, 0);
+        assert!(matches!(
+            cache.lookup_with_mode(url, &reval_req, CacheMode::Default, now + Duration::from_secs(25)),
+            CacheLookup::Miss
+        ));
+
+        cache.store_with_req(url, &init_req, &resp, CacheMode::Default, now);
+        assert_eq!(cache.total_bytes, b"cached-body-200".len());
+        let vary_star = cache
+            .revalidate_304(url, &init_req, &[("Vary".into(), "*".into())], now + Duration::from_secs(15))
+            .expect("304 Vary:* must still return 200 body");
+        assert_eq!(vary_star.status, 200);
+        assert_eq!(vary_star.body, b"cached-body-200");
+        assert_eq!(cache.total_bytes, 0);
+        assert!(matches!(
+            cache.lookup_with_mode(url, &init_req, CacheMode::Default, now + Duration::from_secs(15)),
+            CacheLookup::Miss
+        ));
+    }
+
+    #[test]
+    fn web_request_body_payload_form_data_and_raw_bytes() {
+        let form_hdrs = vec![(
+            "Content-Type".into(),
+            "application/x-www-form-urlencoded; charset=UTF-8".into(),
+        )];
+        let form_val = build_web_request_body(&form_hdrs, b"a=1&b=hello+world&a=2%2F3&flag");
+        assert_eq!(form_val["formData"]["a"], json!(["1", "2/3"]));
+        assert_eq!(form_val["formData"]["b"], json!(["hello world"]));
+        assert_eq!(form_val["formData"]["flag"], json!([""]));
+
+        let json_hdrs = vec![("content-type".into(), "application/json".into())];
+        let raw_val = build_web_request_body(&json_hdrs, b"{\"k\":1}");
+        assert_eq!(raw_val["raw"][0]["bytes"], json!([123, 34, 107, 34, 58, 49, 125]));
+
+        let invalid_utf8 = build_web_request_body(&form_hdrs, &[0xFF, 0xFE, 0x01]);
+        assert_eq!(invalid_utf8["raw"][0]["bytes"], json!([255, 254, 1]));
+
+        let huge = vec![0x5Au8; 1024 * 1024 + 128];
+        let capped = build_web_request_body(&[], &huge);
+        let bytes_arr = capped["raw"][0]["bytes"].as_array().unwrap();
+        assert_eq!(bytes_arr.len(), 1024 * 1024);
+        assert_eq!(bytes_arr[0], json!(0x5A));
     }
 }

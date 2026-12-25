@@ -446,8 +446,9 @@ impl App {
         }
         let tid = self.tabs.get(self.active).map_or(0, |t| t.id);
         let rt_popup = engine::ext_popup(id, Some(tid));
+        let has_bg = engine::ext_has_bg_action(id);
         let click = match &rt_popup {
-            Some(p) => p.is_empty(),
+            Some(p) => p.is_empty() && has_bg,
             None => info_click,
         };
         if click {

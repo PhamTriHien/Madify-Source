@@ -160,11 +160,14 @@ impl App {
         let mut ok = true;
         if let Some(v) = part::<Vec<Bookmark>>(files, "bookmark.json") {
             self.marks = if dirty { merge_marks(v, &self.marks) } else { v };
+            self.ensure_mark_ids();
             ok &= store::save(&self.dir, "bookmark.json", &self.marks);
+            self.sync_ext_bookmarks();
         }
         if let Some(v) = part::<Vec<Visit>>(files, "riwayat.json") {
             self.history = if dirty { merge_history(v, &self.history) } else { v };
             ok &= store::save(&self.dir, "riwayat.json", &self.history);
+            self.sync_ext_history();
         }
         if let Some(mut set) = part::<Settings>(files, "pengaturan.json") {
             // Gambar wallpaper sendiri hanya ada di perangkat pembuatnya.

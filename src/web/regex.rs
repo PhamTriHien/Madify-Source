@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 const MAX_REGEX_STEPS: usize = 200_000;
 const MAX_GROUPS: usize = 64;
+const MAX_REGEX_DEPTH: usize = 128;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RegexFlags {
@@ -323,6 +324,7 @@ impl JsRegex {
             pos: 0,
             group_count: 0,
             named_groups: Vec::new(),
+            depth: 0,
         };
         let root = p.parse_alt()?;
         if p.pos != chars.len() {
@@ -953,6 +955,7 @@ struct Parser<'a> {
     pos: usize,
     group_count: usize,
     named_groups: Vec<(String, usize)>,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -1011,6 +1014,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_group(&mut self) -> Result<Node, String> {
+        self.depth += 1;
+        if self.depth > MAX_REGEX_DEPTH {
+            self.depth -= 1;
+            return Err("regex nesting too deep".into());
+        }
+        let res = self.parse_group_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_group_inner(&mut self) -> Result<Node, String> {
         if self.peek() == Some('?') {
             self.pos += 1;
             match self.peek() {
@@ -2230,5 +2244,22 @@ mod tests {
         let cls = JsRegex::compile(r"[a-\d]+", RegexFlags::default()).unwrap();
         assert!(cls.is_match("a-5"));
         assert!(!cls.is_match("b"));
+    }
+
+    #[test]
+    fn rejects_excessive_group_nesting_without_stack_overflow() {
+        let deep = format!("{}a{}", "(?:".repeat(3000), ")".repeat(3000));
+        let err = JsRegex::compile(&deep, RegexFlags::default()).unwrap_err();
+        assert!(err.contains("nesting too deep"));
+
+        let deep_la = format!("{}a{}", "(?=".repeat(200), ")".repeat(200));
+        assert!(JsRegex::compile(&deep_la, RegexFlags::default()).is_err());
+
+        let at_limit = format!("{}a{}", "(?:".repeat(MAX_REGEX_DEPTH), ")".repeat(MAX_REGEX_DEPTH));
+        let re = JsRegex::compile(&at_limit, RegexFlags::default()).unwrap();
+        assert!(re.is_match("a"));
+
+        let sequential = "(?:a)".repeat(200);
+        assert!(JsRegex::compile(&sequential, RegexFlags::default()).is_ok());
     }
 }
