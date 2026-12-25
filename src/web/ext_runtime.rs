@@ -42,6 +42,11 @@ pub enum HostCmd {
     RemoveCss { ext_id: String, tab_id: u64 },
     StorageChanged { ext_id: String, area: String, changes: Value },
     Notify { title: String, message: String },
+    BookmarkCreate { title: String, url: String },
+    BookmarkRemove { id: String },
+    HistoryDeleteUrl { url: String },
+    HistoryDeleteAll,
+    DownloadAct { id: u64, act: u8 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -70,6 +75,34 @@ pub struct ContentScriptRule {
 
 fn default_run_at() -> String {
     "document_idle".into()
+}
+
+fn default_user_script_world() -> String {
+    "USER_SCRIPT".into()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserScriptEntry {
+    pub id: String,
+    #[serde(default)]
+    pub matches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_matches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_globs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_globs: Vec<String>,
+    #[serde(default = "default_run_at")]
+    pub run_at: String,
+    #[serde(default)]
+    pub all_frames: bool,
+    #[serde(default = "default_user_script_world")]
+    pub world: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_id: Option<String>,
+    #[serde(default)]
+    pub js: Vec<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -219,6 +252,8 @@ struct LoadedExt {
     optional_granted: HashSet<String>,
     content_scripts: Vec<ContentScriptRule>,
     dynamic_scripts: Vec<ContentScriptRule>,
+    user_scripts: Vec<UserScriptEntry>,
+    user_script_worlds: HashMap<String, Value>,
     dnr_static_sets: Vec<(String, Vec<DnrRule>)>,
     enabled_rulesets: HashSet<String>,
     dnr_dynamic: Vec<DnrRule>,
@@ -235,6 +270,9 @@ struct RuntimeInner {
     data_dir: PathBuf,
     exts: HashMap<String, LoadedExt>,
     tabs: Vec<TabSnap>,
+    bookmarks: Vec<Value>,
+    history: Vec<Value>,
+    downloads: Vec<Value>,
     pending_alarms: VecDeque<(String, Value)>,
     last_alarm_check: Instant,
     locale: String,
@@ -253,6 +291,9 @@ impl ExtRuntime {
                 data_dir,
                 exts: HashMap::new(),
                 tabs: Vec::new(),
+                bookmarks: Vec::new(),
+                history: Vec::new(),
+                downloads: Vec::new(),
                 pending_alarms: VecDeque::new(),
                 last_alarm_check: Instant::now(),
                 locale: locale.to_string(),
@@ -275,6 +316,24 @@ impl ExtRuntime {
     pub fn update_tabs(&self, tabs: Vec<TabSnap>) {
         if let Ok(mut g) = self.inner.lock() {
             g.tabs = tabs;
+        }
+    }
+
+    pub fn sync_bookmarks(&self, items: Vec<Value>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.bookmarks = items;
+        }
+    }
+
+    pub fn sync_history(&self, items: Vec<Value>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.history = items;
+        }
+    }
+
+    pub fn sync_downloads(&self, items: Vec<Value>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.downloads = items;
         }
     }
 
@@ -524,6 +583,7 @@ impl ExtRuntime {
         for ext in g.exts.values().filter(|e| e.on) {
             let mut css_iso = Vec::new();
             let mut js_iso = Vec::new();
+            let mut js_user = Vec::new();
             let mut js_main = Vec::new();
             for rule in ext.content_scripts.iter().chain(ext.dynamic_scripts.iter()) {
                 let run_at = if rule.run_at.is_empty() { "document_idle" } else { rule.run_at.as_str() };
@@ -551,12 +611,58 @@ impl ExtRuntime {
                 }
                 target_js.extend(rule.js_code.iter().cloned());
             }
+            for rule in &ext.user_scripts {
+                let run_at = if rule.run_at.is_empty() { "document_idle" } else { rule.run_at.as_str() };
+                if run_at != phase
+                    || !matches_url_rules(
+                        &rule.matches,
+                        &rule.exclude_matches,
+                        &rule.include_globs,
+                        &rule.exclude_globs,
+                        url,
+                    )
+                {
+                    continue;
+                }
+                let target_js = if rule.world.eq_ignore_ascii_case("MAIN") {
+                    &mut js_main
+                } else {
+                    &mut js_user
+                };
+                for src in &rule.js {
+                    if let Some(s) = src.as_str() {
+                        if let Some(bytes) = read_ext_file(&ext.dir, s) {
+                            if let Ok(text) = String::from_utf8(bytes) {
+                                target_js.push(text);
+                            }
+                        }
+                    } else if let Some(obj) = src.as_object() {
+                        if let Some(code) = obj.get("code").and_then(Value::as_str) {
+                            target_js.push(code.to_string());
+                        } else if let Some(rel) = obj.get("file").and_then(Value::as_str) {
+                            if let Some(bytes) = read_ext_file(&ext.dir, rel) {
+                                if let Ok(text) = String::from_utf8(bytes) {
+                                    target_js.push(text);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if !css_iso.is_empty() || !js_iso.is_empty() {
                 out.push(MatchedScript {
                     ext_id: ext.id.clone(),
                     world: "ISOLATED".into(),
                     css: css_iso,
                     js: js_iso,
+                });
+            }
+            if !js_user.is_empty() {
+                out.push(MatchedScript {
+                    ext_id: ext.id.clone(),
+                    world: "USER_SCRIPT".into(),
+                    css: Vec::new(),
+                    js: js_user,
                 });
             }
             if !js_main.is_empty() {
@@ -875,7 +981,7 @@ impl ExtRuntime {
                 emit_host(HostCmd::RemoveCss { ext_id: ext_id.into(), tab_id });
                 Ok(Value::Null)
             }
-            "scripting.registerContentScripts" | "userScripts.register" => {
+            "scripting.registerContentScripts" => {
                 let Some(arr) = args.as_array() else {
                     return Err("scripts must be array".into());
                 };
@@ -906,7 +1012,7 @@ impl ExtRuntime {
                 save_dynamic_scripts(&data_dir, ext_id, &ext.dynamic_scripts);
                 Ok(Value::Null)
             }
-            "scripting.unregisterContentScripts" | "userScripts.unregister" => {
+            "scripting.unregisterContentScripts" => {
                 let ids: Option<Vec<String>> = args["ids"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect());
                 let data_dir = g.data_dir.clone();
                 let ext = g.exts.get_mut(ext_id).unwrap();
@@ -917,9 +1023,93 @@ impl ExtRuntime {
                 save_dynamic_scripts(&data_dir, ext_id, &ext.dynamic_scripts);
                 Ok(Value::Null)
             }
-            "scripting.getRegisteredContentScripts" | "userScripts.getScripts" => {
+            "scripting.getRegisteredContentScripts" => {
                 let ext = g.exts.get(ext_id).unwrap();
                 Ok(serde_json::to_value(&ext.dynamic_scripts).unwrap_or(json!([])))
+            }
+            "userScripts.register" => {
+                let Some(arr) = args.as_array() else {
+                    return Err("scripts must be array".into());
+                };
+                let data_dir = g.data_dir.clone();
+                let ext = g.exts.get_mut(ext_id).unwrap();
+                for item in arr {
+                    let rule = parse_user_script(item);
+                    if !rule.id.is_empty() {
+                        ext.user_scripts.retain(|s| s.id != rule.id);
+                        ext.user_scripts.push(rule);
+                    }
+                }
+                save_user_scripts(&data_dir, ext_id, &ext.user_scripts);
+                Ok(Value::Null)
+            }
+            "userScripts.unregister" => {
+                let ids: Option<Vec<String>> = args["ids"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect());
+                let data_dir = g.data_dir.clone();
+                let ext = g.exts.get_mut(ext_id).unwrap();
+                match ids {
+                    Some(list) => ext.user_scripts.retain(|s| !list.contains(&s.id)),
+                    None => ext.user_scripts.clear(),
+                }
+                save_user_scripts(&data_dir, ext_id, &ext.user_scripts);
+                Ok(Value::Null)
+            }
+            "userScripts.update" => {
+                let Some(arr) = args.as_array() else {
+                    return Err("scripts must be array".into());
+                };
+                let data_dir = g.data_dir.clone();
+                let ext = g.exts.get_mut(ext_id).unwrap();
+                for item in arr {
+                    let Some(id) = item["id"].as_str() else { continue };
+                    if let Some(slot) = ext.user_scripts.iter_mut().find(|s| s.id == id) {
+                        merge_user_script(slot, item);
+                    }
+                }
+                save_user_scripts(&data_dir, ext_id, &ext.user_scripts);
+                Ok(Value::Null)
+            }
+            "userScripts.getScripts" => {
+                let ids: Option<Vec<String>> = args["ids"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect());
+                let ext = g.exts.get(ext_id).unwrap();
+                let filtered: Vec<&UserScriptEntry> = ext
+                    .user_scripts
+                    .iter()
+                    .filter(|s| ids.as_ref().is_none_or(|list| list.contains(&s.id)))
+                    .collect();
+                Ok(serde_json::to_value(filtered).unwrap_or(json!([])))
+            }
+            "userScripts.configureWorld" => {
+                let data_dir = g.data_dir.clone();
+                let world_id = args["worldId"].as_str().unwrap_or("").to_string();
+                let mut cfg = serde_json::Map::new();
+                if let Some(csp) = args.get("csp").filter(|v| !v.is_null()) {
+                    cfg.insert("csp".into(), csp.clone());
+                }
+                if let Some(messaging) = args.get("messaging").filter(|v| !v.is_null()) {
+                    cfg.insert("messaging".into(), messaging.clone());
+                }
+                if !world_id.is_empty() {
+                    cfg.insert("worldId".into(), Value::String(world_id.clone()));
+                }
+                let ext = g.exts.get_mut(ext_id).unwrap();
+                ext.user_script_worlds.insert(world_id, Value::Object(cfg));
+                save_user_script_worlds(&data_dir, ext_id, &ext.user_script_worlds);
+                Ok(Value::Null)
+            }
+            "userScripts.resetWorldConfiguration" => {
+                let data_dir = g.data_dir.clone();
+                let world_id = args["worldId"].as_str().or_else(|| args.as_str()).unwrap_or("");
+                let ext = g.exts.get_mut(ext_id).unwrap();
+                ext.user_script_worlds.remove(world_id);
+                save_user_script_worlds(&data_dir, ext_id, &ext.user_script_worlds);
+                Ok(Value::Null)
+            }
+            "userScripts.getWorldConfigurations" => {
+                let ext = g.exts.get(ext_id).unwrap();
+                let mut entries: Vec<(&String, &Value)> = ext.user_script_worlds.iter().collect();
+                entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+                Ok(Value::Array(entries.into_iter().map(|(_, v)| v.clone()).collect()))
             }
             "declarativeNetRequest.getDynamicRules" => {
                 let ext = g.exts.get(ext_id).unwrap();
@@ -1159,6 +1349,106 @@ impl ExtRuntime {
                 emit_host(HostCmd::Download { url, filename: args["filename"].as_str().map(String::from) });
                 Ok(json!(1))
             }
+            "downloads.search" => {
+                Ok(Value::Array(search_downloads(&g.downloads, &args)))
+            }
+            "downloads.pause" => {
+                let id = args["downloadId"].as_u64().or_else(|| args.as_u64()).ok_or("downloadId required")?;
+                emit_host(HostCmd::DownloadAct { id, act: 1 });
+                Ok(Value::Null)
+            }
+            "downloads.resume" => {
+                let id = args["downloadId"].as_u64().or_else(|| args.as_u64()).ok_or("downloadId required")?;
+                emit_host(HostCmd::DownloadAct { id, act: 2 });
+                Ok(Value::Null)
+            }
+            "downloads.cancel" => {
+                let id = args["downloadId"].as_u64().or_else(|| args.as_u64()).ok_or("downloadId required")?;
+                emit_host(HostCmd::DownloadAct { id, act: 3 });
+                Ok(Value::Null)
+            }
+            "bookmarks.getTree" => {
+                Ok(json!([build_bookmark_tree(&g.bookmarks)]))
+            }
+            "bookmarks.getSubTree" => {
+                let id = args["id"].as_str().or_else(|| args.as_str()).unwrap_or("0");
+                let tree = build_bookmark_tree(&g.bookmarks);
+                find_bookmark_node(&tree, id)
+                    .cloned()
+                    .map(|n| json!([n]))
+                    .ok_or_else(|| format!("Can't find bookmark for id {id}"))
+            }
+            "bookmarks.search" => {
+                Ok(Value::Array(search_bookmarks(&g.bookmarks, &args)))
+            }
+            "bookmarks.create" => {
+                let title = args["title"].as_str().unwrap_or("").to_string();
+                let url = args["url"].as_str().unwrap_or("").to_string();
+                let folder = args["folder"]
+                    .as_str()
+                    .or_else(|| args["parentId"].as_str().and_then(|p| p.strip_prefix("folder:")))
+                    .unwrap_or("")
+                    .to_string();
+                let next_id = g
+                    .bookmarks
+                    .iter()
+                    .filter_map(|b| b["id"].as_str().and_then(|s| s.parse::<u64>().ok()))
+                    .max()
+                    .unwrap_or(9)
+                    .max(9)
+                    + 1;
+                let id = next_id.to_string();
+                let index = g.bookmarks.len();
+                let parent_id = if folder.is_empty() { "1".to_string() } else { format!("folder:{folder}") };
+                g.bookmarks.push(json!({
+                    "id": id,
+                    "title": title,
+                    "url": url,
+                    "folder": folder,
+                    "index": index,
+                }));
+                emit_host(HostCmd::BookmarkCreate { title: title.clone(), url: url.clone() });
+                let mut node = json!({
+                    "id": id,
+                    "parentId": parent_id,
+                    "index": index,
+                    "title": title,
+                });
+                if !url.is_empty() {
+                    node["url"] = Value::String(url);
+                }
+                Ok(node)
+            }
+            "bookmarks.remove" => {
+                let id = args["id"].as_str().or_else(|| args.as_str()).unwrap_or("").to_string();
+                if id.is_empty() {
+                    return Err("id required".into());
+                }
+                let before = g.bookmarks.len();
+                g.bookmarks.retain(|b| b["id"].as_str() != Some(id.as_str()));
+                if g.bookmarks.len() == before {
+                    return Err(format!("Can't find bookmark for id {id}"));
+                }
+                emit_host(HostCmd::BookmarkRemove { id });
+                Ok(Value::Null)
+            }
+            "history.search" => {
+                Ok(Value::Array(search_history(&g.history, &args)))
+            }
+            "history.deleteUrl" => {
+                let url = args["url"].as_str().unwrap_or("").to_string();
+                if url.is_empty() {
+                    return Err("url required".into());
+                }
+                g.history.retain(|h| h["url"].as_str() != Some(url.as_str()));
+                emit_host(HostCmd::HistoryDeleteUrl { url });
+                Ok(Value::Null)
+            }
+            "history.deleteAll" => {
+                g.history.clear();
+                emit_host(HostCmd::HistoryDeleteAll);
+                Ok(Value::Null)
+            }
             "contextMenus.create" => {
                 let ext = g.exts.get_mut(ext_id).unwrap();
                 let id = args["id"].as_str().map(String::from).unwrap_or_else(|| format!("menu_{}", ext.context_menus.len()));
@@ -1367,6 +1657,8 @@ fn load_ext_from_dir(id: &str, dir: &Path, data_dir: &Path, locale: &str, on: bo
         optional_granted: HashSet::new(),
         content_scripts,
         dynamic_scripts: load_dynamic_scripts(data_dir, id),
+        user_scripts: load_user_scripts(data_dir, id),
+        user_script_worlds: load_user_script_worlds(data_dir, id),
         dnr_static_sets,
         enabled_rulesets,
         dnr_dynamic: load_dnr_dynamic(data_dir, id),
@@ -1476,6 +1768,36 @@ fn save_dynamic_scripts(data_dir: &Path, id: &str, rules: &[ContentScriptRule]) 
     }
 }
 
+fn load_user_scripts(data_dir: &Path, id: &str) -> Vec<UserScriptEntry> {
+    std::fs::read(ext_data_dir(data_dir).join(format!("{id}.user_scripts.json")))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_user_scripts(data_dir: &Path, id: &str, rules: &[UserScriptEntry]) {
+    let dir = ext_data_dir(data_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(bytes) = serde_json::to_vec(rules) {
+        let _ = std::fs::write(dir.join(format!("{id}.user_scripts.json")), bytes);
+    }
+}
+
+fn load_user_script_worlds(data_dir: &Path, id: &str) -> HashMap<String, Value> {
+    std::fs::read(ext_data_dir(data_dir).join(format!("{id}.user_script_worlds.json")))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_user_script_worlds(data_dir: &Path, id: &str, worlds: &HashMap<String, Value>) {
+    let dir = ext_data_dir(data_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(bytes) = serde_json::to_vec(worlds) {
+        let _ = std::fs::write(dir.join(format!("{id}.user_script_worlds.json")), bytes);
+    }
+}
+
 fn parse_dnr_rules(bytes: &[u8]) -> Option<Vec<DnrRule>> {
     let clean = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let items: Vec<Value> = serde_json::from_slice(clean).ok()?;
@@ -1580,6 +1902,257 @@ fn parse_dynamic_script(item: &Value) -> ContentScriptRule {
         all_frames: item["allFrames"].as_bool().unwrap_or(false),
         world: item["world"].as_str().unwrap_or("ISOLATED").into(),
     }
+}
+
+fn normalize_user_script_js(val: &Value) -> Vec<Value> {
+    val.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            if let Some(s) = entry.as_str() {
+                Some(json!({ "file": s }))
+            } else if let Some(obj) = entry.as_object() {
+                let mut out = serde_json::Map::new();
+                if let Some(code) = obj.get("code").and_then(Value::as_str) {
+                    out.insert("code".into(), Value::String(code.to_string()));
+                }
+                if let Some(file) = obj.get("file").and_then(Value::as_str) {
+                    out.insert("file".into(), Value::String(file.to_string()));
+                }
+                (!out.is_empty()).then_some(Value::Object(out))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn parse_user_script(item: &Value) -> UserScriptEntry {
+    let list = |v: &Value| -> Vec<String> {
+        v.as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect()
+    };
+    let run_at = item["runAt"].as_str().filter(|s| !s.is_empty()).unwrap_or("document_idle").into();
+    let world = item["world"].as_str().filter(|s| !s.is_empty()).unwrap_or("USER_SCRIPT").into();
+    UserScriptEntry {
+        id: item["id"].as_str().unwrap_or("").into(),
+        matches: list(&item["matches"]),
+        exclude_matches: list(&item["excludeMatches"]),
+        include_globs: list(&item["includeGlobs"]),
+        exclude_globs: list(&item["excludeGlobs"]),
+        run_at,
+        all_frames: item["allFrames"].as_bool().unwrap_or(false),
+        world,
+        world_id: item["worldId"].as_str().filter(|s| !s.is_empty()).map(String::from),
+        js: normalize_user_script_js(&item["js"]),
+    }
+}
+
+fn merge_user_script(slot: &mut UserScriptEntry, item: &Value) {
+    let list = |v: &Value| -> Vec<String> {
+        v.as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect()
+    };
+    if let Some(v) = item.get("matches").filter(|v| v.is_array()) {
+        slot.matches = list(v);
+    }
+    if let Some(v) = item.get("excludeMatches").filter(|v| v.is_array()) {
+        slot.exclude_matches = list(v);
+    }
+    if let Some(v) = item.get("includeGlobs").filter(|v| v.is_array()) {
+        slot.include_globs = list(v);
+    }
+    if let Some(v) = item.get("excludeGlobs").filter(|v| v.is_array()) {
+        slot.exclude_globs = list(v);
+    }
+    if let Some(s) = item.get("runAt").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        slot.run_at = s.into();
+    }
+    if let Some(b) = item.get("allFrames").and_then(Value::as_bool) {
+        slot.all_frames = b;
+    }
+    if let Some(s) = item.get("world").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        slot.world = s.into();
+    }
+    if let Some(v) = item.get("worldId").filter(|v| !v.is_null()) {
+        slot.world_id = v.as_str().filter(|s| !s.is_empty()).map(String::from);
+    }
+    if let Some(v) = item.get("js").filter(|v| v.is_array()) {
+        slot.js = normalize_user_script_js(v);
+    }
+}
+
+fn build_bookmark_tree(items: &[Value]) -> Value {
+    let mut bar_children: Vec<Value> = Vec::new();
+    let mut folder_pos: HashMap<String, usize> = HashMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        let id = item["id"].as_str().map(String::from).unwrap_or_else(|| (idx + 10).to_string());
+        let title = item["title"].as_str().unwrap_or("");
+        let url = item["url"].as_str().unwrap_or("");
+        let folder = item["folder"].as_str().unwrap_or("");
+        if folder.is_empty() {
+            let mut node = json!({
+                "id": id,
+                "parentId": "1",
+                "index": bar_children.len(),
+                "title": title,
+            });
+            if !url.is_empty() {
+                node["url"] = Value::String(url.to_string());
+            }
+            bar_children.push(node);
+        } else {
+            let folder_id = format!("folder:{folder}");
+            let pos = if let Some(&p) = folder_pos.get(folder) {
+                p
+            } else {
+                let p = bar_children.len();
+                bar_children.push(json!({
+                    "id": folder_id,
+                    "parentId": "1",
+                    "index": p,
+                    "title": folder,
+                    "children": [],
+                }));
+                folder_pos.insert(folder.to_string(), p);
+                p
+            };
+            if let Some(children) = bar_children[pos]["children"].as_array_mut() {
+                let mut node = json!({
+                    "id": id,
+                    "parentId": folder_id,
+                    "index": children.len(),
+                    "title": title,
+                });
+                if !url.is_empty() {
+                    node["url"] = Value::String(url.to_string());
+                }
+                children.push(node);
+            }
+        }
+    }
+    json!({
+        "id": "0",
+        "title": "",
+        "children": [{
+            "id": "1",
+            "parentId": "0",
+            "index": 0,
+            "title": "Bookmarks bar",
+            "children": bar_children,
+        }],
+    })
+}
+
+fn find_bookmark_node<'a>(node: &'a Value, id: &str) -> Option<&'a Value> {
+    if node["id"].as_str() == Some(id) {
+        return Some(node);
+    }
+    for child in node["children"].as_array().into_iter().flatten() {
+        if let Some(found) = find_bookmark_node(child, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn search_bookmarks(items: &[Value], args: &Value) -> Vec<Value> {
+    let (query_text, url_exact, title_exact) = if let Some(s) = args.as_str() {
+        (Some(s.to_ascii_lowercase()), None, None)
+    } else if let Some(s) = args["query"].as_str() {
+        (Some(s.to_ascii_lowercase()), args["url"].as_str(), args["title"].as_str())
+    } else {
+        (None, args["url"].as_str(), args["title"].as_str())
+    };
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            let title = item["title"].as_str().unwrap_or("");
+            let url = item["url"].as_str().unwrap_or("");
+            let q_ok = query_text.as_ref().is_none_or(|q| {
+                title.to_ascii_lowercase().contains(q) || url.to_ascii_lowercase().contains(q)
+            });
+            let u_ok = url_exact.is_none_or(|u| url == u);
+            let t_ok = title_exact.is_none_or(|t| title.eq_ignore_ascii_case(t));
+            q_ok && u_ok && t_ok
+        })
+        .map(|(idx, item)| {
+            let id = item["id"].as_str().map(String::from).unwrap_or_else(|| (idx + 10).to_string());
+            let folder = item["folder"].as_str().unwrap_or("");
+            let parent_id = if folder.is_empty() { "1".to_string() } else { format!("folder:{folder}") };
+            let mut node = json!({
+                "id": id,
+                "parentId": parent_id,
+                "index": item["index"].as_u64().unwrap_or(idx as u64),
+                "title": item["title"].as_str().unwrap_or(""),
+            });
+            if let Some(url) = item["url"].as_str().filter(|s| !s.is_empty()) {
+                node["url"] = Value::String(url.to_string());
+            }
+            node
+        })
+        .collect()
+}
+
+fn search_history(items: &[Value], args: &Value) -> Vec<Value> {
+    let text = args["text"].as_str().unwrap_or("").to_ascii_lowercase();
+    let start_time = args["startTime"].as_f64();
+    let end_time = args["endTime"].as_f64();
+    let max_results = args["maxResults"].as_u64().unwrap_or(100) as usize;
+    let mut out: Vec<Value> = items
+        .iter()
+        .filter(|item| {
+            let url = item["url"].as_str().unwrap_or("");
+            let title = item["title"].as_str().unwrap_or("");
+            let text_ok = text.is_empty()
+                || url.to_ascii_lowercase().contains(&text)
+                || title.to_ascii_lowercase().contains(&text);
+            let ts = item["lastVisitTime"].as_f64().unwrap_or(0.0);
+            let start_ok = start_time.is_none_or(|st| ts >= st);
+            let end_ok = end_time.is_none_or(|et| ts <= et);
+            text_ok && start_ok && end_ok
+        })
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| {
+        let ta = a["lastVisitTime"].as_f64().unwrap_or(0.0);
+        let tb = b["lastVisitTime"].as_f64().unwrap_or(0.0);
+        tb.total_cmp(&ta)
+    });
+    out.truncate(max_results);
+    out
+}
+
+fn search_downloads(items: &[Value], args: &Value) -> Vec<Value> {
+    let terms: Vec<String> = args["query"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let limit = args["limit"].as_u64().map(|l| l as usize).filter(|&l| l > 0);
+    let mut out: Vec<Value> = items
+        .iter()
+        .filter(|item| {
+            let url = item["url"].as_str().unwrap_or("");
+            let filename = item["filename"].as_str().unwrap_or("");
+            let url_low = url.to_ascii_lowercase();
+            let file_low = filename.to_ascii_lowercase();
+            args["id"].as_u64().is_none_or(|id| item["id"].as_u64() == Some(id))
+                && args["url"].as_str().is_none_or(|u| url == u)
+                && args["filename"].as_str().is_none_or(|f| filename == f)
+                && args["state"].as_str().is_none_or(|s| item["state"].as_str() == Some(s))
+                && args["paused"].as_bool().is_none_or(|p| item["paused"].as_bool() == Some(p))
+                && args["exists"].as_bool().is_none_or(|e| item["exists"].as_bool() == Some(e))
+                && terms.iter().all(|t| url_low.contains(t) || file_low.contains(t))
+        })
+        .cloned()
+        .collect();
+    if let Some(lim) = limit {
+        out.truncate(lim);
+    }
+    out
 }
 
 fn query_tabs(tabs: &[TabSnap], info: &Value) -> Vec<Value> {
@@ -1735,13 +2308,29 @@ pub fn match_pattern(pattern: &str, url: &str) -> bool {
     host_ok && glob_match(p_path, u_path.split('#').next().unwrap_or(u_path))
 }
 
-pub fn matches_content_script(rule: &ContentScriptRule, url: &str) -> bool {
-    let inc_match = rule.matches.iter().any(|p| match_pattern(p, url));
-    let inc_glob = rule.include_globs.is_empty() || rule.include_globs.iter().any(|g| glob_match(g, url));
+fn matches_url_rules(
+    matches: &[String],
+    exclude_matches: &[String],
+    include_globs: &[String],
+    exclude_globs: &[String],
+    url: &str,
+) -> bool {
+    let inc_match = matches.iter().any(|p| match_pattern(p, url));
+    let inc_glob = include_globs.is_empty() || include_globs.iter().any(|g| glob_match(g, url));
     inc_match
         && inc_glob
-        && !rule.exclude_matches.iter().any(|p| match_pattern(p, url))
-        && !rule.exclude_globs.iter().any(|g| glob_match(g, url))
+        && !exclude_matches.iter().any(|p| match_pattern(p, url))
+        && !exclude_globs.iter().any(|g| glob_match(g, url))
+}
+
+pub fn matches_content_script(rule: &ContentScriptRule, url: &str) -> bool {
+    matches_url_rules(
+        &rule.matches,
+        &rule.exclude_matches,
+        &rule.include_globs,
+        &rule.exclude_globs,
+        url,
+    )
 }
 
 fn registrable_domain(host: &str) -> &str {
@@ -2123,6 +2712,175 @@ mod tests {
         rt.sync(&[("ext_ctx".into(), ext_dir, false, false)]);
         assert!(rt.context_menus_for(false, false, false, "https://example.com/").is_empty());
         assert!(rt.context_menu_item("ext_ctx", "sel_item").is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn user_scripts_isolated_from_content_scripts_and_world_configs() {
+        let tmp = std::env::temp_dir().join(format!("madify-us-ext-{}", std::process::id()));
+        let ext_dir = tmp.join("ext_us");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"US","version":"1.0","permissions":["scripting","userScripts"]}"#,
+        ).unwrap();
+        std::fs::write(ext_dir.join("u2.js"), "window.__u2 = 2;").unwrap();
+
+        let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        rt.sync(&[("ext_us".into(), ext_dir.clone(), true, false)]);
+
+        rt.handle_rpc(
+            "ext_us",
+            "scripting.registerContentScripts",
+            json!([{"id":"cs1","matches":["https://example.com/*"],"js":["u2.js"]}]),
+            &mut |_| {},
+        ).unwrap();
+        rt.handle_rpc(
+            "ext_us",
+            "userScripts.register",
+            json!([
+                {
+                    "id": "u1",
+                    "matches": ["https://example.com/*"],
+                    "excludeMatches": ["https://example.com/skip/*"],
+                    "runAt": "document_start",
+                    "allFrames": true,
+                    "world": "USER_SCRIPT",
+                    "js": [{"code": "globalThis.a = 1;"}]
+                },
+                {
+                    "id": "u2",
+                    "matches": ["https://example.com/*"],
+                    "world": "MAIN",
+                    "js": [{"file": "u2.js"}]
+                }
+            ]),
+            &mut |_| {},
+        ).unwrap();
+
+        let cs = rt.handle_rpc("ext_us", "scripting.getRegisteredContentScripts", json!({}), &mut |_| {}).unwrap();
+        assert_eq!(cs.as_array().unwrap().len(), 1);
+        assert_eq!(cs[0]["id"], "cs1");
+
+        let us_all = rt.handle_rpc("ext_us", "userScripts.getScripts", json!({}), &mut |_| {}).unwrap();
+        assert_eq!(us_all.as_array().unwrap().len(), 2);
+        let us_one = rt.handle_rpc("ext_us", "userScripts.getScripts", json!({"ids":["u1"]}), &mut |_| {}).unwrap();
+        assert_eq!(us_one.as_array().unwrap().len(), 1);
+        assert_eq!(us_one[0]["excludeMatches"], json!(["https://example.com/skip/*"]));
+        assert_eq!(us_one[0]["runAt"], "document_start");
+        assert_eq!(us_one[0]["allFrames"], true);
+        assert_eq!(us_one[0]["world"], "USER_SCRIPT");
+        assert_eq!(us_one[0]["js"], json!([{"code": "globalThis.a = 1;"}]));
+
+        rt.handle_rpc(
+            "ext_us",
+            "userScripts.update",
+            json!([{"id":"u1","runAt":"document_end","js":[{"code":"globalThis.a = 2;"}]}]),
+            &mut |_| {},
+        ).unwrap();
+        let us_upd = rt.handle_rpc("ext_us", "userScripts.getScripts", json!({"ids":["u1"]}), &mut |_| {}).unwrap();
+        assert_eq!(us_upd[0]["runAt"], "document_end");
+        assert_eq!(us_upd[0]["matches"], json!(["https://example.com/*"]));
+        assert_eq!(us_upd[0]["excludeMatches"], json!(["https://example.com/skip/*"]));
+        assert_eq!(us_upd[0]["js"], json!([{"code": "globalThis.a = 2;"}]));
+
+        let matched_end = rt.scripts_for_url("https://example.com/ok", "document_end");
+        assert_eq!(matched_end.len(), 1);
+        assert_eq!(matched_end[0].world, "USER_SCRIPT");
+        assert_eq!(matched_end[0].js, vec!["globalThis.a = 2;"]);
+        assert!(rt.scripts_for_url("https://example.com/skip/x", "document_end").is_empty());
+
+        let matched_idle = rt.scripts_for_url("https://example.com/ok", "document_idle");
+        let main_s = matched_idle.iter().find(|m| m.world == "MAIN").unwrap();
+        assert_eq!(main_s.js, vec!["window.__u2 = 2;"]);
+
+        rt.handle_rpc("ext_us", "userScripts.configureWorld", json!({"csp":"script-src 'self'","messaging":true}), &mut |_| {}).unwrap();
+        rt.handle_rpc("ext_us", "userScripts.configureWorld", json!({"worldId":"alt","csp":"default-src 'none'","messaging":false}), &mut |_| {}).unwrap();
+        let worlds = rt.handle_rpc("ext_us", "userScripts.getWorldConfigurations", json!({}), &mut |_| {}).unwrap();
+        assert_eq!(worlds.as_array().unwrap().len(), 2);
+        assert_eq!(worlds[0]["csp"], "script-src 'self'");
+        assert_eq!(worlds[0]["messaging"], true);
+        assert_eq!(worlds[1]["worldId"], "alt");
+        rt.handle_rpc("ext_us", "userScripts.resetWorldConfiguration", json!({"worldId":"alt"}), &mut |_| {}).unwrap();
+        let worlds_after = rt.handle_rpc("ext_us", "userScripts.getWorldConfigurations", json!({}), &mut |_| {}).unwrap();
+        assert_eq!(worlds_after.as_array().unwrap().len(), 1);
+
+        rt.handle_rpc("ext_us", "userScripts.unregister", json!({"ids":["u1"]}), &mut |_| {}).unwrap();
+        assert_eq!(rt.handle_rpc("ext_us", "userScripts.getScripts", json!({}), &mut |_| {}).unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(rt.handle_rpc("ext_us", "scripting.getRegisteredContentScripts", json!({}), &mut |_| {}).unwrap().as_array().unwrap().len(), 1);
+
+        let rt2 = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        rt2.sync(&[("ext_us".into(), ext_dir, true, false)]);
+        assert_eq!(rt2.handle_rpc("ext_us", "userScripts.getScripts", json!({}), &mut |_| {}).unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(rt2.handle_rpc("ext_us", "userScripts.getWorldConfigurations", json!({}), &mut |_| {}).unwrap().as_array().unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bookmarks_history_and_downloads_rpcs() {
+        let tmp = std::env::temp_dir().join(format!("madify-bhd-ext-{}", std::process::id()));
+        let ext_dir = tmp.join("ext_bhd");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"BHD","version":"1.0","permissions":["bookmarks","history","downloads"]}"#,
+        ).unwrap();
+
+        let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+        rt.sync(&[("ext_bhd".into(), ext_dir, true, false)]);
+
+        rt.sync_bookmarks(vec![
+            json!({"id":"10","title":"Rust","url":"https://www.rust-lang.org/","folder":"","index":0}),
+            json!({"id":"11","title":"Docs","url":"https://docs.rs/","folder":"Dev","index":1}),
+        ]);
+        let tree = rt.handle_rpc("ext_bhd", "bookmarks.getTree", json!({}), &mut |_| {}).unwrap();
+        assert_eq!(tree[0]["id"], "0");
+        let bar = &tree[0]["children"][0]["children"];
+        assert_eq!(bar.as_array().unwrap().len(), 2);
+        assert_eq!(bar[1]["title"], "Dev");
+        let sub = rt.handle_rpc("ext_bhd", "bookmarks.getSubTree", json!({"id":"folder:Dev"}), &mut |_| {}).unwrap();
+        assert_eq!(sub[0]["children"][0]["title"], "Docs");
+        let found = rt.handle_rpc("ext_bhd", "bookmarks.search", json!("rust"), &mut |_| {}).unwrap();
+        assert_eq!(found.as_array().unwrap().len(), 1);
+        assert_eq!(found[0]["url"], "https://www.rust-lang.org/");
+        let mut cmds = Vec::new();
+        let created = rt.handle_rpc("ext_bhd", "bookmarks.create", json!({"title":"Example","url":"https://example.com/"}), &mut |c| cmds.push(c)).unwrap();
+        assert_eq!(created["title"], "Example");
+        assert!(cmds.iter().any(|c| matches!(c, HostCmd::BookmarkCreate { url, .. } if url == "https://example.com/")));
+        rt.handle_rpc("ext_bhd", "bookmarks.remove", json!({"id": created["id"]}), &mut |c| cmds.push(c)).unwrap();
+        assert!(cmds.iter().any(|c| matches!(c, HostCmd::BookmarkRemove { id } if Some(id.as_str()) == created["id"].as_str())));
+
+        rt.sync_history(vec![
+            json!({"id":"0","url":"https://a.example/","title":"Alpha","lastVisitTime":1000,"visitCount":1,"typedCount":0}),
+            json!({"id":"1","url":"https://b.example/","title":"Beta Docs","lastVisitTime":5000,"visitCount":2,"typedCount":0}),
+        ]);
+        let h1 = rt.handle_rpc("ext_bhd", "history.search", json!({"text":"docs"}), &mut |_| {}).unwrap();
+        assert_eq!(h1.as_array().unwrap().len(), 1);
+        assert_eq!(h1[0]["url"], "https://b.example/");
+        let h2 = rt.handle_rpc("ext_bhd", "history.search", json!({"startTime":2000}), &mut |_| {}).unwrap();
+        assert_eq!(h2.as_array().unwrap().len(), 1);
+        rt.handle_rpc("ext_bhd", "history.deleteUrl", json!({"url":"https://b.example/"}), &mut |c| cmds.push(c)).unwrap();
+        assert!(cmds.iter().any(|c| matches!(c, HostCmd::HistoryDeleteUrl { url } if url == "https://b.example/")));
+        rt.handle_rpc("ext_bhd", "history.deleteAll", json!({}), &mut |c| cmds.push(c)).unwrap();
+        assert!(cmds.iter().any(|c| matches!(c, HostCmd::HistoryDeleteAll)));
+        assert!(rt.handle_rpc("ext_bhd", "history.search", json!({}), &mut |_| {}).unwrap().as_array().unwrap().is_empty());
+
+        rt.sync_downloads(vec![
+            json!({"id":0,"url":"https://dl.example/a.zip","filename":"a.zip","state":"in_progress","paused":false,"exists":false}),
+            json!({"id":1,"url":"https://dl.example/b.pdf","filename":"b.pdf","state":"complete","paused":false,"exists":true}),
+        ]);
+        let d1 = rt.handle_rpc("ext_bhd", "downloads.search", json!({"state":"in_progress","query":["zip"]}), &mut |_| {}).unwrap();
+        assert_eq!(d1.as_array().unwrap().len(), 1);
+        assert_eq!(d1[0]["filename"], "a.zip");
+        rt.handle_rpc("ext_bhd", "downloads.pause", json!({"downloadId":0}), &mut |c| cmds.push(c)).unwrap();
+        rt.handle_rpc("ext_bhd", "downloads.resume", json!({"downloadId":0}), &mut |c| cmds.push(c)).unwrap();
+        rt.handle_rpc("ext_bhd", "downloads.cancel", json!({"downloadId":0}), &mut |c| cmds.push(c)).unwrap();
+        let acts: Vec<(u64, u8)> = cmds.iter().filter_map(|c| match c { HostCmd::DownloadAct { id, act } => Some((*id, *act)), _ => None }).collect();
+        assert_eq!(acts, vec![(0, 1), (0, 2), (0, 3)]);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

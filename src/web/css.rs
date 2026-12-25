@@ -99,6 +99,37 @@ pub enum CursorKind {
     NotAllowed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Visibility {
+    Visible,
+    Hidden,
+    Collapse,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectFit {
+    Fill,
+    Contain,
+    Cover,
+    None,
+    ScaleDown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BgSize {
+    Auto,
+    Cover,
+    Contain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BgRepeat {
+    Repeat,
+    NoRepeat,
+    RepeatX,
+    RepeatY,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SizeVal {
     Auto,
@@ -264,6 +295,10 @@ impl Color {
     pub fn is_visible(self) -> bool {
         self.a > 0
     }
+
+    pub fn to_hex(&self) -> String {
+        format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -291,7 +326,14 @@ pub struct ComputedStyle {
     pub padding: Edges,
     pub border_width: Edges,
     pub border_color: Color,
+    pub border_colors: [Color; 4],
     pub border_radius: f32,
+    pub visibility: Visibility,
+    pub object_fit: ObjectFit,
+    pub text_overflow_ellipsis: bool,
+    pub aspect_ratio: Option<f32>,
+    pub background_size: BgSize,
+    pub background_repeat: BgRepeat,
     pub width: SizeVal,
     pub max_width: SizeVal,
     pub min_width: SizeVal,
@@ -370,7 +412,14 @@ impl Default for ComputedStyle {
             padding: Edges::default(),
             border_width: Edges::default(),
             border_color: Color { r: 200, g: 200, b: 200, a: 255 },
+            border_colors: [Color::TRANSPARENT; 4],
             border_radius: 0.0,
+            visibility: Visibility::Visible,
+            object_fit: ObjectFit::Fill,
+            text_overflow_ellipsis: false,
+            aspect_ratio: None,
+            background_size: BgSize::Auto,
+            background_repeat: BgRepeat::Repeat,
             width: SizeVal::Auto,
             max_width: SizeVal::Auto,
             min_width: SizeVal::Auto,
@@ -438,6 +487,7 @@ impl ComputedStyle {
             text_align: parent.text_align,
             text_deco: parent.text_deco,
             white_space: parent.white_space,
+            visibility: parent.visibility,
             cursor: parent.cursor,
             vars: parent.vars.clone(),
             ..Self::default()
@@ -483,6 +533,7 @@ pub struct CssSheet {
     pub rules: Vec<(Option<String>, Rule)>,
     pub font_faces: Vec<FontFaceRule>,
     pub layer_order: Vec<String>,
+    pub imports: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -551,6 +602,28 @@ fn register_layer(order: &mut Vec<String>, full_name: &str) {
     order.push(full_name.to_string());
 }
 
+fn parse_import_url(header: &str) -> Option<String> {
+    if header.len() < 7 || !header[..7].eq_ignore_ascii_case("@import") {
+        return None;
+    }
+    let rest = header[7..].trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let url = if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("url(") {
+        let inner = &rest[4..];
+        let end = find_matching_paren(inner)?;
+        unquote(inner[..end].trim()).trim().to_string()
+    } else if rest.starts_with('"') || rest.starts_with('\'') {
+        let q = rest.as_bytes()[0] as char;
+        let end = rest[1..].find(q)?;
+        rest[1..1 + end].trim().to_string()
+    } else {
+        return None;
+    };
+    (!url.is_empty()).then_some(url)
+}
+
 fn parse_layer_header(header: &str) -> Option<&str> {
     if header.len() < 6 || !header[..6].eq_ignore_ascii_case("@layer") {
         return None;
@@ -615,6 +688,8 @@ fn parse_block(
                         register_layer(&mut sheet.layer_order, &full);
                     }
                 }
+            } else if let Some(url) = parse_import_url(header) {
+                sheet.imports.push(url);
             }
             i += 1;
             continue;
@@ -976,14 +1051,18 @@ fn apply_decl_batch(
 ) {
     for d in batch {
         if d.prop == "font-size" {
-            let resolved = resolve_vars(&d.val, &st.vars, 0).unwrap_or_default();
+            let Some(resolved) = resolve_vars(&d.val, &st.vars, 0) else {
+                continue;
+            };
             apply_decl(st, &d.prop, &resolved, parent_style, parent_style.font_size, root_fs, vw, vh);
         }
     }
     let elem_em = st.font_size;
     for d in batch {
         if !d.prop.starts_with("--") && d.prop != "font-size" {
-            let resolved = resolve_vars(&d.val, &st.vars, 0).unwrap_or_default();
+            let Some(resolved) = resolve_vars(&d.val, &st.vars, 0) else {
+                continue;
+            };
             apply_decl(st, &d.prop, &resolved, parent_style, elem_em, root_fs, vw, vh);
         }
     }
@@ -1096,7 +1175,13 @@ pub fn compute_pseudo_styles(
             let ordered: Vec<&Decl> = matched.iter().map(|(_, _, d)| *d).collect();
             for d in &ordered {
                 if d.prop.starts_with("--") {
-                    st.vars.insert(d.prop.clone(), d.val.clone());
+                    if var_refs_name(&d.val, &d.prop) {
+                        if let Some(resolved) = resolve_vars(&d.val, &parent_style.vars, 0) {
+                            st.vars.insert(d.prop.clone(), resolved);
+                        }
+                    } else {
+                        st.vars.insert(d.prop.clone(), d.val.clone());
+                    }
                 }
             }
             apply_decl_batch(&mut st, &ordered, parent_style, root_fs, vw, vh);
@@ -1212,7 +1297,13 @@ fn compute_node(
 
         for d in ua_normal.iter().chain(after_pres.iter()) {
             if d.prop.starts_with("--") {
-                st.vars.insert(d.prop.clone(), d.val.clone());
+                if var_refs_name(&d.val, &d.prop) {
+                    if let Some(resolved) = resolve_vars(&d.val, &parent_style.vars, 0) {
+                        st.vars.insert(d.prop.clone(), resolved);
+                    }
+                } else {
+                    st.vars.insert(d.prop.clone(), d.val.clone());
+                }
             }
         }
 
@@ -1229,14 +1320,20 @@ fn compute_node(
     styles[id.0] = st;
 
     if let Some(sr) = doc.nodes[id.0].shadow_root {
+        let shadow_sheets: Vec<CssSheet> = doc
+            .shadow_styles(sr)
+            .into_iter()
+            .map(|s| parse_css(&s))
+            .collect();
+        let shadow_layers = build_layer_map(&shadow_sheets);
         styles[sr.0] = ComputedStyle::inherit_from(&styles[id.0]);
         for &child in &doc.nodes[sr.0].children {
             compute_node(
                 doc,
                 child,
                 ua,
-                sheets,
-                layer_map,
+                &shadow_sheets,
+                &shadow_layers,
                 dark,
                 vw,
                 vh,
@@ -1290,6 +1387,29 @@ fn apply_presentational_attrs(doc: &Document, id: NodeId, st: &mut ComputedStyle
     }
 }
 
+fn var_refs_name(val: &str, name: &str) -> bool {
+    let bytes = val.as_bytes();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        let prev_is_ident = i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'-' | b'_'));
+        if !prev_is_ident && bytes[i..i + 4].eq_ignore_ascii_case(b"var(") {
+            if let Some(end) = find_matching_paren(&val[i + 4..]) {
+                let inner = &val[i + 4..i + 4 + end];
+                let (vname, fallback) = split_first_top_level_comma(inner);
+                if vname.trim() == name || fallback.is_some_and(|fb| var_refs_name(fb, name)) {
+                    return true;
+                }
+                i += 4 + end + 1;
+                continue;
+            }
+        }
+        let ch = val[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    false
+}
+
 fn resolve_vars(val: &str, vars: &HashMap<String, String>, depth: u8) -> Option<String> {
     if depth >= 16 {
         return None;
@@ -1316,14 +1436,7 @@ fn resolve_vars(val: &str, vars: &HashMap<String, String>, depth: u8) -> Option<
                     None => None,
                 }
                 .or_else(|| fallback.and_then(|fb| resolve_vars(fb.trim(), vars, depth + 1)));
-                let Some(rep) = replaced else {
-                    if depth > 0 {
-                        return None;
-                    }
-                    i += 4 + end + 1;
-                    changed = true;
-                    continue;
-                };
+                let rep = replaced?;
                 out.push_str(&rep);
                 i += 4 + end + 1;
                 changed = true;
@@ -1517,6 +1630,7 @@ fn is_inherited_prop(prop: &str) -> bool {
             | "text-decoration"
             | "text-decoration-line"
             | "white-space"
+            | "visibility"
             | "cursor"
     )
 }
@@ -1567,6 +1681,12 @@ fn copy_prop(st: &mut ComputedStyle, prop: &str, src: &ComputedStyle) {
         }
         "background-color" => st.background = src.background,
         "background-image" => st.background_image = src.background_image.clone(),
+        "background-size" => st.background_size = src.background_size,
+        "background-repeat" => st.background_repeat = src.background_repeat,
+        "visibility" => st.visibility = src.visibility,
+        "object-fit" => st.object_fit = src.object_fit,
+        "text-overflow" => st.text_overflow_ellipsis = src.text_overflow_ellipsis,
+        "aspect-ratio" => st.aspect_ratio = src.aspect_ratio,
         "box-shadow" => st.box_shadows = src.box_shadows.clone(),
         "content" => st.content = src.content.clone(),
         "font-size" => st.font_size = src.font_size,
@@ -1607,12 +1727,44 @@ fn copy_prop(st: &mut ComputedStyle, prop: &str, src: &ComputedStyle) {
         "border" => {
             st.border_width = src.border_width;
             st.border_color = src.border_color;
+            st.border_colors = src.border_colors;
         }
-        "border-top" => st.border_width.top = src.border_width.top,
-        "border-right" => st.border_width.right = src.border_width.right,
-        "border-bottom" => st.border_width.bottom = src.border_width.bottom,
-        "border-left" => st.border_width.left = src.border_width.left,
-        "border-color" => st.border_color = src.border_color,
+        "border-top" => {
+            st.border_width.top = src.border_width.top;
+            st.border_colors[0] = src.border_colors[0];
+        }
+        "border-right" => {
+            st.border_width.right = src.border_width.right;
+            st.border_colors[1] = src.border_colors[1];
+        }
+        "border-bottom" => {
+            st.border_width.bottom = src.border_width.bottom;
+            st.border_colors[2] = src.border_colors[2];
+        }
+        "border-left" => {
+            st.border_width.left = src.border_width.left;
+            st.border_colors[3] = src.border_colors[3];
+        }
+        "border-color" => {
+            st.border_color = src.border_color;
+            st.border_colors = src.border_colors;
+        }
+        "border-top-color" => {
+            st.border_colors[0] = src.border_colors[0];
+            st.border_color = src.border_colors[0];
+        }
+        "border-right-color" => {
+            st.border_colors[1] = src.border_colors[1];
+            st.border_color = src.border_colors[1];
+        }
+        "border-bottom-color" => {
+            st.border_colors[2] = src.border_colors[2];
+            st.border_color = src.border_colors[2];
+        }
+        "border-left-color" => {
+            st.border_colors[3] = src.border_colors[3];
+            st.border_color = src.border_colors[3];
+        }
         "border-radius" => st.border_radius = src.border_radius,
         "width" => {
             st.width = src.width;
@@ -1840,6 +1992,40 @@ fn apply_decl(
                 st.background_image = img;
             }
         }
+        "background-size" => {
+            st.background_size = match vl.as_str() {
+                "cover" => BgSize::Cover,
+                "contain" => BgSize::Contain,
+                _ => BgSize::Auto,
+            };
+        }
+        "background-repeat" => {
+            if let Some(rep) = parse_bg_repeat(&vl) {
+                st.background_repeat = rep;
+            }
+        }
+        "visibility" => {
+            st.visibility = match vl.as_str() {
+                "hidden" => Visibility::Hidden,
+                "collapse" => Visibility::Collapse,
+                _ => Visibility::Visible,
+            };
+        }
+        "object-fit" => {
+            st.object_fit = match vl.as_str() {
+                "contain" => ObjectFit::Contain,
+                "cover" => ObjectFit::Cover,
+                "none" => ObjectFit::None,
+                "scale-down" => ObjectFit::ScaleDown,
+                _ => ObjectFit::Fill,
+            };
+        }
+        "text-overflow" => {
+            st.text_overflow_ellipsis = vl == "ellipsis";
+        }
+        "aspect-ratio" => {
+            st.aspect_ratio = parse_aspect_ratio(&vl);
+        }
         "background" => {
             if vl == "none" || vl == "transparent" {
                 st.background = Color::TRANSPARENT;
@@ -1847,11 +2033,18 @@ fn apply_decl(
             } else {
                 let mut found_color = None;
                 let mut found_image = None;
+                let mut found_repeat = None;
                 for layer in split_top_level(v, ',') {
                     for tok in split_ws_top_level(layer) {
                         if found_image.is_none() {
                             if let Some(img) = parse_background_image_token(tok, st.color) {
                                 found_image = Some(img);
+                                continue;
+                            }
+                        }
+                        if found_repeat.is_none() {
+                            if let Some(rep) = parse_bg_repeat(&tok.to_ascii_lowercase()) {
+                                found_repeat = Some(rep);
                                 continue;
                             }
                         }
@@ -1865,6 +2058,9 @@ fn apply_decl(
                 if found_color.is_some() || found_image.is_some() {
                     st.background = found_color.unwrap_or(Color::TRANSPARENT);
                     st.background_image = found_image.unwrap_or(BackgroundImage::None);
+                }
+                if let Some(rep) = found_repeat {
+                    st.background_repeat = rep;
                 }
             }
         }
@@ -1998,6 +2194,7 @@ fn apply_decl(
             st.border_width = Edges { top: w, right: w, bottom: w, left: w };
             if let Some(col) = c {
                 st.border_color = col;
+                st.border_colors = [col; 4];
             }
         }
         "border-top" => {
@@ -2005,6 +2202,7 @@ fn apply_decl(
             st.border_width.top = w;
             if let Some(col) = c {
                 st.border_color = col;
+                st.border_colors[0] = col;
             }
         }
         "border-right" => {
@@ -2012,6 +2210,7 @@ fn apply_decl(
             st.border_width.right = w;
             if let Some(col) = c {
                 st.border_color = col;
+                st.border_colors[1] = col;
             }
         }
         "border-bottom" => {
@@ -2019,6 +2218,7 @@ fn apply_decl(
             st.border_width.bottom = w;
             if let Some(col) = c {
                 st.border_color = col;
+                st.border_colors[2] = col;
             }
         }
         "border-left" => {
@@ -2026,10 +2226,55 @@ fn apply_decl(
             st.border_width.left = w;
             if let Some(col) = c {
                 st.border_color = col;
+                st.border_colors[3] = col;
             }
         }
         "border-color" => {
+            let cols: Vec<Color> = split_ws_top_level(v)
+                .into_iter()
+                .filter_map(|t| parse_color_with_current(t, st.color))
+                .collect();
+            match cols.as_slice() {
+                [a] => {
+                    st.border_colors = [*a; 4];
+                    st.border_color = *a;
+                }
+                [tb, lr] => {
+                    st.border_colors = [*tb, *lr, *tb, *lr];
+                    st.border_color = *tb;
+                }
+                [t, lr, b] => {
+                    st.border_colors = [*t, *lr, *b, *lr];
+                    st.border_color = *t;
+                }
+                [t, r, b, l, ..] => {
+                    st.border_colors = [*t, *r, *b, *l];
+                    st.border_color = *t;
+                }
+                [] => {}
+            }
+        }
+        "border-top-color" => {
             if let Some(c) = parse_color_with_current(v, st.color) {
+                st.border_colors[0] = c;
+                st.border_color = c;
+            }
+        }
+        "border-right-color" => {
+            if let Some(c) = parse_color_with_current(v, st.color) {
+                st.border_colors[1] = c;
+                st.border_color = c;
+            }
+        }
+        "border-bottom-color" => {
+            if let Some(c) = parse_color_with_current(v, st.color) {
+                st.border_colors[2] = c;
+                st.border_color = c;
+            }
+        }
+        "border-left-color" => {
+            if let Some(c) = parse_color_with_current(v, st.color) {
+                st.border_colors[3] = c;
                 st.border_color = c;
             }
         }
@@ -2166,6 +2411,32 @@ fn parse_align(vl: &str) -> AlignItems {
         "flex-end" | "end" => AlignItems::End,
         _ => AlignItems::Stretch,
     }
+}
+
+fn parse_bg_repeat(vl: &str) -> Option<BgRepeat> {
+    match vl {
+        "no-repeat" => Some(BgRepeat::NoRepeat),
+        "repeat-x" => Some(BgRepeat::RepeatX),
+        "repeat-y" => Some(BgRepeat::RepeatY),
+        "repeat" => Some(BgRepeat::Repeat),
+        _ => None,
+    }
+}
+
+fn parse_aspect_ratio(vl: &str) -> Option<f32> {
+    if vl == "auto" {
+        return None;
+    }
+    if let Some((a, b)) = vl.split_once('/') {
+        let num = a.trim().parse::<f32>().ok()?;
+        let den = b.trim().parse::<f32>().ok()?;
+        if num.is_finite() && den.is_finite() && num > 0.0 && den > 0.0 {
+            return Some(num / den);
+        }
+        return None;
+    }
+    let ratio = vl.parse::<f32>().ok()?;
+    (ratio.is_finite() && ratio > 0.0).then_some(ratio)
 }
 
 fn parse_overflow(vl: &str) -> Overflow {
@@ -2878,7 +3149,32 @@ impl<'a> CalcParser<'a> {
         if self.pos >= b.len() {
             return None;
         }
+        let sign = if b[self.pos] == b'-' {
+            self.pos += 1;
+            self.skip_ws();
+            -1.0
+        } else if b[self.pos] == b'+' {
+            self.pos += 1;
+            self.skip_ws();
+            1.0
+        } else {
+            1.0
+        };
+        let b = self.s.as_bytes();
+        if self.pos >= b.len() {
+            return None;
+        }
         let rest = &self.s[self.pos..];
+        let negate = |p: ParsedCalc, s: f32| -> ParsedCalc {
+            if s < 0.0 {
+                ParsedCalc {
+                    expr: CalcExpr::Mul(Box::new(p.expr), -1.0),
+                    scalar: p.scalar.map(|v| -v),
+                }
+            } else {
+                p
+            }
+        };
         if rest.starts_with("calc(") {
             self.pos += 5;
             let val = self.parse_expr()?;
@@ -2887,23 +3183,29 @@ impl<'a> CalcParser<'a> {
                 return None;
             }
             self.pos += 1;
-            return Some(val);
+            return Some(negate(val, sign));
         }
         if rest.starts_with("min(") {
             self.pos += 4;
             let args = self.parse_arg_list()?;
-            return (!args.is_empty()).then_some(ParsedCalc {
-                expr: CalcExpr::Min(args),
-                scalar: None,
-            });
+            return (!args.is_empty()).then_some(negate(
+                ParsedCalc {
+                    expr: CalcExpr::Min(args),
+                    scalar: None,
+                },
+                sign,
+            ));
         }
         if rest.starts_with("max(") {
             self.pos += 4;
             let args = self.parse_arg_list()?;
-            return (!args.is_empty()).then_some(ParsedCalc {
-                expr: CalcExpr::Max(args),
-                scalar: None,
-            });
+            return (!args.is_empty()).then_some(negate(
+                ParsedCalc {
+                    expr: CalcExpr::Max(args),
+                    scalar: None,
+                },
+                sign,
+            ));
         }
         if rest.starts_with("clamp(") {
             self.pos += 6;
@@ -2914,10 +3216,13 @@ impl<'a> CalcParser<'a> {
             let hi = args.pop()?;
             let val = args.pop()?;
             let lo = args.pop()?;
-            return Some(ParsedCalc {
-                expr: CalcExpr::Clamp(Box::new(lo), Box::new(val), Box::new(hi)),
-                scalar: None,
-            });
+            return Some(negate(
+                ParsedCalc {
+                    expr: CalcExpr::Clamp(Box::new(lo), Box::new(val), Box::new(hi)),
+                    scalar: None,
+                },
+                sign,
+            ));
         }
         if b[self.pos] == b'(' {
             self.pos += 1;
@@ -2927,17 +3232,8 @@ impl<'a> CalcParser<'a> {
                 return None;
             }
             self.pos += 1;
-            return Some(val);
+            return Some(negate(val, sign));
         }
-        let sign = if b[self.pos] == b'-' {
-            self.pos += 1;
-            -1.0
-        } else if b[self.pos] == b'+' {
-            self.pos += 1;
-            1.0
-        } else {
-            1.0
-        };
         let start = self.pos;
         while self.pos < b.len() && (b[self.pos].is_ascii_digit() || b[self.pos] == b'.') {
             self.pos += 1;
@@ -2975,6 +3271,10 @@ impl<'a> CalcParser<'a> {
                 expr: CalcExpr::Px(num * self.em),
                 scalar: None,
             }),
+            "ch" => Some(ParsedCalc {
+                expr: CalcExpr::Px(num * 0.5 * self.em),
+                scalar: None,
+            }),
             "pt" => Some(ParsedCalc {
                 expr: CalcExpr::Px(num * 96.0 / 72.0),
                 scalar: None,
@@ -2983,8 +3283,16 @@ impl<'a> CalcParser<'a> {
                 expr: CalcExpr::Px(num * self.vw / 100.0),
                 scalar: None,
             }),
-            "vh" => Some(ParsedCalc {
+            "vh" | "dvh" | "svh" | "lvh" => Some(ParsedCalc {
                 expr: CalcExpr::Px(num * self.vh / 100.0),
+                scalar: None,
+            }),
+            "vmin" => Some(ParsedCalc {
+                expr: CalcExpr::Px(num * self.vw.min(self.vh) / 100.0),
+                scalar: None,
+            }),
+            "vmax" => Some(ParsedCalc {
+                expr: CalcExpr::Px(num * self.vw.max(self.vh) / 100.0),
                 scalar: None,
             }),
             _ => None,
@@ -3029,8 +3337,20 @@ pub fn parse_len(s: &str, em: f32, rem: f32, vw: f32, vh: f32) -> Option<f32> {
     if let Some(n) = t.strip_suffix("em") {
         return n.trim().parse::<f32>().ok().map(|v| v * em);
     }
+    if let Some(n) = t.strip_suffix("ch") {
+        return n.trim().parse::<f32>().ok().map(|v| v * 0.5 * em);
+    }
     if let Some(n) = t.strip_suffix("pt") {
         return n.trim().parse::<f32>().ok().map(|v| v * 96.0 / 72.0);
+    }
+    if let Some(n) = t.strip_suffix("dvh").or_else(|| t.strip_suffix("svh")).or_else(|| t.strip_suffix("lvh")) {
+        return n.trim().parse::<f32>().ok().map(|v| v * vh / 100.0);
+    }
+    if let Some(n) = t.strip_suffix("vmin") {
+        return n.trim().parse::<f32>().ok().map(|v| v * vw.min(vh) / 100.0);
+    }
+    if let Some(n) = t.strip_suffix("vmax") {
+        return n.trim().parse::<f32>().ok().map(|v| v * vw.max(vh) / 100.0);
     }
     if let Some(n) = t.strip_suffix("vw") {
         return n.trim().parse::<f32>().ok().map(|v| v * vw / 100.0);
@@ -3493,5 +3813,74 @@ mod tests {
         let s2 = compute_styles(&doc, &[unlayered_sheet], false, 800.0, 600.0, None, None);
         assert_eq!(s2[host.0].color, Color { r: 50, g: 60, b: 70, a: 255 });
         assert_eq!(s2[host.0].background, Color { r: 90, g: 90, b: 90, a: 255 });
+    }
+
+    #[test]
+    fn wave3a_props_vars_imports_calc_and_shadow_scoping() {
+        let mut doc = html::parse_html(
+            r#"<html><body>
+            <div id="p"><div id="c"></div></div>
+            <div id="b"></div>
+            <div id="host"></div>
+            </body></html>"#,
+        );
+        let host = doc.get_element_by_id("host").unwrap();
+        let sr = doc.attach_shadow(host, true).unwrap();
+        let s_style = doc.create_element("style", vec![]);
+        let s_css = doc.create_text(".inner { color: #00ff00; }");
+        doc.append_child(s_style, s_css);
+        doc.append_child(sr, s_style);
+        let inner = doc.create_element("span", vec![("class".into(), "inner outer".into())]);
+        doc.append_child(sr, inner);
+
+        let sheet = parse_css(
+            r#"
+            @import url("base.css");
+            @import 'theme.css';
+            #p { --x: 10px; visibility: hidden; }
+            #c {
+                --x: calc(var(--x) + 1px);
+                width: var(--x);
+                margin: 10px var(--missing);
+                object-fit: cover;
+                text-overflow: ellipsis;
+                aspect-ratio: 16 / 9;
+                background-size: contain;
+                background-repeat: repeat-x;
+                border-color: red green blue;
+                border-left-color: #112233;
+            }
+            #b { border-color: #010203; }
+            .outer { color: #ff0000; }
+            "#,
+        );
+        assert_eq!(sheet.imports, vec!["base.css", "theme.css"]);
+        let styles = compute_styles(&doc, &[sheet], false, 800.0, 600.0, None, None);
+
+        let c = &styles[doc.get_element_by_id("c").unwrap().0];
+        assert_eq!(c.visibility, Visibility::Hidden);
+        assert_eq!(c.width, SizeVal::Px(11.0));
+        assert_eq!(c.margin.top, 0.0);
+        assert_eq!(c.object_fit, ObjectFit::Cover);
+        assert!(c.text_overflow_ellipsis);
+        assert!((c.aspect_ratio.unwrap() - 16.0 / 9.0).abs() < 0.001);
+        assert_eq!(c.background_size, BgSize::Contain);
+        assert_eq!(c.background_repeat, BgRepeat::RepeatX);
+        assert_eq!(c.border_colors[0], parse_color("red").unwrap());
+        assert_eq!(c.border_colors[1], parse_color("green").unwrap());
+        assert_eq!(c.border_colors[2], parse_color("blue").unwrap());
+        assert_eq!(c.border_colors[3], Color { r: 0x11, g: 0x22, b: 0x33, a: 255 });
+        assert_eq!(c.border_colors[3].to_hex(), "#112233");
+
+        let b = &styles[doc.get_element_by_id("b").unwrap().0];
+        assert_eq!(b.border_colors, [Color { r: 1, g: 2, b: 3, a: 255 }; 4]);
+        assert_eq!(b.border_color, Color { r: 1, g: 2, b: 3, a: 255 });
+
+        assert_eq!(parse_calc_expr("calc(-(10px + 20px))", 16.0, 16.0, 800.0, 600.0).unwrap().eval(0.0), -30.0);
+        assert_eq!(parse_calc_expr("calc(10vmin + 4ch)", 16.0, 16.0, 800.0, 600.0).unwrap().eval(0.0), 92.0);
+        assert_eq!(parse_calc_expr("calc(10vmax + 50dvh)", 16.0, 16.0, 800.0, 600.0).unwrap().eval(0.0), 380.0);
+
+        let si = &styles[inner.0];
+        assert_eq!(si.color, Color { r: 0, g: 255, b: 0, a: 255 });
     }
 }

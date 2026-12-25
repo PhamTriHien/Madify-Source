@@ -46,6 +46,7 @@ const PIXEL_FORMAT_32BPP_PARGB: i32 = 11 | (32 << 8) | 0x0004_0000 | 0x0008_0000
 const MAX_WOFF_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SFNT_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RASTER_DIM: u32 = 2048;
+const MAX_DWRITE_FORMATS: usize = 256;
 
 const IID_IDWRITE_FACTORY: GUID = GUID::from_u128(0xb859ee5a_d838_4b5b_a2e8_1adc7d93db48);
 const IID_IDWRITE_FACTORY5: GUID = GUID::from_u128(0x958db99a_be2a_4f09_af7d_65189803d1d3);
@@ -582,6 +583,10 @@ impl DWriteTextMeasurer {
         })
     }
 
+    pub fn clear_cache(&mut self) {
+        self.formats.get_mut().clear();
+    }
+
     fn get_or_create_format(
         &self,
         family: &str,
@@ -632,7 +637,11 @@ impl DWriteTextMeasurer {
             fmt
         };
         let raw = fmt.as_ptr();
-        self.formats.borrow_mut().insert(key, fmt);
+        let mut formats = self.formats.borrow_mut();
+        if formats.len() >= MAX_DWRITE_FORMATS {
+            formats.clear();
+        }
+        formats.insert(key, fmt);
         Some(raw)
     }
 }
@@ -806,9 +815,9 @@ impl D2dGpuContext {
         }
     }
 
-    fn render_offscreen<F>(&self, width: u32, height: u32, draw: F) -> Result<Vec<u32>, i32>
+    fn render_offscreen<F>(&self, width: u32, height: u32, mut draw: F) -> Result<Vec<u32>, i32>
     where
-        F: FnOnce(*mut c_void) -> bool,
+        F: FnMut(*mut c_void) -> bool,
     {
         let fmt = D2D1PixelFormat {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -911,31 +920,232 @@ impl D2dGpuContext {
     }
 }
 
-fn with_d2d_gpu<F>(width: u32, height: u32, draw: F) -> Option<Vec<u32>>
+thread_local! {
+    static D2D_TLS_CTX: RefCell<Option<D2dGpuContext>> = const { RefCell::new(None) };
+}
+
+pub fn shutdown_d2d_tls() {
+    D2D_TLS_CTX.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+fn with_d2d_gpu<F>(width: u32, height: u32, mut draw: F) -> Option<Vec<u32>>
 where
-    F: FnOnce(*mut c_void) -> bool,
+    F: FnMut(*mut c_void) -> bool,
 {
-    thread_local! {
-        static CTX: RefCell<Option<D2dGpuContext>> = const { RefCell::new(None) };
-    }
-    CTX.with(|slot| {
-        if slot.borrow().is_none() {
-            *slot.borrow_mut() = D2dGpuContext::create();
-        }
-        let res = slot
-            .borrow()
-            .as_ref()?
-            .render_offscreen(width, height, draw);
-        match res {
-            Ok(px) => Some(px),
-            Err(hr) => {
-                if hr == D2DERR_RECREATE_TARGET {
+    D2D_TLS_CTX.with(|slot| {
+        for attempt in 0..2 {
+            if slot.borrow().is_none() {
+                *slot.borrow_mut() = D2dGpuContext::create();
+            }
+            let res = slot
+                .borrow()
+                .as_ref()?
+                .render_offscreen(width, height, &mut draw);
+            match res {
+                Ok(px) => return Some(px),
+                Err(hr) if hr == D2DERR_RECREATE_TARGET && attempt == 0 => {
                     *slot.borrow_mut() = None;
                 }
-                None
+                Err(hr) => {
+                    if hr == D2DERR_RECREATE_TARGET {
+                        *slot.borrow_mut() = None;
+                    }
+                    return None;
+                }
             }
         }
+        None
     })
+}
+
+fn parse_svg_length(val: &str) -> Option<f64> {
+    let trimmed = val.trim();
+    let num = if trimmed.len() >= 2 && trimmed[trimmed.len() - 2..].eq_ignore_ascii_case("px") {
+        trimmed[..trimmed.len() - 2].trim_end()
+    } else {
+        trimmed
+    };
+    let parsed: f64 = num.parse().ok()?;
+    (parsed.is_finite() && parsed > 0.0).then_some(parsed)
+}
+
+fn find_root_svg_open_tag(xml: &str) -> Option<(usize, usize)> {
+    let bytes = xml.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            let end = xml[i + 4..].find("-->")?;
+            i = i + 4 + end + 3;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<?") {
+            let end = xml[i + 2..].find("?>")?;
+            i = i + 2 + end + 2;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!") {
+            let mut j = i + 2;
+            let mut bracket_depth = 0usize;
+            let mut quote: Option<u8> = None;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else {
+                    match b {
+                        b'"' | b'\'' => quote = Some(b),
+                        b'[' => bracket_depth += 1,
+                        b']' if bracket_depth > 0 => bracket_depth -= 1,
+                        b'>' if bracket_depth == 0 => break,
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+            if j >= bytes.len() {
+                return None;
+            }
+            i = j + 1;
+            continue;
+        }
+        let after_lt = i + 1;
+        if bytes.len() < after_lt + 3 || !bytes[after_lt..after_lt + 3].eq_ignore_ascii_case(b"svg")
+        {
+            return None;
+        }
+        let next = bytes.get(after_lt + 3).copied();
+        if !matches!(next, Some(b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>')) {
+            return None;
+        }
+        let mut j = after_lt + 3;
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                return Some((i, j + 1));
+            }
+            j += 1;
+        }
+        return None;
+    }
+    None
+}
+
+fn normalize_svg_viewport(xml: &str, target_w: u32, target_h: u32) -> String {
+    let Some((tag_start, tag_end)) = find_root_svg_open_tag(xml) else {
+        return xml.to_string();
+    };
+    let tag = &xml[tag_start..tag_end];
+    let inner_end = if tag.ends_with("/>") {
+        tag.len() - 2
+    } else {
+        tag.len() - 1
+    };
+    let close_delim = &tag[inner_end..];
+    let bytes = tag.as_bytes();
+    let mut pos = 4; // skip "<svg"
+    let mut remove_spans: Vec<(usize, usize)> = Vec::new();
+    let mut raw_width: Option<&str> = None;
+    let mut raw_height: Option<&str> = None;
+    let mut has_viewbox = false;
+
+    while pos < inner_end {
+        let ws_start = pos;
+        while pos < inner_end && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= inner_end {
+            break;
+        }
+        let name_start = pos;
+        while pos < inner_end
+            && !bytes[pos].is_ascii_whitespace()
+            && bytes[pos] != b'='
+            && bytes[pos] != b'/'
+        {
+            pos += 1;
+        }
+        if pos == name_start {
+            pos += 1;
+            continue;
+        }
+        let name = &tag[name_start..pos];
+        while pos < inner_end && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let val = if pos < inner_end && bytes[pos] == b'=' {
+            pos += 1;
+            while pos < inner_end && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < inner_end && (bytes[pos] == b'"' || bytes[pos] == b'\'') {
+                let q = bytes[pos];
+                pos += 1;
+                let v_start = pos;
+                while pos < inner_end && bytes[pos] != q {
+                    pos += 1;
+                }
+                let v = &tag[v_start..pos];
+                if pos < inner_end {
+                    pos += 1;
+                }
+                Some(v)
+            } else {
+                let v_start = pos;
+                while pos < inner_end && !bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                Some(&tag[v_start..pos])
+            }
+        } else {
+            None
+        };
+
+        if name.eq_ignore_ascii_case("width") {
+            raw_width = val;
+            remove_spans.push((ws_start, pos));
+        } else if name.eq_ignore_ascii_case("height") {
+            raw_height = val;
+            remove_spans.push((ws_start, pos));
+        } else if name.eq_ignore_ascii_case("viewbox") {
+            has_viewbox = true;
+        }
+    }
+
+    let mut out = String::with_capacity(xml.len() + 64);
+    out.push_str(&xml[..tag_start]);
+    let mut cursor = 0;
+    for (s, e) in remove_spans {
+        out.push_str(&tag[cursor..s]);
+        cursor = e;
+    }
+    out.push_str(&tag[cursor..inner_end]);
+    if !has_viewbox {
+        if let (Some(w_val), Some(h_val)) = (
+            raw_width.and_then(parse_svg_length),
+            raw_height.and_then(parse_svg_length),
+        ) {
+            out.push_str(&format!(" viewBox=\"0 0 {w_val} {h_val}\""));
+        }
+    }
+    out.push_str(&format!(" width=\"{target_w}\" height=\"{target_h}\""));
+    out.push_str(close_delim);
+    out.push_str(&xml[tag_end..]);
+    out
 }
 
 pub fn rasterize_svg(xml: &str, width: u32, height: u32) -> Option<(u32, u32, Vec<u32>)> {
@@ -944,8 +1154,10 @@ pub fn rasterize_svg(xml: &str, width: u32, height: u32) -> Option<(u32, u32, Ve
     }
     let w = width.clamp(1, MAX_RASTER_DIM);
     let h = height.clamp(1, MAX_RASTER_DIM);
-    let stream = unsafe { SHCreateMemStream(Some(xml.as_bytes()))? };
+    let normalized = normalize_svg_viewport(xml, w, h);
+    let stream = unsafe { SHCreateMemStream(Some(normalized.as_bytes()))? };
     let pixels = with_d2d_gpu(w, h, |dc| unsafe {
+        let _ = stream.Seek(0, STREAM_SEEK_SET, None);
         let vtbl = com_vtable(dc);
         let create_svg: D2DCreateSvgDocumentFn =
             std::mem::transmute(*vtbl.add(SLOT_D2D_DC5_CREATE_SVG_DOCUMENT));
@@ -985,6 +1197,18 @@ fn ensure_gdiplus_started() {
     });
 }
 
+struct GpBitmapGuard(*mut GpBitmap);
+
+impl Drop for GpBitmapGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = GdipDisposeImage(self.0 as _);
+            }
+        }
+    }
+}
+
 pub fn rasterize_svg_to_png(xml: &str, width: u32, height: u32) -> Option<Vec<u8>> {
     let (w, h, pixels) = rasterize_svg(xml, width, height)?;
     ensure_gdiplus_started();
@@ -1002,9 +1226,9 @@ pub fn rasterize_svg_to_png(xml: &str, width: u32, height: u32) -> Option<Vec<u8
         if st != Status(0) || bmp.is_null() {
             return None;
         }
+        let _bmp_guard = GpBitmapGuard(bmp);
         let stream: IStream = CreateStreamOnHGlobal(Default::default(), true).ok()?;
         let save_st = GdipSaveImageToStream(bmp as _, &stream, &CLSID_PNG_ENCODER, ptr::null());
-        let _ = GdipDisposeImage(bmp as _);
         if save_st != Status(0) {
             return None;
         }
@@ -1386,6 +1610,32 @@ mod tests {
         let g = (center >> 8) & 0xff;
         let b = center & 0xff;
         assert!(a > 240 && r > 240 && g < 16 && b < 16, "unexpected pixel: 0x{center:08x}");
+    }
+
+    #[test]
+    fn rasterize_svg_scales_to_target() {
+        let svg = r##"<svg width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16" fill="#00ff00"/></svg>"##;
+        let (w, h, px) = rasterize_svg(svg, 64, 64).expect("rasterize_svg");
+        assert_eq!((w, h), (64, 64));
+        let corner = px[60 * 64 + 60];
+        let a = (corner >> 24) & 0xff;
+        let r = (corner >> 16) & 0xff;
+        let g = (corner >> 8) & 0xff;
+        let b = corner & 0xff;
+        assert!(a > 240 && g > 240 && r < 16 && b < 16, "unexpected pixel: 0x{corner:08x}");
+    }
+
+    #[test]
+    fn rasterize_svg_synthesizes_viewbox_when_missing() {
+        let svg = r##"<svg width="16" height="16"><rect width="16" height="16" fill="#0000ff"/></svg>"##;
+        let (w, h, px) = rasterize_svg(svg, 64, 64).expect("rasterize_svg");
+        assert_eq!((w, h), (64, 64));
+        let corner = px[60 * 64 + 60];
+        let a = (corner >> 24) & 0xff;
+        let r = (corner >> 16) & 0xff;
+        let g = (corner >> 8) & 0xff;
+        let b = corner & 0xff;
+        assert!(a > 240 && b > 240 && r < 16 && g < 16, "unexpected pixel: 0x{corner:08x}");
     }
 
     #[test]

@@ -461,7 +461,6 @@ impl Document {
         self.mutation_ver = self.mutation_ver.wrapping_add(1);
     }
 
-    #[cfg(test)]
     pub fn clear_children(&mut self, parent: NodeId) {
         let old = std::mem::take(&mut self.nodes[parent.0].children);
         if !old.is_empty() {
@@ -679,12 +678,15 @@ impl Document {
         let frag = html::parse_fragment(markup);
         let roots = frag.nodes[frag.root.0].children.clone();
         let mut added = Vec::with_capacity(roots.len());
+        let prev_logging = self.mutation_logging;
+        self.mutation_logging = false;
         for c in roots {
             let cloned = self.import_subtree(&frag, c);
             self.nodes[cloned.0].parent = Some(id);
             self.nodes[id.0].children.push(cloned);
             added.push(cloned);
         }
+        self.mutation_logging = prev_logging;
         self.mutation_ver = self.mutation_ver.wrapping_add(1);
         if !removed.is_empty() || !added.is_empty() {
             self.record_mutation(DomMutation::ChildList {
@@ -735,18 +737,26 @@ impl Document {
         out
     }
 
+    #[cfg(test)]
     pub fn serialize_svg_xml(&self, id: NodeId) -> String {
         let mut out = String::new();
-        self.serialize_svg_node(id, true, &mut out);
+        self.serialize_svg_node(id, true, None, &mut out);
         out
     }
 
-    fn serialize_svg_node(&self, id: NodeId, is_root: bool, out: &mut String) {
+    pub fn serialize_svg_xml_with_color(&self, id: NodeId, current_color_hex: &str) -> String {
+        let mut out = String::new();
+        let cc = (!current_color_hex.is_empty()).then_some(current_color_hex);
+        self.serialize_svg_node(id, true, cc, &mut out);
+        out
+    }
+
+    fn serialize_svg_node(&self, id: NodeId, is_root: bool, current_color: Option<&str>, out: &mut String) {
         let Some(node) = self.nodes.get(id.0) else { return };
         match &node.kind {
             NodeKind::Document | NodeKind::Fragment | NodeKind::ShadowRoot { .. } => {
                 for &c in &node.children {
-                    self.serialize_svg_node(c, false, out);
+                    self.serialize_svg_node(c, false, current_color, out);
                 }
             }
             NodeKind::Text(t) => escape_attr(t, out),
@@ -759,14 +769,35 @@ impl Document {
                 let tag = svg_tag_name(&e.tag);
                 out.push('<');
                 out.push_str(tag);
-                if is_root && tag == "svg" && e.get_attr("xmlns").is_none() {
-                    out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+                if is_root && tag == "svg" {
+                    if e.get_attr("xmlns").is_none() {
+                        out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+                    }
+                    if let Some(hex) = current_color {
+                        if e.get_attr("color").is_none() {
+                            out.push_str(" color=\"");
+                            escape_attr(hex, out);
+                            out.push('"');
+                        }
+                    }
                 }
                 for (k, v) in &e.attrs {
                     out.push(' ');
                     out.push_str(svg_attr_name(k));
                     out.push_str("=\"");
-                    escape_attr(v, out);
+                    if let Some(hex) = current_color {
+                        if k.eq_ignore_ascii_case("fill")
+                            || k.eq_ignore_ascii_case("stroke")
+                            || (is_root && tag == "svg" && k.eq_ignore_ascii_case("color"))
+                        {
+                            let replaced = replace_current_color(v, hex);
+                            escape_attr(&replaced, out);
+                        } else {
+                            escape_attr(v, out);
+                        }
+                    } else {
+                        escape_attr(v, out);
+                    }
                     out.push('"');
                 }
                 if node.children.is_empty() {
@@ -774,7 +805,7 @@ impl Document {
                 } else {
                     out.push('>');
                     for &c in &node.children {
-                        self.serialize_svg_node(c, false, out);
+                        self.serialize_svg_node(c, false, current_color, out);
                     }
                     out.push_str("</");
                     out.push_str(tag);
@@ -831,11 +862,17 @@ impl Document {
         let mut out = Vec::new();
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
-            if matches!(self.nodes[id.0].kind, NodeKind::Element(_)) {
-                out.push(id);
-            }
-            for &c in self.nodes[id.0].children.iter().rev() {
-                stack.push(c);
+            let is_inert = match &self.nodes[id.0].kind {
+                NodeKind::Element(e) => {
+                    out.push(id);
+                    matches!(e.tag.as_str(), "template" | "noscript")
+                }
+                _ => false,
+            };
+            if !is_inert {
+                for &c in self.nodes[id.0].children.iter().rev() {
+                    stack.push(c);
+                }
             }
         }
         out
@@ -904,6 +941,7 @@ impl Document {
 
     pub fn favicon_urls(&self, base: &ParsedUrl) -> Vec<String> {
         let mut out = Vec::new();
+        let mut svgs = Vec::new();
         for id in self.iter_elements(self.root) {
             let Some(e) = self.elem(id) else { continue };
             if e.tag != "link" {
@@ -912,14 +950,21 @@ impl Document {
             let rel = e.get_attr("rel").unwrap_or("").to_ascii_lowercase();
             if rel.split_whitespace().any(|r| r == "icon") || rel.starts_with("apple-touch-icon") {
                 if let Some(href) = e.get_attr("href").filter(|h| !h.is_empty()) {
-                    if !href.to_ascii_lowercase().ends_with(".svg") {
-                        if let Some(u) = base.resolve(href) {
+                    if let Some(u) = base.resolve(href) {
+                        let path_part = href.to_ascii_lowercase();
+                        let path_no_q = path_part.split(['?', '#']).next().unwrap_or("");
+                        let is_svg = path_no_q.ends_with(".svg")
+                            || e.get_attr("type").is_some_and(|t| t.to_ascii_lowercase().contains("svg"));
+                        if is_svg {
+                            svgs.push(u.raw);
+                        } else {
                             out.push(u.raw);
                         }
                     }
                 }
             }
         }
+        out.extend(svgs);
         out
     }
 
@@ -947,6 +992,25 @@ impl Document {
         for id in self.iter_elements(self.root) {
             if self.elem(id).is_some_and(|e| e.tag == "style") {
                 out.push(self.text_content(id));
+            }
+        }
+        out
+    }
+
+    pub fn shadow_styles(&self, sr: NodeId) -> Vec<String> {
+        let mut out = Vec::new();
+        if !matches!(
+            self.nodes.get(sr.0).map(|n| &n.kind),
+            Some(NodeKind::ShadowRoot { .. })
+        ) {
+            return out;
+        }
+        for id in self.iter_elements(sr) {
+            if self.elem(id).is_some_and(|e| e.tag == "style") {
+                let css = self.text_content(id);
+                if !css.trim().is_empty() {
+                    out.push(css);
+                }
             }
         }
         out
@@ -1023,7 +1087,17 @@ impl Document {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn extract_media_dom_json(&self, base: &ParsedUrl, ua: &str) -> Option<String> {
+        self.extract_media_dom_json_with_states(base, ua, None)
+    }
+
+    pub fn extract_media_dom_json_with_states(
+        &self,
+        base: &ParsedUrl,
+        ua: &str,
+        media_states: Option<&HashMap<NodeId, (f64, bool, u32, u32)>>,
+    ) -> Option<String> {
         let mut items = Vec::new();
         for id in self.iter_elements(self.root) {
             if items.len() >= 20 {
@@ -1034,8 +1108,17 @@ impl Document {
                 continue;
             }
             let default_kind = if e.tag == "audio" { "audio" } else { "video" };
-            let w = e.get_attr("width").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-            let h = e.get_attr("height").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let attr_w = e.get_attr("width").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let attr_h = e.get_attr("height").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let (d, p, w, h) = match media_states.and_then(|m| m.get(&id).copied()) {
+                Some((dur, playing, vw, vh)) => (
+                    if dur.is_finite() && dur > 0.0 { dur } else { 0.0 },
+                    playing,
+                    if vw > 0 { vw } else { attr_w },
+                    if vh > 0 { vh } else { attr_h },
+                ),
+                None => (0.0, false, attr_w, attr_h),
+            };
             let caption = self.media_caption(id);
             let mut candidates = Vec::new();
             if let Some(src) = e.get_attr("src").filter(|s| !s.is_empty()) {
@@ -1052,26 +1135,45 @@ impl Document {
                 if items.len() >= 20 {
                     break;
                 }
-                let Some(resolved) = base.resolve(&raw_src) else { continue };
-                if resolved.scheme != "http" && resolved.scheme != "https" {
-                    continue;
-                }
-                let low_url = resolved.raw.to_ascii_lowercase();
-                let low_mime = mime.to_ascii_lowercase();
-                let kind = if low_url.contains(".m3u8") || low_mime.contains("mpegurl") {
-                    "hls"
-                } else if default_kind == "audio" || low_mime.starts_with("audio/") {
-                    "audio"
+                let low_raw = raw_src.to_ascii_lowercase();
+                let (src_out, kind) = if low_raw.starts_with("blob:") {
+                    if default_kind != "video" || (h == 0 && d <= 0.0) {
+                        continue;
+                    }
+                    (raw_src, "video")
                 } else {
-                    "video"
+                    let Some(resolved) = base.resolve(&raw_src) else { continue };
+                    let is_http = resolved.scheme == "http" || resolved.scheme == "https";
+                    if !is_http {
+                        if default_kind != "video" || (h == 0 && d <= 0.0) {
+                            continue;
+                        }
+                        (resolved.raw, "video")
+                    } else {
+                        let low_url = resolved.raw.to_ascii_lowercase();
+                        let low_mime = mime.to_ascii_lowercase();
+                        let k = if low_url.contains(".m3u8") || low_mime.contains("mpegurl") {
+                            "hls"
+                        } else if default_kind == "audio" || low_mime.starts_with("audio/") {
+                            "audio"
+                        } else {
+                            "video"
+                        };
+                        (resolved.raw, k)
+                    }
+                };
+                let d_json = if d > 0.0 {
+                    serde_json::json!(d)
+                } else {
+                    serde_json::json!(0)
                 };
                 items.push(serde_json::json!({
-                    "src": resolved.raw,
+                    "src": src_out,
                     "kind": kind,
                     "w": w,
                     "h": h,
-                    "d": 0,
-                    "p": false,
+                    "d": d_json,
+                    "p": p,
                     "t": caption,
                 }));
             }
@@ -1097,13 +1199,37 @@ impl Document {
             }
         }
         let mut cur = self.parent_of(id);
-        for _ in 0..4 {
+        for _ in 0..8 {
             let Some(p) = cur else { break };
             if let Some(pe) = self.elem(p) {
-                if matches!(pe.tag.as_str(), "figure" | "article" | "section") {
-                    for ch in self.iter_elements(p) {
+                let is_tiktok_container = matches!(
+                    pe.get_attr("data-e2e"),
+                    Some("recommend-list-item-container" | "explore-item")
+                );
+                if is_tiktok_container || matches!(pe.tag.as_str(), "figure" | "article" | "section") {
+                    let children = self.iter_elements(p);
+                    if is_tiktok_container {
+                        for ch in &children {
+                            if let Some(ce) = self.elem(*ch) {
+                                if matches!(
+                                    ce.get_attr("data-e2e"),
+                                    Some("video-desc" | "browse-video-desc" | "explore-card-desc")
+                                ) {
+                                    let txt = self.text_content(*ch).split_whitespace().collect::<Vec<_>>().join(" ");
+                                    if !txt.is_empty() {
+                                        return txt;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for ch in children {
                         if let Some(ce) = self.elem(ch) {
-                            if matches!(ce.tag.as_str(), "figcaption" | "h1" | "h2" | "h3" | "h4") {
+                            let is_desc = matches!(
+                                ce.get_attr("data-e2e"),
+                                Some("video-desc" | "browse-video-desc" | "explore-card-desc")
+                            );
+                            if is_desc || matches!(ce.tag.as_str(), "figcaption" | "h1" | "h2" | "h3" | "h4") {
                                 let txt = self.text_content(ch).split_whitespace().collect::<Vec<_>>().join(" ");
                                 if !txt.is_empty() {
                                     return txt;
@@ -1144,7 +1270,10 @@ impl Document {
             if id == scope && matches!(self.nodes[scope.0].kind, NodeKind::Element(_)) {
                 continue;
             }
-            if groups.iter().any(|chain| self.matches_chain(id, chain, None, None)) {
+            if groups
+                .iter()
+                .any(|chain| self.matches_chain_with_scope(id, chain, None, None, Some(scope)))
+            {
                 out.push(id);
             }
         }
@@ -1164,18 +1293,19 @@ impl Document {
     ) -> bool {
         split_selector_list(selector).into_iter().any(|g| {
             let chain = parse_selector_chain(g.trim());
-            !chain.is_empty() && self.matches_chain(id, &chain, hovered, focused)
+            !chain.is_empty() && self.matches_chain_with_scope(id, &chain, hovered, focused, None)
         })
     }
 
-    fn matches_chain(
+    fn matches_chain_with_scope(
         &self,
         id: NodeId,
         chain: &[(Option<char>, SimpleCompound)],
         hovered: Option<NodeId>,
         focused: Option<NodeId>,
+        scope: Option<NodeId>,
     ) -> bool {
-        self.matches_chain_at(id, chain, chain.len(), hovered, focused)
+        self.matches_chain_at(id, chain, chain.len(), hovered, focused, scope)
     }
 
     fn matches_chain_at(
@@ -1185,12 +1315,13 @@ impl Document {
         len: usize,
         hovered: Option<NodeId>,
         focused: Option<NodeId>,
+        scope: Option<NodeId>,
     ) -> bool {
         if len == 0 {
             return false;
         }
         let (comb, comp) = &chain[len - 1];
-        if !self.matches_compound(id, comp, hovered, focused) {
+        if !self.matches_compound(id, comp, hovered, focused, scope) {
             return false;
         }
         if len == 1 {
@@ -1199,14 +1330,14 @@ impl Document {
         match comb.unwrap_or(' ') {
             '>' => self.nodes[id.0]
                 .parent
-                .is_some_and(|p| self.matches_chain_at(p, chain, len - 1, hovered, focused)),
+                .is_some_and(|p| self.matches_chain_at(p, chain, len - 1, hovered, focused, scope)),
             '+' => self
                 .prev_element_sibling(id)
-                .is_some_and(|prev| self.matches_chain_at(prev, chain, len - 1, hovered, focused)),
+                .is_some_and(|prev| self.matches_chain_at(prev, chain, len - 1, hovered, focused, scope)),
             '~' => {
                 let mut cur = self.prev_element_sibling(id);
                 while let Some(prev) = cur {
-                    if self.matches_chain_at(prev, chain, len - 1, hovered, focused) {
+                    if self.matches_chain_at(prev, chain, len - 1, hovered, focused, scope) {
                         return true;
                     }
                     cur = self.prev_element_sibling(prev);
@@ -1216,7 +1347,7 @@ impl Document {
             _ => {
                 let mut cur = self.nodes[id.0].parent;
                 while let Some(anc) = cur {
-                    if self.matches_chain_at(anc, chain, len - 1, hovered, focused) {
+                    if self.matches_chain_at(anc, chain, len - 1, hovered, focused, scope) {
                         return true;
                     }
                     cur = self.nodes[anc.0].parent;
@@ -1232,6 +1363,7 @@ impl Document {
         comp: &SimpleCompound,
         hovered: Option<NodeId>,
         focused: Option<NodeId>,
+        scope: Option<NodeId>,
     ) -> bool {
         let Some(e) = self.elem(id) else { return false };
         if let Some(tag) = &comp.tag {
@@ -1249,15 +1381,47 @@ impl Document {
                 return false;
             }
         }
-        for (attr, op, val) in &comp.attrs {
+        for (attr, op, val, ci) in &comp.attrs {
             let Some(actual) = e.get_attr(attr) else { return false };
             if let (Some(op), Some(want)) = (op.as_deref(), val.as_deref()) {
+                let ci = *ci;
                 let ok = match op {
-                    "=" => actual == want,
-                    "^=" => actual.starts_with(want),
-                    "$=" => actual.ends_with(want),
-                    "*=" => actual.contains(want),
-                    "~=" => actual.split_whitespace().any(|w| w == want),
+                    "=" => {
+                        if ci { actual.eq_ignore_ascii_case(want) } else { actual == want }
+                    }
+                    "^=" => {
+                        if ci {
+                            actual.to_ascii_lowercase().starts_with(&want.to_ascii_lowercase())
+                        } else {
+                            actual.starts_with(want)
+                        }
+                    }
+                    "$=" => {
+                        if ci {
+                            actual.to_ascii_lowercase().ends_with(&want.to_ascii_lowercase())
+                        } else {
+                            actual.ends_with(want)
+                        }
+                    }
+                    "*=" => {
+                        if ci {
+                            actual.to_ascii_lowercase().contains(&want.to_ascii_lowercase())
+                        } else {
+                            actual.contains(want)
+                        }
+                    }
+                    "~=" => actual.split_whitespace().any(|w| {
+                        if ci { w.eq_ignore_ascii_case(want) } else { w == want }
+                    }),
+                    "|=" => {
+                        let eq = |a: &str, b: &str| {
+                            if ci { a.eq_ignore_ascii_case(b) } else { a == b }
+                        };
+                        eq(actual, want)
+                            || actual
+                                .split_once('-')
+                                .is_some_and(|(prefix, _)| eq(prefix, want))
+                    }
                     _ => false,
                 };
                 if !ok {
@@ -1266,11 +1430,30 @@ impl Document {
             }
         }
         for pseudo in &comp.pseudos {
-            if !self.matches_pseudo(id, pseudo, hovered, focused) {
+            if !self.matches_pseudo(id, pseudo, hovered, focused, scope) {
                 return false;
             }
         }
         true
+    }
+
+    fn has_sibling_of_same_tag(&self, id: NodeId, tag: &str, forward: bool) -> bool {
+        let mut cur = if forward {
+            self.next_element_sibling(id)
+        } else {
+            self.prev_element_sibling(id)
+        };
+        while let Some(sib) = cur {
+            if self.elem(sib).is_some_and(|se| se.tag.eq_ignore_ascii_case(tag)) {
+                return true;
+            }
+            cur = if forward {
+                self.next_element_sibling(sib)
+            } else {
+                self.prev_element_sibling(sib)
+            };
+        }
+        false
     }
 
     fn matches_pseudo(
@@ -1279,6 +1462,7 @@ impl Document {
         pseudo: &str,
         hovered: Option<NodeId>,
         focused: Option<NodeId>,
+        scope: Option<NodeId>,
     ) -> bool {
         if pseudo.starts_with(':') {
             return false;
@@ -1296,8 +1480,12 @@ impl Document {
             "before" | "after" | "selection" | "placeholder" | "backdrop" | "first-line"
             | "first-letter" => false,
             "root" => self.document_element() == Some(id),
+            "scope" => scope.map_or_else(|| self.document_element() == Some(id), |s| s == id),
             "hover" => hovered.is_some_and(|h| h == id || self.is_ancestor(id, h)),
+            "active" => false,
             "focus" => focused == Some(id),
+            "focus-within" => focused.is_some_and(|f| f == id || self.is_ancestor(id, f)),
+            "focus-visible" => focused == Some(id),
             "not" => {
                 let Some(inner) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
                     return false;
@@ -1316,6 +1504,40 @@ impl Document {
                     !t.is_empty() && self.matches_selector_with_state(id, t, hovered, focused)
                 })
             }
+            "has" => {
+                let Some(inner) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                split_selector_list(inner).into_iter().any(|raw| {
+                    let rel = raw.trim();
+                    if rel.is_empty() {
+                        return false;
+                    }
+                    let anchored = format!(":scope {rel}");
+                    let chain = parse_selector_chain(&anchored);
+                    if chain.is_empty() {
+                        return false;
+                    }
+                    if rel.starts_with('+') || rel.starts_with('~') {
+                        let mut cur = self.next_element_sibling(id);
+                        while let Some(sib) = cur {
+                            if self.matches_chain_with_scope(sib, &chain, hovered, focused, Some(id)) {
+                                return true;
+                            }
+                            if rel.starts_with('+') {
+                                break;
+                            }
+                            cur = self.next_element_sibling(sib);
+                        }
+                        false
+                    } else {
+                        self.iter_elements(id).into_iter().any(|cand| {
+                            cand != id
+                                && self.matches_chain_with_scope(cand, &chain, hovered, focused, Some(id))
+                        })
+                    }
+                })
+            }
             "first-child" => self.parent_of(id).is_some() && self.prev_element_sibling(id).is_none(),
             "last-child" => self.parent_of(id).is_some() && self.next_element_sibling(id).is_none(),
             "only-child" => {
@@ -1323,12 +1545,45 @@ impl Document {
                     && self.prev_element_sibling(id).is_none()
                     && self.next_element_sibling(id).is_none()
             }
+            "first-of-type" => {
+                self.parent_of(id).is_some() && !self.has_sibling_of_same_tag(id, &e.tag, false)
+            }
+            "last-of-type" => {
+                self.parent_of(id).is_some() && !self.has_sibling_of_same_tag(id, &e.tag, true)
+            }
+            "only-of-type" => {
+                self.parent_of(id).is_some()
+                    && !self.has_sibling_of_same_tag(id, &e.tag, false)
+                    && !self.has_sibling_of_same_tag(id, &e.tag, true)
+            }
             "nth-child" => {
                 let Some(expr) = arg else { return false };
                 let Some(parent) = self.parent_of(id) else { return false };
                 let Some(pos) = self
                     .element_children_of(parent)
                     .into_iter()
+                    .position(|c| c == id)
+                else {
+                    return false;
+                };
+                matches_nth(expr, pos + 1)
+            }
+            "nth-last-child" => {
+                let Some(expr) = arg else { return false };
+                let Some(parent) = self.parent_of(id) else { return false };
+                let kids = self.element_children_of(parent);
+                let Some(pos) = kids.iter().position(|&c| c == id) else {
+                    return false;
+                };
+                matches_nth(expr, kids.len() - pos)
+            }
+            "nth-of-type" => {
+                let Some(expr) = arg else { return false };
+                let Some(parent) = self.parent_of(id) else { return false };
+                let Some(pos) = self
+                    .element_children_of(parent)
+                    .into_iter()
+                    .filter(|&c| self.elem(c).is_some_and(|ce| ce.tag.eq_ignore_ascii_case(&e.tag)))
                     .position(|c| c == id)
                 else {
                     return false;
@@ -1418,15 +1673,22 @@ impl Document {
     pub fn collect_text_nodes(&self) -> Vec<(NodeId, String)> {
         let mut out = Vec::new();
         let Some(body) = self.body() else { return out };
+        let mut anc = Some(body);
+        while let Some(n) = anc {
+            if self.elem(n).is_some_and(is_untranslatable_elem) {
+                return out;
+            }
+            anc = self.parent_of(n);
+        }
         let mut stack = vec![body];
         while let Some(id) = stack.pop() {
             match &self.nodes[id.0].kind {
-                NodeKind::Element(e)
-                    if matches!(
-                        e.tag.as_str(),
-                        "script" | "style" | "noscript" | "textarea" | "code" | "pre" | "svg"
-                    ) => {}
-                NodeKind::Text(t) if t.trim().len() >= 2 => out.push((id, t.clone())),
+                NodeKind::Element(e) if is_untranslatable_elem(e) => {}
+                NodeKind::Text(t)
+                    if t.trim().len() >= 2 && t.chars().any(char::is_alphabetic) =>
+                {
+                    out.push((id, t.clone()))
+                }
                 _ => {
                     for &c in self.nodes[id.0].children.iter().rev() {
                         stack.push(c);
@@ -1494,8 +1756,38 @@ struct SimpleCompound {
     tag: Option<String>,
     id: Option<String>,
     classes: Vec<String>,
-    attrs: Vec<(String, Option<String>, Option<String>)>,
+    attrs: Vec<(String, Option<String>, Option<String>, bool)>,
     pseudos: Vec<String>,
+}
+
+fn is_untranslatable_elem(e: &ElemData) -> bool {
+    matches!(
+        e.tag.as_str(),
+        "script"
+            | "style"
+            | "noscript"
+            | "textarea"
+            | "code"
+            | "pre"
+            | "svg"
+            | "input"
+            | "select"
+            | "option"
+            | "kbd"
+            | "samp"
+            | "var"
+            | "math"
+            | "canvas"
+            | "iframe"
+            | "audio"
+            | "video"
+    ) || e
+        .get_attr("translate")
+        .is_some_and(|v| v.eq_ignore_ascii_case("no"))
+        || e.has_class("notranslate")
+        || e
+            .get_attr("contenteditable")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("false"))
 }
 
 fn split_selector_list(sel: &str) -> Vec<&str> {
@@ -1601,19 +1893,14 @@ fn parse_selector_chain(sel: &str) -> Vec<(Option<char>, SimpleCompound)> {
             match bytes[i] {
                 b'#' => {
                     i += 1;
-                    let start = i;
-                    while i < bytes.len() && is_ident_char(bytes[i]) {
-                        i += 1;
-                    }
-                    comp.id = Some(sel[start..i].to_string());
+                    comp.id = Some(read_css_ident(sel, &mut i));
                 }
                 b'.' => {
                     i += 1;
-                    let start = i;
-                    while i < bytes.len() && is_ident_char(bytes[i]) {
-                        i += 1;
+                    let cls = read_css_ident(sel, &mut i);
+                    if !cls.is_empty() {
+                        comp.classes.push(cls);
                     }
-                    comp.classes.push(sel[start..i].to_string());
                 }
                 b'[' => {
                     i += 1;
@@ -1622,15 +1909,18 @@ fn parse_selector_chain(sel: &str) -> Vec<(Option<char>, SimpleCompound)> {
                     }
                     let name_start = i;
                     while i < bytes.len()
-                        && !matches!(bytes[i], b'=' | b'^' | b'$' | b'*' | b'~' | b']')
+                        && !matches!(bytes[i], b'=' | b'^' | b'$' | b'*' | b'~' | b'|' | b']')
                     {
                         i += 1;
                     }
                     let attr = sel[name_start..i].trim().to_ascii_lowercase();
-                    let (mut op, mut val) = (None, None);
+                    let (mut op, mut val, mut ci) = (None, None, false);
                     if i < bytes.len() && bytes[i] != b']' {
                         let op_start = i;
-                        if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                        if i + 1 < bytes.len()
+                            && matches!(bytes[i], b'^' | b'$' | b'*' | b'~' | b'|')
+                            && bytes[i + 1] == b'='
+                        {
                             op = Some(sel[op_start..i + 2].to_string());
                             i += 2;
                         } else if bytes[i] == b'=' {
@@ -1651,7 +1941,7 @@ fn parse_selector_chain(sel: &str) -> Vec<(Option<char>, SimpleCompound)> {
                                 if bytes[i] == q && (i == 0 || bytes[i - 1] != b'\\') {
                                     break;
                                 }
-                            } else if bytes[i] == b']' {
+                            } else if bytes[i] == b']' || bytes[i].is_ascii_whitespace() {
                                 break;
                             }
                             i += 1;
@@ -1665,6 +1955,20 @@ fn parse_selector_chain(sel: &str) -> Vec<(Option<char>, SimpleCompound)> {
                         if quote.is_some() && i < bytes.len() {
                             i += 1;
                         }
+                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if i < bytes.len() && matches!(bytes[i], b'i' | b'I' | b's' | b'S') {
+                            let flag = bytes[i];
+                            let mut j = i + 1;
+                            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                                j += 1;
+                            }
+                            if j < bytes.len() && bytes[j] == b']' {
+                                ci = matches!(flag, b'i' | b'I');
+                                i = j;
+                            }
+                        }
                     }
                     while i < bytes.len() && bytes[i] != b']' {
                         i += 1;
@@ -1673,7 +1977,7 @@ fn parse_selector_chain(sel: &str) -> Vec<(Option<char>, SimpleCompound)> {
                         i += 1;
                     }
                     if !attr.is_empty() {
-                        comp.attrs.push((attr, op, val));
+                        comp.attrs.push((attr, op, val, ci));
                     }
                 }
                 b':' => {
@@ -1711,14 +2015,16 @@ fn parse_selector_chain(sel: &str) -> Vec<(Option<char>, SimpleCompound)> {
                         comp.pseudos.push(p);
                     }
                 }
+                b'*' => {
+                    i += 1;
+                    comp.tag = Some("*".to_string());
+                }
                 _ => {
                     let start = i;
-                    while i < bytes.len() && (is_ident_char(bytes[i]) || bytes[i] == b'*') {
-                        i += 1;
-                    }
-                    if i > start {
-                        comp.tag = Some(sel[start..i].to_ascii_lowercase());
-                    } else {
+                    let tag = read_css_ident(sel, &mut i);
+                    if i > start && !tag.is_empty() {
+                        comp.tag = Some(tag.to_ascii_lowercase());
+                    } else if i == start {
                         i += 1;
                     }
                 }
@@ -1733,6 +2039,78 @@ fn parse_selector_chain(sel: &str) -> Vec<(Option<char>, SimpleCompound)> {
 
 fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+}
+
+fn read_css_ident(sel: &str, i: &mut usize) -> String {
+    let bytes = sel.as_bytes();
+    let mut out = String::new();
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        if b == b'\\' {
+            *i += 1;
+            if *i >= bytes.len() {
+                break;
+            }
+            if bytes[*i].is_ascii_hexdigit() {
+                let mut val = 0u32;
+                let mut count = 0usize;
+                while *i < bytes.len() && count < 6 && bytes[*i].is_ascii_hexdigit() {
+                    val = val * 16 + (bytes[*i] as char).to_digit(16).unwrap_or(0);
+                    *i += 1;
+                    count += 1;
+                }
+                if *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0C') {
+                    if bytes[*i] == b'\r' && bytes.get(*i + 1) == Some(&b'\n') {
+                        *i += 2;
+                    } else {
+                        *i += 1;
+                    }
+                }
+                out.push(char::from_u32(val).filter(|_| val != 0).unwrap_or('\u{FFFD}'));
+            } else if let Some(ch) = sel[*i..].chars().next() {
+                out.push(ch);
+                *i += ch.len_utf8();
+            }
+        } else if is_ident_char(b) || b >= 0x80 {
+            if let Some(ch) = sel[*i..].chars().next() {
+                out.push(ch);
+                *i += ch.len_utf8();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn replace_current_color<'a>(val: &'a str, hex: &str) -> std::borrow::Cow<'a, str> {
+    const NEEDLE: &[u8] = b"currentcolor";
+    let bytes = val.as_bytes();
+    if bytes.len() < NEEDLE.len() {
+        return std::borrow::Cow::Borrowed(val);
+    }
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i + NEEDLE.len() <= bytes.len() {
+        if bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
+            let buf = out.get_or_insert_with(|| String::with_capacity(val.len()));
+            buf.push_str(&val[last..i]);
+            buf.push_str(hex);
+            i += NEEDLE.len();
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(mut buf) = out {
+        buf.push_str(&val[last..]);
+        std::borrow::Cow::Owned(buf)
+    } else {
+        std::borrow::Cow::Borrowed(val)
+    }
 }
 
 fn escape_html(s: &str, out: &mut String) {
@@ -1993,5 +2371,122 @@ mod tests {
             xml,
             "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><defs><linearGradient gradientUnits=\"userSpaceOnUse\"><stop xlink:href=\"#base\"/></linearGradient></defs><title>A &lt; B &amp; &quot;C&quot;</title></svg>"
         );
+    }
+
+    #[test]
+    fn wave2a_selectors_inert_text_media_svg_mutations_and_shadow_styles() {
+        let doc = html::parse_html(
+            r#"<html><head>
+              <link rel="icon" type="image/svg+xml" href="/fav.svg">
+              <link rel="icon" href="/fav.png">
+              <template><style>.inert{}</style><script>bad()</script><link rel="stylesheet" href="/t.css"><div id="in-tpl">x</div></template>
+              <noscript><style>.nojs{}</style><link rel="stylesheet" href="/n.css"><span id="in-ns">y</span></noscript>
+            </head><body>
+              <div id="tw" class="hover:bg-blue-500 w-1/2 bg-[#fff]">
+                <p lang="en-US" data-x="AbC">First</p>
+                <span class="dot">Dot</span>
+                <p id="second-p">Second</p>
+              </div>
+              <div id="scope-host"><span id="direct"></span><p><em id="nested"></em></p></div>
+              <div translate="no">Skip translate</div>
+              <div class="notranslate"><span>Skip class</span></div>
+              <div contenteditable>Skip editable</div>
+              <p><kbd>Ctrl</kbd><span>12345</span><span>!@#</span><span>Hello world</span></p>
+              <div data-e2e="recommend-list-item-container">
+                <div><div data-e2e="video-desc">TikTok Clip Desc</div></div>
+                <div><div><div><video id="ttv" src="blob:https://www.tiktok.com/abc-123"></video></div></div></div>
+              </div>
+            </body></html>"#,
+        );
+        let base = ParsedUrl::parse("https://example.com/").unwrap();
+
+        assert_eq!(
+            doc.favicon_urls(&base),
+            vec!["https://example.com/fav.png", "https://example.com/fav.svg"]
+        );
+        assert!(doc.inline_styles().is_empty());
+        assert!(doc.stylesheet_urls(&base).is_empty());
+        assert!(doc.scripts(&base).is_empty());
+        assert!(doc.get_element_by_id("in-tpl").is_none());
+        assert!(doc.get_element_by_id("in-ns").is_none());
+        assert!(doc.query_selector(doc.root, "#in-tpl").is_none());
+        assert!(doc.query_selector_all(doc.root, "#in-ns").is_empty());
+        assert!(doc.iter_elements(doc.root).iter().all(|&n| doc.get_attr(n, "id") != Some("in-tpl")));
+
+        let tw = doc.get_element_by_id("tw").unwrap();
+        assert_eq!(doc.query_selector(doc.root, r".hover\:bg-blue-500"), Some(tw));
+        assert_eq!(doc.query_selector(doc.root, r".w-1\/2"), Some(tw));
+        assert_eq!(doc.query_selector(doc.root, r".bg-\[\#fff\]"), Some(tw));
+        assert_eq!(doc.query_selector(doc.root, r".w-1\/2#tw"), Some(tw));
+        assert_eq!(doc.query_selector_all(doc.root, r#"[lang|="en"]"#).len(), 1);
+        assert_eq!(doc.query_selector_all(doc.root, r#"[data-x="AbC" i]"#).len(), 1);
+        assert_eq!(doc.query_selector_all(doc.root, r#"[data-x="abc" i]"#).len(), 1);
+        assert_eq!(doc.query_selector_all(doc.root, r#"[data-x="abc"]"#).len(), 0);
+
+        let second_p = doc.get_element_by_id("second-p").unwrap();
+        assert_eq!(doc.query_selector(tw, "p:nth-of-type(2)"), Some(second_p));
+        assert!(doc.matches_selector(second_p, "p:last-of-type"));
+        assert!(doc.matches_selector(doc.query_selector(tw, "span").unwrap(), "span:only-of-type"));
+        assert!(doc.matches_selector(second_p, "p:nth-last-child(1)"));
+        let scope_host = doc.get_element_by_id("scope-host").unwrap();
+        assert_eq!(doc.query_selector(scope_host, ":scope > span"), doc.get_element_by_id("direct"));
+        assert!(doc.matches_selector(scope_host, "div:has(span)"));
+        assert!(doc.matches_selector(scope_host, "div:has(> span)"));
+        assert!(!doc.matches_selector(scope_host, "div:has(> em)"));
+        assert!(doc.matches_selector(tw, "div:has(p)"));
+        assert!(doc.matches_selector_with_state(tw, "div:focus-within", None, Some(second_p)));
+        assert!(doc.matches_selector_with_state(second_p, "p:focus-visible", None, Some(second_p)));
+        assert!(!doc.matches_selector_with_state(tw, "div:active", None, Some(second_p)));
+
+        let texts: Vec<String> = doc
+            .collect_text_nodes()
+            .into_iter()
+            .map(|(_, t)| t.trim().to_string())
+            .collect();
+        assert!(texts.iter().any(|t| t == "Hello world"));
+        assert!(!texts.iter().any(|t| t.contains("Skip translate")));
+        assert!(!texts.iter().any(|t| t.contains("Skip class")));
+        assert!(!texts.iter().any(|t| t.contains("Skip editable")));
+        assert!(!texts.iter().any(|t| t.contains("Ctrl")));
+        assert!(!texts.iter().any(|t| t.contains("12345")));
+
+        let ttv = doc.get_element_by_id("ttv").unwrap();
+        let mut states = HashMap::new();
+        states.insert(ttv, (12.5, true, 1080, 1920));
+        let media_json = doc
+            .extract_media_dom_json_with_states(&base, "UA", Some(&states))
+            .unwrap();
+        let mv: serde_json::Value = serde_json::from_str(&media_json).unwrap();
+        assert_eq!(mv["items"][0]["src"], "blob:https://www.tiktok.com/abc-123");
+        assert_eq!(mv["items"][0]["w"], 1080);
+        assert_eq!(mv["items"][0]["h"], 1920);
+        assert_eq!(mv["items"][0]["d"], 12.5);
+        assert_eq!(mv["items"][0]["p"], true);
+        assert_eq!(mv["items"][0]["t"], "TikTok Clip Desc");
+
+        let mut d2 = Document::new();
+        let svg = d2.create_element("svg", vec![("fill".into(), "currentColor".into())]);
+        let path = d2.create_element("path", vec![("stroke".into(), "CURRENTCOLOR".into())]);
+        d2.append_child(svg, path);
+        let colored = d2.serialize_svg_xml_with_color(svg, "#123456");
+        assert!(colored.contains("color=\"#123456\""));
+        assert!(colored.contains("fill=\"#123456\""));
+        assert!(colored.contains("stroke=\"#123456\""));
+        assert!(!colored.to_ascii_lowercase().contains("currentcolor"));
+
+        let container = d2.create_element("div", Vec::new());
+        d2.mutation_logging = true;
+        d2.set_inner_html(container, "<ul><li><span>a</span></li><li><b>b</b></li></ul>");
+        assert_eq!(d2.mutations.len(), 1);
+        assert!(matches!(&d2.mutations[0], DomMutation::ChildList { target, .. } if *target == container));
+
+        let sr = d2.attach_shadow(container, true).unwrap();
+        let outer_style = d2.create_element("style", Vec::new());
+        d2.set_text_content(outer_style, ".outer{color:blue}");
+        d2.append_child(container, outer_style);
+        let inner_style = d2.create_element("style", Vec::new());
+        d2.set_text_content(inner_style, ".inner{color:red}");
+        d2.append_child(sr, inner_style);
+        assert_eq!(d2.shadow_styles(sr), vec![".inner{color:red}"]);
     }
 }

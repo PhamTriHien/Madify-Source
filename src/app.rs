@@ -100,7 +100,7 @@ pub enum Cmd {
     NewTab, CloseTab, Reopen, NextTab, PrevTab, TabN(usize), FocusUrl, Reload, Back, Forward, Home,
     Star, History, Bookmarks, Downloads, Settings, Memory, Private, ToggleBar, Fullscreen, Print,
     ZoomIn, ZoomOut, ZoomReset, Quit, Burn, Unfull,
-    Pip, SideTabs, Extensions, Reader, Translate, Media, Find,
+    Pip, SideTabs, Extensions, Reader, Translate, Media, Find, Inspect,
 }
 
 pub enum ExtEv {
@@ -650,6 +650,7 @@ fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
             VK_O => Bookmarks,
             VK_E => Burn,
             VK_OEM_COMMA => SideTabs,
+            VK_I => Inspect,
             VK_TAB => PrevTab,
             _ => return None,
         },
@@ -666,6 +667,7 @@ fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
             VK_F5 => Reload,
             VK_F6 => FocusUrl,
             VK_F11 => Fullscreen,
+            VK_F12 => Inspect,
             _ => return None,
         },
         _ => return None,
@@ -841,7 +843,6 @@ impl App {
             EDIT_COLORS.set((cr(self.col().text), cr(self.col().field), self.edit_brush));
             let _ = DeleteObject(old.into());
             engine::LOOK.set((self.dark, self.col().page));
-            crate::inspeksi::colors(self.dark, self.col().bar, self.col().text);
             for v in self.tabs.iter().filter_map(|t| t.view.as_ref()) {
                 v.scheme();
             }
@@ -1314,6 +1315,7 @@ impl App {
         if !self.private {
             Self::store(&self.dir, &mut self.save_warned, &mut self.modals, "bookmark.json", &self.marks);
         }
+        self.sync_ext_bookmarks();
     }
     /// Tata ulang tab: yang disematkan ke kiri, lalu dikelompokkan per warna grup, sisanya mengikuti.
     /// Buang grup kosong dan beri nomor ulang id-nya sesuai urutan kemunculan.
@@ -1464,6 +1466,7 @@ impl App {
             self.history.drain(..n);
         }
         self.history_dirty = true;
+        self.sync_ext_history();
     }
 
     // ---- kejadian ----
@@ -1474,6 +1477,11 @@ impl App {
             Ev::EnvReady(Ok(env)) => {
                 self.env_creating = false;
                 self.env = Some(env);
+                self.sync_ext_bookmarks();
+                self.sync_ext_history();
+                if let Some(env) = &self.env {
+                    env.ext.sync_downloads(self.dl_snaps());
+                }
                 for i in 0..self.tabs.len() {
                     if std::mem::take(&mut self.tabs[i].creating) {
                         self.ensure_view(i);
@@ -1486,9 +1494,14 @@ impl App {
                 if let Some(i) = self.index(id) {
                     let url = self.tabs[i].url.clone();
                     let burn = self.tabs[i].burn.is_some();
+                    let mut hist_changed = false;
                     if let Some(v) = self.history.iter_mut().rev().take(20).find(|v| !burn && v.url == url) {
                         v.title = t.clone();
                         self.history_dirty = true;
+                        hist_changed = true;
+                    }
+                    if hist_changed {
+                        self.sync_ext_history();
                     }
                     self.tabs[i].title = t;
                     self.sync_ext_tabs();
@@ -1760,6 +1773,7 @@ impl App {
                 if i < n {
                     self.history.remove(n - 1 - i);
                     self.history_dirty = true;
+                    self.sync_ext_history();
                     self.save_all();
                 }
             }
@@ -1774,6 +1788,7 @@ impl App {
                 self.history_dirty = true;
                 self.closed.clear();
                 self.scroll = 0;
+                self.sync_ext_history();
                 self.save_all();
             }
             Ev::ClearData => {
@@ -1782,7 +1797,9 @@ impl App {
                 }
                 if let Some(env) = &self.env {
                     env.jar.clear();
+                    env.local_storage.clear();
                 }
+                crate::web::net::clear_http_cache();
                 let _ = std::fs::remove_file(self.dir.join("cookies.json"));
                 let _ = std::fs::remove_file(self.dir.join("local_storage.json"));
                 self.modals.push(Modal::Msg(tr("Cookie, cache, dan data situs dihapus.").into()));
@@ -2300,7 +2317,6 @@ impl App {
         };
         match View::new(ctl, env, id) {
             Ok(mut v) => {
-                crate::inspeksi::watch(v.process());
                 v.bounds(self.content);
                 v.show(false);
                 let t = &mut self.tabs[i];
@@ -2348,6 +2364,46 @@ impl App {
             })
             .collect();
         crate::engine::sync_tabs_and_events(env, snaps);
+    }
+
+    fn sync_ext_bookmarks(&self) {
+        let Some(env) = &self.env else { return };
+        let items = self
+            .marks
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                serde_json::json!({
+                    "id": format!("{}", i + 10),
+                    "title": m.title,
+                    "url": m.url,
+                    "folder": m.folder,
+                    "index": i,
+                })
+            })
+            .collect();
+        env.ext.sync_bookmarks(items);
+    }
+
+    fn sync_ext_history(&self) {
+        let Some(env) = &self.env else { return };
+        let items = self
+            .history
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, v)| {
+                serde_json::json!({
+                    "id": format!("{i}"),
+                    "url": v.url,
+                    "title": v.title,
+                    "lastVisitTime": v.time.saturating_mul(1000),
+                    "visitCount": 1,
+                    "typedCount": 0,
+                })
+            })
+            .collect();
+        env.ext.sync_history(items);
     }
 
     fn handle_ext_rpc(&mut self, cmd: crate::web::ext_runtime::HostCmd) {
@@ -2440,6 +2496,51 @@ impl App {
             }
             HostCmd::Notify { title, message } => {
                 self.modals.push(Modal::Msg(format!("{title}\n\n{message}")));
+            }
+            HostCmd::BookmarkCreate { title, url } => {
+                if !self.private && !url.is_empty() && !self.marks.iter().any(|m| m.url == url) {
+                    self.marks.push(Bookmark { url, title, ..Default::default() });
+                    self.save_marks();
+                    self.load_icons();
+                } else {
+                    self.sync_ext_bookmarks();
+                }
+            }
+            HostCmd::BookmarkRemove { id } => {
+                if let Ok(n) = id.parse::<usize>() {
+                    if let Some(idx) = n.checked_sub(10) {
+                        if idx < self.marks.len() {
+                            self.marks.remove(idx);
+                            self.save_marks();
+                        }
+                    }
+                }
+            }
+            HostCmd::HistoryDeleteUrl { url } => {
+                let before = self.history.len();
+                self.history.retain(|v| v.url != url);
+                if self.history.len() != before {
+                    self.history_dirty = true;
+                    self.sync_ext_history();
+                    self.save_all();
+                }
+            }
+            HostCmd::HistoryDeleteAll => {
+                self.history.clear();
+                self.history_dirty = true;
+                self.sync_ext_history();
+                self.save_all();
+            }
+            HostCmd::DownloadAct { id, act } => {
+                match act {
+                    1 => self.dl_set_paused(id as usize, true),
+                    2 => self.dl_set_paused(id as usize, false),
+                    3 => self.dl_act(id as usize, 2),
+                    _ => return,
+                }
+                if let Some(env) = &self.env {
+                    env.ext.sync_downloads(self.dl_snaps());
+                }
             }
         }
     }
@@ -2572,7 +2673,7 @@ impl App {
                 self.set.side_tabs = !self.set.side_tabs;
                 self.save_settings();
             }
-            Cmd::Pip | Cmd::Reader | Cmd::Print | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset | Cmd::Find => {
+            Cmd::Pip | Cmd::Reader | Cmd::Print | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset | Cmd::Find | Cmd::Inspect => {
                 let dark = self.dark;
                 let t = self.cur();
                 match (t.page, &t.view) {
@@ -2581,6 +2682,7 @@ impl App {
                         Cmd::Reader => v.reader(dark),
                         Cmd::Print => v.print(),
                         Cmd::Find => v.find_toggle(),
+                        Cmd::Inspect => v.toggle_inspector(),
                         Cmd::ZoomIn => v.zoom(0.1),
                         Cmd::ZoomOut => v.zoom(-0.1),
                         _ => v.zoom(0.0),
@@ -2750,6 +2852,7 @@ impl App {
             let n = self.history.len();
             self.history = sync::merge_history(visits, &self.history);
             self.history_dirty = true;
+            self.sync_ext_history();
             msg = trf("{} bookmark dan {} riwayat ditambahkan. Yang sudah ada tidak digandakan.", &[&marks, &self.history.len().saturating_sub(n)]);
         }
         self.modals.push(Modal::Msg(msg));
@@ -3031,6 +3134,7 @@ impl App {
                     if i < n {
                         self.history.remove(n - 1 - i);
                         self.history_dirty = true;
+                        self.sync_ext_history();
                     }
                 }
                 Page::Bookmarks => match self.mark_rows().get(i) {

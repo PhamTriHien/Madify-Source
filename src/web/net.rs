@@ -99,8 +99,6 @@ fn shared_session() -> Result<*mut core::ffi::c_void, NetErr> {
         }
         let max_conns = 12u32.to_le_bytes();
         let _ = WinHttpSetOption(Some(session as _), WINHTTP_OPTION_MAX_CONNS_PER_SERVER, Some(&max_conns));
-        let decomp = (WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE).to_le_bytes();
-        let _ = WinHttpSetOption(Some(session as _), WINHTTP_OPTION_DECOMPRESSION, Some(&decomp));
         Ok(SessionHandle(session))
     }) {
         Ok(h) => Ok(h.0),
@@ -961,6 +959,252 @@ fn resolve_doh_cached(doh_url: &str, host: &str, jar: &CookieJar) -> Result<DohA
     Ok(ans)
 }
 
+static NET_ADBLOCK: AtomicBool = AtomicBool::new(true);
+
+#[allow(dead_code)]
+pub fn set_adblock(on: bool) {
+    NET_ADBLOCK.store(on, Ordering::Relaxed);
+}
+
+const HTTP_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const HTTP_CACHE_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct CacheDirectives {
+    no_store: bool,
+    no_cache: bool,
+    max_age: Option<Duration>,
+}
+
+enum CacheLookup {
+    Miss,
+    Fresh(HttpResponse),
+    Stale {
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
+}
+
+struct CachedEntry {
+    resp: HttpResponse,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    expires_at: Option<Instant>,
+    no_cache: bool,
+    last_used: u64,
+    size: usize,
+}
+
+struct HttpCache {
+    entries: HashMap<String, CachedEntry>,
+    total_bytes: usize,
+    seq: u64,
+    max_bytes: usize,
+}
+
+impl HttpCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            seq: 0,
+            max_bytes,
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    fn remove(&mut self, url: &str) {
+        if let Some(old) = self.entries.remove(url) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.size);
+        }
+    }
+
+    fn evict(&mut self) {
+        while self.total_bytes > self.max_bytes {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.remove(&victim);
+        }
+    }
+
+    fn lookup(&mut self, url: &str, now: Instant) -> CacheLookup {
+        let Some(entry) = self.entries.get(url) else {
+            return CacheLookup::Miss;
+        };
+        let is_fresh = !entry.no_cache && entry.expires_at.is_some_and(|exp| exp > now);
+        let has_validator = entry.etag.is_some() || entry.last_modified.is_some();
+        if !is_fresh && !has_validator {
+            self.remove(url);
+            return CacheLookup::Miss;
+        }
+        let seq = self.next_seq();
+        let Some(entry) = self.entries.get_mut(url) else {
+            return CacheLookup::Miss;
+        };
+        entry.last_used = seq;
+        if is_fresh {
+            CacheLookup::Fresh(entry.resp.clone())
+        } else {
+            CacheLookup::Stale {
+                etag: entry.etag.clone(),
+                last_modified: entry.last_modified.clone(),
+            }
+        }
+    }
+
+    fn store(&mut self, url: &str, resp: &HttpResponse, now: Instant) {
+        if resp.status != 200 {
+            return;
+        }
+        let cc = parse_cache_control(&resp.headers);
+        if cc.no_store {
+            self.remove(url);
+            return;
+        }
+        let etag = header_value(&resp.headers, "etag");
+        let last_modified = header_value(&resp.headers, "last-modified");
+        if cc.max_age.is_none() && etag.is_none() && last_modified.is_none() {
+            self.remove(url);
+            return;
+        }
+        let size = resp.body.len();
+        if size > HTTP_CACHE_MAX_ENTRY_BYTES || size > self.max_bytes {
+            self.remove(url);
+            return;
+        }
+        self.remove(url);
+        let seq = self.next_seq();
+        self.entries.insert(
+            url.to_string(),
+            CachedEntry {
+                resp: resp.clone(),
+                etag,
+                last_modified,
+                expires_at: cc.max_age.map(|d| now + d),
+                no_cache: cc.no_cache,
+                last_used: seq,
+                size,
+            },
+        );
+        self.total_bytes = self.total_bytes.saturating_add(size);
+        self.evict();
+    }
+
+    fn revalidate_304(
+        &mut self,
+        url: &str,
+        headers_304: &[(String, String)],
+        now: Instant,
+    ) -> Option<HttpResponse> {
+        let has_cc = headers_304.iter().any(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
+        let cc = parse_cache_control(headers_304);
+        if cc.no_store {
+            self.remove(url);
+            return None;
+        }
+        if !self.entries.contains_key(url) {
+            return None;
+        }
+        let seq = self.next_seq();
+        let entry = self.entries.get_mut(url)?;
+        if let Some(max_age) = cc.max_age {
+            entry.expires_at = Some(now + max_age);
+        }
+        if has_cc {
+            entry.no_cache = cc.no_cache;
+        }
+        if let Some(etag) = header_value(headers_304, "etag") {
+            entry.etag = Some(etag);
+        }
+        if let Some(lm) = header_value(headers_304, "last-modified") {
+            entry.last_modified = Some(lm);
+        }
+        entry.last_used = seq;
+        Some(entry.resp.clone())
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+}
+
+fn http_cache() -> &'static Mutex<HttpCache> {
+    static CACHE: OnceLock<Mutex<HttpCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HttpCache::new(HTTP_CACHE_MAX_BYTES)))
+}
+
+#[allow(dead_code)]
+pub fn clear_http_cache() {
+    if let Ok(mut c) = http_cache().lock() {
+        c.clear();
+    }
+}
+
+fn header_value(headers: &[(String, String)], name: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn has_non_empty_auth(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && !v.trim().is_empty())
+}
+
+fn parse_cache_control(headers: &[(String, String)]) -> CacheDirectives {
+    let mut out = CacheDirectives::default();
+    for (k, v) in headers {
+        if !k.eq_ignore_ascii_case("cache-control") {
+            continue;
+        }
+        for token in v.split(',') {
+            let t = token.trim();
+            if t.eq_ignore_ascii_case("no-store") {
+                out.no_store = true;
+            } else if t.eq_ignore_ascii_case("no-cache") {
+                out.no_cache = true;
+            } else if let Some((name, val)) = t.split_once('=') {
+                if name.trim().eq_ignore_ascii_case("max-age") {
+                    if let Ok(secs) = val.trim().trim_matches('"').parse::<u64>() {
+                        out.max_age = Some(Duration::from_secs(secs));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn strip_unsupported_accept_encoding(val: &str) -> Option<String> {
+    let kept: Vec<&str> = val
+        .split(',')
+        .map(str::trim)
+        .filter(|part| {
+            let enc = part.split(';').next().unwrap_or("").trim();
+            !enc.is_empty() && !enc.eq_ignore_ascii_case("br") && !enc.eq_ignore_ascii_case("zstd")
+        })
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join(", "))
+    }
+}
+
 pub fn fetch(
     req: &HttpRequest,
     jar: &CookieJar,
@@ -1070,6 +1314,41 @@ pub fn fetch(
             CredentialsMode::SameOrigin => init_parsed.as_ref().is_none_or(|ip| is_same_origin(ip, &parsed)),
         };
 
+        let use_cache = ext.is_some()
+            && method.eq_ignore_ascii_case("GET")
+            && !has_non_empty_auth(&req_headers);
+        let mut sent_conditional = false;
+        if use_cache {
+            let lookup = http_cache()
+                .lock()
+                .ok()
+                .map(|mut c| c.lookup(&parsed.raw, Instant::now()));
+            match lookup {
+                Some(CacheLookup::Fresh(mut cached)) => {
+                    cached.final_url = parsed.raw;
+                    cached.redirected = redirected;
+                    return Ok(cached);
+                }
+                Some(CacheLookup::Stale { etag, last_modified }) => {
+                    let has_inm = req_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("if-none-match"));
+                    let has_ims = req_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("if-modified-since"));
+                    if let Some(tag) = etag {
+                        if !has_inm {
+                            req_headers.push(("If-None-Match".into(), tag));
+                            sent_conditional = true;
+                        }
+                    }
+                    if let Some(lm) = last_modified {
+                        if !has_ims {
+                            req_headers.push(("If-Modified-Since".into(), lm));
+                            sent_conditional = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let doh_fallback = doh_state().lock().ok().and_then(|st| {
             (!st.template.is_empty() && !st.os_doh_active).then(|| st.template.clone())
         });
@@ -1115,7 +1394,26 @@ pub fn fetch(
                     }
                 }
             },
-            Ok((resp, None)) => return Ok(resp),
+            Ok((resp, None)) => {
+                if use_cache {
+                    if sent_conditional && resp.status == 304 {
+                        if let Some(mut cached) = http_cache()
+                            .lock()
+                            .ok()
+                            .and_then(|mut c| c.revalidate_304(&parsed.raw, &resp.headers, Instant::now()))
+                        {
+                            cached.final_url = parsed.raw;
+                            cached.redirected = redirected;
+                            return Ok(cached);
+                        }
+                    } else if resp.status == 200 {
+                        if let Ok(mut c) = http_cache().lock() {
+                            c.store(&parsed.raw, &resp, Instant::now());
+                        }
+                    }
+                }
+                return Ok(resp);
+            }
             Err(e) => return Err(e),
         }
     }
@@ -1204,6 +1502,12 @@ fn winhttp_once(
             hdr_block.push_str("Sec-CH-UA-Platform: \"Windows\"\r\n");
         }
         for (k, v) in extra_headers {
+            if k.eq_ignore_ascii_case("accept-encoding") {
+                if let Some(filtered) = strip_unsupported_accept_encoding(v) {
+                    hdr_block.push_str(&format!("{k}: {filtered}\r\n"));
+                }
+                continue;
+            }
             hdr_block.push_str(&format!("{k}: {v}\r\n"));
         }
         if !hdr_block.is_empty() {
@@ -1290,6 +1594,24 @@ fn winhttp_once(
                     body: Vec::new(),
                 },
                 loc,
+            ));
+        }
+
+        if status == 304 {
+            return Ok((
+                HttpResponse {
+                    final_url: url.raw.clone(),
+                    status,
+                    status_text,
+                    headers,
+                    content_type,
+                    content_disposition,
+                    content_length,
+                    content_range,
+                    redirected,
+                    body: Vec::new(),
+                },
+                None,
             ));
         }
 
@@ -1431,6 +1753,11 @@ pub fn spawn_websocket(
             return tx;
         }
     };
+    if NET_ADBLOCK.load(Ordering::Relaxed) && is_blocked(&parsed.raw) {
+        on_event(WsEvent::Error("WebSocket blocked".into()));
+        let (tx, _rx) = mpsc::channel();
+        return tx;
+    }
     let is_secure = parsed.scheme == "wss";
     let port = parsed.port.unwrap_or(if is_secure { 443 } else { 80 });
     let proto_hdr: String = protocols
@@ -1856,14 +2183,36 @@ impl DlOp {
     }
 
     pub fn pause(&self) -> Result<(), ()> {
-        self.0.paused.store(true, Ordering::Relaxed);
-        self.0.state.store(DL_PAUSED, Ordering::Relaxed);
+        if self
+            .0
+            .state
+            .compare_exchange(DL_RUN, DL_PAUSED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.0.paused.store(true, Ordering::Release);
+        }
         Ok(())
     }
 
     pub fn resume(&self) -> Result<(), ()> {
         let st = self.0.state.load(Ordering::Acquire);
-        if st == DL_STOPPED {
+        if st == DL_PAUSED
+            && self.0.active.load(Ordering::Acquire)
+            && self
+                .0
+                .state
+                .compare_exchange(DL_PAUSED, DL_RUN, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            self.0.paused.store(false, Ordering::Release);
+            self.0.canceled.store(false, Ordering::Release);
+            return Ok(());
+        }
+        let st = self.0.state.load(Ordering::Acquire);
+        if st == DL_STOPPED || (st == DL_PAUSED && !self.0.active.load(Ordering::Acquire)) {
+            if !self.0.can_resume.load(Ordering::Relaxed) {
+                return Err(());
+            }
             if self
                 .0
                 .active
@@ -1874,16 +2223,14 @@ impl DlOp {
                 self.0.canceled.store(false, Ordering::Release);
                 self.0.state.store(DL_RUN, Ordering::Release);
                 spawn_dl(self.0.clone(), true);
+                return Ok(());
             }
-        } else if st == DL_PAUSED {
-            self.0.paused.store(false, Ordering::Release);
-            self.0.canceled.store(false, Ordering::Release);
-            self.0.state.store(DL_RUN, Ordering::Release);
         }
-        Ok(())
+        Err(())
     }
 
     pub fn cancel(&self) -> Result<(), ()> {
+        self.0.can_resume.store(false, Ordering::Relaxed);
         self.0.canceled.store(true, Ordering::Relaxed);
         self.0.paused.store(false, Ordering::Relaxed);
         if !self.0.active.load(Ordering::Acquire) {
@@ -1932,10 +2279,30 @@ fn spawn_dl(dl: Arc<NativeDl>, resume: bool) {
     });
 }
 
-fn crdownload_path(dst: &Path) -> PathBuf {
+pub fn crdownload_path(dst: &Path) -> PathBuf {
     let mut os = dst.as_os_str().to_os_string();
     os.push(".crdownload");
     PathBuf::from(os)
+}
+
+fn accepts_byte_ranges(header: Option<&str>) -> bool {
+    header.is_some_and(|v| v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("bytes")))
+}
+
+fn resolve_resume_offset(
+    part_exists: bool,
+    dst_exists: bool,
+    part_len: u64,
+    dst_len: u64,
+    _old_got: i64,
+) -> i64 {
+    if part_exists {
+        part_len.min(i64::MAX as u64) as i64
+    } else if dst_exists {
+        dst_len.min(i64::MAX as u64) as i64
+    } else {
+        0
+    }
 }
 
 fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
@@ -1958,14 +2325,19 @@ fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
         let initial_dst = dl.path.lock().map_err(|_| "Berkas gagal ditulis")?.clone();
         let initial_part = crdownload_path(&initial_dst);
         let offset = if resume {
-            let on_disk = std::fs::metadata(&initial_part)
-                .ok()
-                .map(|m| m.len() as i64)
-                .or_else(|| std::fs::metadata(&initial_dst).ok().map(|m| m.len() as i64));
-            match on_disk {
-                Some(sz) if sz > 0 => sz,
-                _ => dl.got.load(Ordering::Relaxed).max(0),
+            let part_meta = std::fs::metadata(&initial_part).ok();
+            let dst_meta = std::fs::metadata(&initial_dst).ok();
+            let off = resolve_resume_offset(
+                part_meta.is_some(),
+                dst_meta.is_some(),
+                part_meta.as_ref().map_or(0, |m| m.len()),
+                dst_meta.as_ref().map_or(0, |m| m.len()),
+                dl.got.load(Ordering::Relaxed),
+            );
+            if off == 0 {
+                dl.got.store(0, Ordering::Relaxed);
             }
+            off
         } else {
             0
         };
@@ -1991,7 +2363,14 @@ fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
         }
         let status = query_header(req, WINHTTP_QUERY_STATUS_CODE).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
         if status >= 400 {
+            dl.can_resume.store(false, Ordering::Relaxed);
             return Err("Server menolak unduhan ini");
+        }
+        if status == 200 && offset > 0 {
+            let ar = query_custom_header(req, "Accept-Ranges");
+            if !accepts_byte_ranges(ar.as_deref()) {
+                dl.can_resume.store(false, Ordering::Relaxed);
+            }
         }
         let cl = query_header(req, WINHTTP_QUERY_CONTENT_LENGTH).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
         if status == 206 && cl > 0 {
@@ -1999,11 +2378,15 @@ fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
         } else if cl > 0 {
             dl.total.store(cl, Ordering::Relaxed);
         }
-        if offset == 0 {
+        if offset == 0 || status == 200 {
             if let Some(cd) = query_header(req, WINHTTP_QUERY_CONTENT_DISPOSITION) {
                 if let Some(name) = parse_cd_name(&cd) {
+                    let safe = sanitize_name(&name);
                     if let Ok(mut p) = dl.path.lock() {
-                        *p = unique_path(&downloads_dir(), &sanitize_name(&name));
+                        let same = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == safe);
+                        if offset == 0 || !same {
+                            *p = unique_path(&downloads_dir(), &safe);
+                        }
                     }
                 }
             }
@@ -2025,12 +2408,14 @@ fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
         let mut buf = [0u8; 32 * 1024];
         loop {
             if dl.canceled.load(Ordering::Relaxed) {
+                dl.can_resume.store(false, Ordering::Relaxed);
                 drop(file);
                 let _ = std::fs::remove_file(&part_path);
                 return Err("Dibatalkan");
             }
             while dl.paused.load(Ordering::Relaxed) {
                 if dl.canceled.load(Ordering::Relaxed) {
+                    dl.can_resume.store(false, Ordering::Relaxed);
                     drop(file);
                     let _ = std::fs::remove_file(&part_path);
                     return Err("Dibatalkan");
@@ -2058,7 +2443,21 @@ fn run_dl(dl: &NativeDl, resume: bool) -> Result<(), &'static str> {
         file.flush().map_err(|_| "Berkas gagal ditulis")?;
         drop(file);
         write_zone_identifier(&part_path, &parsed.host);
-        std::fs::rename(&part_path, &dst).map_err(|_| "Berkas gagal ditulis")?;
+        let final_dst = if dst.exists() {
+            let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+            let fname = dst
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download.bin");
+            let fresh = unique_path(parent, fname);
+            if let Ok(mut p) = dl.path.lock() {
+                *p = fresh.clone();
+            }
+            fresh
+        } else {
+            dst
+        };
+        std::fs::rename(&part_path, &final_dst).map_err(|_| "Berkas gagal ditulis")?;
         Ok(())
     }
 }
@@ -2193,14 +2592,18 @@ fn sanitize_name(raw: &str) -> String {
 
 fn unique_path(dir: &Path, name: &str) -> PathBuf {
     let p = dir.join(name);
-    if !p.exists() {
+    if !p.exists() && !crdownload_path(&p).exists() {
         return p;
     }
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("download");
     let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
     for i in 1..1000 {
-        let cand = if ext.is_empty() { dir.join(format!("{stem} ({i})")) } else { dir.join(format!("{stem} ({i}).{ext}")) };
-        if !cand.exists() {
+        let cand = if ext.is_empty() {
+            dir.join(format!("{stem} ({i})"))
+        } else {
+            dir.join(format!("{stem} ({i}).{ext}"))
+        };
+        if !cand.exists() && !crdownload_path(&cand).exists() {
             return cand;
         }
     }
@@ -2390,5 +2793,160 @@ mod tests {
         assert!(tx.send(WsOut::Text("ping".into())).is_err());
         let errs = seen.lock().unwrap();
         assert_eq!(errs.len(), 1);
+    }
+
+    fn make_dl(state: u8, active: bool) -> DlOp {
+        DlOp(Arc::new(NativeDl {
+            url: "https://example.com/file.bin".into(),
+            path: Mutex::new(std::env::temp_dir().join("madify-test-nonexistent.bin")),
+            got: AtomicI64::new(0),
+            total: AtomicI64::new(0),
+            state: AtomicU8::new(state),
+            why: Mutex::new(""),
+            paused: AtomicBool::new(state == DL_PAUSED),
+            canceled: AtomicBool::new(false),
+            can_resume: AtomicBool::new(true),
+            active: AtomicBool::new(active),
+            jar: None,
+            referer: None,
+        }))
+    }
+
+    fn make_resp(url: &str, status: u16, headers: Vec<(&str, &str)>, body: &[u8]) -> HttpResponse {
+        HttpResponse {
+            final_url: url.into(),
+            status,
+            status_text: if status == 200 { "OK".into() } else { "Not Modified".into() },
+            headers: headers.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+            content_type: "text/plain".into(),
+            content_disposition: String::new(),
+            content_length: Some(body.len() as u64),
+            content_range: String::new(),
+            redirected: false,
+            body: body.to_vec(),
+        }
+    }
+
+    #[test]
+    fn dl_cancel_disables_can_resume() {
+        let op = make_dl(DL_STOPPED, false);
+        assert!(op.can_resume());
+        let _ = op.cancel();
+        assert!(!op.can_resume());
+        assert!(op.resume().is_err());
+    }
+
+    #[test]
+    fn dl_pause_cannot_overwrite_done() {
+        let op = make_dl(DL_DONE, false);
+        let _ = op.pause();
+        assert_eq!(op.snapshot().3, DL_DONE);
+        assert!(!op.0.paused.load(Ordering::Relaxed));
+
+        let stopped = make_dl(DL_STOPPED, false);
+        let _ = stopped.pause();
+        assert_eq!(stopped.snapshot().3, DL_STOPPED);
+        assert!(!stopped.0.paused.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn resolve_resume_offset_never_falls_back_to_old_got() {
+        assert_eq!(resolve_resume_offset(false, false, 0, 0, 65_536), 0);
+        assert_eq!(resolve_resume_offset(true, false, 0, 1024, 65_536), 0);
+        assert_eq!(resolve_resume_offset(true, true, 512, 1024, 65_536), 512);
+        assert_eq!(resolve_resume_offset(false, true, 0, 1024, 65_536), 1024);
+    }
+
+    #[test]
+    fn unique_path_skips_crdownload_sibling() {
+        let dir = std::env::temp_dir().join(format!("madify-uniq-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = crdownload_path(&dir.join("archive.zip"));
+        std::fs::write(&part, b"partial").unwrap();
+        assert_eq!(unique_path(&dir, "archive.zip"), dir.join("archive (1).zip"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_unsupported_accept_encoding_removes_br_and_zstd() {
+        assert_eq!(
+            strip_unsupported_accept_encoding("gzip, deflate, br, zstd").as_deref(),
+            Some("gzip, deflate")
+        );
+        assert_eq!(
+            strip_unsupported_accept_encoding("BR, ZSTD"),
+            None
+        );
+        assert_eq!(
+            strip_unsupported_accept_encoding("gzip;q=1.0, br;q=0.8, deflate;q=0.5, zstd;q=0.3").as_deref(),
+            Some("gzip;q=1.0, deflate;q=0.5")
+        );
+    }
+
+    #[test]
+    fn http_cache_max_age_no_store_etag_304_lru_and_clear() {
+        let now = Instant::now();
+        let mut cache = HttpCache::new(10);
+
+        let url_a = "https://example.com/a";
+        let resp_a = make_resp(url_a, 200, vec![("cache-control", "max-age=60"), ("etag", "\"v1\"")], b"123456");
+        cache.store(url_a, &resp_a, now);
+        assert!(matches!(cache.lookup(url_a, now + Duration::from_secs(10)), CacheLookup::Fresh(r) if r.body == b"123456"));
+
+        let url_ns = "https://example.com/nostore";
+        let resp_ns = make_resp(url_ns, 200, vec![("cache-control", "no-store, max-age=60")], b"12");
+        cache.store(url_ns, &resp_ns, now);
+        assert!(matches!(cache.lookup(url_ns, now), CacheLookup::Miss));
+
+        let stale = cache.lookup(url_a, now + Duration::from_secs(61));
+        assert!(matches!(stale, CacheLookup::Stale { etag: Some(ref t), .. } if t == "\"v1\""));
+
+        let refreshed = cache
+            .revalidate_304(url_a, &[("cache-control".into(), "max-age=120".into())], now + Duration::from_secs(61))
+            .unwrap();
+        assert_eq!(refreshed.status, 200);
+        assert_eq!(refreshed.body, b"123456");
+        assert!(matches!(cache.lookup(url_a, now + Duration::from_secs(100)), CacheLookup::Fresh(_)));
+
+        let url_b = "https://example.com/b";
+        let resp_b = make_resp(url_b, 200, vec![("cache-control", "max-age=60")], b"abcd");
+        cache.store(url_b, &resp_b, now);
+        assert!(matches!(cache.lookup(url_a, now), CacheLookup::Fresh(_)));
+        assert!(matches!(cache.lookup(url_b, now), CacheLookup::Fresh(_)));
+
+        let url_c = "https://example.com/c";
+        let resp_c = make_resp(url_c, 200, vec![("cache-control", "max-age=60")], b"xyz12");
+        cache.store(url_c, &resp_c, now);
+        assert!(matches!(cache.lookup(url_a, now), CacheLookup::Miss));
+        assert!(matches!(cache.lookup(url_b, now), CacheLookup::Fresh(_)));
+        assert!(matches!(cache.lookup(url_c, now), CacheLookup::Fresh(_)));
+
+        let g_url = "https://example.com/global-clear";
+        http_cache().lock().unwrap().store(g_url, &resp_b, now);
+        assert!(matches!(http_cache().lock().unwrap().lookup(g_url, now), CacheLookup::Fresh(_)));
+        clear_http_cache();
+        assert!(matches!(http_cache().lock().unwrap().lookup(g_url, now), CacheLookup::Miss));
+    }
+
+    #[test]
+    fn spawn_websocket_blocks_adblock_host() {
+        set_adblock(true);
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_c = Arc::clone(&seen);
+        let tx = spawn_websocket(
+            "wss://doubleclick.net/pixel",
+            &[],
+            None,
+            None,
+            Box::new(move |ev| {
+                if let WsEvent::Error(msg) = ev {
+                    seen_c.lock().unwrap().push(msg);
+                }
+            }),
+        );
+        assert!(tx.send(WsOut::Text("ping".into())).is_err());
+        let errs = seen.lock().unwrap();
+        assert_eq!(errs.as_slice(), ["WebSocket blocked"]);
     }
 }

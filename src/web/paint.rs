@@ -1,5 +1,8 @@
 use crate::gfx::{Canvas, Image, Surface};
-use crate::web::css::{BackgroundImage, Color, GradientStop, Overflow, Position, TextDeco};
+use crate::web::css::{
+    BackgroundImage, BgRepeat, BgSize, Color, GradientStop, ObjectFit, Overflow, Position,
+    TextDeco, Visibility,
+};
 use crate::web::dom::{CanvasBuffer, NodeId};
 use crate::web::font::WebFontRegistry;
 use crate::web::layout::{
@@ -12,92 +15,105 @@ use crate::web::os_d2d::{
 };
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::OnceLock;
 use windows::core::HSTRING;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, DrawTextW, SelectObject, SetBkMode,
-    SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DRAW_TEXT_FORMAT,
-    DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-    DT_TOP, DT_VCENTER, DT_WORDBREAK, FW_BOLD, FW_NORMAL, HDC, HFONT, OUT_DEFAULT_PRECIS,
-    TRANSPARENT,
+    CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, DrawTextW, EnumFontFamiliesExW,
+    SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOCLIP, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, FW_BOLD,
+    FW_NORMAL, HDC, HFONT, LOGFONTW, OUT_DEFAULT_PRECIS, TEXTMETRICW, TRANSPARENT,
 };
 
 const MAX_D2D_DIM: u32 = 2048;
 const MAX_RASTER_CACHE: usize = 128;
+const MAX_FONT_PX: f32 = 256.0;
 
-pub struct GdiMetrics<'a> {
-    dc: HDC,
-    webfonts: &'a WebFontRegistry,
-    fonts: RefCell<HashMap<(String, u16, bool, bool), HFONT>>,
-}
-
-impl<'a> GdiMetrics<'a> {
-    pub fn new(webfonts: &'a WebFontRegistry) -> Self {
-        Self {
-            dc: unsafe { CreateCompatibleDC(None) },
-            webfonts,
-            fonts: RefCell::new(HashMap::new()),
-        }
-    }
-}
-
-impl Drop for GdiMetrics<'_> {
-    fn drop(&mut self) {
-        unsafe {
-            for (_, f) in self.fonts.get_mut().drain() {
-                let _ = DeleteObject(f.into());
+fn installed_fonts() -> &'static HashSet<String> {
+    static SET: OnceLock<HashSet<String>> = OnceLock::new();
+    SET.get_or_init(|| {
+        unsafe extern "system" fn cb(
+            lf: *const LOGFONTW,
+            _tm: *const TEXTMETRICW,
+            _ft: u32,
+            lp: LPARAM,
+        ) -> i32 {
+            let set = &mut *(lp.0 as *mut HashSet<String>);
+            let raw = &(*lf).lfFaceName;
+            let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+            let name = String::from_utf16_lossy(&raw[..len])
+                .trim()
+                .to_ascii_lowercase();
+            if !name.is_empty() && !name.starts_with('@') {
+                set.insert(name);
             }
-            let _ = DeleteDC(self.dc);
+            1
         }
-    }
+        let mut set = HashSet::new();
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            if !dc.is_invalid() {
+                let lf = LOGFONTW {
+                    lfCharSet: DEFAULT_CHARSET,
+                    ..Default::default()
+                };
+                let _ = EnumFontFamiliesExW(
+                    dc,
+                    &lf,
+                    Some(cb),
+                    LPARAM(&mut set as *mut HashSet<String> as isize),
+                    0,
+                );
+                let _ = DeleteDC(dc);
+            }
+        }
+        set
+    })
 }
 
-impl TextMetrics for GdiMetrics<'_> {
-    fn measure(
-        &self,
-        text: &str,
-        font_px: f32,
-        bold: bool,
-        italic: bool,
-        mono: bool,
-        families: &[String],
-    ) -> (f32, f32) {
-        if text.is_empty() {
-            return (0.0, font_px * 1.2);
-        }
-        let face = resolve_face(self.webfonts, families, mono, bold, italic);
-        let key = (face, font_px.round().clamp(8.0, 96.0) as u16, bold, italic);
-        let font = {
-            let mut cache = self.fonts.borrow_mut();
-            *cache.entry(key.clone()).or_insert_with(|| unsafe {
-                make_font(&key.0, key.1 as f32, key.2, key.3, false, false)
-            })
-        };
-        unsafe {
-            let old = SelectObject(self.dc, font.into());
-            let mut buf: Vec<u16> = text.encode_utf16().collect();
-            let mut r = RECT::default();
-            DrawTextW(self.dc, &mut buf, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-            SelectObject(self.dc, old);
-            (r.right.max(0) as f32, r.bottom.max(font_px as i32) as f32)
-        }
+fn measure_with_gdi(
+    dc: HDC,
+    webfonts: &WebFontRegistry,
+    fonts: &RefCell<HashMap<(String, u16, bool, bool), HFONT>>,
+    text: &str,
+    font_px: f32,
+    bold: bool,
+    italic: bool,
+    mono: bool,
+    families: &[String],
+) -> (f32, f32) {
+    if text.is_empty() {
+        return (0.0, font_px * 1.2);
+    }
+    let face = resolve_face(webfonts, families, mono, bold, italic);
+    let key = (face, font_px.round().clamp(8.0, MAX_FONT_PX) as u16, bold, italic);
+    let font = {
+        let mut cache = fonts.borrow_mut();
+        *cache.entry(key.clone()).or_insert_with(|| unsafe {
+            make_font(&key.0, key.1 as f32, key.2, key.3, false, false)
+        })
+    };
+    unsafe {
+        let old = SelectObject(dc, font.into());
+        let mut buf: Vec<u16> = text.encode_utf16().collect();
+        let mut r = RECT::default();
+        DrawTextW(dc, &mut buf, &mut r, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, old);
+        (r.right.max(0) as f32, r.bottom.max(font_px as i32) as f32)
     }
 }
 
 pub struct SmartMetrics<'a> {
-    gdi: GdiMetrics<'a>,
-    dw: Option<DWriteTextMeasurer>,
+    cached: &'a FontCache,
 }
 
 impl<'a> SmartMetrics<'a> {
-    pub fn new(webfonts: &'a WebFontRegistry) -> Self {
-        Self {
-            gdi: GdiMetrics::new(webfonts),
-            dw: DWriteTextMeasurer::new(),
-        }
+    pub fn with_font_cache(cache: &'a FontCache) -> Self {
+        Self { cached: cache }
     }
 }
 
@@ -111,19 +127,25 @@ impl TextMetrics for SmartMetrics<'_> {
         mono: bool,
         families: &[String],
     ) -> (f32, f32) {
-        let has_webfont = families
-            .iter()
-            .any(|fam| self.gdi.webfonts.resolve(fam, bold, italic).is_some());
-        if has_webfont {
-            return self.gdi.measure(text, font_px, bold, italic, mono, families);
+        let fc = self.cached;
+        let (w, h) = measure_with_gdi(
+            fc.scratch_dc,
+            &fc.webfonts,
+            &fc.measure_fonts,
+            text,
+            font_px,
+            bold,
+            italic,
+            mono,
+            families,
+        );
+        if w > 0.0 || text.is_empty() {
+            return (w, h);
         }
-        if let Some(ref dw) = self.dw {
-            let (w, h) = dw.measure(text, font_px, bold, italic, mono, families);
-            if w > 0.0 || text.is_empty() {
-                return (w, h);
-            }
+        if let Some(ref dw) = fc.dw {
+            return dw.measure(text, font_px, bold, italic, mono, families);
         }
-        self.gdi.measure(text, font_px, bold, italic, mono, families)
+        (w, h)
     }
 }
 
@@ -139,6 +161,7 @@ fn resolve_face(
             return gdi.to_string();
         }
     }
+    let installed = installed_fonts();
     for fam in families {
         let low = fam.trim().to_ascii_lowercase();
         match low.as_str() {
@@ -157,7 +180,11 @@ fn resolve_face(
             "sans-serif" => return "Segoe UI".into(),
             "serif" => return "Georgia".into(),
             "monospace" => return "Consolas".into(),
-            _ => return fam.trim().to_string(),
+            _ => {
+                if installed.is_empty() || installed.contains(&low) {
+                    return fam.trim().to_string();
+                }
+            }
         }
     }
     if mono {
@@ -197,6 +224,9 @@ unsafe fn make_font(
 pub struct FontCache {
     pub webfonts: WebFontRegistry,
     fonts: HashMap<(String, u16, bool, bool, bool, bool), HFONT>,
+    measure_fonts: RefCell<HashMap<(String, u16, bool, bool), HFONT>>,
+    scratch_dc: HDC,
+    dw: Option<DWriteTextMeasurer>,
     svg_cache: HashMap<(u64, u32, u32), (u32, u32, Vec<u32>)>,
     grad_cache: HashMap<(u64, u32, u32), Vec<u32>>,
     shadow_cache: HashMap<(u64, u32, u32), (u32, u32, Vec<u32>)>,
@@ -207,6 +237,9 @@ impl Default for FontCache {
         Self {
             webfonts: WebFontRegistry::default(),
             fonts: HashMap::new(),
+            measure_fonts: RefCell::new(HashMap::new()),
+            scratch_dc: unsafe { CreateCompatibleDC(None) },
+            dw: DWriteTextMeasurer::new(),
             svg_cache: HashMap::new(),
             grad_cache: HashMap::new(),
             shadow_cache: HashMap::new(),
@@ -215,6 +248,10 @@ impl Default for FontCache {
 }
 
 impl FontCache {
+    pub fn metrics(&self) -> SmartMetrics<'_> {
+        SmartMetrics::with_font_cache(self)
+    }
+
     pub fn get(
         &mut self,
         families: &[String],
@@ -226,7 +263,7 @@ impl FontCache {
         strike: bool,
     ) -> HFONT {
         let face = resolve_face(&self.webfonts, families, mono, bold, italic);
-        let key = (face, px.round().clamp(8.0, 96.0) as u16, bold, italic, underline, strike);
+        let key = (face, px.round().clamp(8.0, MAX_FONT_PX) as u16, bold, italic, underline, strike);
         *self.fonts.entry(key.clone()).or_insert_with(|| unsafe {
             make_font(&key.0, key.1 as f32, key.2, key.3, key.4, key.5)
         })
@@ -241,11 +278,17 @@ impl FontCache {
             for (_, f) in self.fonts.drain() {
                 let _ = DeleteObject(f.into());
             }
+            for (_, f) in self.measure_fonts.get_mut().drain() {
+                let _ = DeleteObject(f.into());
+            }
         }
     }
 
     pub fn clear_all(&mut self) {
         self.clear_hfonts();
+        if let Some(ref mut dw) = self.dw {
+            dw.clear_cache();
+        }
         self.svg_cache.clear();
         self.grad_cache.clear();
         self.shadow_cache.clear();
@@ -256,6 +299,11 @@ impl FontCache {
 impl Drop for FontCache {
     fn drop(&mut self) {
         self.clear_hfonts();
+        if !self.scratch_dc.is_invalid() {
+            unsafe {
+                let _ = DeleteDC(self.scratch_dc);
+            }
+        }
     }
 }
 
@@ -269,6 +317,21 @@ pub struct QuickTip<'a> {
     pub x: i32,
     pub y: i32,
     pub text: &'a str,
+    pub src_lang: &'a str,
+    pub dst_lang: &'a str,
+    pub phonetic: &'a str,
+    pub dict: &'a [(String, Vec<String>)],
+    pub dark: bool,
+    pub error: bool,
+}
+
+pub struct InspectorOverlay<'a> {
+    pub console: &'a [(u8, String)],
+    pub dom_summary: &'a str,
+    pub network: &'a [(u16, String, usize)],
+    pub repl_input: &'a str,
+    pub dark: bool,
+    pub height: i32,
 }
 
 struct PaintEnv<'a> {
@@ -327,7 +390,7 @@ pub fn render_page_ext(
         canvases,
         media_states,
     };
-    paint_box(c, &env, root, scroll_x, scroll_y, 0.0, true, fonts);
+    paint_box(c, &env, root, scroll_x, scroll_y, 0.0, true, false, None, fonts);
 
     for &(m, active) in find_matches {
         let mr = RECT {
@@ -389,13 +452,15 @@ fn paint_box(
     scroll_y: f32,
     sticky_off: f32,
     as_sc: bool,
+    has_transform_cb: bool,
+    ellipsis_right: Option<i32>,
     fonts: &mut FontCache,
 ) {
     if b.style.opacity <= 0.001 {
         return;
     }
     let is_fixed = b.style.position == Position::Fixed;
-    let (eff_sx, eff_sy, next_sticky) = if is_fixed {
+    let (eff_sx, eff_sy, next_sticky) = if is_fixed && !has_transform_cb {
         (0.0, 0.0, 0.0)
     } else {
         (scroll_x, scroll_y, sticky_off + sticky_delta(b, scroll_y))
@@ -420,6 +485,7 @@ fn paint_box(
         return;
     }
 
+    let next_tf_cb = has_transform_cb || !b.style.transform.is_empty();
     let mat = (!b.style.transform.is_empty()).then(|| Mat2D::for_box(screen_rect, &b.style));
     if b.style.opacity < 0.999 {
         let bounds = if let Some(m) = mat {
@@ -461,7 +527,7 @@ fn paint_box(
                 if let Some(m) = mat {
                     tc.concat_transform(&m.0);
                 }
-                paint_box_contents(&tc, env, b, screen_rect, eff_sx, eff_sy, next_sticky, as_sc, fonts);
+                paint_box_contents(&tc, env, b, screen_rect, eff_sx, eff_sy, next_sticky, as_sc, next_tf_cb, ellipsis_right, fonts);
             }
             let alpha = (b.style.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
             c.alpha_blend_surface(&tmp, bx, by, tw, th, alpha);
@@ -475,7 +541,7 @@ fn paint_box(
         st
     });
 
-    paint_box_contents(c, env, b, screen_rect, eff_sx, eff_sy, next_sticky, as_sc, fonts);
+    paint_box_contents(c, env, b, screen_rect, eff_sx, eff_sy, next_sticky, as_sc, next_tf_cb, ellipsis_right, fonts);
 
     if let Some(st) = tf_state {
         c.restore_state(st);
@@ -491,12 +557,16 @@ fn paint_stacking_path(
     child_sx: f32,
     child_sy: f32,
     sticky_off: f32,
+    has_transform_cb: bool,
+    ellipsis_right: Option<i32>,
     fonts: &mut FontCache,
 ) {
     let mut cur = sc;
     let mut sx = child_sx;
     let mut sy = child_sy;
     let mut st = sticky_off;
+    let mut tf_cb = has_transform_cb;
+    let mut ell_r = ellipsis_right;
     let mut saved: Vec<(i32, u32)> = Vec::new();
     for &idx in &path[..path.len().saturating_sub(1)] {
         let Some(anc) = cur.children.get(idx) else {
@@ -505,7 +575,7 @@ fn paint_stacking_path(
             }
             return;
         };
-        let (eff_sx, eff_sy, next_st) = if anc.style.position == Position::Fixed {
+        let (eff_sx, eff_sy, next_st) = if anc.style.position == Position::Fixed && !tf_cb {
             (0.0, 0.0, 0.0)
         } else {
             (sx, sy, st + sticky_delta(anc, sy))
@@ -531,7 +601,11 @@ fn paint_stacking_path(
                 c.clip_rect(r.left, r.top, r.right - r.left, r.bottom - r.top);
             }
             saved.push(state);
+            if anc.style.text_overflow_ellipsis {
+                ell_r = Some(ell_r.map_or(r.right, |prev| prev.min(r.right)));
+            }
         }
+        tf_cb = tf_cb || !anc.style.transform.is_empty();
         sx = eff_sx + anc.scroll_x;
         sy = eff_sy + anc.scroll_y;
         st = next_st;
@@ -539,7 +613,7 @@ fn paint_stacking_path(
     }
     if let Some(&last) = path.last() {
         if let Some(target) = cur.children.get(last) {
-            paint_box(c, env, target, sx, sy, st, target.style.is_stacking_context(), fonts);
+            paint_box(c, env, target, sx, sy, st, target.style.is_stacking_context(), tf_cb, ell_r, fonts);
         }
     }
     for s in saved.into_iter().rev() {
@@ -652,8 +726,8 @@ fn paint_box_shadows(
             let (dx, dy) = if inset {
                 (r.left + ox, r.top + oy)
             } else {
-                let pad_x = ((*sw as f32 - bw as f32) * 0.5).round() as i32;
-                let pad_y = ((*sh_h as f32 - bh as f32) * 0.5).round() as i32;
+                let pad_x = (((*sw as f32 - bw as f32) * 0.5).round() as i32).max(0);
+                let pad_y = (((*sh_h as f32 - bh as f32) * 0.5).round() as i32).max(0);
                 (r.left + ox - pad_x, r.top + oy - pad_y)
             };
             c.blit_bgra(dx, dy, *sw as i32, *sh_h as i32, *sw, *sh_h, pixels);
@@ -670,6 +744,139 @@ fn paint_box_shadows(
             c.round(&fb, (rad_i + sp).max(0), sh.color.argb());
         }
     }
+}
+
+fn draw_image_fitted(c: &Canvas, img: &Image, r: &RECT, rad: i32, fit: ObjectFit) {
+    let bw = r.right - r.left;
+    let bh = r.bottom - r.top;
+    if bw <= 0 || bh <= 0 {
+        return;
+    }
+    let (iw, ih) = img.size();
+    if iw <= 0 || ih <= 0 || fit == ObjectFit::Fill {
+        if rad > 0 {
+            c.image_round(img, r, rad);
+        } else {
+            c.image(img, r);
+        }
+        return;
+    }
+    let (dw, dh) = match fit {
+        ObjectFit::Contain => {
+            let s = (bw as f32 / iw as f32).min(bh as f32 / ih as f32);
+            ((iw as f32 * s).round() as i32, (ih as f32 * s).round() as i32)
+        }
+        ObjectFit::Cover => {
+            let s = (bw as f32 / iw as f32).max(bh as f32 / ih as f32);
+            ((iw as f32 * s).round() as i32, (ih as f32 * s).round() as i32)
+        }
+        ObjectFit::None => (iw, ih),
+        ObjectFit::ScaleDown => {
+            if iw > bw || ih > bh {
+                let s = (bw as f32 / iw as f32).min(bh as f32 / ih as f32);
+                ((iw as f32 * s).round() as i32, (ih as f32 * s).round() as i32)
+            } else {
+                (iw, ih)
+            }
+        }
+        ObjectFit::Fill => (bw, bh),
+    };
+    let dx = r.left + (bw - dw) / 2;
+    let dy = r.top + (bh - dh) / 2;
+    let dst = RECT {
+        left: dx,
+        top: dy,
+        right: dx + dw.max(1),
+        bottom: dy + dh.max(1),
+    };
+    let st = c.save_state();
+    if rad > 0 {
+        c.clip_round(r, rad);
+    } else {
+        c.clip_rect(r.left, r.top, bw, bh);
+    }
+    c.image(img, &dst);
+    c.restore_state(st);
+}
+
+fn paint_bg_url(
+    c: &Canvas,
+    img: &Image,
+    r: &RECT,
+    rad: i32,
+    size: BgSize,
+    repeat: BgRepeat,
+) {
+    let bw = r.right - r.left;
+    let bh = r.bottom - r.top;
+    if bw <= 0 || bh <= 0 {
+        return;
+    }
+    let (iw, ih) = img.size();
+    if iw <= 0 || ih <= 0 {
+        return;
+    }
+    let (tw, th, centered) = match size {
+        BgSize::Cover => {
+            let s = (bw as f32 / iw as f32).max(bh as f32 / ih as f32);
+            (((iw as f32 * s).round() as i32).max(1), ((ih as f32 * s).round() as i32).max(1), true)
+        }
+        BgSize::Contain => {
+            let s = (bw as f32 / iw as f32).min(bh as f32 / ih as f32);
+            (((iw as f32 * s).round() as i32).max(1), ((ih as f32 * s).round() as i32).max(1), true)
+        }
+        BgSize::Auto => (iw.max(1), ih.max(1), false),
+    };
+    let st = c.save_state();
+    if rad > 0 {
+        c.clip_round(r, rad);
+    } else {
+        c.clip_rect(r.left, r.top, bw, bh);
+    }
+    match repeat {
+        BgRepeat::NoRepeat => {
+            let (ox, oy) = if centered {
+                (r.left + (bw - tw) / 2, r.top + (bh - th) / 2)
+            } else {
+                (r.left, r.top)
+            };
+            c.image(img, &RECT { left: ox, top: oy, right: ox + tw, bottom: oy + th });
+        }
+        BgRepeat::RepeatX => {
+            let mut x = r.left;
+            let mut n = 0;
+            while x < r.right && n < 256 {
+                c.image(img, &RECT { left: x, top: r.top, right: x + tw, bottom: r.top + th });
+                x += tw;
+                n += 1;
+            }
+        }
+        BgRepeat::RepeatY => {
+            let mut y = r.top;
+            let mut n = 0;
+            while y < r.bottom && n < 256 {
+                c.image(img, &RECT { left: r.left, top: y, right: r.left + tw, bottom: y + th });
+                y += th;
+                n += 1;
+            }
+        }
+        BgRepeat::Repeat => {
+            let mut y = r.top;
+            let mut ny = 0;
+            while y < r.bottom && ny < 256 {
+                let mut x = r.left;
+                let mut nx = 0;
+                while x < r.right && nx < 256 {
+                    c.image(img, &RECT { left: x, top: y, right: x + tw, bottom: y + th });
+                    x += tw;
+                    nx += 1;
+                }
+                y += th;
+                ny += 1;
+            }
+        }
+    }
+    c.restore_state(st);
 }
 
 fn paint_background_image(
@@ -689,11 +896,7 @@ fn paint_background_image(
         BackgroundImage::None => {}
         BackgroundImage::Url(url) => {
             if let Some(img) = env.images.get(url) {
-                if rad > 0 {
-                    c.image_round(img, r, rad);
-                } else {
-                    c.image(img, r);
-                }
+                paint_bg_url(c, img, r, rad, b.style.background_size, b.style.background_repeat);
             }
         }
         BackgroundImage::LinearGradient { angle_deg, stops } => {
@@ -813,6 +1016,8 @@ fn draw_video_box(
     env: &PaintEnv<'_>,
     node: NodeId,
     poster: Option<&str>,
+    controls: bool,
+    fit: ObjectFit,
     r: &RECT,
     rad: i32,
     fonts: &mut FontCache,
@@ -829,12 +1034,11 @@ fn draw_video_box(
     }
     if let Some(poster_url) = poster {
         if let Some(img) = env.images.get(poster_url) {
-            if rad > 0 {
-                c.image_round(img, r, rad);
-            } else {
-                c.image(img, r);
-            }
+            draw_image_fitted(c, img, r, rad, fit);
         }
+    }
+    if !controls {
+        return;
     }
     let (playing, pos, dur, muted) = env
         .media_states
@@ -963,6 +1167,8 @@ fn paint_box_contents(
     eff_sy: f32,
     next_sticky: f32,
     as_sc: bool,
+    has_transform_cb: bool,
+    ellipsis_right: Option<i32>,
     fonts: &mut FontCache,
 ) {
     let r = RECT {
@@ -972,204 +1178,237 @@ fn paint_box_contents(
         bottom: (sr.y + sr.h).round() as i32,
     };
     let rad = b.style.border_radius.round() as i32;
+    let self_visible = b.style.visibility == Visibility::Visible;
     let is_bg_box = !matches!(b.kind, BoxKind::TextRun { .. } | BoxKind::Hr);
 
-    if is_bg_box {
-        paint_box_shadows(c, b, &r, false, fonts);
-        if b.style.background.is_visible() {
-            let argb = b.style.background.argb();
-            if rad > 0 {
-                c.round(&r, rad, argb);
-            } else {
-                c.shade(&r, argb);
-            }
-        }
-        paint_background_image(c, env, b, &r, rad, fonts);
-        if b.style.box_shadows.iter().any(|sh| sh.inset && sh.color.a > 0) {
-            let st = c.save_state();
-            if rad > 0 {
-                c.clip_round(&r, rad);
-            } else {
-                c.clip_rect(r.left, r.top, r.right - r.left, r.bottom - r.top);
-            }
-            paint_box_shadows(c, b, &r, true, fonts);
-            c.restore_state(st);
-        }
-    }
-
-    let bw = &b.style.border_width;
-    if !matches!(b.kind, BoxKind::Hr) && (bw.top > 0.0 || bw.right > 0.0 || bw.bottom > 0.0 || bw.left > 0.0) {
-        let col = b.style.border_color.argb();
-        if bw.top > 0.0 && bw.right > 0.0 && bw.bottom > 0.0 && bw.left > 0.0 {
-            let t = bw.top.round().max(1.0) as i32;
-            c.ring(&r, rad, t, col, col);
-        } else {
-            if bw.top > 0.0 {
-                c.shade(&RECT { bottom: r.top + bw.top.round().max(1.0) as i32, ..r }, col);
-            }
-            if bw.bottom > 0.0 {
-                c.shade(&RECT { top: r.bottom - bw.bottom.round().max(1.0) as i32, ..r }, col);
-            }
-            if bw.left > 0.0 {
-                c.shade(&RECT { right: r.left + bw.left.round().max(1.0) as i32, ..r }, col);
-            }
-            if bw.right > 0.0 {
-                c.shade(&RECT { left: r.right - bw.right.round().max(1.0) as i32, ..r }, col);
-            }
-        }
-    }
-
-    match &b.kind {
-        BoxKind::Container => {}
-        BoxKind::Hr => {
-            let col = if b.style.border_color.is_visible() { b.style.border_color.argb() } else { 0xffd0_d0d5 };
-            c.shade(&RECT { bottom: r.top + 1, ..r }, col);
-        }
-        BoxKind::TextRun { text, .. } => {
+    if self_visible {
+        if is_bg_box {
+            paint_box_shadows(c, b, &r, false, fonts);
             if b.style.background.is_visible() {
-                c.shade(&r, b.style.background.argb());
-            }
-            let font = fonts.get(
-                &b.style.font_family,
-                b.style.font_size,
-                b.style.font_bold,
-                b.style.font_italic,
-                b.style.font_mono,
-                b.style.text_deco == TextDeco::Underline,
-                b.style.text_deco == TextDeco::LineThrough,
-            );
-            draw_text_raw(c, text, &r, font, b.style.color);
-        }
-        BoxKind::Image { src, alt, .. } => {
-            if let Some(img) = env.images.get(src) {
+                let argb = b.style.background.argb();
                 if rad > 0 {
-                    c.image_round(img, &r, rad);
+                    c.round(&r, rad, argb);
                 } else {
-                    c.image(img, &r);
+                    c.shade(&r, argb);
                 }
+            }
+            paint_background_image(c, env, b, &r, rad, fonts);
+            if b.style.box_shadows.iter().any(|sh| sh.inset && sh.color.a > 0) {
+                let st = c.save_state();
+                if rad > 0 {
+                    c.clip_round(&r, rad);
+                } else {
+                    c.clip_rect(r.left, r.top, r.right - r.left, r.bottom - r.top);
+                }
+                paint_box_shadows(c, b, &r, true, fonts);
+                c.restore_state(st);
+            }
+        }
+
+        let bw = &b.style.border_width;
+        if !matches!(b.kind, BoxKind::Hr) && (bw.top > 0.0 || bw.right > 0.0 || bw.bottom > 0.0 || bw.left > 0.0) {
+            let has_side_colors = b.style.border_colors.iter().any(|col| col.is_visible());
+            let side_col = |idx: usize| {
+                if has_side_colors {
+                    b.style.border_colors[idx].argb()
+                } else {
+                    b.style.border_color.argb()
+                }
+            };
+            let ct = side_col(0);
+            let cr = side_col(1);
+            let cb_col = side_col(2);
+            let cl = side_col(3);
+            let all_pos = bw.top > 0.0 && bw.right > 0.0 && bw.bottom > 0.0 && bw.left > 0.0;
+            let uniform_w = (bw.top - bw.right).abs() < 0.5
+                && (bw.top - bw.bottom).abs() < 0.5
+                && (bw.top - bw.left).abs() < 0.5;
+            let uniform_c = ct == cr && ct == cb_col && ct == cl;
+            if all_pos && uniform_w && uniform_c {
+                let t = bw.top.round().max(1.0) as i32;
+                c.ring(&r, rad, t, ct, ct);
             } else {
-                c.ring(&r, 3, 1, 0xffcc_ccd2, 0xffcc_ccd2);
-                if !alt.is_empty() {
-                    let font = fonts.get(&[], 12.0, false, false, false, false, false);
-                    draw_text_raw(c, alt, &RECT { left: r.left + 4, right: r.right - 4, ..r }, font, Color { r: 100, g: 100, b: 110, a: 255 });
+                if bw.top > 0.0 && (ct >> 24) > 0 {
+                    c.shade(&RECT { bottom: r.top + bw.top.round().max(1.0) as i32, ..r }, ct);
+                }
+                if bw.bottom > 0.0 && (cb_col >> 24) > 0 {
+                    c.shade(&RECT { top: r.bottom - bw.bottom.round().max(1.0) as i32, ..r }, cb_col);
+                }
+                if bw.left > 0.0 && (cl >> 24) > 0 {
+                    c.shade(&RECT { right: r.left + bw.left.round().max(1.0) as i32, ..r }, cl);
+                }
+                if bw.right > 0.0 && (cr >> 24) > 0 {
+                    c.shade(&RECT { left: r.right - bw.right.round().max(1.0) as i32, ..r }, cr);
                 }
             }
         }
-        BoxKind::Svg { xml } => {
-            let tw = r.right - r.left;
-            let th = r.bottom - r.top;
-            if tw > 0 && th > 0 && !xml.is_empty() {
-                let rw = (tw as u32).clamp(1, MAX_D2D_DIM);
-                let rh = (th as u32).clamp(1, MAX_D2D_DIM);
-                let key = (hash_bytes(xml), rw, rh);
-                if !fonts.svg_cache.contains_key(&key) {
-                    if let Some(entry) = rasterize_svg(xml, rw, rh) {
-                        if fonts.svg_cache.len() >= MAX_RASTER_CACHE {
-                            fonts.svg_cache.clear();
-                        }
-                        fonts.svg_cache.insert(key, entry);
+
+        match &b.kind {
+            BoxKind::Container => {}
+            BoxKind::Hr => {
+                let col = if b.style.border_color.is_visible() { b.style.border_color.argb() } else { 0xffd0_d0d5 };
+                c.shade(&RECT { bottom: r.top + 1, ..r }, col);
+            }
+            BoxKind::TextRun { text, .. } => {
+                if b.style.background.is_visible() {
+                    c.shade(&r, b.style.background.argb());
+                }
+                let font = fonts.get(
+                    &b.style.font_family,
+                    b.style.font_size,
+                    b.style.font_bold,
+                    b.style.font_italic,
+                    b.style.font_mono,
+                    b.style.text_deco == TextDeco::Underline,
+                    b.style.text_deco == TextDeco::LineThrough,
+                );
+                let own_ell = (b.style.clips_overflow() && b.style.text_overflow_ellipsis).then_some(r.right);
+                if let Some(ell_r) = ellipsis_right.or(own_ell).filter(|&er| r.right > er) {
+                    let clip_rc = RECT { right: ell_r.max(r.left), ..r };
+                    draw_text_flags(
+                        c,
+                        text,
+                        &clip_rc,
+                        font,
+                        b.style.color,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                } else {
+                    draw_text_raw(c, text, &r, font, b.style.color);
+                }
+            }
+            BoxKind::Image { src, alt, .. } => {
+                if let Some(img) = env.images.get(src) {
+                    draw_image_fitted(c, img, &r, rad, b.style.object_fit);
+                } else {
+                    c.ring(&r, 3, 1, 0xffcc_ccd2, 0xffcc_ccd2);
+                    if !alt.is_empty() {
+                        let font = fonts.get(&[], 12.0, false, false, false, false, false);
+                        draw_text_raw(c, alt, &RECT { left: r.left + 4, right: r.right - 4, ..r }, font, Color { r: 100, g: 100, b: 110, a: 255 });
                     }
                 }
-                if let Some((sw, sh, ref pixels)) = fonts.svg_cache.get(&key) {
-                    c.blit_bgra(r.left, r.top, tw, th, *sw, *sh, pixels);
+            }
+            BoxKind::Svg { xml, .. } => {
+                let tw = r.right - r.left;
+                let th = r.bottom - r.top;
+                if tw > 0 && th > 0 && !xml.is_empty() {
+                    let rw = (tw as u32).clamp(1, MAX_D2D_DIM);
+                    let rh = (th as u32).clamp(1, MAX_D2D_DIM);
+                    let key = (hash_bytes(xml), rw, rh);
+                    if !fonts.svg_cache.contains_key(&key) {
+                        if let Some(entry) = rasterize_svg(xml, rw, rh) {
+                            if fonts.svg_cache.len() >= MAX_RASTER_CACHE {
+                                fonts.svg_cache.clear();
+                            }
+                            fonts.svg_cache.insert(key, entry);
+                        }
+                    }
+                    if let Some((sw, sh, ref pixels)) = fonts.svg_cache.get(&key) {
+                        c.blit_bgra(r.left, r.top, tw, th, *sw, *sh, pixels);
+                    }
                 }
             }
-        }
-        BoxKind::Canvas { node } => {
-            if let Some(cb) = env.canvases.and_then(|m| m.get(node)) {
-                c.blit_bgra(
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    cb.width,
-                    cb.height,
-                    &cb.pixels,
+            BoxKind::Canvas { node } => {
+                if let Some(cb) = env.canvases.and_then(|m| m.get(node)) {
+                    c.blit_bgra(
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        cb.width,
+                        cb.height,
+                        &cb.pixels,
+                    );
+                }
+            }
+            BoxKind::Video { node, poster, controls, .. } => {
+                draw_video_box(c, env, *node, poster.as_deref(), *controls, b.style.object_fit, &r, rad, fonts);
+            }
+            BoxKind::Audio { node, .. } => {
+                draw_audio_box(c, env, *node, &r, fonts);
+            }
+            BoxKind::Input { value, placeholder, password, focused, multiline } => {
+                let border = if *focused { 0xff0b_57d0 } else { 0xff88_8892 };
+                c.round(&r, 4, 0xffff_ffff);
+                c.ring(&r, 4, if *focused { 2 } else { 1 }, border, border);
+                let shown = if value.is_empty() {
+                    placeholder.as_str()
+                } else if *password {
+                    &"•".repeat(value.chars().count())
+                } else {
+                    value.as_str()
+                };
+                let fg = if value.is_empty() {
+                    Color { r: 130, g: 130, b: 140, a: 255 }
+                } else {
+                    Color::BLACK
+                };
+                let font = fonts.get(&b.style.font_family, b.style.font_size, false, false, false, false, false);
+                if *multiline {
+                    let inner = RECT { left: r.left + 8, top: r.top + 6, right: r.right - 8, bottom: r.bottom - 6 };
+                    draw_text_flags(c, shown, &inner, font, fg, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+                } else {
+                    let inner = RECT { left: r.left + 8, top: r.top + 2, right: r.right - 8, bottom: r.bottom - 2 };
+                    draw_text_raw(c, shown, &inner, font, fg);
+                }
+            }
+            BoxKind::Button { label } => {
+                let bg = if b.style.background.is_visible() { b.style.background.argb() } else { 0xffef_eff2 };
+                c.round(&r, rad.max(4), bg);
+                c.ring(&r, rad.max(4), 1, 0xff9a_9aa4, 0xff9a_9aa4);
+                let font = fonts.get(&b.style.font_family, b.style.font_size, b.style.font_bold, false, false, false, false);
+                draw_text_raw_center(c, label, &r, font, b.style.color);
+            }
+            BoxKind::Checkbox { checked } => {
+                let sq = RECT { left: r.left + 2, top: r.top + 2, right: r.left + 16, bottom: r.top + 16 };
+                c.round(&sq, 3, if *checked { 0xff0b_57d0 } else { 0xffff_ffff });
+                c.ring(&sq, 3, 1, if *checked { 0xff0b_57d0 } else { 0xff77_7780 }, if *checked { 0xff0b_57d0 } else { 0xff77_7780 });
+                if *checked {
+                    let font = fonts.get(&[], 11.0, true, false, false, false, false);
+                    draw_text_raw_center(c, "✓", &sq, font, Color::WHITE);
+                }
+            }
+            BoxKind::Select { selected_label } => {
+                c.round(&r, 4, 0xffff_ffff);
+                c.ring(&r, 4, 1, 0xff88_8892, 0xff88_8892);
+                let font = fonts.get(&b.style.font_family, b.style.font_size, false, false, false, false, false);
+                let label_rc = RECT {
+                    left: r.left + 8,
+                    top: r.top + 2,
+                    right: (r.right - 22).max(r.left + 8),
+                    bottom: r.bottom - 2,
+                };
+                draw_text_flags(
+                    c,
+                    selected_label,
+                    &label_rc,
+                    font,
+                    Color::BLACK,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+                let arrow_rc = RECT {
+                    left: (r.right - 22).max(r.left),
+                    top: r.top + 2,
+                    right: r.right - 6,
+                    bottom: r.bottom - 2,
+                };
+                draw_text_flags(
+                    c,
+                    "▾",
+                    &arrow_rc,
+                    font,
+                    Color { r: 70, g: 70, b: 80, a: 255 },
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
         }
-        BoxKind::Video { node, poster, .. } => {
-            draw_video_box(c, env, *node, poster.as_deref(), &r, rad, fonts);
-        }
-        BoxKind::Audio { node, .. } => {
-            draw_audio_box(c, env, *node, &r, fonts);
-        }
-        BoxKind::Input { value, placeholder, password, focused, multiline } => {
-            let border = if *focused { 0xff0b_57d0 } else { 0xff88_8892 };
-            c.round(&r, 4, 0xffff_ffff);
-            c.ring(&r, 4, if *focused { 2 } else { 1 }, border, border);
-            let shown = if value.is_empty() {
-                placeholder.as_str()
-            } else if *password {
-                &"•".repeat(value.chars().count())
-            } else {
-                value.as_str()
-            };
-            let fg = if value.is_empty() {
-                Color { r: 130, g: 130, b: 140, a: 255 }
-            } else {
-                Color::BLACK
-            };
-            let font = fonts.get(&b.style.font_family, b.style.font_size, false, false, false, false, false);
-            if *multiline {
-                let inner = RECT { left: r.left + 8, top: r.top + 6, right: r.right - 8, bottom: r.bottom - 6 };
-                draw_text_flags(c, shown, &inner, font, fg, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
-            } else {
-                let inner = RECT { left: r.left + 8, top: r.top + 2, right: r.right - 8, bottom: r.bottom - 2 };
-                draw_text_raw(c, shown, &inner, font, fg);
-            }
-        }
-        BoxKind::Button { label } => {
-            let bg = if b.style.background.is_visible() { b.style.background.argb() } else { 0xffef_eff2 };
-            c.round(&r, rad.max(4), bg);
-            c.ring(&r, rad.max(4), 1, 0xff9a_9aa4, 0xff9a_9aa4);
-            let font = fonts.get(&b.style.font_family, b.style.font_size, b.style.font_bold, false, false, false, false);
-            draw_text_raw_center(c, label, &r, font, b.style.color);
-        }
-        BoxKind::Checkbox { checked } => {
-            let sq = RECT { left: r.left + 2, top: r.top + 2, right: r.left + 16, bottom: r.top + 16 };
-            c.round(&sq, 3, if *checked { 0xff0b_57d0 } else { 0xffff_ffff });
-            c.ring(&sq, 3, 1, if *checked { 0xff0b_57d0 } else { 0xff77_7780 }, if *checked { 0xff0b_57d0 } else { 0xff77_7780 });
-            if *checked {
-                let font = fonts.get(&[], 11.0, true, false, false, false, false);
-                draw_text_raw_center(c, "✓", &sq, font, Color::WHITE);
-            }
-        }
-        BoxKind::Select { selected_label } => {
-            c.round(&r, 4, 0xffff_ffff);
-            c.ring(&r, 4, 1, 0xff88_8892, 0xff88_8892);
-            let font = fonts.get(&b.style.font_family, b.style.font_size, false, false, false, false, false);
-            let label_rc = RECT {
-                left: r.left + 8,
-                top: r.top + 2,
-                right: (r.right - 22).max(r.left + 8),
-                bottom: r.bottom - 2,
-            };
-            draw_text_flags(
-                c,
-                selected_label,
-                &label_rc,
-                font,
-                Color::BLACK,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-            );
-            let arrow_rc = RECT {
-                left: (r.right - 22).max(r.left),
-                top: r.top + 2,
-                right: r.right - 6,
-                bottom: r.bottom - 2,
-            };
-            draw_text_flags(
-                c,
-                "▾",
-                &arrow_rc,
-                font,
-                Color { r: 70, g: 70, b: 80, a: 255 },
-                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-        }
     }
 
+    let next_ell_r = if b.style.clips_overflow() && b.style.text_overflow_ellipsis {
+        Some(ellipsis_right.map_or(r.right, |prev| prev.min(r.right)))
+    } else {
+        ellipsis_right
+    };
     let clip_state = if b.style.clips_overflow() && !b.children.is_empty() {
         let st = c.save_state();
         if rad > 0 {
@@ -1187,69 +1426,71 @@ fn paint_box_contents(
     if as_sc {
         let layers = collect_stacking_layers(b);
         for path in &layers.neg {
-            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, fonts);
+            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, has_transform_cb, next_ell_r, fonts);
         }
         for ch in &b.children {
             if is_promoted_child(ch) {
                 continue;
             }
-            paint_box(c, env, ch, child_sx, child_sy, next_sticky, false, fonts);
+            paint_box(c, env, ch, child_sx, child_sy, next_sticky, false, has_transform_cb, next_ell_r, fonts);
         }
         for path in &layers.zero {
-            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, fonts);
+            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, has_transform_cb, next_ell_r, fonts);
         }
         for path in &layers.pos {
-            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, fonts);
+            paint_stacking_path(c, env, b, path, child_sx, child_sy, next_sticky, has_transform_cb, next_ell_r, fonts);
         }
     } else {
         for ch in &b.children {
             if is_promoted_child(ch) {
                 continue;
             }
-            paint_box(c, env, ch, child_sx, child_sy, next_sticky, false, fonts);
+            paint_box(c, env, ch, child_sx, child_sy, next_sticky, false, has_transform_cb, next_ell_r, fonts);
         }
     }
 
-    let inner_w = r.right - r.left;
-    let inner_h = r.bottom - r.top;
-    let has_v = matches!(b.style.overflow_y, Overflow::Auto | Overflow::Scroll)
-        && b.scroll_content_h > b.rect.h + 1.0
-        && inner_h > 12
-        && inner_w > 10;
-    let has_h = matches!(b.style.overflow_x, Overflow::Auto | Overflow::Scroll)
-        && b.scroll_content_w > b.rect.w + 1.0
-        && inner_w > 12
-        && inner_h > 10;
-    if has_v {
-        let track_h = if has_h { (inner_h - 8).max(12) } else { inner_h };
-        let ratio = (b.rect.h / b.scroll_content_h).clamp(0.08, 1.0);
-        let thumb_h = (track_h as f32 * ratio).max(14.0).min(track_h as f32) as i32;
-        let max_sy = (b.scroll_content_h - b.rect.h).max(1.0);
-        let thumb_y = ((b.scroll_y / max_sy).clamp(0.0, 1.0) * (track_h - thumb_h) as f32) as i32;
-        let sb = RECT {
-            left: r.right - 7,
-            top: r.top + thumb_y + 2,
-            right: r.right - 2,
-            bottom: (r.top + thumb_y + thumb_h - 2).min(r.top + track_h),
-        };
-        if sb.bottom > sb.top {
-            c.round(&sb, 2, 0x6688_8888);
+    if self_visible {
+        let inner_w = r.right - r.left;
+        let inner_h = r.bottom - r.top;
+        let has_v = matches!(b.style.overflow_y, Overflow::Auto | Overflow::Scroll)
+            && b.scroll_content_h > b.rect.h + 1.0
+            && inner_h > 12
+            && inner_w > 10;
+        let has_h = matches!(b.style.overflow_x, Overflow::Auto | Overflow::Scroll)
+            && b.scroll_content_w > b.rect.w + 1.0
+            && inner_w > 12
+            && inner_h > 10;
+        if has_v {
+            let track_h = if has_h { (inner_h - 8).max(12) } else { inner_h };
+            let ratio = (b.rect.h / b.scroll_content_h).clamp(0.08, 1.0);
+            let thumb_h = (track_h as f32 * ratio).max(14.0).min(track_h as f32) as i32;
+            let max_sy = (b.scroll_content_h - b.rect.h).max(1.0);
+            let thumb_y = ((b.scroll_y / max_sy).clamp(0.0, 1.0) * (track_h - thumb_h) as f32) as i32;
+            let sb = RECT {
+                left: r.right - 7,
+                top: r.top + thumb_y + 2,
+                right: r.right - 2,
+                bottom: (r.top + thumb_y + thumb_h - 2).min(r.top + track_h),
+            };
+            if sb.bottom > sb.top {
+                c.round(&sb, 2, 0x6688_8888);
+            }
         }
-    }
-    if has_h {
-        let track_w = if has_v { (inner_w - 8).max(12) } else { inner_w };
-        let ratio = (b.rect.w / b.scroll_content_w).clamp(0.08, 1.0);
-        let thumb_w = (track_w as f32 * ratio).max(14.0).min(track_w as f32) as i32;
-        let max_sx = (b.scroll_content_w - b.rect.w).max(1.0);
-        let thumb_x = ((b.scroll_x / max_sx).clamp(0.0, 1.0) * (track_w - thumb_w) as f32) as i32;
-        let sb = RECT {
-            left: r.left + thumb_x + 2,
-            top: r.bottom - 7,
-            right: (r.left + thumb_x + thumb_w - 2).min(r.left + track_w),
-            bottom: r.bottom - 2,
-        };
-        if sb.right > sb.left {
-            c.round(&sb, 2, 0x6688_8888);
+        if has_h {
+            let track_w = if has_v { (inner_w - 8).max(12) } else { inner_w };
+            let ratio = (b.rect.w / b.scroll_content_w).clamp(0.08, 1.0);
+            let thumb_w = (track_w as f32 * ratio).max(14.0).min(track_w as f32) as i32;
+            let max_sx = (b.scroll_content_w - b.rect.w).max(1.0);
+            let thumb_x = ((b.scroll_x / max_sx).clamp(0.0, 1.0) * (track_w - thumb_w) as f32) as i32;
+            let sb = RECT {
+                left: r.left + thumb_x + 2,
+                top: r.bottom - 7,
+                right: (r.left + thumb_x + thumb_w - 2).min(r.left + track_w),
+                bottom: r.bottom - 2,
+            };
+            if sb.right > sb.left {
+                c.round(&sb, 2, 0x6688_8888);
+            }
         }
     }
 
@@ -1309,33 +1550,300 @@ fn draw_find_bar(c: &Canvas, fb: &FindOverlay<'_>, vw: i32, vh: i32, has_v: bool
     );
 }
 
-fn draw_quick_tip(c: &Canvas, tip: &QuickTip<'_>, vw: i32, vh: i32, fonts: &mut FontCache) {
-    if tip.text.trim().is_empty() || vw < 60 || vh < 36 {
-        return;
+fn measure_wrapped_h(c: &Canvas, text: &str, font: HFONT, max_w: i32) -> (i32, i32) {
+    if text.is_empty() || max_w <= 0 {
+        return (0, 0);
     }
-    let font = fonts.get(&[], 12.5, false, false, false, false, false);
-    let max_tw = 280.min((vw - 32).max(40));
-    let mut buf: Vec<u16> = tip.text.encode_utf16().collect();
-    let mut mrc = RECT { left: 0, top: 0, right: max_tw, bottom: 0 };
+    let mut buf: Vec<u16> = text.encode_utf16().collect();
+    let mut mrc = RECT { left: 0, top: 0, right: max_w, bottom: 0 };
     unsafe {
         let old = SelectObject(c.dc, font.into());
         DrawTextW(c.dc, &mut buf, &mut mrc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
         SelectObject(c.dc, old);
     }
-    let bw = (mrc.right.max(24) + 20).min((vw - 12).max(44));
-    let bh = (mrc.bottom.max(14) + 12).min((vh - 12).max(26));
+    (mrc.right.max(0), mrc.bottom.max(12))
+}
+
+fn draw_quick_tip(c: &Canvas, tip: &QuickTip<'_>, vw: i32, vh: i32, fonts: &mut FontCache) {
+    if tip.text.trim().is_empty() || vw < 80 || vh < 48 {
+        return;
+    }
+    let max_tw = 320.min((vw - 36).max(60));
+    let head_font = fonts.get(&[], 11.0, true, false, false, false, false);
+    let main_font = fonts.get(&[], 13.5, true, false, false, false, false);
+    let phon_font = fonts.get(&[], 11.5, false, true, false, false, false);
+    let pos_font = fonts.get(&[], 11.0, true, true, false, false, false);
+    let term_font = fonts.get(&[], 12.0, false, false, false, false, false);
+
+    let has_lang = !tip.src_lang.is_empty() || !tip.dst_lang.is_empty();
+    let lang_line = if has_lang {
+        format!("{} → {}", tip.src_lang.to_ascii_uppercase(), tip.dst_lang.to_ascii_uppercase())
+    } else {
+        String::new()
+    };
+
+    let (mw, mh) = measure_wrapped_h(c, tip.text, main_font, max_tw);
+    let (lw, lh) = if has_lang { measure_wrapped_h(c, &lang_line, head_font, max_tw) } else { (0, 0) };
+    let (pw, ph) = if !tip.phonetic.is_empty() {
+        measure_wrapped_h(c, tip.phonetic, phon_font, max_tw)
+    } else {
+        (0, 0)
+    };
+
+    let mut content_w = mw.max(lw).max(pw).max(64);
+    let mut dict_rows: Vec<(String, String, i32, i32)> = Vec::new();
+    let mut dict_h = 0;
+    for (pos, terms) in tip.dict.iter().take(4) {
+        if terms.is_empty() {
+            continue;
+        }
+        let joined = terms.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        let (_, pos_h) = measure_wrapped_h(c, pos, pos_font, max_tw);
+        let (tw, th) = measure_wrapped_h(c, &joined, term_font, max_tw);
+        content_w = content_w.max(tw);
+        dict_h += pos_h + th + 4;
+        dict_rows.push((pos.clone(), joined, pos_h, th));
+    }
+
+    let pad_x = 12;
+    let pad_y = 10;
+    let mut total_h = pad_y * 2 + mh;
+    if has_lang {
+        total_h += lh + 4;
+    }
+    if ph > 0 {
+        total_h += ph + 2;
+    }
+    if !dict_rows.is_empty() {
+        total_h += 9 + dict_h;
+    }
+
+    let bw = (content_w + pad_x * 2).min((vw - 12).max(80));
+    let bh = total_h.min((vh - 12).max(40));
     let x = tip.x.clamp(6, (vw - bw - 6).max(6));
     let y = tip.y.clamp(6, (vh - bh - 6).max(6));
+    let shadow_rc = RECT { left: x, top: y + 3, right: x + bw, bottom: y + bh + 3 };
     let box_rc = RECT { left: x, top: y, right: x + bw, bottom: y + bh };
-    c.round(&box_rc, 6, 0xf020_2124);
-    c.ring(&box_rc, 6, 1, 0xff44_474e, 0xff44_474e);
-    let text_rc = RECT {
-        left: box_rc.left + 10,
-        top: box_rc.top + 6,
-        right: box_rc.right - 10,
-        bottom: box_rc.bottom - 6,
+
+    let (bg, border, fg_main, fg_muted, fg_accent, div_col) = if tip.dark {
+        let bdr = if tip.error { 0xffd9_534f } else { 0xff3d_414a };
+        let acc: u32 = if tip.error { 0xffff_7b72 } else { 0xff7a_b4ff };
+        (0xf51c_1e24, bdr, Color { r: 242, g: 244, b: 248, a: 255 }, Color { r: 168, g: 174, b: 186, a: 255 }, acc, 0xff32_363f)
+    } else {
+        let bdr = if tip.error { 0xffd9_3025 } else { 0xffd0_d7de };
+        let acc: u32 = if tip.error { 0xffb4_2318 } else { 0xff0b_57d0 };
+        (0xf8ff_ffff, bdr, Color { r: 28, g: 32, b: 38, a: 255 }, Color { r: 96, g: 102, b: 112, a: 255 }, acc, 0xffe4_e7ec)
     };
-    draw_text_flags(c, tip.text, &text_rc, font, Color::WHITE, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+    let accent_color = Color {
+        r: ((fg_accent >> 16) & 0xff) as u8,
+        g: ((fg_accent >> 8) & 0xff) as u8,
+        b: (fg_accent & 0xff) as u8,
+        a: 255,
+    };
+
+    c.round(&shadow_rc, 8, if tip.dark { 0x6600_0000 } else { 0x2600_0000 });
+    c.round(&box_rc, 8, bg);
+    c.ring(&box_rc, 8, 1, border, border);
+
+    let clip_st = c.save_state();
+    c.clip_round(&box_rc, 8);
+    let mut cy = box_rc.top + pad_y;
+    let lx = box_rc.left + pad_x;
+    let rx = box_rc.right - pad_x;
+    if has_lang {
+        draw_text_flags(
+            c,
+            &lang_line,
+            &RECT { left: lx, top: cy, right: rx, bottom: cy + lh },
+            head_font,
+            accent_color,
+            DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        cy += lh + 4;
+    }
+    draw_text_flags(
+        c,
+        tip.text,
+        &RECT { left: lx, top: cy, right: rx, bottom: cy + mh },
+        main_font,
+        fg_main,
+        DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
+    );
+    cy += mh;
+    if ph > 0 {
+        cy += 2;
+        draw_text_flags(
+            c,
+            tip.phonetic,
+            &RECT { left: lx, top: cy, right: rx, bottom: cy + ph },
+            phon_font,
+            fg_muted,
+            DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
+        );
+        cy += ph;
+    }
+    if !dict_rows.is_empty() {
+        cy += 4;
+        c.shade(&RECT { left: lx, top: cy, right: rx, bottom: cy + 1 }, div_col);
+        cy += 5;
+        for (pos, joined, pos_h, th) in dict_rows {
+            if cy + pos_h > box_rc.bottom - 4 {
+                break;
+            }
+            draw_text_flags(
+                c,
+                &pos,
+                &RECT { left: lx, top: cy, right: rx, bottom: cy + pos_h },
+                pos_font,
+                accent_color,
+                DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            cy += pos_h;
+            if cy + th > box_rc.bottom - 2 {
+                break;
+            }
+            draw_text_flags(
+                c,
+                &joined,
+                &RECT { left: lx, top: cy, right: rx, bottom: cy + th },
+                term_font,
+                fg_main,
+                DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
+            );
+            cy += th + 4;
+        }
+    }
+    c.restore_state(clip_st);
+}
+
+pub fn render_inspector_overlay(
+    c: &Canvas,
+    ov: &InspectorOverlay<'_>,
+    vw: i32,
+    vh: i32,
+    fonts: &mut FontCache,
+) {
+    if vw < 160 || vh < 160 {
+        return;
+    }
+    let dock_h = if ov.height > 0 { ov.height } else { 220 }.clamp(120, vh / 2);
+    let top = (vh - dock_h).max(0);
+    let panel = RECT { left: 0, top, right: vw, bottom: vh };
+
+    let (bg, header_bg, border, fg, fg_muted, fg_warn, fg_err, input_bg) = if ov.dark {
+        (
+            0xff18_1a20,
+            0xff20_232b,
+            0xff34_3944,
+            Color { r: 228, g: 232, b: 240, a: 255 },
+            Color { r: 148, g: 156, b: 170, a: 255 },
+            Color { r: 245, g: 196, b: 81, a: 255 },
+            Color { r: 248, g: 113, b: 113, a: 255 },
+            0xff12_1419,
+        )
+    } else {
+        (
+            0xfff8_f9fb,
+            0xffed_f0f4,
+            0xffd0_d7de,
+            Color { r: 30, g: 34, b: 40, a: 255 },
+            Color { r: 95, g: 102, b: 112, a: 255 },
+            Color { r: 176, g: 112, b: 0, a: 255 },
+            Color { r: 196, g: 43, b: 43, a: 255 },
+            0xffff_ffff,
+        )
+    };
+
+    c.shade(&panel, bg);
+    c.shade(&RECT { left: 0, top, right: vw, bottom: top + 26 }, header_bg);
+    c.shade(&RECT { left: 0, top, right: vw, bottom: top + 1 }, border);
+    c.shade(&RECT { left: 0, top: top + 25, right: vw, bottom: top + 26 }, border);
+
+    let ui_font = fonts.get(&[], 11.5, false, false, false, false, false);
+    let mono_font = fonts.get(&[], 11.5, false, false, true, false, false);
+    let net_label = format!("Network ({})", ov.network.len());
+    draw_text_flags(
+        c,
+        ov.dom_summary,
+        &RECT { left: 10, top, right: (vw * 3 / 5).max(120), bottom: top + 25 },
+        ui_font,
+        fg,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+    draw_text_flags(
+        c,
+        &net_label,
+        &RECT { left: vw * 3 / 5 + 10, top, right: vw - 10, bottom: top + 25 },
+        ui_font,
+        fg_muted,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+
+    let split_x = (vw * 3 / 5).max(100);
+    let body_top = top + 26;
+    let repl_h = 28;
+    let body_bot = (vh - repl_h).max(body_top);
+    c.shade(&RECT { left: split_x, top, right: split_x + 1, bottom: body_bot }, border);
+
+    let row_h = 18;
+    let max_rows = ((body_bot - body_top - 4) / row_h).max(0) as usize;
+    let console_start = ov.console.len().saturating_sub(max_rows);
+    for (i, (level, msg)) in ov.console.iter().skip(console_start).enumerate() {
+        let ry = body_top + 2 + i as i32 * row_h;
+        let col = match *level {
+            1 => fg_warn,
+            2 => fg_err,
+            _ => fg,
+        };
+        draw_text_flags(
+            c,
+            msg,
+            &RECT { left: 10, top: ry, right: split_x - 8, bottom: ry + row_h },
+            mono_font,
+            col,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+    }
+
+    let net_start = ov.network.len().saturating_sub(max_rows);
+    for (i, (status, url, bytes)) in ov.network.iter().skip(net_start).enumerate() {
+        let ry = body_top + 2 + i as i32 * row_h;
+        let scol = if *status >= 400 || *status == 0 { fg_err } else if *status >= 300 { fg_warn } else { fg_muted };
+        let line = format!("{}  {}  {}B", status, url, bytes);
+        draw_text_flags(
+            c,
+            &line,
+            &RECT { left: split_x + 10, top: ry, right: vw - 10, bottom: ry + row_h },
+            mono_font,
+            scol,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+    }
+
+    let repl_rc = RECT { left: 0, top: body_bot, right: vw, bottom: vh };
+    c.shade(&repl_rc, input_bg);
+    c.shade(&RECT { left: 0, top: body_bot, right: vw, bottom: body_bot + 1 }, border);
+    let prompt_col = if ov.dark {
+        Color { r: 122, g: 180, b: 255, a: 255 }
+    } else {
+        Color { r: 11, g: 87, b: 208, a: 255 }
+    };
+    draw_text_flags(
+        c,
+        ">",
+        &RECT { left: 10, top: body_bot, right: 24, bottom: vh },
+        mono_font,
+        prompt_col,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    draw_text_flags(
+        c,
+        ov.repl_input,
+        &RECT { left: 26, top: body_bot, right: vw - 12, bottom: vh },
+        mono_font,
+        fg,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
 }
 
 fn draw_text_flags(c: &Canvas, s: &str, r: &RECT, font: HFONT, col: Color, flags: DRAW_TEXT_FORMAT) {
@@ -1346,12 +1854,17 @@ fn draw_text_flags(c: &Canvas, s: &str, r: &RECT, font: HFONT, col: Color, flags
     if buf.is_empty() {
         return;
     }
+    let eff_flags = if (flags.0 & DT_END_ELLIPSIS.0) != 0 {
+        flags
+    } else {
+        flags | DT_NOCLIP
+    };
     let mut rc = *r;
     unsafe {
         let old = SelectObject(c.dc, font.into());
         SetBkMode(c.dc, TRANSPARENT);
         SetTextColor(c.dc, crate::gfx::cr(col.rgb()));
-        DrawTextW(c.dc, &mut buf, &mut rc, flags);
+        DrawTextW(c.dc, &mut buf, &mut rc, eff_flags);
         SelectObject(c.dc, old);
     }
 }

@@ -48,7 +48,7 @@ fn rate(m: &VecDeque<(Instant, i64)>, now: Instant) -> f64 {
         return 0.0;
     }
     let secs = b.0.duration_since(a.0).as_secs_f64() + (quiet - 1.0).max(0.0);
-    if secs < 0.2 { 0.0 } else { (b.1 - a.1) as f64 / secs }
+    if secs < 0.2 { 0.0 } else { (b.1 - a.1).max(0) as f64 / secs }
 }
 
 pub fn size(b: f64) -> String {
@@ -245,6 +245,9 @@ impl App {
         };
         d.poll();
         self.dls.push(d);
+        if let Some(env) = &self.env {
+            env.ext.sync_downloads(self.dl_snaps());
+        }
     }
 
     pub(super) fn dl_media(&mut self, item: crate::media::MediaItem) {
@@ -268,6 +271,9 @@ impl App {
         };
         d.poll();
         self.dls.push(d);
+        if let Some(env) = &self.env {
+            env.ext.sync_downloads(self.dl_snaps());
+        }
     }
 
     /// Unduhan milik `tab` (atau semua tab) yang benar-benar masih berjalan. Berkas yang tinggal
@@ -302,6 +308,41 @@ impl App {
         self.dls.iter().any(|d| matches!(d.state, State::Run | State::Paused))
     }
 
+    pub(super) fn dl_snaps(&self) -> Vec<serde_json::Value> {
+        self.dls
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let state = match d.state {
+                    State::Run | State::Paused => "in_progress",
+                    State::Done => "complete",
+                    State::Stopped => "interrupted",
+                };
+                serde_json::json!({
+                    "id": i as u64,
+                    "url": d.op.as_ref().map(engine::dl_url).unwrap_or_default(),
+                    "filename": d.path.to_string_lossy(),
+                    "state": state,
+                    "bytesReceived": d.got,
+                    "totalBytes": d.total,
+                    "exists": d.path.exists(),
+                    "canResume": d.op.as_ref().is_some_and(engine::dl_can_resume),
+                    "paused": d.state == State::Paused,
+                    "startTime": "",
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn dl_set_paused(&mut self, i: usize, paused: bool) {
+        let Some(d) = self.dls.get(i) else { return };
+        if paused && d.state == State::Run {
+            self.dl_act(i, 1);
+        } else if !paused && matches!(d.state, State::Paused | State::Stopped) {
+            self.dl_act(i, 1);
+        }
+    }
+
     pub fn dl_cancel_all(&mut self) {
         for d in &mut self.dls {
             if matches!(d.state, State::Run | State::Paused) {
@@ -333,7 +374,7 @@ impl App {
             }
             changed |= was != (d.state == State::Done);
         }
-        for tid in finished_tabs {
+        for &tid in &finished_tabs {
             if let Some(i) = self.index(tid) {
                 self.tabs[i].downloads = (self.tabs[i].downloads - 1).max(0);
             }
@@ -341,9 +382,15 @@ impl App {
         if changed {
             self.save_dls();
         }
+        if changed || !finished_tabs.is_empty() {
+            if let Some(env) = &self.env {
+                env.ext.sync_downloads(self.dl_snaps());
+            }
+        }
     }
 
     pub(super) fn dl_act(&mut self, i: usize, what: u8) {
+        let mut resume_tab = None;
         let Some(d) = self.dls.get_mut(i) else { return };
         match (what, &d.op, &d.job) {
             (0 | 3, _, _) if !d.path.exists() => self.modals.push(Modal::Msg(tr("Berkasnya sudah tidak ada di folder unduhan.").into())),
@@ -351,7 +398,15 @@ impl App {
                 windows::Win32::UI::Shell::ShellExecuteW(Some(self.hwnd), w!("open"), &HSTRING::from(d.path.as_path()), None, None, SW_SHOWNORMAL);
             },
             (1, Some(op), _) => {
-                let _ = if d.state == State::Run { op.pause() } else { op.resume() };
+                if d.state == State::Run {
+                    let _ = op.pause();
+                } else {
+                    let was_stopped = d.state == State::Stopped;
+                    let tab_id = d.tab;
+                    if op.resume().is_ok() && was_stopped {
+                        resume_tab = Some(tab_id);
+                    }
+                }
                 d.marks.clear();
             }
             (1, None, Some(job)) => {
@@ -378,12 +433,29 @@ impl App {
                 }
             }
             (4, _, _) => {
-                self.dls.remove(i);
+                let removed = self.dls.remove(i);
+                if let Some(op) = removed.op {
+                    let _ = op.cancel();
+                }
+                if !removed.path.as_os_str().is_empty() {
+                    let part = crate::web::net::crdownload_path(&removed.path);
+                    if part.exists() {
+                        let _ = std::fs::remove_file(part);
+                    }
+                }
                 self.save_dls();
             }
             _ => {}
         }
+        if let Some(tab_id) = resume_tab {
+            if let Some(ti) = self.index(tab_id) {
+                self.tabs[ti].downloads += 1;
+            }
+        }
         self.dl_poll();
+        if let Some(env) = &self.env {
+            env.ext.sync_downloads(self.dl_snaps());
+        }
     }
 
     /// Lebar pil unduhan di toolbar; 0 bila tidak ada unduhan pada sesi ini.
@@ -531,6 +603,8 @@ mod tests {
         assert!(rate(&m, at(6000)) < 1_300_000.0);
         assert_eq!(rate(&m, at(9000)), 0.0);
         assert_eq!(rate(&VecDeque::from([(t, 0)]), t), 0.0);
+        let reset = VecDeque::from([(at(0), 5000), (at(1000), 100)]);
+        assert_eq!(rate(&reset, at(1000)), 0.0);
     }
 
     #[test]

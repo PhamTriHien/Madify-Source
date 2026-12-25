@@ -112,6 +112,18 @@ enum UnicodeProp {
     AsciiHexDigit,
     Alphabetic,
     Emoji,
+    IdStart,
+    IdContinue,
+    WhiteSpace,
+    ExtendedPictographic,
+    HexDigit,
+    CurrencySymbol,
+    ConnectorPunctuation,
+    DashPunctuation,
+    OtherPunctuation,
+    Control,
+    Format,
+    NonspacingMark,
     ScriptLatin,
     ScriptHan,
     ScriptHiragana,
@@ -155,6 +167,11 @@ impl UnicodeProp {
             "ascii_hex_digit" | "ahex" => Ok(Self::AsciiHexDigit),
             "alpha" | "alphabetic" => Ok(Self::Alphabetic),
             "emoji" => Ok(Self::Emoji),
+            "id_start" | "ids" => Ok(Self::IdStart),
+            "id_continue" | "idc" => Ok(Self::IdContinue),
+            "white_space" | "space" | "wspace" => Ok(Self::WhiteSpace),
+            "extended_pictographic" | "extpict" => Ok(Self::ExtendedPictographic),
+            "hex_digit" | "hex" => Ok(Self::HexDigit),
             _ => Self::parse_category(&lower, raw),
         }
     }
@@ -170,10 +187,17 @@ impl UnicodeProp {
             "n" | "number" => Ok(Self::Number),
             "nd" | "decimal_number" | "digit" => Ok(Self::DecimalNumber),
             "p" | "punctuation" | "punct" => Ok(Self::Punctuation),
+            "pc" | "connector_punctuation" => Ok(Self::ConnectorPunctuation),
+            "pd" | "dash_punctuation" => Ok(Self::DashPunctuation),
+            "po" | "other_punctuation" => Ok(Self::OtherPunctuation),
             "s" | "symbol" => Ok(Self::Symbol),
+            "sc" | "currency_symbol" => Ok(Self::CurrencySymbol),
             "z" | "separator" => Ok(Self::Separator),
             "c" | "other" => Ok(Self::Other),
+            "cc" | "control" | "cntrl" => Ok(Self::Control),
+            "cf" | "format" => Ok(Self::Format),
             "m" | "mark" | "combining_mark" => Ok(Self::Mark),
+            "mn" | "nonspacing_mark" => Ok(Self::NonspacingMark),
             _ => Err(format!("unknown unicode property '{raw}'")),
         }
     }
@@ -212,6 +236,21 @@ impl UnicodeProp {
             Self::Ascii => ch.is_ascii(),
             Self::AsciiHexDigit => ch.is_ascii_hexdigit(),
             Self::Emoji => in_ranges(ch, EMOJI_RANGES),
+            Self::IdStart => is_id_start(ch),
+            Self::IdContinue => is_id_continue(ch),
+            Self::WhiteSpace => ch.is_whitespace(),
+            Self::ExtendedPictographic => in_ranges(ch, EXT_PICTOGRAPHIC),
+            Self::HexDigit => {
+                ch.is_ascii_hexdigit()
+                    || matches!(ch as u32, 0xFF10..=0xFF19 | 0xFF21..=0xFF26 | 0xFF41..=0xFF46)
+            }
+            Self::CurrencySymbol => in_ranges(ch, CAT_SC),
+            Self::ConnectorPunctuation => in_ranges(ch, CAT_PC),
+            Self::DashPunctuation => in_ranges(ch, CAT_PD),
+            Self::OtherPunctuation => in_ranges(ch, CAT_PO),
+            Self::Control => ch.is_control(),
+            Self::Format => in_ranges(ch, CAT_CF),
+            Self::NonspacingMark => in_ranges(ch, CAT_M) && !in_ranges(ch, CAT_MC_ME),
             Self::ScriptLatin => in_ranges(ch, SCRIPT_LATIN),
             Self::ScriptHan => in_ranges(ch, SCRIPT_HAN),
             Self::ScriptHiragana => in_ranges(ch, SCRIPT_HIRAGANA),
@@ -232,6 +271,7 @@ impl UnicodeProp {
 enum ClassItem {
     Single(char),
     Range(char, char),
+    Surrogate,
     Digit,
     NonDigit,
     Word,
@@ -244,6 +284,7 @@ enum ClassItem {
 #[derive(Clone, Debug)]
 enum Node {
     Lit(char),
+    Surrogate,
     Any,
     AnchorStart,
     AnchorEnd,
@@ -306,6 +347,10 @@ impl JsRegex {
 
     pub fn exec_at(&self, input: &str, start_char: usize) -> Result<Option<RegexMatch>, String> {
         let chars: Vec<char> = input.chars().collect();
+        self.exec_chars_at(&chars, start_char)
+    }
+
+    fn exec_chars_at(&self, chars: &[char], start_char: usize) -> Result<Option<RegexMatch>, String> {
         if start_char > chars.len() {
             return Ok(None);
         }
@@ -321,7 +366,7 @@ impl JsRegex {
             let mut matched_end = None;
             let hit = self.run_node(
                 &self.root,
-                &chars,
+                chars,
                 start,
                 &mut caps,
                 &[],
@@ -331,9 +376,9 @@ impl JsRegex {
             if hit {
                 if let Some(end) = matched_end {
                     let mut groups = Vec::with_capacity(self.group_count + 1);
-                    groups.push(Some(slice_chars(&chars, start, end)));
+                    groups.push(Some(slice_chars(chars, start, end)));
                     for cap in caps.iter().skip(1) {
-                        groups.push(cap.map(|(s, e)| slice_chars(&chars, s, e)));
+                        groups.push(cap.map(|(s, e)| slice_chars(chars, s, e)));
                     }
                     let mut named = HashMap::new();
                     for (name, idx) in &self.named_groups {
@@ -353,11 +398,11 @@ impl JsRegex {
     }
 
     pub fn find_all(&self, input: &str) -> Result<Vec<RegexMatch>, String> {
-        let len = input.chars().count();
+        let chars: Vec<char> = input.chars().collect();
         let mut out = Vec::new();
         let mut pos = 0usize;
-        while pos <= len {
-            match self.exec_at(input, pos)? {
+        while pos <= chars.len() {
+            match self.exec_chars_at(&chars, pos)? {
                 Some(m) => {
                     let next = if m.end == m.start { m.end + 1 } else { m.end };
                     out.push(m);
@@ -378,7 +423,7 @@ impl JsRegex {
         let mut cursor = 0usize;
         let mut search_pos = 0usize;
         while search_pos <= chars.len() {
-            match self.exec_at(input, search_pos)? {
+            match self.exec_chars_at(&chars, search_pos)? {
                 Some(m) => {
                     for &c in &chars[cursor..m.start] {
                         out.push(c);
@@ -412,7 +457,7 @@ impl JsRegex {
             if out.len() >= max_len {
                 return Ok(out);
             }
-            match self.exec_at(input, pos)? {
+            match self.exec_chars_at(&chars, pos)? {
                 Some(m) => {
                     if m.start == last_end && m.end == last_end && m.end < chars.len() {
                         pos += 1;
@@ -535,6 +580,7 @@ impl JsRegex {
                     Ok(false)
                 }
             }
+            Node::Surrogate => Ok(false),
             Node::Any => {
                 if pos < chars.len() && (self.flags.dot_all || !is_line_terminator(chars[pos])) {
                     self.run_cont(chars, pos + 1, caps, cont, steps, matched_end)
@@ -711,6 +757,21 @@ impl JsRegex {
         steps: &mut usize,
         matched_end: &mut Option<usize>,
     ) -> Result<bool, String> {
+        if is_simple_atom(inner) {
+            return self.run_simple_repeat(
+                inner,
+                min,
+                max,
+                greedy,
+                count,
+                chars,
+                pos,
+                caps,
+                cont,
+                steps,
+                matched_end,
+            );
+        }
         *steps += 1;
         if *steps > MAX_REGEX_STEPS {
             return Err("regex step limit exceeded".into());
@@ -768,6 +829,106 @@ impl JsRegex {
             });
             next.extend_from_slice(cont);
             self.run_node(inner, chars, pos, caps, &next, steps, matched_end)
+        }
+    }
+
+    fn matches_simple_atom(&self, node: &Node, chars: &[char], pos: usize) -> bool {
+        if pos >= chars.len() {
+            return false;
+        }
+        match node {
+            Node::Lit(target) => char_eq(chars[pos], *target, self.flags.ignore_case),
+            Node::Surrogate => false,
+            Node::Any => self.flags.dot_all || !is_line_terminator(chars[pos]),
+            Node::Class { negated, items } => {
+                match_class(chars[pos], items, *negated, self.flags.ignore_case)
+            }
+            Node::NonCap(inner) => self.matches_simple_atom(inner, chars, pos),
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_simple_repeat<'a>(
+        &'a self,
+        inner: &'a Node,
+        min: usize,
+        max: Option<usize>,
+        greedy: bool,
+        count: usize,
+        chars: &[char],
+        pos: usize,
+        caps: &mut Vec<Option<(usize, usize)>>,
+        cont: &[Cont<'a>],
+        steps: &mut usize,
+        matched_end: &mut Option<usize>,
+    ) -> Result<bool, String> {
+        let mut cur = pos;
+        let mut matched = count;
+        while matched < min {
+            *steps += 1;
+            if *steps > MAX_REGEX_STEPS {
+                return Err("regex step limit exceeded".into());
+            }
+            if !self.matches_simple_atom(inner, chars, cur) {
+                return Ok(false);
+            }
+            cur += 1;
+            matched += 1;
+        }
+        if greedy {
+            let mut positions = vec![cur];
+            while max.is_none_or(|m| matched < m) && cur < chars.len() {
+                *steps += 1;
+                if *steps > MAX_REGEX_STEPS {
+                    return Err("regex step limit exceeded".into());
+                }
+                if self.matches_simple_atom(inner, chars, cur) {
+                    cur += 1;
+                    matched += 1;
+                    positions.push(cur);
+                } else {
+                    break;
+                }
+            }
+            if cont.is_empty() {
+                *matched_end = Some(*positions.last().unwrap());
+                return Ok(true);
+            }
+            let saved = (positions.len() > 1).then(|| caps.clone());
+            for &end_pos in positions.iter().rev() {
+                *steps += 1;
+                if *steps > MAX_REGEX_STEPS {
+                    return Err("regex step limit exceeded".into());
+                }
+                if self.run_cont(chars, end_pos, caps, cont, steps, matched_end)? {
+                    return Ok(true);
+                }
+                if let Some(ref s) = saved {
+                    *caps = s.clone();
+                }
+            }
+            Ok(false)
+        } else {
+            let saved = caps.clone();
+            loop {
+                *steps += 1;
+                if *steps > MAX_REGEX_STEPS {
+                    return Err("regex step limit exceeded".into());
+                }
+                if self.run_cont(chars, cur, caps, cont, steps, matched_end)? {
+                    return Ok(true);
+                }
+                *caps = saved.clone();
+                if max.is_some_and(|m| matched >= m) || cur >= chars.len() {
+                    return Ok(false);
+                }
+                if !self.matches_simple_atom(inner, chars, cur) {
+                    return Ok(false);
+                }
+                cur += 1;
+                matched += 1;
+            }
         }
     }
 }
@@ -959,6 +1120,26 @@ impl<'a> Parser<'a> {
                     items: vec![item],
                 })
             }
+            'k' if self.peek() == Some('<') => {
+                self.pos += 1;
+                let mut name = String::new();
+                let mut closed = false;
+                while let Some(c) = self.next() {
+                    if c == '>' {
+                        closed = true;
+                        break;
+                    }
+                    name.push(c);
+                }
+                if !closed || name.is_empty() {
+                    return Err("invalid named backreference".into());
+                }
+                if let Some(&(_, idx)) = self.named_groups.iter().find(|(n, _)| n == &name) {
+                    Ok(Node::BackRef(idx))
+                } else {
+                    Err(format!("unknown named capture group '{name}'"))
+                }
+            }
             '1'..='9' => {
                 let mut num = (ch as u8 - b'0') as usize;
                 if let Some(d @ '0'..='9') = self.peek() {
@@ -970,50 +1151,79 @@ impl<'a> Parser<'a> {
                 }
                 Ok(Node::BackRef(num))
             }
-            other => Ok(Node::Lit(self.decode_char_escape(other)?)),
+            other => {
+                let cp = self.decode_code_escape(other)?;
+                if (0xD800..=0xDFFF).contains(&cp) {
+                    Ok(Node::Surrogate)
+                } else {
+                    Ok(Node::Lit(char::from_u32(cp).ok_or_else(|| "invalid code point".to_string())?))
+                }
+            }
         }
     }
 
-    fn decode_char_escape(&mut self, ch: char) -> Result<char, String> {
+    fn decode_code_escape(&mut self, ch: char) -> Result<u32, String> {
         match ch {
-            'n' => Ok('\n'),
-            'r' => Ok('\r'),
-            't' => Ok('\t'),
-            'f' => Ok('\u{000C}'),
-            'v' => Ok('\u{000B}'),
-            '0' => Ok('\0'),
-            'x' => self.parse_hex(2),
+            'n' => Ok('\n' as u32),
+            'r' => Ok('\r' as u32),
+            't' => Ok('\t' as u32),
+            'f' => Ok(0x0C),
+            'v' => Ok(0x0B),
+            '0' => Ok(0),
+            'x' => Ok(self.parse_hex_lenient(2, 'x')),
             'u' => {
                 if self.peek() == Some('{') {
+                    let save = self.pos;
                     self.pos += 1;
                     let mut val = 0u32;
                     let mut any = false;
+                    let mut closed = false;
+                    let mut valid = true;
                     while let Some(c) = self.next() {
                         if c == '}' {
+                            closed = true;
                             break;
                         }
-                        val = val * 16 + c.to_digit(16).ok_or("invalid \\u{} escape")?;
-                        any = true;
+                        match c.to_digit(16) {
+                            Some(d) => {
+                                val = val.saturating_mul(16).saturating_add(d);
+                                any = true;
+                            }
+                            None => {
+                                valid = false;
+                                break;
+                            }
+                        }
                     }
-                    if !any {
-                        return Err("empty \\u{} escape".into());
+                    if !valid || !any || !closed {
+                        self.pos = save;
+                        return Ok('u' as u32);
                     }
-                    char::from_u32(val).ok_or_else(|| "invalid code point".into())
+                    if val > 0x10FFFF {
+                        return Err("invalid code point".into());
+                    }
+                    Ok(val)
                 } else {
-                    self.parse_hex(4)
+                    Ok(self.parse_hex_lenient(4, 'u'))
                 }
             }
-            other => Ok(other),
+            other => Ok(other as u32),
         }
     }
 
-    fn parse_hex(&mut self, digits: usize) -> Result<char, String> {
-        let mut val = 0u32;
-        for _ in 0..digits {
-            let c = self.next().ok_or("incomplete hex escape")?;
-            val = val * 16 + c.to_digit(16).ok_or("invalid hex escape")?;
+    fn parse_hex_lenient(&mut self, digits: usize, fallback: char) -> u32 {
+        if self.pos + digits > self.chars.len() {
+            return fallback as u32;
         }
-        char::from_u32(val).ok_or_else(|| "invalid code point".into())
+        let mut val = 0u32;
+        for i in 0..digits {
+            let Some(d) = self.chars[self.pos + i].to_digit(16) else {
+                return fallback as u32;
+            };
+            val = val * 16 + d;
+        }
+        self.pos += digits;
+        val
     }
 
     fn parse_class(&mut self) -> Result<Node, String> {
@@ -1038,13 +1248,14 @@ impl<'a> Parser<'a> {
                     's' => items.push(ClassItem::Space),
                     'S' => items.push(ClassItem::NonSpace),
                     'p' | 'P' => items.push(self.parse_unicode_prop(esc == 'P')?),
+                    'b' => self.push_class_cp_or_range(0x08, &mut items)?,
                     other => {
-                        let c = self.decode_char_escape(other)?;
-                        self.push_class_char_or_range(c, &mut items)?;
+                        let cp = self.decode_code_escape(other)?;
+                        self.push_class_cp_or_range(cp, &mut items)?;
                     }
                 }
             } else {
-                self.push_class_char_or_range(ch, &mut items)?;
+                self.push_class_cp_or_range(ch as u32, &mut items)?;
             }
         }
         Err("unterminated character class".into())
@@ -1070,22 +1281,38 @@ impl<'a> Parser<'a> {
         Ok(ClassItem::UnicodeProp { prop, negated })
     }
 
-    fn push_class_char_or_range(&mut self, start: char, items: &mut Vec<ClassItem>) -> Result<(), String> {
-        if self.peek() == Some('-') && self.chars.get(self.pos + 1).is_some_and(|&c| c != ']') {
+    fn push_class_cp_or_range(&mut self, start: u32, items: &mut Vec<ClassItem>) -> Result<(), String> {
+        let is_class_escape_after_dash = self.chars.get(self.pos + 1) == Some(&'\\')
+            && matches!(
+                self.chars.get(self.pos + 2),
+                Some('d' | 'D' | 'w' | 'W' | 's' | 'S' | 'p' | 'P')
+            );
+        if self.peek() == Some('-')
+            && !is_class_escape_after_dash
+            && self.chars.get(self.pos + 1).is_some_and(|&c| c != ']')
+        {
             self.pos += 1;
             let raw = self.next().ok_or("unterminated range")?;
             let end = if raw == '\\' {
                 let e = self.next().ok_or("unterminated escape in range")?;
-                self.decode_char_escape(e)?
+                if e == 'b' {
+                    0x08
+                } else {
+                    self.decode_code_escape(e)?
+                }
             } else {
-                raw
+                raw as u32
             };
             if start > end {
                 return Err("range out of order in character class".into());
             }
-            items.push(ClassItem::Range(start, end));
+            push_cp_range(start, end, items);
+        } else if (0xD800..=0xDFFF).contains(&start) {
+            items.push(ClassItem::Surrogate);
         } else {
-            items.push(ClassItem::Single(start));
+            items.push(ClassItem::Single(
+                char::from_u32(start).ok_or_else(|| "invalid code point".to_string())?,
+            ));
         }
         Ok(())
     }
@@ -1136,19 +1363,25 @@ impl<'a> Parser<'a> {
     fn try_parse_brace_quant(&mut self) -> Option<(usize, Option<usize>)> {
         let save = self.pos;
         self.pos += 1;
-        let lo = self.read_uint()?;
-        let hi = match self.peek()? {
-            '}' => {
+        let Some(lo) = self.read_uint() else {
+            self.pos = save;
+            return None;
+        };
+        let hi = match self.peek() {
+            Some('}') => {
                 self.pos += 1;
                 Some(lo)
             }
-            ',' => {
+            Some(',') => {
                 self.pos += 1;
                 if self.peek() == Some('}') {
                     self.pos += 1;
                     None
                 } else {
-                    let h = self.read_uint()?;
+                    let Some(h) = self.read_uint() else {
+                        self.pos = save;
+                        return None;
+                    };
                     if self.peek() != Some('}') || h < lo {
                         self.pos = save;
                         return None;
@@ -1213,9 +1446,35 @@ fn char_eq(a: char, b: char, icase: bool) -> bool {
         || a.to_lowercase().eq(b.to_lowercase())
 }
 
+fn is_simple_atom(node: &Node) -> bool {
+    match node {
+        Node::Lit(_) | Node::Surrogate | Node::Any | Node::Class { .. } => true,
+        Node::NonCap(inner) => is_simple_atom(inner),
+        _ => false,
+    }
+}
+
+fn push_cp_range(start: u32, end: u32, items: &mut Vec<ClassItem>) {
+    if start <= 0xD7FF {
+        let hi = end.min(0xD7FF);
+        if let (Some(lo_c), Some(hi_c)) = (char::from_u32(start), char::from_u32(hi)) {
+            items.push(ClassItem::Range(lo_c, hi_c));
+        }
+    }
+    if start <= 0xDFFF && end >= 0xD800 {
+        items.push(ClassItem::Surrogate);
+    }
+    if end >= 0xE000 {
+        let lo = start.max(0xE000);
+        if let (Some(lo_c), Some(hi_c)) = (char::from_u32(lo), char::from_u32(end)) {
+            items.push(ClassItem::Range(lo_c, hi_c));
+        }
+    }
+}
+
 fn node_len_bounds(node: &Node) -> (usize, Option<usize>) {
     match node {
-        Node::Lit(_) | Node::Any | Node::Class { .. } => (1, Some(1)),
+        Node::Lit(_) | Node::Surrogate | Node::Any | Node::Class { .. } => (1, Some(1)),
         Node::AnchorStart
         | Node::AnchorEnd
         | Node::WordBound
@@ -1277,6 +1536,152 @@ fn is_private_use(ch: char) -> bool {
         0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD
     )
 }
+
+fn is_id_start(ch: char) -> bool {
+    (ch.is_alphabetic() && !in_ranges(ch, CAT_M) && !in_ranges(ch, ID_START_SUB))
+        || in_ranges(ch, ID_START_ADD)
+}
+
+fn is_id_continue(ch: char) -> bool {
+    is_id_start(ch)
+        || (in_ranges(ch, CAT_M) && !in_ranges(ch, CAT_ME))
+        || in_ranges(ch, CAT_ND)
+        || in_ranges(ch, CAT_PC)
+        || in_ranges(ch, ID_CONT_ADD)
+}
+
+const ID_START_ADD: &[(u32, u32)] = &[
+    (0x1885, 0x1886), (0x2118, 0x2118), (0x212E, 0x212E), (0x309B, 0x309C),
+];
+const ID_START_SUB: &[(u32, u32)] = &[
+    (0x24B6, 0x24E9), (0x2E2F, 0x2E2F), (0x1F130, 0x1F149), (0x1F150, 0x1F169), (0x1F170, 0x1F189),
+];
+const ID_CONT_ADD: &[(u32, u32)] = &[
+    (0x00B7, 0x00B7), (0x0387, 0x0387), (0x1369, 0x1371), (0x19DA, 0x19DA), (0x200C, 0x200D), (0x30FB, 0x30FB),
+    (0xFF65, 0xFF65),
+];
+const CAT_ME: &[(u32, u32)] = &[
+    (0x0488, 0x0489), (0x1ABE, 0x1ABE), (0x20DD, 0x20E0), (0x20E2, 0x20E4), (0xA670, 0xA672),
+];
+const CAT_PC: &[(u32, u32)] = &[
+    (0x005F, 0x005F), (0x203F, 0x2040), (0x2054, 0x2054), (0xFE33, 0xFE34), (0xFE4D, 0xFE4F), (0xFF3F, 0xFF3F),
+];
+const CAT_PD: &[(u32, u32)] = &[
+    (0x002D, 0x002D), (0x058A, 0x058A), (0x05BE, 0x05BE), (0x1400, 0x1400), (0x1806, 0x1806), (0x2010, 0x2015),
+    (0x2E17, 0x2E17), (0x2E1A, 0x2E1A), (0x2E3A, 0x2E3B), (0x2E40, 0x2E40), (0x2E5D, 0x2E5D), (0x301C, 0x301C),
+    (0x3030, 0x3030), (0x30A0, 0x30A0), (0xFE31, 0xFE32), (0xFE58, 0xFE58), (0xFE63, 0xFE63), (0xFF0D, 0xFF0D),
+    (0x10D6E, 0x10D6E), (0x10EAD, 0x10EAD),
+];
+const CAT_PO: &[(u32, u32)] = &[
+    (0x0021, 0x0023), (0x0025, 0x0027), (0x002A, 0x002A), (0x002C, 0x002C), (0x002E, 0x002F), (0x003A, 0x003B),
+    (0x003F, 0x0040), (0x005C, 0x005C), (0x00A1, 0x00A1), (0x00A7, 0x00A7), (0x00B6, 0x00B7), (0x00BF, 0x00BF),
+    (0x037E, 0x037E), (0x0387, 0x0387), (0x055A, 0x055F), (0x0589, 0x0589), (0x05C0, 0x05C0), (0x05C3, 0x05C3),
+    (0x05C6, 0x05C6), (0x05F3, 0x05F4), (0x0609, 0x060A), (0x060C, 0x060D), (0x061B, 0x061B), (0x061D, 0x061F),
+    (0x066A, 0x066D), (0x06D4, 0x06D4), (0x0700, 0x070D), (0x07F7, 0x07F9), (0x0830, 0x083E), (0x085E, 0x085E),
+    (0x0964, 0x0965), (0x0970, 0x0970), (0x09FD, 0x09FD), (0x0A76, 0x0A76), (0x0AF0, 0x0AF0), (0x0C77, 0x0C77),
+    (0x0C84, 0x0C84), (0x0DF4, 0x0DF4), (0x0E4F, 0x0E4F), (0x0E5A, 0x0E5B), (0x0F04, 0x0F12), (0x0F14, 0x0F14),
+    (0x0F85, 0x0F85), (0x0FD0, 0x0FD4), (0x0FD9, 0x0FDA), (0x104A, 0x104F), (0x10FB, 0x10FB), (0x1360, 0x1368),
+    (0x166E, 0x166E), (0x16EB, 0x16ED), (0x1735, 0x1736), (0x17D4, 0x17D6), (0x17D8, 0x17DA), (0x1800, 0x1805),
+    (0x1807, 0x180A), (0x1944, 0x1945), (0x1A1E, 0x1A1F), (0x1AA0, 0x1AA6), (0x1AA8, 0x1AAD), (0x1B4E, 0x1B4F),
+    (0x1B5A, 0x1B60), (0x1B7D, 0x1B7F), (0x1BFC, 0x1BFF), (0x1C3B, 0x1C3F), (0x1C7E, 0x1C7F), (0x1CC0, 0x1CC7),
+    (0x1CD3, 0x1CD3), (0x2016, 0x2017), (0x2020, 0x2027), (0x2030, 0x2038), (0x203B, 0x203E), (0x2041, 0x2043),
+    (0x2047, 0x2051), (0x2053, 0x2053), (0x2055, 0x205E), (0x2CF9, 0x2CFC), (0x2CFE, 0x2CFF), (0x2D70, 0x2D70),
+    (0x2E00, 0x2E01), (0x2E06, 0x2E08), (0x2E0B, 0x2E0B), (0x2E0E, 0x2E16), (0x2E18, 0x2E19), (0x2E1B, 0x2E1B),
+    (0x2E1E, 0x2E1F), (0x2E2A, 0x2E2E), (0x2E30, 0x2E39), (0x2E3C, 0x2E3F), (0x2E41, 0x2E41), (0x2E43, 0x2E4F),
+    (0x2E52, 0x2E54), (0x3001, 0x3003), (0x303D, 0x303D), (0x30FB, 0x30FB), (0xA4FE, 0xA4FF), (0xA60D, 0xA60F),
+    (0xA673, 0xA673), (0xA67E, 0xA67E), (0xA6F2, 0xA6F7), (0xA874, 0xA877), (0xA8CE, 0xA8CF), (0xA8F8, 0xA8FA),
+    (0xA8FC, 0xA8FC), (0xA92E, 0xA92F), (0xA95F, 0xA95F), (0xA9C1, 0xA9CD), (0xA9DE, 0xA9DF), (0xAA5C, 0xAA5F),
+    (0xAADE, 0xAADF), (0xAAF0, 0xAAF1), (0xABEB, 0xABEB), (0xFE10, 0xFE16), (0xFE19, 0xFE19), (0xFE30, 0xFE30),
+    (0xFE45, 0xFE46), (0xFE49, 0xFE4C), (0xFE50, 0xFE52), (0xFE54, 0xFE57), (0xFE5F, 0xFE61), (0xFE68, 0xFE68),
+    (0xFE6A, 0xFE6B), (0xFF01, 0xFF03), (0xFF05, 0xFF07), (0xFF0A, 0xFF0A), (0xFF0C, 0xFF0C), (0xFF0E, 0xFF0F),
+    (0xFF1A, 0xFF1B), (0xFF1F, 0xFF20), (0xFF3C, 0xFF3C), (0xFF61, 0xFF61), (0xFF64, 0xFF65), (0x10100, 0x10102),
+    (0x1039F, 0x1039F), (0x103D0, 0x103D0), (0x1056F, 0x1056F), (0x10857, 0x10857), (0x1091F, 0x1091F),
+    (0x1093F, 0x1093F), (0x10A50, 0x10A58), (0x10A7F, 0x10A7F), (0x10AF0, 0x10AF6), (0x10B39, 0x10B3F),
+    (0x10B99, 0x10B9C), (0x10ED0, 0x10ED0), (0x10F55, 0x10F59), (0x10F86, 0x10F89), (0x11047, 0x1104D),
+    (0x110BB, 0x110BC), (0x110BE, 0x110C1), (0x11140, 0x11143), (0x11174, 0x11175), (0x111C5, 0x111C8),
+    (0x111CD, 0x111CD), (0x111DB, 0x111DB), (0x111DD, 0x111DF), (0x11238, 0x1123D), (0x112A9, 0x112A9),
+    (0x113D4, 0x113D5), (0x113D7, 0x113D8), (0x1144B, 0x1144F), (0x1145A, 0x1145B), (0x1145D, 0x1145D),
+    (0x114C6, 0x114C6), (0x115C1, 0x115D7), (0x11641, 0x11643), (0x11660, 0x1166C), (0x116B9, 0x116B9),
+    (0x1173C, 0x1173E), (0x1183B, 0x1183B), (0x11944, 0x11946), (0x119E2, 0x119E2), (0x11A3F, 0x11A46),
+    (0x11A9A, 0x11A9C), (0x11A9E, 0x11AA2), (0x11B00, 0x11B09), (0x11BE1, 0x11BE1), (0x11C41, 0x11C45),
+    (0x11C70, 0x11C71), (0x11EF7, 0x11EF8), (0x11F43, 0x11F4F), (0x11FFF, 0x11FFF), (0x12470, 0x12474),
+    (0x12FF1, 0x12FF2), (0x16A6E, 0x16A6F), (0x16AF5, 0x16AF5), (0x16B37, 0x16B3B), (0x16B44, 0x16B44),
+    (0x16D6D, 0x16D6F), (0x16E97, 0x16E9A), (0x16FE2, 0x16FE2), (0x1BC9F, 0x1BC9F), (0x1DA87, 0x1DA8B),
+    (0x1E5FF, 0x1E5FF), (0x1E95E, 0x1E95F),
+];
+const CAT_SC: &[(u32, u32)] = &[
+    (0x0024, 0x0024), (0x00A2, 0x00A5), (0x058F, 0x058F), (0x060B, 0x060B), (0x07FE, 0x07FF), (0x09F2, 0x09F3),
+    (0x09FB, 0x09FB), (0x0AF1, 0x0AF1), (0x0BF9, 0x0BF9), (0x0E3F, 0x0E3F), (0x17DB, 0x17DB), (0x20A0, 0x20C1),
+    (0xA838, 0xA838), (0xFDFC, 0xFDFC), (0xFE69, 0xFE69), (0xFF04, 0xFF04), (0xFFE0, 0xFFE1), (0xFFE5, 0xFFE6),
+    (0x11FDD, 0x11FE0), (0x1E2FF, 0x1E2FF), (0x1ECB0, 0x1ECB0),
+];
+const CAT_MC_ME: &[(u32, u32)] = &[
+    (0x0488, 0x0489), (0x0903, 0x0903), (0x093B, 0x093B), (0x093E, 0x0940), (0x0949, 0x094C), (0x094E, 0x094F),
+    (0x0982, 0x0983), (0x09BE, 0x09C0), (0x09C7, 0x09C8), (0x09CB, 0x09CC), (0x09D7, 0x09D7), (0x0A03, 0x0A03),
+    (0x0A3E, 0x0A40), (0x0A83, 0x0A83), (0x0ABE, 0x0AC0), (0x0AC9, 0x0AC9), (0x0ACB, 0x0ACC), (0x0B02, 0x0B03),
+    (0x0B3E, 0x0B3E), (0x0B40, 0x0B40), (0x0B47, 0x0B48), (0x0B4B, 0x0B4C), (0x0B57, 0x0B57), (0x0BBE, 0x0BBF),
+    (0x0BC1, 0x0BC2), (0x0BC6, 0x0BC8), (0x0BCA, 0x0BCC), (0x0BD7, 0x0BD7), (0x0C01, 0x0C03), (0x0C41, 0x0C44),
+    (0x0C82, 0x0C83), (0x0CBE, 0x0CBE), (0x0CC0, 0x0CC4), (0x0CC7, 0x0CC8), (0x0CCA, 0x0CCB), (0x0CD5, 0x0CD6),
+    (0x0CF3, 0x0CF3), (0x0D02, 0x0D03), (0x0D3E, 0x0D40), (0x0D46, 0x0D48), (0x0D4A, 0x0D4C), (0x0D57, 0x0D57),
+    (0x0D82, 0x0D83), (0x0DCF, 0x0DD1), (0x0DD8, 0x0DDF), (0x0DF2, 0x0DF3), (0x0F3E, 0x0F3F), (0x0F7F, 0x0F7F),
+    (0x102B, 0x102C), (0x1031, 0x1031), (0x1038, 0x1038), (0x103B, 0x103C), (0x1056, 0x1057), (0x1062, 0x1064),
+    (0x1067, 0x106D), (0x1083, 0x1084), (0x1087, 0x108C), (0x108F, 0x108F), (0x109A, 0x109C), (0x1715, 0x1715),
+    (0x1734, 0x1734), (0x17B6, 0x17B6), (0x17BE, 0x17C5), (0x17C7, 0x17C8), (0x1923, 0x1926), (0x1929, 0x192B),
+    (0x1930, 0x1931), (0x1933, 0x1938), (0x1A19, 0x1A1A), (0x1A55, 0x1A55), (0x1A57, 0x1A57), (0x1A61, 0x1A61),
+    (0x1A63, 0x1A64), (0x1A6D, 0x1A72), (0x1ABE, 0x1ABE), (0x1B04, 0x1B04), (0x1B35, 0x1B35), (0x1B3B, 0x1B3B),
+    (0x1B3D, 0x1B41), (0x1B43, 0x1B44), (0x1B82, 0x1B82), (0x1BA1, 0x1BA1), (0x1BA6, 0x1BA7), (0x1BAA, 0x1BAA),
+    (0x1BE7, 0x1BE7), (0x1BEA, 0x1BEC), (0x1BEE, 0x1BEE), (0x1BF2, 0x1BF3), (0x1C24, 0x1C2B), (0x1C34, 0x1C35),
+    (0x1CE1, 0x1CE1), (0x1CF7, 0x1CF7), (0x20DD, 0x20E0), (0x20E2, 0x20E4), (0x302E, 0x302F), (0xA670, 0xA672),
+    (0xA823, 0xA824), (0xA827, 0xA827), (0xA880, 0xA881), (0xA8B4, 0xA8C3), (0xA952, 0xA953), (0xA983, 0xA983),
+    (0xA9B4, 0xA9B5), (0xA9BA, 0xA9BB), (0xA9BE, 0xA9C0), (0xAA2F, 0xAA30), (0xAA33, 0xAA34), (0xAA4D, 0xAA4D),
+    (0xAA7B, 0xAA7B), (0xAA7D, 0xAA7D), (0xAAEB, 0xAAEB), (0xAAEE, 0xAAEF), (0xAAF5, 0xAAF5), (0xABE3, 0xABE4),
+    (0xABE6, 0xABE7), (0xABE9, 0xABEA), (0xABEC, 0xABEC), (0x11000, 0x11000), (0x11002, 0x11002),
+    (0x11082, 0x11082), (0x110B0, 0x110B2), (0x110B7, 0x110B8), (0x1112C, 0x1112C), (0x11145, 0x11146),
+    (0x11182, 0x11182), (0x111B3, 0x111B5), (0x111BF, 0x111C0), (0x111CE, 0x111CE), (0x1122C, 0x1122E),
+    (0x11232, 0x11233), (0x11235, 0x11235), (0x112E0, 0x112E2), (0x11302, 0x11303), (0x1133E, 0x1133F),
+    (0x11341, 0x11344), (0x11347, 0x11348), (0x1134B, 0x1134D), (0x11357, 0x11357), (0x11362, 0x11363),
+    (0x11435, 0x11437), (0x11440, 0x11441), (0x11445, 0x11445), (0x114B0, 0x114B2), (0x114B9, 0x114B9),
+    (0x114BB, 0x114BE), (0x114C1, 0x114C1), (0x115AF, 0x115B1), (0x115B8, 0x115BB), (0x115BE, 0x115BE),
+    (0x11630, 0x11632), (0x1163B, 0x1163C), (0x1163E, 0x1163E), (0x116AC, 0x116AC), (0x116AE, 0x116AF),
+    (0x116B6, 0x116B6), (0x11720, 0x11721), (0x11726, 0x11726), (0x1182C, 0x1182E), (0x11838, 0x11838),
+    (0x11930, 0x11935), (0x11937, 0x11938), (0x1193D, 0x1193D), (0x11940, 0x11940), (0x11942, 0x11942),
+    (0x119D1, 0x119D3), (0x119DC, 0x119DF), (0x119E4, 0x119E4), (0x11A39, 0x11A39), (0x11A57, 0x11A58),
+    (0x11A97, 0x11A97), (0x11C2F, 0x11C2F), (0x11C3E, 0x11C3E), (0x11CA9, 0x11CA9), (0x11CB1, 0x11CB1),
+    (0x11CB4, 0x11CB4), (0x11D8A, 0x11D8E), (0x11D93, 0x11D94), (0x11D96, 0x11D96), (0x11EF5, 0x11EF6),
+    (0x11F03, 0x11F03), (0x11F34, 0x11F35), (0x11F3E, 0x11F3F), (0x11F41, 0x11F41), (0x16F51, 0x16F87),
+    (0x16FF0, 0x16FF1), (0x1D165, 0x1D166), (0x1D16D, 0x1D172),
+];
+const EXT_PICTOGRAPHIC: &[(u32, u32)] = &[
+    (0x00A9, 0x00A9), (0x00AE, 0x00AE), (0x203C, 0x203C), (0x2049, 0x2049), (0x2122, 0x2122), (0x2139, 0x2139),
+    (0x2194, 0x2199), (0x21A9, 0x21AA), (0x231A, 0x231B), (0x2328, 0x2328), (0x23CF, 0x23CF), (0x23E9, 0x23F3),
+    (0x23F8, 0x23FA), (0x24C2, 0x24C2), (0x25AA, 0x25AB), (0x25B6, 0x25B6), (0x25C0, 0x25C0), (0x25FB, 0x25FE),
+    (0x2600, 0x2604), (0x260E, 0x260E), (0x2611, 0x2611), (0x2614, 0x2615), (0x2618, 0x2618), (0x261D, 0x261D),
+    (0x2620, 0x2620), (0x2622, 0x2623), (0x2626, 0x2626), (0x262A, 0x262A), (0x262E, 0x262F), (0x2638, 0x263A),
+    (0x2640, 0x2640), (0x2642, 0x2642), (0x2648, 0x2653), (0x265F, 0x2660), (0x2663, 0x2663), (0x2665, 0x2666),
+    (0x2668, 0x2668), (0x267B, 0x267B), (0x267E, 0x267F), (0x2692, 0x2697), (0x2699, 0x2699), (0x269B, 0x269C),
+    (0x26A0, 0x26A1), (0x26A7, 0x26A7), (0x26AA, 0x26AB), (0x26B0, 0x26B1), (0x26BD, 0x26BE), (0x26C4, 0x26C5),
+    (0x26C8, 0x26C8), (0x26CE, 0x26CF), (0x26D1, 0x26D1), (0x26D3, 0x26D4), (0x26E9, 0x26EA), (0x26F0, 0x26F5),
+    (0x26F7, 0x26FA), (0x26FD, 0x26FD), (0x2702, 0x2702), (0x2705, 0x2705), (0x2708, 0x270D), (0x270F, 0x270F),
+    (0x2712, 0x2712), (0x2714, 0x2714), (0x2716, 0x2716), (0x271D, 0x271D), (0x2721, 0x2721), (0x2728, 0x2728),
+    (0x2733, 0x2734), (0x2744, 0x2744), (0x2747, 0x2747), (0x274C, 0x274C), (0x274E, 0x274E), (0x2753, 0x2755),
+    (0x2757, 0x2757), (0x2763, 0x2764), (0x2795, 0x2797), (0x27A1, 0x27A1), (0x27B0, 0x27B0), (0x27BF, 0x27BF),
+    (0x2934, 0x2935), (0x2B05, 0x2B07), (0x2B1B, 0x2B1C), (0x2B50, 0x2B50), (0x2B55, 0x2B55), (0x3030, 0x3030),
+    (0x303D, 0x303D), (0x3297, 0x3297), (0x3299, 0x3299), (0x1F004, 0x1F004), (0x1F02C, 0x1F02F),
+    (0x1F094, 0x1F09F), (0x1F0AF, 0x1F0B0), (0x1F0C0, 0x1F0C0), (0x1F0CF, 0x1F0D0), (0x1F0F6, 0x1F0FF),
+    (0x1F170, 0x1F171), (0x1F17E, 0x1F17F), (0x1F18E, 0x1F18E), (0x1F191, 0x1F19A), (0x1F1AE, 0x1F1E5),
+    (0x1F201, 0x1F20F), (0x1F21A, 0x1F21A), (0x1F22F, 0x1F22F), (0x1F232, 0x1F23A), (0x1F23C, 0x1F23F),
+    (0x1F249, 0x1F25F), (0x1F266, 0x1F321), (0x1F324, 0x1F393), (0x1F396, 0x1F397), (0x1F399, 0x1F39B),
+    (0x1F39E, 0x1F3F0), (0x1F3F3, 0x1F3F5), (0x1F3F7, 0x1F3FA), (0x1F400, 0x1F4FD), (0x1F4FF, 0x1F53D),
+    (0x1F549, 0x1F54E), (0x1F550, 0x1F567), (0x1F56F, 0x1F570), (0x1F573, 0x1F57A), (0x1F587, 0x1F587),
+    (0x1F58A, 0x1F58D), (0x1F590, 0x1F590), (0x1F595, 0x1F596), (0x1F5A4, 0x1F5A5), (0x1F5A8, 0x1F5A8),
+    (0x1F5B1, 0x1F5B2), (0x1F5BC, 0x1F5BC), (0x1F5C2, 0x1F5C4), (0x1F5D1, 0x1F5D3), (0x1F5DC, 0x1F5DE),
+    (0x1F5E1, 0x1F5E1), (0x1F5E3, 0x1F5E3), (0x1F5E8, 0x1F5E8), (0x1F5EF, 0x1F5EF), (0x1F5F3, 0x1F5F3),
+    (0x1F5FA, 0x1F64F), (0x1F680, 0x1F6C5), (0x1F6CB, 0x1F6D2), (0x1F6D5, 0x1F6E5), (0x1F6E9, 0x1F6E9),
+    (0x1F6EB, 0x1F6F0), (0x1F6F3, 0x1F6FF), (0x1F7DA, 0x1F7FF), (0x1F80C, 0x1F80F), (0x1F848, 0x1F84F),
+    (0x1F85A, 0x1F85F), (0x1F888, 0x1F88F), (0x1F8AE, 0x1F8AF), (0x1F8BC, 0x1F8BF), (0x1F8C2, 0x1F8CF),
+    (0x1F8D9, 0x1F8FF), (0x1F90C, 0x1F93A), (0x1F93C, 0x1F945), (0x1F947, 0x1F9FF), (0x1FA58, 0x1FA5F),
+    (0x1FA6E, 0x1FAFF), (0x1FC00, 0x1FFFD),
+];
 
 const CAT_LT: &[(u32, u32)] = &[
     (0x01C5, 0x01C5), (0x01C8, 0x01C8), (0x01CB, 0x01CB), (0x01F2, 0x01F2), (0x1F88, 0x1F8F), (0x1F98, 0x1F9F),
@@ -1521,14 +1926,19 @@ fn match_class(ch: char, items: &[ClassItem], negated: bool, icase: bool) -> boo
     for item in items {
         let ok = match *item {
             ClassItem::Single(t) => char_eq(ch, t, icase),
+            ClassItem::Surrogate => false,
             ClassItem::Range(lo, hi) => {
                 if !icase {
                     ch >= lo && ch <= hi
                 } else {
-                    let c = ch.to_ascii_lowercase();
-                    let l = lo.to_ascii_lowercase();
-                    let h = hi.to_ascii_lowercase();
-                    (ch >= lo && ch <= hi) || (c >= l && c <= h)
+                    let flip = if ch.is_ascii_lowercase() {
+                        ch.to_ascii_uppercase()
+                    } else if ch.is_ascii_uppercase() {
+                        ch.to_ascii_lowercase()
+                    } else {
+                        ch
+                    };
+                    (ch >= lo && ch <= hi) || (flip >= lo && flip <= hi)
                 }
             }
             ClassItem::Digit => ch.is_ascii_digit(),
@@ -1730,5 +2140,95 @@ mod tests {
         assert!(JsRegex::compile(r"\pL", RegexFlags::default()).is_err());
         assert!(JsRegex::compile(r"\p{Unknown_Prop}", RegexFlags::default()).is_err());
         assert!(JsRegex::compile(r"\p{Script=Martian}", RegexFlags::default()).is_err());
+
+        for table in [ID_START_ADD, ID_START_SUB, ID_CONT_ADD, CAT_ME, CAT_PC, CAT_PD, CAT_PO, CAT_SC, CAT_MC_ME, EXT_PICTOGRAPHIC] {
+            for w in table.windows(2) {
+                assert!(w[0].0 <= w[0].1 && w[0].1 < w[1].0, "unsorted range: {:?}", w);
+            }
+            if let Some(last) = table.last() {
+                assert!(last.0 <= last.1);
+            }
+        }
+    }
+
+    #[test]
+    fn iterative_repeat_large_input_no_stack_overflow() {
+        let big = "a1\n".repeat(12_000);
+        let re = JsRegex::compile(r"[\s\S]+", RegexFlags::default()).unwrap();
+        let m = re.exec_at(&big, 0).unwrap().unwrap();
+        assert_eq!(m.start, 0);
+        assert_eq!(m.end, big.len());
+
+        let words = "word".repeat(10_000);
+        let w_re = JsRegex::compile(r"\w+", RegexFlags::default()).unwrap();
+        assert_eq!(w_re.exec_at(&words, 0).unwrap().unwrap().end, words.len());
+
+        let dots = "x".repeat(40_000);
+        let d_re = JsRegex::compile(r".+x", RegexFlags::default()).unwrap();
+        assert_eq!(d_re.exec_at(&dots, 0).unwrap().unwrap().end, dots.len());
+
+        let lazy_re = JsRegex::compile(r"a+?b", RegexFlags::default()).unwrap();
+        let lazy_in = format!("{}b", "a".repeat(35_000));
+        assert_eq!(lazy_re.exec_at(&lazy_in, 0).unwrap().unwrap().end, lazy_in.len());
+
+        let multi = "ab ".repeat(5_000);
+        let find_re = JsRegex::compile(r"ab", RegexFlags::parse("g").unwrap()).unwrap();
+        assert_eq!(find_re.find_all(&multi).unwrap().len(), 5_000);
+    }
+
+    #[test]
+    fn surrogates_icase_ranges_and_extra_escapes() {
+        let surr = JsRegex::compile(r"[\uD800-\uDBFF][\uDC00-\uDFFF]", RegexFlags::default()).unwrap();
+        assert!(!surr.is_match("hello"));
+        let span_surr = JsRegex::compile(r"[\uD700-\uD900]", RegexFlags::default()).unwrap();
+        assert!(span_surr.is_match("\u{D7FF}"));
+        assert!(!span_surr.is_match("\u{E000}"));
+        assert!(JsRegex::compile(r"[^\uD800-\uDFFF]", RegexFlags::default()).unwrap().is_match("a"));
+
+        let za = JsRegex::compile(r"[Z-a]", RegexFlags::parse("i").unwrap()).unwrap();
+        assert!(za.is_match("z"));
+        assert!(za.is_match("a"));
+        assert!(za.is_match("_"));
+        assert!(!za.is_match("b"));
+
+        let a_us = JsRegex::compile(r"[A-_]", RegexFlags::parse("i").unwrap()).unwrap();
+        assert!(a_us.is_match("a"));
+        assert!(a_us.is_match("z"));
+        assert!(a_us.is_match("_"));
+
+        let ws = JsRegex::compile(r"\p{White_Space}+", RegexFlags::default()).unwrap();
+        assert_eq!(ws.exec_at("a\u{00A0}\t b", 0).unwrap().unwrap().groups[0].as_deref(), Some("\u{00A0}\t "));
+        assert!(JsRegex::compile(r"\p{ID_Start}", RegexFlags::default()).unwrap().is_match("é"));
+        assert!(!JsRegex::compile(r"\p{ID_Start}", RegexFlags::default()).unwrap().is_match("1"));
+        assert!(JsRegex::compile(r"\p{ID_Continue}", RegexFlags::default()).unwrap().is_match("1"));
+        assert!(JsRegex::compile(r"\p{Extended_Pictographic}", RegexFlags::default()).unwrap().is_match("🚀"));
+        assert!(JsRegex::compile(r"\p{Hex_Digit}", RegexFlags::default()).unwrap().is_match("Ｆ"));
+        assert!(JsRegex::compile(r"\p{Sc}", RegexFlags::default()).unwrap().is_match("€"));
+        assert!(JsRegex::compile(r"\p{Pc}", RegexFlags::default()).unwrap().is_match("_"));
+        assert!(JsRegex::compile(r"\p{Pd}", RegexFlags::default()).unwrap().is_match("—"));
+        assert!(JsRegex::compile(r"\p{Po}", RegexFlags::default()).unwrap().is_match("!"));
+        assert!(JsRegex::compile(r"\p{Cc}", RegexFlags::default()).unwrap().is_match("\x07"));
+        assert!(JsRegex::compile(r"\p{Cf}", RegexFlags::default()).unwrap().is_match("\u{200B}"));
+        assert!(JsRegex::compile(r"\p{Mn}", RegexFlags::default()).unwrap().is_match("\u{0301}"));
+
+        let kbr = JsRegex::compile(r"(?<w>\w+)-\k<w>", RegexFlags::default()).unwrap();
+        assert!(kbr.is_match("hi-hi"));
+        assert!(!kbr.is_match("hi-ho"));
+
+        let bs = JsRegex::compile(r"[\b]", RegexFlags::default()).unwrap();
+        assert!(bs.is_match("\x08"));
+        assert!(!bs.is_match("b"));
+
+        let lx = JsRegex::compile(r"\xZZ", RegexFlags::default()).unwrap();
+        assert!(lx.is_match("xZZ"));
+        let lu = JsRegex::compile(r"\u123", RegexFlags::default()).unwrap();
+        assert!(lu.is_match("u123"));
+        let lub = JsRegex::compile(r"\u{xyz}", RegexFlags::default()).unwrap();
+        assert!(lub.is_match("u{xyz}"));
+        assert!(JsRegex::compile(r"\u{41}", RegexFlags::default()).unwrap().is_match("A"));
+
+        let cls = JsRegex::compile(r"[a-\d]+", RegexFlags::default()).unwrap();
+        assert!(cls.is_match("a-5"));
+        assert!(!cls.is_match("b"));
     }
 }

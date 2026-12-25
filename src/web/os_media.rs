@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Once, OnceLock};
 use windows::core::{s, w};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
@@ -8,8 +8,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW,
     MoveWindow, RegisterClassW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     GWLP_USERDATA, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    WINDOW_EX_STYLE, WM_CLOSE, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WINDOW_EX_STYLE, WM_CLOSE, WM_NCDESTROY, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_core::GUID;
@@ -140,6 +140,7 @@ struct MediaSharedState {
     state: AtomicU32,
     ended: AtomicBool,
     last_error: AtomicI32,
+    pip_closed_by_user: AtomicBool,
 }
 
 impl MediaSharedState {
@@ -148,8 +149,15 @@ impl MediaSharedState {
             state: AtomicU32::new(0),
             ended: AtomicBool::new(false),
             last_error: AtomicI32::new(0),
+            pip_closed_by_user: AtomicBool::new(false),
         }
     }
+}
+
+struct PipHostData {
+    video_hwnd: HWND,
+    shared: Arc<MediaSharedState>,
+    player_ptr: AtomicUsize,
 }
 
 #[repr(C)]
@@ -240,17 +248,40 @@ unsafe extern "system" fn pip_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_SIZE => {
-            let child = HWND(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut c_void);
-            if !child.is_invalid() {
-                let w = (lparam.0 & 0xffff) as i32;
-                let h = ((lparam.0 >> 16) & 0xffff) as i32;
-                let _ = MoveWindow(child, 0, 0, w.max(1), h.max(1), true);
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PipHostData;
+            if !ptr.is_null() {
+                let data = &*ptr;
+                if !data.video_hwnd.is_invalid() {
+                    let w = (lparam.0 & 0xffff) as i32;
+                    let h = ((lparam.0 >> 16) & 0xffff) as i32;
+                    let _ = MoveWindow(data.video_hwnd, 0, 0, w.max(1), h.max(1), true);
+                }
+                let player = data.player_ptr.load(Ordering::Acquire) as *mut c_void;
+                if !player.is_null() {
+                    let vtbl = com_vtable(player);
+                    let update: SimpleHrFn = std::mem::transmute(*vtbl.add(SLOT_UPDATE_VIDEO));
+                    let _ = update(player);
+                }
             }
             LRESULT(0)
         }
         WM_CLOSE => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PipHostData;
+            if !ptr.is_null() {
+                let data = &*ptr;
+                data.shared
+                    .pip_closed_by_user
+                    .store(true, Ordering::Release);
+            }
             let _ = ShowWindow(hwnd, SW_HIDE);
             LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut PipHostData;
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr));
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
@@ -428,6 +459,19 @@ impl MediaPlayer {
         self.shared.ended.load(Ordering::Acquire)
     }
 
+    pub fn has_error(&self) -> bool {
+        self.shared.last_error.load(Ordering::Acquire) != 0
+    }
+
+    pub fn poll_pip_closed(&mut self) -> bool {
+        if self.shared.pip_closed_by_user.swap(false, Ordering::AcqRel) {
+            self.exit_pip();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn sync_bounds(&self, x: i32, y: i32, w: i32, h: i32, visible: bool) {
         if self.is_pip() {
             return;
@@ -489,8 +533,21 @@ impl MediaPlayer {
         let Ok(pip) = pip else {
             return false;
         };
+        self.shared
+            .pip_closed_by_user
+            .store(false, Ordering::Release);
+        let player_ptr = self
+            .player
+            .as_ref()
+            .map(|p| p.as_ptr() as usize)
+            .unwrap_or(0);
+        let host_data = Box::into_raw(Box::new(PipHostData {
+            video_hwnd: vh,
+            shared: Arc::clone(&self.shared),
+            player_ptr: AtomicUsize::new(player_ptr),
+        }));
         unsafe {
-            SetWindowLongPtrW(pip, GWLP_USERDATA, vh.0 as isize);
+            SetWindowLongPtrW(pip, GWLP_USERDATA, host_data as isize);
             let _ = SetParent(vh, Some(pip));
             let _ = MoveWindow(vh, 0, 0, cw, ch, true);
             let _ = ShowWindow(vh, SW_SHOW);
@@ -514,7 +571,12 @@ impl MediaPlayer {
             return;
         };
         unsafe {
-            SetWindowLongPtrW(pip, GWLP_USERDATA, 0);
+            let ptr = SetWindowLongPtrW(pip, GWLP_USERDATA, 0) as *mut PipHostData;
+            if !ptr.is_null() {
+                let data = Box::from_raw(ptr);
+                data.player_ptr.store(0, Ordering::Release);
+                drop(data);
+            }
             if let Some(vh) = self.video_hwnd {
                 let _ = SetParent(vh, Some(self.parent));
                 let _ = ShowWindow(vh, SW_HIDE);
@@ -582,7 +644,7 @@ impl MediaPlayer {
         }
     }
 
-    fn update_video(&self) {
+    pub fn update_video(&self) {
         self.call_simple(SLOT_UPDATE_VIDEO);
     }
 
@@ -628,5 +690,30 @@ mod tests {
     fn mfp_struct_layouts() {
         assert_eq!(std::mem::size_of::<MfpEventHeader>(), 32);
         assert_eq!(std::mem::size_of::<PropVariantI8>(), 24);
+    }
+
+    #[test]
+    fn pip_closed_and_error_flags() {
+        let shared = Arc::new(MediaSharedState::new());
+        let mut player = MediaPlayer {
+            player: None,
+            callback: None,
+            shared: Arc::clone(&shared),
+            parent: HWND::default(),
+            video_hwnd: None,
+            pip_hwnd: None,
+        };
+        assert!(!player.poll_pip_closed());
+        shared.pip_closed_by_user.store(true, Ordering::Release);
+        assert!(player.poll_pip_closed());
+        assert!(!player.poll_pip_closed());
+
+        assert!(!player.has_error());
+        shared
+            .last_error
+            .store(0x8000_4005u32 as i32, Ordering::Release);
+        assert!(player.has_error());
+        shared.last_error.store(0, Ordering::Release);
+        assert!(!player.has_error());
     }
 }

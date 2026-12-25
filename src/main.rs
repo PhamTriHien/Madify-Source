@@ -7,7 +7,6 @@ mod engine;
 mod gfx;
 mod google;
 mod icon;
-mod inspeksi;
 mod lang;
 mod media;
 mod scene;

@@ -1,7 +1,7 @@
 use crate::web::css::{
-    AlignItems, CalcExpr, Clear, ComputedStyle, CursorKind, Display, Edges, FlexDirection, Float,
-    GridPlacement, GridTrack, JustifyContent, Overflow, Position, PseudoStyles, SizeVal,
-    TextAlign, TransformOp, WhiteSpace,
+    AlignItems, BackgroundImage, CalcExpr, Clear, ComputedStyle, CursorKind, Display, Edges,
+    FlexDirection, Float, GridPlacement, GridTrack, JustifyContent, Overflow, Position,
+    PseudoStyles, SizeVal, TextAlign, TransformOp, WhiteSpace,
 };
 use crate::web::dom::{Document, NodeId, NodeKind};
 use std::collections::HashMap;
@@ -118,8 +118,8 @@ pub enum BoxKind {
     Container,
     TextRun { text: String, link_href: Option<String>, link_node: Option<NodeId> },
     Image { src: String, alt: String, link_href: Option<String>, link_node: Option<NodeId> },
-    Svg { xml: String },
-    Video { node: NodeId, src: String, poster: Option<String> },
+    Svg { xml: String, link_href: Option<String>, link_node: Option<NodeId> },
+    Video { node: NodeId, src: String, poster: Option<String>, controls: bool },
     Audio { node: NodeId, src: String },
     Canvas { node: NodeId },
     Input { value: String, placeholder: String, password: bool, focused: bool, multiline: bool },
@@ -184,6 +184,7 @@ pub struct HitInfo {
     pub link_node: Option<NodeId>,
     pub image_src: Option<String>,
     pub cursor: CursorKind,
+    pub box_rect: RectF,
     pub is_input: bool,
     pub is_button: bool,
     pub is_checkbox: bool,
@@ -401,6 +402,7 @@ fn scale_box(b: &mut LayoutBox, z: f32) {
     b.rect.h *= z;
     b.scroll_content_w *= z;
     b.scroll_content_h *= z;
+    // box_scrolls stores unscaled CSS-px; callers divide wheel deltas by zoom.
     b.scroll_x *= z;
     b.scroll_y *= z;
     if let Some(sb) = &mut b.sticky_bounds {
@@ -411,6 +413,12 @@ fn scale_box(b: &mut LayoutBox, z: f32) {
     }
     b.style.font_size *= z;
     b.style.border_radius *= z;
+    for sh in &mut b.style.box_shadows {
+        sh.offset_x *= z;
+        sh.offset_y *= z;
+        sh.blur *= z;
+        sh.spread *= z;
+    }
     b.style.row_gap *= z;
     b.style.col_gap *= z;
     b.style.padding = scale_edges(b.style.padding, z);
@@ -445,12 +453,77 @@ fn scale_edges(e: Edges, z: f32) -> Edges {
     Edges { top: e.top * z, right: e.right * z, bottom: e.bottom * z, left: e.left * z }
 }
 
-fn effective_children(doc: &Document, id: NodeId) -> &[NodeId] {
-    if let Some(sr) = doc.nodes[id.0].shadow_root {
+fn find_shadow_host(doc: &Document, id: NodeId) -> Option<NodeId> {
+    if doc.nodes[id.0].shadow_root.is_some() {
+        return Some(id);
+    }
+    let mut cur = doc.nodes[id.0].parent;
+    while let Some(pid) = cur {
+        if let NodeKind::ShadowRoot { host, .. } = doc.nodes[pid.0].kind {
+            return Some(host);
+        }
+        cur = doc.nodes[pid.0].parent;
+    }
+    None
+}
+
+fn expand_slot_children(
+    doc: &Document,
+    nodes: &[NodeId],
+    host: Option<NodeId>,
+    out: &mut Vec<NodeId>,
+    depth: u8,
+) {
+    if depth >= 8 {
+        return;
+    }
+    for &cid in nodes {
+        let is_slot = doc.elem(cid).is_some_and(|e| e.tag == "slot");
+        if !is_slot {
+            out.push(cid);
+            continue;
+        }
+        let Some(host_id) = host else {
+            expand_slot_children(doc, &doc.nodes[cid.0].children, host, out, depth + 1);
+            continue;
+        };
+        let slot_name = doc
+            .elem(cid)
+            .and_then(|e| e.get_attr("name"))
+            .map(str::trim)
+            .unwrap_or("");
+        let mut assigned = Vec::new();
+        for &lcid in &doc.nodes[host_id.0].children {
+            let target = doc
+                .elem(lcid)
+                .and_then(|e| e.get_attr("slot"))
+                .map(str::trim)
+                .unwrap_or("");
+            if target == slot_name {
+                assigned.push(lcid);
+            }
+        }
+        if assigned.is_empty() {
+            expand_slot_children(doc, &doc.nodes[cid.0].children, host, out, depth + 1);
+        } else {
+            out.extend(assigned);
+        }
+    }
+}
+
+fn effective_children(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    let raw = if let Some(sr) = doc.nodes[id.0].shadow_root {
         &doc.nodes[sr.0].children
     } else {
         &doc.nodes[id.0].children
+    };
+    if !raw.iter().any(|&c| doc.elem(c).is_some_and(|e| e.tag == "slot")) {
+        return raw.to_vec();
     }
+    let host = find_shadow_host(doc, id);
+    let mut out = Vec::with_capacity(raw.len());
+    expand_slot_children(doc, raw, host, &mut out, 0);
+    out
 }
 
 #[inline]
@@ -584,12 +657,44 @@ fn parse_attr_len(val: &str) -> Option<f32> {
     num.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
 }
 
-fn svg_intrinsic_size(doc: &Document, id: NodeId) -> (f32, f32) {
+fn parse_svg_attr_len(val: &str, basis: Option<f32>, em: f32) -> Option<f32> {
+    let s = val.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(pct) = s.strip_suffix('%') {
+        let p = pct.trim().parse::<f32>().ok()?;
+        let b = basis?;
+        return (p.is_finite() && p > 0.0 && b > 0.0).then_some(b * p / 100.0);
+    }
+    let low = s.to_ascii_lowercase();
+    if let Some(rem) = low.strip_suffix("rem") {
+        let v = rem.trim().parse::<f32>().ok()?;
+        return (v.is_finite() && v > 0.0).then_some(v * 16.0);
+    }
+    if let Some(em_s) = low.strip_suffix("em") {
+        let v = em_s.trim().parse::<f32>().ok()?;
+        return (v.is_finite() && v > 0.0).then_some(v * em);
+    }
+    parse_attr_len(s)
+}
+
+fn svg_intrinsic_size(
+    doc: &Document,
+    id: NodeId,
+    st: &ComputedStyle,
+    avail_w: f32,
+    avail_h: Option<f32>,
+) -> (f32, f32) {
     let Some(e) = doc.elem(id) else {
         return (24.0, 24.0);
     };
-    let attr_w = e.get_attr("width").and_then(parse_attr_len);
-    let attr_h = e.get_attr("height").and_then(parse_attr_len);
+    let attr_w = e
+        .get_attr("width")
+        .and_then(|v| parse_svg_attr_len(v, Some(avail_w), st.font_size));
+    let attr_h = e
+        .get_attr("height")
+        .and_then(|v| parse_svg_attr_len(v, avail_h, st.font_size));
     let vb = e.get_attr("viewBox").and_then(|s| {
         let nums: Vec<f32> = s
             .split(|c: char| c.is_ascii_whitespace() || c == ',')
@@ -635,7 +740,7 @@ fn media_src(doc: &Document, id: NodeId) -> String {
     if let Some(s) = doc.elem(id).and_then(|e| e.get_attr("src")).map(str::trim).filter(|s| !s.is_empty()) {
         return s.to_string();
     }
-    for &cid in effective_children(doc, id) {
+    for cid in effective_children(doc, id) {
         if let Some(ce) = doc.elem(cid) {
             if ce.tag == "source" {
                 if let Some(s) = ce.get_attr("src").map(str::trim).filter(|s| !s.is_empty()) {
@@ -702,12 +807,23 @@ fn replaced_kind_and_size(
     tag: &str,
     avail_w: f32,
     avail_h: Option<f32>,
+    link_href: Option<&str>,
+    link_node: Option<NodeId>,
 ) -> Option<(BoxKind, f32, f32)> {
     match tag {
         "svg" => {
-            let (nw, nh) = svg_intrinsic_size(doc, id);
+            let (nw, nh) = svg_intrinsic_size(doc, id, st, avail_w, avail_h);
             let (w, h) = compute_replaced_size(st, nw, nh, avail_w, avail_h);
-            Some((BoxKind::Svg { xml: doc.serialize_svg_xml(id) }, w, h))
+            let xml = doc.serialize_svg_xml_with_color(id, &st.color.to_hex());
+            Some((
+                BoxKind::Svg {
+                    xml,
+                    link_href: link_href.map(String::from),
+                    link_node,
+                },
+                w,
+                h,
+            ))
         }
         "video" => {
             let e = doc.elem(id)?;
@@ -717,6 +833,7 @@ fn replaced_kind_and_size(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from);
+            let controls = e.get_attr("controls").is_some();
             let nw = e.get_attr("width").and_then(parse_attr_len).unwrap_or(320.0);
             let nh = e.get_attr("height").and_then(parse_attr_len).unwrap_or(if e.get_attr("width").is_some() {
                 nw * 9.0 / 16.0
@@ -724,7 +841,7 @@ fn replaced_kind_and_size(
                 180.0
             });
             let (w, h) = compute_replaced_size(st, nw, nh, avail_w, avail_h);
-            Some((BoxKind::Video { node: id, src, poster }, w, h))
+            Some((BoxKind::Video { node: id, src, poster, controls }, w, h))
         }
         "audio" => {
             let src = media_src(doc, id);
@@ -778,12 +895,9 @@ fn compute_img_size(
     (w.max(0.0), h.max(0.0))
 }
 
-fn pseudo_visible_content(pst: &ComputedStyle) -> Option<&str> {
-    let s = pst.content.as_deref()?;
-    if pst.display == Display::None {
-        return None;
-    }
-    let has_box = pst.background.is_visible()
+fn pseudo_has_box(pst: &ComputedStyle) -> bool {
+    pst.background.is_visible()
+        || !matches!(pst.background_image, BackgroundImage::None)
         || pst.border_width.top > 0.0
         || pst.border_width.right > 0.0
         || pst.border_width.bottom > 0.0
@@ -791,12 +905,63 @@ fn pseudo_visible_content(pst: &ComputedStyle) -> Option<&str> {
         || !matches!(pst.width, SizeVal::Auto)
         || !matches!(pst.height, SizeVal::Auto)
         || pst.width_calc.is_some()
-        || pst.height_calc.is_some();
-    if !s.is_empty() || has_box {
+        || pst.height_calc.is_some()
+}
+
+fn pseudo_is_box(pst: &ComputedStyle, ptext: &str) -> bool {
+    pst.display != Display::Inline || ptext.is_empty() || pseudo_has_box(pst)
+}
+
+fn pseudo_visible_content(pst: &ComputedStyle) -> Option<&str> {
+    let s = pst.content.as_deref()?;
+    if pst.display == Display::None {
+        return None;
+    }
+    if !s.is_empty() || pseudo_has_box(pst) {
         Some(s)
     } else {
         None
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_pseudo_out_of_flow(
+    host: NodeId,
+    pst: &ComputedStyle,
+    ptext: &str,
+    parent_cb: RectF,
+    vp: RectF,
+    link_href: Option<&str>,
+    link_node: Option<NodeId>,
+    metrics: &dyn TextMetrics,
+) -> LayoutBox {
+    let cb = if pst.position == Position::Fixed { vp } else { parent_cb };
+    let left_o = resolve_opt_len_calc(pst.left, pst.left_calc.as_ref(), Some(cb.w));
+    let right_o = resolve_opt_len_calc(pst.right, pst.right_calc.as_ref(), Some(cb.w));
+    let top_o = resolve_opt_len_calc(pst.top, pst.top_calc.as_ref(), Some(cb.h));
+    let bottom_o = resolve_opt_len_calc(pst.bottom, pst.bottom_calc.as_ref(), Some(cb.h));
+    let avail_w = match (pst.width_calc.is_none(), pst.width, left_o, right_o) {
+        (true, SizeVal::Auto, Some(l), Some(r)) => (cb.w - l - r).max(0.0),
+        _ => cb.w,
+    };
+    let mut pb = build_pseudo_box(host, pst, ptext, 0.0, 0.0, avail_w, Some(cb.h), link_href, link_node, metrics);
+    let target_x = if let Some(l) = left_o {
+        cb.x + l + pst.margin.left
+    } else if let Some(r) = right_o {
+        cb.x + cb.w - r - pb.rect.w - pst.margin.right
+    } else {
+        cb.x + pst.margin.left
+    };
+    let target_y = if let Some(t) = top_o {
+        cb.y + t + pst.margin.top
+    } else if let Some(bt) = bottom_o {
+        cb.y + cb.h - bt - pb.rect.h - pst.margin.bottom
+    } else {
+        cb.y + pst.margin.top
+    };
+    let (dx, dy) = (target_x - pb.rect.x, target_y - pb.rect.y);
+    shift_box(&mut pb, dx, dy);
+    pb
 }
 
 fn build_pseudo_box(
@@ -966,7 +1131,9 @@ fn layout_block(
         );
     }
 
-    if let Some((kind, rw, rh)) = replaced_kind_and_size(doc, id, st, elem_tag, avail_w, avail_h) {
+    if let Some((kind, rw, rh)) =
+        replaced_kind_and_size(doc, id, st, elem_tag, avail_w, avail_h, cur_href, cur_link)
+    {
         let pad_x = st.padding.left + st.padding.right + st.border_width.left + st.border_width.right;
         let pad_y = st.padding.top + st.padding.bottom + st.border_width.top + st.border_width.bottom;
         let full_w = rw + pad_x;
@@ -984,36 +1151,54 @@ fn layout_block(
     let establishes_cb = st.position != Position::Static || !st.transform.is_empty();
     let est_cb_rect = RectF { x: bx, y: by, w: box_w, h: my_avail_h.unwrap_or(0.0) };
     let child_cb = if establishes_cb { est_cb_rect } else { containing_cb };
+    let child_vp = if !st.transform.is_empty() { est_cb_rect } else { vp };
 
     let mut children = Vec::new();
     let mut deferred_abs: Vec<NodeId> = Vec::new();
+    let mut deferred_pseudo_abs: Vec<(&ComputedStyle, &str)> = Vec::new();
     let mut floats: Vec<FloatRect> = Vec::new();
     let mut cur_y = inner_y;
 
     let before_pseudo = ctx
         .pseudos
         .and_then(|p| p.before.get(&id))
-        .and_then(|pst| pseudo_visible_content(pst).map(|s| (pst, s)));
+        .and_then(|pst| pseudo_visible_content(pst).map(|s| (pst, s)))
+        .and_then(|(pst, s)| {
+            if matches!(pst.position, Position::Absolute | Position::Fixed) {
+                deferred_pseudo_abs.push((pst, s));
+                None
+            } else {
+                Some((pst, s))
+            }
+        });
     let after_pseudo = ctx
         .pseudos
         .and_then(|p| p.after.get(&id))
-        .and_then(|pst| pseudo_visible_content(pst).map(|s| (pst, s)));
+        .and_then(|pst| pseudo_visible_content(pst).map(|s| (pst, s)))
+        .and_then(|(pst, s)| {
+            if matches!(pst.position, Position::Absolute | Position::Fixed) {
+                deferred_pseudo_abs.push((pst, s));
+                None
+            } else {
+                Some((pst, s))
+            }
+        });
 
     if st.display == Display::Flex {
         let h = layout_flex(
-            doc, styles, id, st, inner_x, inner_y, inner_w, my_avail_h, child_cb, vp,
+            doc, styles, id, st, inner_x, inner_y, inner_w, my_avail_h, child_cb, child_vp,
             cur_href, cur_link, ctx, before_pseudo, after_pseudo, &mut children, &mut deferred_abs,
         );
         cur_y += h;
     } else if st.display == Display::Grid {
         let h = layout_grid(
-            doc, styles, id, st, inner_x, inner_y, inner_w, my_avail_h, child_cb, vp,
-            cur_href, cur_link, ctx, &mut children, &mut deferred_abs,
+            doc, styles, id, st, inner_x, inner_y, inner_w, my_avail_h, child_cb, child_vp,
+            cur_href, cur_link, ctx, before_pseudo, after_pseudo, &mut children, &mut deferred_abs,
         );
         cur_y += h;
     } else if st.display == Display::Table {
         let h = layout_table(
-            doc, styles, id, inner_x, inner_y, inner_w, child_cb, vp,
+            doc, styles, id, inner_x, inner_y, inner_w, child_cb, child_vp,
             cur_href, cur_link, ctx, &mut children,
         );
         cur_y += h;
@@ -1032,13 +1217,7 @@ fn layout_block(
         let mut prev_mb = 0.0f32;
 
         if let Some((pst, ptext)) = before_pseudo {
-            if pst.display == Display::Inline
-                && !pst.background.is_visible()
-                && pst.border_width.top <= 0.0
-                && pst.border_width.right <= 0.0
-                && pst.border_width.bottom <= 0.0
-                && pst.border_width.left <= 0.0
-            {
+            if !pseudo_is_box(pst, ptext) {
                 inline_run.push(InlineItem::Text {
                     node: id,
                     text: ptext.to_string(),
@@ -1046,7 +1225,7 @@ fn layout_block(
                     link_href: cur_href.map(String::from),
                     link_node: cur_link,
                 });
-            } else if pst.display == Display::InlineBlock {
+            } else if matches!(pst.display, Display::Inline | Display::InlineBlock) {
                 let pb = build_pseudo_box(id, pst, ptext, 0.0, 0.0, inner_w, my_avail_h, cur_href, cur_link, ctx.metrics);
                 inline_run.push(InlineItem::Leaf(pb));
             } else {
@@ -1057,7 +1236,7 @@ fn layout_block(
             }
         }
 
-        for &cid in child_ids {
+        for cid in child_ids {
             match &doc.nodes[cid.0].kind {
                 NodeKind::Comment(_) | NodeKind::Fragment | NodeKind::ShadowRoot { .. } => continue,
                 NodeKind::Text(txt) => {
@@ -1108,7 +1287,7 @@ fn layout_block(
                             }
                         }
                         let fbox = layout_block(
-                            doc, styles, cid, cst, fx, fy, est_w, my_avail_h, child_cb, vp,
+                            doc, styles, cid, cst, fx, fy, est_w, my_avail_h, child_cb, child_vp,
                             cur_href, cur_link, ctx,
                         );
                         floats.push(FloatRect {
@@ -1132,7 +1311,7 @@ fn layout_block(
                     }
                     if is_control_or_inline(e.tag.as_str(), cst.display) {
                         collect_inline_elem(
-                            doc, styles, cid, cst, child_cb, vp, cur_href, cur_link, ctx, &mut inline_run,
+                            doc, styles, cid, cst, child_cb, child_vp, cur_href, cur_link, ctx, &mut inline_run,
                         );
                     } else {
                         flush_inlines(&mut inline_run, &mut cur_y, &floats, &mut children);
@@ -1145,7 +1324,7 @@ fn layout_block(
                         };
                         cur_y += combined - prev_mb - cst.margin.top;
                         let mut cbox = layout_block(
-                            doc, styles, cid, cst, inner_x, cur_y, inner_w, my_avail_h, child_cb, vp,
+                            doc, styles, cid, cst, inner_x, cur_y, inner_w, my_avail_h, child_cb, child_vp,
                             cur_href, cur_link, ctx,
                         );
                         if cst.display == Display::ListItem {
@@ -1170,13 +1349,7 @@ fn layout_block(
         }
 
         if let Some((pst, ptext)) = after_pseudo {
-            if pst.display == Display::Inline
-                && !pst.background.is_visible()
-                && pst.border_width.top <= 0.0
-                && pst.border_width.right <= 0.0
-                && pst.border_width.bottom <= 0.0
-                && pst.border_width.left <= 0.0
-            {
+            if !pseudo_is_box(pst, ptext) {
                 inline_run.push(InlineItem::Text {
                     node: id,
                     text: ptext.to_string(),
@@ -1185,7 +1358,7 @@ fn layout_block(
                     link_node: cur_link,
                 });
                 flush_inlines(&mut inline_run, &mut cur_y, &floats, &mut children);
-            } else if pst.display == Display::InlineBlock {
+            } else if matches!(pst.display, Display::Inline | Display::InlineBlock) {
                 let pb = build_pseudo_box(id, pst, ptext, 0.0, 0.0, inner_w, my_avail_h, cur_href, cur_link, ctx.metrics);
                 inline_run.push(InlineItem::Leaf(pb));
                 flush_inlines(&mut inline_run, &mut cur_y, &floats, &mut children);
@@ -1237,9 +1410,14 @@ fn layout_block(
         }
     }
 
+    let resolved_vp = if !st.transform.is_empty() { resolved_cb } else { vp };
+    for (pst, ptext) in deferred_pseudo_abs {
+        let oop = layout_pseudo_out_of_flow(id, pst, ptext, resolved_cb, resolved_vp, cur_href, cur_link, ctx.metrics);
+        children.push(oop);
+    }
     for cid in deferred_abs {
         let cst = &styles[cid.0];
-        let oop = layout_out_of_flow(doc, styles, cid, cst, resolved_cb, vp, cur_href, cur_link, ctx);
+        let oop = layout_out_of_flow(doc, styles, cid, cst, resolved_cb, resolved_vp, cur_href, cur_link, ctx);
         children.push(oop);
     }
 
@@ -1379,7 +1557,7 @@ fn intrinsic_width(
                 return (compute_img_size(st, src, avail_w, None, img_sizes).0 + pad_b).min(avail_w.max(0.0));
             }
             "svg" => {
-                let (nw, nh) = svg_intrinsic_size(doc, id);
+                let (nw, nh) = svg_intrinsic_size(doc, id, st, avail_w, None);
                 return (compute_replaced_size(st, nw, nh, avail_w, None).0 + pad_b).min(avail_w.max(0.0));
             }
             "video" => {
@@ -1424,7 +1602,7 @@ fn intrinsic_width(
         if st.display == Display::Flex && st.flex_dir == FlexDirection::Row {
             let mut sum = 0.0f32;
             let mut cnt = 0usize;
-            for &c in ch_ids {
+            for &c in &ch_ids {
                 if styles[c.0].display == Display::None
                     || matches!(styles[c.0].position, Position::Absolute | Position::Fixed)
                 {
@@ -1617,7 +1795,7 @@ fn layout_flex(
     if let Some((pst, ptext)) = before_pseudo {
         items.push(FlexItem::Pseudo(id, pst.clone(), ptext.to_string()));
     }
-    for &c in effective_children(doc, id) {
+    for c in effective_children(doc, id) {
         match &doc.nodes[c.0].kind {
             NodeKind::Text(t) => {
                 let s = if st.white_space == WhiteSpace::Pre { t.clone() } else { collapse_ws(t) };
@@ -1882,11 +2060,32 @@ fn layout_grid(
     link_href: Option<&str>,
     link_node: Option<NodeId>,
     ctx: &BuildCtx<'_>,
+    before_pseudo: Option<(&ComputedStyle, &str)>,
+    after_pseudo: Option<(&ComputedStyle, &str)>,
     out: &mut Vec<LayoutBox>,
     deferred_abs: &mut Vec<NodeId>,
 ) -> f32 {
-    let mut kids = Vec::new();
-    for &c in effective_children(doc, id) {
+    enum GridItem<'a> {
+        Elem(NodeId),
+        Pseudo(&'a ComputedStyle, &'a str),
+    }
+    impl<'a> GridItem<'a> {
+        fn style(&self, styles: &'a [ComputedStyle]) -> &'a ComputedStyle {
+            match *self {
+                GridItem::Elem(cid) => &styles[cid.0],
+                GridItem::Pseudo(pst, _) => pst,
+            }
+        }
+        fn eq_elem(&self, cid: NodeId) -> bool {
+            matches!(*self, GridItem::Elem(x) if x == cid)
+        }
+    }
+
+    let mut kids: Vec<GridItem<'_>> = Vec::new();
+    if let Some((pst, ptext)) = before_pseudo {
+        kids.push(GridItem::Pseudo(pst, ptext));
+    }
+    for c in effective_children(doc, id) {
         if !matches!(doc.nodes[c.0].kind, NodeKind::Element(_)) || styles[c.0].display == Display::None {
             continue;
         }
@@ -1894,7 +2093,10 @@ fn layout_grid(
             deferred_abs.push(c);
             continue;
         }
-        kids.push(c);
+        kids.push(GridItem::Elem(c));
+    }
+    if let Some((pst, ptext)) = after_pseudo {
+        kids.push(GridItem::Pseudo(pst, ptext));
     }
     if kids.is_empty() {
         return 0.0;
@@ -1905,7 +2107,7 @@ fn layout_grid(
     let auto_fit_flags: Vec<bool> = expanded.iter().map(|(_, af)| *af).collect();
     let num_cols = col_tracks.len().max(1);
 
-    let mut placed: Vec<(NodeId, usize, usize, usize, usize)> = Vec::with_capacity(kids.len());
+    let mut placed: Vec<(usize, usize, usize, usize, usize)> = Vec::with_capacity(kids.len());
     let mut occ: Vec<Vec<bool>> = Vec::new();
     let ensure_rows = |occ: &mut Vec<Vec<bool>>, rows: usize| {
         while occ.len() < rows {
@@ -1925,8 +2127,8 @@ fn layout_grid(
         (s, span.min(limit.max(1)))
     };
 
-    for &cid in &kids {
-        let cst = &styles[cid.0];
+    for (ki, item) in kids.iter().enumerate() {
+        let cst = item.style(styles);
         let (cs, cspan) = resolve_span(cst.grid_col, num_cols);
         let (rs, rspan) = resolve_span(cst.grid_row, 64);
         if let (Some(c0), Some(r0)) = (cs, rs) {
@@ -1938,17 +2140,21 @@ fn layout_grid(
                     *cell = true;
                 }
             }
-            placed.push((cid, r0, col0, rspan, cw_span));
+            placed.push((ki, r0, col0, rspan, cw_span));
         }
     }
 
     let mut cur_r = 0usize;
     let mut cur_c = 0usize;
-    for &cid in &kids {
-        if placed.iter().any(|p| p.0 == cid) {
+    for (ki, item) in kids.iter().enumerate() {
+        if let GridItem::Elem(cid) = *item {
+            if placed.iter().any(|p| kids[p.0].eq_elem(cid)) {
+                continue;
+            }
+        } else if placed.iter().any(|p| p.0 == ki) {
             continue;
         }
-        let cst = &styles[cid.0];
+        let cst = item.style(styles);
         let (cs, cspan) = resolve_span(cst.grid_col, num_cols);
         let (rs, rspan) = resolve_span(cst.grid_row, 64);
         let cw_span = cspan.min(num_cols);
@@ -1990,7 +2196,7 @@ fn layout_grid(
                 *cell = true;
             }
         }
-        placed.push((cid, placed_r, placed_c, rspan, cws));
+        placed.push((ki, placed_r, placed_c, rspan, cws));
     }
 
     let mut collapsed = vec![false; num_cols];
@@ -2026,12 +2232,20 @@ fn layout_grid(
     }
 
     let mut item_boxes = Vec::with_capacity(placed.len());
-    for (cid, r0, c0, rspan, cspan) in &placed {
-        let cst = &styles[cid.0];
+    for (ki, r0, c0, rspan, cspan) in &placed {
+        let item = &kids[*ki];
+        let cst = item.style(styles);
         let active_span = (*c0..*c0 + *cspan).filter(|&c| !collapsed[c]).count();
         let cell_w: f32 = col_widths[*c0..*c0 + *cspan].iter().sum::<f32>()
             + st.col_gap * active_span.saturating_sub(1) as f32;
-        let b = layout_block(doc, styles, *cid, cst, 0.0, 0.0, cell_w, avail_h, cb, vp, link_href, link_node, ctx);
+        let b = match *item {
+            GridItem::Elem(cid) => {
+                layout_block(doc, styles, cid, cst, 0.0, 0.0, cell_w, avail_h, cb, vp, link_href, link_node, ctx)
+            }
+            GridItem::Pseudo(pst, ptext) => {
+                build_pseudo_box(id, pst, ptext, 0.0, 0.0, cell_w, avail_h, link_href, link_node, ctx.metrics)
+            }
+        };
         if *rspan == 1 {
             row_heights[*r0] = row_heights[*r0].max(b.rect.h + cst.margin.top + cst.margin.bottom);
         }
@@ -2218,12 +2432,12 @@ fn layout_table(
     out: &mut Vec<LayoutBox>,
 ) -> f32 {
     let mut tr_ids = Vec::new();
-    for &child in effective_children(doc, table) {
+    for child in effective_children(doc, table) {
         let Some(e) = doc.elem(child) else { continue };
         match e.tag.as_str() {
             "tr" => tr_ids.push(child),
             "thead" | "tbody" | "tfoot" => {
-                for &sub in effective_children(doc, child) {
+                for sub in effective_children(doc, child) {
                     if doc.elem(sub).is_some_and(|se| se.tag == "tr") {
                         tr_ids.push(sub);
                     }
@@ -2232,15 +2446,20 @@ fn layout_table(
             _ => {}
         }
     }
-    let mut rows = Vec::new();
+    let mut rows: Vec<(NodeId, Vec<NodeId>)> = Vec::new();
     for id in tr_ids {
+        if styles[id.0].display == Display::None {
+            continue;
+        }
         let cells: Vec<NodeId> = effective_children(doc, id)
-            .iter()
-            .copied()
-            .filter(|&c| doc.elem(c).is_some_and(|e| matches!(e.tag.as_str(), "td" | "th")))
+            .into_iter()
+            .filter(|&c| {
+                doc.elem(c).is_some_and(|e| matches!(e.tag.as_str(), "td" | "th"))
+                    && styles[c.0].display != Display::None
+            })
             .collect();
         if !cells.is_empty() {
-            rows.push(cells);
+            rows.push((id, cells));
         }
     }
     if rows.is_empty() {
@@ -2255,21 +2474,20 @@ fn layout_table(
             .clamp(1, 64)
     };
 
+    let actual_rows = rows.len();
     let mut occ: Vec<Vec<bool>> = Vec::new();
     let mut placed: Vec<(NodeId, usize, usize, usize, usize)> = Vec::new();
     let mut num_cols = 1usize;
-    let mut num_rows = rows.len();
 
-    for (r, cells) in rows.iter().enumerate() {
+    for (r, (_tr_id, cells)) in rows.iter().enumerate() {
         let mut c = 0usize;
         for &cid in cells {
             while occ.get(r).and_then(|row| row.get(c)).copied().unwrap_or(false) {
                 c += 1;
             }
             let cspan = parse_span(cid, "colspan");
-            let rspan = parse_span(cid, "rowspan");
+            let rspan = parse_span(cid, "rowspan").min(actual_rows - r).max(1);
             num_cols = num_cols.max(c + cspan);
-            num_rows = num_rows.max(r + rspan);
             if occ.len() < r + rspan {
                 occ.resize_with(r + rspan, Vec::new);
             }
@@ -2286,19 +2504,74 @@ fn layout_table(
         }
     }
 
-    let col_w = (iw / num_cols.max(1) as f32).max(24.0);
+    let mut explicit_w: Vec<Option<f32>> = vec![None; num_cols];
+    for &(cid, _r, c, _rspan, cspan) in &placed {
+        if cspan != 1 {
+            continue;
+        }
+        let cst = &styles[cid.0];
+        let req = match cst.width {
+            SizeVal::Px(px) if px > 0.0 => Some(px),
+            SizeVal::Pct(p) if p > 0.0 => Some(iw * p / 100.0),
+            _ => doc
+                .elem(cid)
+                .and_then(|e| e.get_attr("width"))
+                .and_then(|w| parse_svg_attr_len(w, Some(iw), cst.font_size)),
+        };
+        if let Some(w) = req {
+            explicit_w[c] = Some(explicit_w[c].map_or(w, |prev| prev.max(w)));
+        }
+    }
+
+    let mut col_widths = vec![0.0f32; num_cols];
+    let used_w: f32 = explicit_w.iter().filter_map(|&w| w).sum();
+    let auto_cnt = explicit_w.iter().filter(|w| w.is_none()).count();
+    if auto_cnt == 0 && used_w > 0.0 {
+        let scale = if used_w > iw && iw > 0.0 { iw / used_w } else { 1.0 };
+        for (i, w) in explicit_w.iter().enumerate() {
+            col_widths[i] = (w.unwrap_or(24.0) * scale).max(24.0);
+        }
+    } else if used_w > 0.0 {
+        let cap = if used_w > iw && iw > 0.0 { iw * 0.8 / used_w } else { 1.0 };
+        let mut assigned = 0.0f32;
+        for (i, w) in explicit_w.iter().enumerate() {
+            if let Some(px) = w {
+                let cw = (px * cap).max(24.0);
+                col_widths[i] = cw;
+                assigned += cw;
+            }
+        }
+        let auto_w = ((iw - assigned) / auto_cnt.max(1) as f32).max(24.0);
+        for (i, w) in explicit_w.iter().enumerate() {
+            if w.is_none() {
+                col_widths[i] = auto_w;
+            }
+        }
+    } else {
+        let col_w = (iw / num_cols.max(1) as f32).max(24.0);
+        col_widths.fill(col_w);
+    }
+
+    let mut col_x = vec![ix; num_cols];
+    let mut cx = ix;
+    for (i, &w) in col_widths.iter().enumerate() {
+        col_x[i] = cx;
+        cx += w;
+    }
+    let table_w = (cx - ix).max(iw);
+
     let mut laid = Vec::with_capacity(placed.len());
-    let mut row_heights = vec![0.0f32; num_rows];
+    let mut row_heights = vec![0.0f32; actual_rows];
 
     for &(cid, r, c, rspan, cspan) in &placed {
         let cst = &styles[cid.0];
-        let cell_w = col_w * cspan as f32;
+        let cell_w: f32 = col_widths[c..c + cspan].iter().sum();
         let b = layout_block(
             doc,
             styles,
             cid,
             cst,
-            ix + c as f32 * col_w,
+            col_x[c],
             0.0,
             cell_w,
             None,
@@ -2326,11 +2599,29 @@ fn layout_table(
         }
     }
 
-    let mut row_y = vec![iy; num_rows];
+    let mut row_y = vec![iy; actual_rows];
     let mut cy = iy;
     for (r, &rh) in row_heights.iter().enumerate() {
         row_y[r] = cy;
         cy += rh;
+    }
+
+    for (r, &(tr_id, _)) in rows.iter().enumerate() {
+        let rst = &styles[tr_id.0];
+        let has_tr_paint = rst.background.is_visible()
+            || !matches!(rst.background_image, BackgroundImage::None)
+            || rst.border_width.top > 0.0
+            || rst.border_width.right > 0.0
+            || rst.border_width.bottom > 0.0
+            || rst.border_width.left > 0.0;
+        if has_tr_paint {
+            out.push(LayoutBox::leaf(
+                tr_id,
+                RectF { x: ix, y: row_y[r], w: table_w, h: row_heights[r] },
+                rst.clone(),
+                BoxKind::Container,
+            ));
+        }
     }
 
     for (mut b, r, _c, rspan, _cspan) in laid {
@@ -2421,7 +2712,9 @@ fn collect_inline_elem(
             return;
         }
         "svg" | "video" | "audio" | "canvas" => {
-            if let Some((kind, w, h)) = replaced_kind_and_size(doc, id, st, e.tag.as_str(), cb.w, None) {
+            if let Some((kind, w, h)) =
+                replaced_kind_and_size(doc, id, st, e.tag.as_str(), cb.w, None, href, lnode)
+            {
                 out.push(InlineItem::Leaf(LayoutBox::leaf(
                     id,
                     RectF { x: 0.0, y: 0.0, w, h },
@@ -2538,16 +2831,21 @@ fn collect_inline_elem(
     }
 
     if let Some((pst, ptext)) = ctx.pseudos.and_then(|p| p.before.get(&id)).and_then(|ps| pseudo_visible_content(ps).map(|s| (ps, s))) {
-        out.push(InlineItem::Text {
-            node: id,
-            text: ptext.to_string(),
-            style: pst.clone(),
-            link_href: href.map(String::from),
-            link_node: lnode,
-        });
+        if pseudo_is_box(pst, ptext) {
+            let pb = build_pseudo_box(id, pst, ptext, 0.0, 0.0, cb.w, None, href, lnode, ctx.metrics);
+            out.push(InlineItem::Leaf(pb));
+        } else {
+            out.push(InlineItem::Text {
+                node: id,
+                text: ptext.to_string(),
+                style: pst.clone(),
+                link_href: href.map(String::from),
+                link_node: lnode,
+            });
+        }
     }
 
-    for &cid in effective_children(doc, id) {
+    for cid in effective_children(doc, id) {
         match &doc.nodes[cid.0].kind {
             NodeKind::Text(t) => {
                 let s = if st.white_space == WhiteSpace::Pre { t.clone() } else { collapse_ws(t) };
@@ -2577,13 +2875,18 @@ fn collect_inline_elem(
     }
 
     if let Some((pst, ptext)) = ctx.pseudos.and_then(|p| p.after.get(&id)).and_then(|ps| pseudo_visible_content(ps).map(|s| (ps, s))) {
-        out.push(InlineItem::Text {
-            node: id,
-            text: ptext.to_string(),
-            style: pst.clone(),
-            link_href: href.map(String::from),
-            link_node: lnode,
-        });
+        if pseudo_is_box(pst, ptext) {
+            let pb = build_pseudo_box(id, pst, ptext, 0.0, 0.0, cb.w, None, href, lnode, ctx.metrics);
+            out.push(InlineItem::Leaf(pb));
+        } else {
+            out.push(InlineItem::Text {
+                node: id,
+                text: ptext.to_string(),
+                style: pst.clone(),
+                link_href: href.map(String::from),
+                link_node: lnode,
+            });
+        }
     }
 }
 
@@ -2889,14 +3192,16 @@ fn resolve_stacking_path<'a>(
     child_sx: f32,
     child_sy: f32,
     sticky_off: f32,
-) -> Option<(&'a LayoutBox, f32, f32, f32)> {
+    has_transform_cb: bool,
+) -> Option<(&'a LayoutBox, f32, f32, f32, bool)> {
     let mut cur = sc;
     let mut sx = child_sx;
     let mut sy = child_sy;
     let mut st = sticky_off;
+    let mut tf_cb = has_transform_cb;
     for &idx in &path[..path.len().saturating_sub(1)] {
         let anc = cur.children.get(idx)?;
-        let (eff_sx, eff_sy, next_st) = if anc.style.position == Position::Fixed {
+        let (eff_sx, eff_sy, next_st) = if anc.style.position == Position::Fixed && !tf_cb {
             (0.0, 0.0, 0.0)
         } else {
             (sx, sy, st + sticky_delta(anc, sy))
@@ -2912,6 +3217,7 @@ fn resolve_stacking_path<'a>(
                 return None;
             }
         }
+        tf_cb = tf_cb || !anc.style.transform.is_empty();
         sx = eff_sx + anc.scroll_x;
         sy = eff_sy + anc.scroll_y;
         st = next_st;
@@ -2919,7 +3225,7 @@ fn resolve_stacking_path<'a>(
     }
     let last = *path.last()?;
     let target = cur.children.get(last)?;
-    Some((target, sx, sy, st))
+    Some((target, sx, sy, st, tf_cb))
 }
 
 pub fn find_scrollable_at(
@@ -2930,7 +3236,7 @@ pub fn find_scrollable_at(
     scroll_y: f32,
     vh: f32,
 ) -> Option<(NodeId, f32, f32, f32, f32)> {
-    find_scrollable_inner(root, vx, vy, scroll_x, scroll_y, 0.0, vh, true)
+    find_scrollable_inner(root, vx, vy, scroll_x, scroll_y, 0.0, vh, true, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2943,8 +3249,9 @@ fn find_scrollable_inner(
     sticky_off: f32,
     vh: f32,
     as_sc: bool,
+    has_transform_cb: bool,
 ) -> Option<(NodeId, f32, f32, f32, f32)> {
-    let (eff_sx, eff_sy, next_sticky) = if root.style.position == Position::Fixed {
+    let (eff_sx, eff_sy, next_sticky) = if root.style.position == Position::Fixed && !has_transform_cb {
         (0.0, 0.0, 0.0)
     } else {
         (scroll_x, scroll_y, sticky_off + sticky_delta(root, scroll_y))
@@ -2965,27 +3272,28 @@ fn find_scrollable_inner(
         return None;
     }
 
+    let next_tf_cb = has_transform_cb || !root.style.transform.is_empty();
     let child_sx = eff_sx + root.scroll_x;
     let child_sy = eff_sy + root.scroll_y;
     if as_sc {
         let layers = collect_stacking_layers(root);
         for path in layers.pos.iter().rev() {
-            if let Some((target, psx, psy, pst)) =
-                resolve_stacking_path(root, path, lx, ly, child_sx, child_sy, next_sticky)
+            if let Some((target, psx, psy, pst, ptf)) =
+                resolve_stacking_path(root, path, lx, ly, child_sx, child_sy, next_sticky, next_tf_cb)
             {
                 if let Some(hit) = find_scrollable_inner(
-                    target, lx, ly, psx, psy, pst, vh, target.style.is_stacking_context(),
+                    target, lx, ly, psx, psy, pst, vh, target.style.is_stacking_context(), ptf,
                 ) {
                     return Some(hit);
                 }
             }
         }
         for path in layers.zero.iter().rev() {
-            if let Some((target, psx, psy, pst)) =
-                resolve_stacking_path(root, path, lx, ly, child_sx, child_sy, next_sticky)
+            if let Some((target, psx, psy, pst, ptf)) =
+                resolve_stacking_path(root, path, lx, ly, child_sx, child_sy, next_sticky, next_tf_cb)
             {
                 if let Some(hit) = find_scrollable_inner(
-                    target, lx, ly, psx, psy, pst, vh, target.style.is_stacking_context(),
+                    target, lx, ly, psx, psy, pst, vh, target.style.is_stacking_context(), ptf,
                 ) {
                     return Some(hit);
                 }
@@ -2995,16 +3303,16 @@ fn find_scrollable_inner(
             if is_promoted_child(ch) {
                 continue;
             }
-            if let Some(hit) = find_scrollable_inner(ch, lx, ly, child_sx, child_sy, next_sticky, vh, false) {
+            if let Some(hit) = find_scrollable_inner(ch, lx, ly, child_sx, child_sy, next_sticky, vh, false, next_tf_cb) {
                 return Some(hit);
             }
         }
         for path in layers.neg.iter().rev() {
-            if let Some((target, psx, psy, pst)) =
-                resolve_stacking_path(root, path, lx, ly, child_sx, child_sy, next_sticky)
+            if let Some((target, psx, psy, pst, ptf)) =
+                resolve_stacking_path(root, path, lx, ly, child_sx, child_sy, next_sticky, next_tf_cb)
             {
                 if let Some(hit) = find_scrollable_inner(
-                    target, lx, ly, psx, psy, pst, vh, target.style.is_stacking_context(),
+                    target, lx, ly, psx, psy, pst, vh, target.style.is_stacking_context(), ptf,
                 ) {
                     return Some(hit);
                 }
@@ -3015,7 +3323,7 @@ fn find_scrollable_inner(
             if is_promoted_child(ch) {
                 continue;
             }
-            if let Some(hit) = find_scrollable_inner(ch, lx, ly, child_sx, child_sy, next_sticky, vh, false) {
+            if let Some(hit) = find_scrollable_inner(ch, lx, ly, child_sx, child_sy, next_sticky, vh, false, next_tf_cb) {
                 return Some(hit);
             }
         }
@@ -3045,9 +3353,10 @@ pub fn collect_media_boxes(
         b: &LayoutBox,
         acc_sx: f32,
         acc_sy: f32,
+        has_tf_cb: bool,
         out: &mut Vec<(NodeId, String, bool, RectF, f32, f32)>,
     ) {
-        let (eff_sx, eff_sy) = if b.style.position == Position::Fixed {
+        let (eff_sx, eff_sy) = if b.style.position == Position::Fixed && !has_tf_cb {
             (0.0, 0.0)
         } else {
             (acc_sx, acc_sy)
@@ -3061,17 +3370,18 @@ pub fn collect_media_boxes(
             }
             _ => {}
         }
+        let next_tf_cb = has_tf_cb || !b.style.transform.is_empty();
         let next_sx = eff_sx + b.scroll_x;
         let next_sy = eff_sy + b.scroll_y;
         for c in &b.children {
-            walk(c, next_sx, next_sy, out);
+            walk(c, next_sx, next_sy, next_tf_cb, out);
         }
     }
-    walk(root, 0.0, 0.0, out);
+    walk(root, 0.0, 0.0, false, out);
 }
 
 pub fn hit_test(root: &LayoutBox, vx: f32, vy: f32, scroll_x: f32, scroll_y: f32, vh: f32) -> Option<HitInfo> {
-    hit_test_inner(root, vx, vy, scroll_x, scroll_y, 0.0, vh, true)
+    hit_test_inner(root, vx, vy, scroll_x, scroll_y, 0.0, vh, true, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3084,8 +3394,9 @@ fn hit_test_inner(
     sticky_off: f32,
     vh: f32,
     as_sc: bool,
+    has_transform_cb: bool,
 ) -> Option<HitInfo> {
-    let (eff_sx, eff_sy, next_sticky) = if root.style.position == Position::Fixed {
+    let (eff_sx, eff_sy, next_sticky) = if root.style.position == Position::Fixed && !has_transform_cb {
         (0.0, 0.0, 0.0)
     } else {
         (scroll_x, scroll_y, sticky_off + sticky_delta(root, scroll_y))
@@ -3108,27 +3419,28 @@ fn hit_test_inner(
         return None;
     }
 
+    let next_tf_cb = has_transform_cb || !root.style.transform.is_empty();
     let child_sx = eff_sx + root.scroll_x;
     let child_sy = eff_sy + root.scroll_y;
     if as_sc {
         let layers = collect_stacking_layers(root);
         for path in layers.pos.iter().rev() {
-            if let Some((target, psx, psy, pst)) =
-                resolve_stacking_path(root, path, lx, ly, child_sx, child_sy, next_sticky)
+            if let Some((target, psx, psy, pst, ptf)) =
+                resolve_stacking_path(root, path, lx, ly, child_sx, child_sy, next_sticky, next_tf_cb)
             {
                 if let Some(h) = hit_test_inner(
-                    target, lx, ly, psx, psy, pst, vh, target.style.is_stacking_context(),
+                    target, lx, ly, psx, psy, pst, vh, target.style.is_stacking_context(), ptf,
                 ) {
                     return Some(h);
                 }
             }
         }
         for path in layers.zero.iter().rev() {
-            if let Some((target, psx, psy, pst)) =
-                resolve_stacking_path(root, path, lx, ly, child_sx, child_sy, next_sticky)
+            if let Some((target, psx, psy, pst, ptf)) =
+                resolve_stacking_path(root, path, lx, ly, child_sx, child_sy, next_sticky, next_tf_cb)
             {
                 if let Some(h) = hit_test_inner(
-                    target, lx, ly, psx, psy, pst, vh, target.style.is_stacking_context(),
+                    target, lx, ly, psx, psy, pst, vh, target.style.is_stacking_context(), ptf,
                 ) {
                     return Some(h);
                 }
@@ -3138,16 +3450,16 @@ fn hit_test_inner(
             if is_promoted_child(ch) {
                 continue;
             }
-            if let Some(h) = hit_test_inner(ch, lx, ly, child_sx, child_sy, next_sticky, vh, false) {
+            if let Some(h) = hit_test_inner(ch, lx, ly, child_sx, child_sy, next_sticky, vh, false, next_tf_cb) {
                 return Some(h);
             }
         }
         for path in layers.neg.iter().rev() {
-            if let Some((target, psx, psy, pst)) =
-                resolve_stacking_path(root, path, lx, ly, child_sx, child_sy, next_sticky)
+            if let Some((target, psx, psy, pst, ptf)) =
+                resolve_stacking_path(root, path, lx, ly, child_sx, child_sy, next_sticky, next_tf_cb)
             {
                 if let Some(h) = hit_test_inner(
-                    target, lx, ly, psx, psy, pst, vh, target.style.is_stacking_context(),
+                    target, lx, ly, psx, psy, pst, vh, target.style.is_stacking_context(), ptf,
                 ) {
                     return Some(h);
                 }
@@ -3158,7 +3470,7 @@ fn hit_test_inner(
             if is_promoted_child(ch) {
                 continue;
             }
-            if let Some(h) = hit_test_inner(ch, lx, ly, child_sx, child_sy, next_sticky, vh, false) {
+            if let Some(h) = hit_test_inner(ch, lx, ly, child_sx, child_sy, next_sticky, vh, false, next_tf_cb) {
                 return Some(h);
             }
         }
@@ -3174,6 +3486,7 @@ fn hit_test_inner(
             link_node: *link_node,
             image_src: None,
             cursor: if link_href.is_some() { CursorKind::Pointer } else { CursorKind::Text },
+            box_rect: screen_rect,
             is_input: false,
             is_button: false,
             is_checkbox: false,
@@ -3185,6 +3498,7 @@ fn hit_test_inner(
             link_node: *link_node,
             image_src: Some(src.clone()),
             cursor: if link_href.is_some() { CursorKind::Pointer } else { CursorKind::Default },
+            box_rect: screen_rect,
             is_input: false,
             is_button: false,
             is_checkbox: false,
@@ -3196,17 +3510,31 @@ fn hit_test_inner(
             link_node: None,
             image_src: None,
             cursor: CursorKind::Pointer,
+            box_rect: screen_rect,
             is_input: false,
             is_button: false,
             is_checkbox: false,
             is_select: false,
         }),
-        BoxKind::Svg { .. } | BoxKind::Canvas { .. } => Some(HitInfo {
+        BoxKind::Svg { link_href, link_node, .. } => Some(HitInfo {
+            node: root.node,
+            link_href: link_href.clone(),
+            link_node: *link_node,
+            image_src: None,
+            cursor: if link_href.is_some() { CursorKind::Pointer } else { root.style.cursor },
+            box_rect: screen_rect,
+            is_input: false,
+            is_button: false,
+            is_checkbox: false,
+            is_select: false,
+        }),
+        BoxKind::Canvas { .. } => Some(HitInfo {
             node: root.node,
             link_href: None,
             link_node: None,
             image_src: None,
             cursor: root.style.cursor,
+            box_rect: screen_rect,
             is_input: false,
             is_button: false,
             is_checkbox: false,
@@ -3218,6 +3546,7 @@ fn hit_test_inner(
             link_node: None,
             image_src: None,
             cursor: CursorKind::Text,
+            box_rect: screen_rect,
             is_input: true,
             is_button: false,
             is_checkbox: false,
@@ -3229,6 +3558,7 @@ fn hit_test_inner(
             link_node: None,
             image_src: None,
             cursor: CursorKind::Pointer,
+            box_rect: screen_rect,
             is_input: false,
             is_button: true,
             is_checkbox: false,
@@ -3240,6 +3570,7 @@ fn hit_test_inner(
             link_node: None,
             image_src: None,
             cursor: CursorKind::Pointer,
+            box_rect: screen_rect,
             is_input: false,
             is_button: false,
             is_checkbox: true,
@@ -3251,6 +3582,7 @@ fn hit_test_inner(
             link_node: None,
             image_src: None,
             cursor: CursorKind::Pointer,
+            box_rect: screen_rect,
             is_input: false,
             is_button: false,
             is_checkbox: false,
@@ -3262,6 +3594,7 @@ fn hit_test_inner(
             link_node: None,
             image_src: None,
             cursor: root.style.cursor,
+            box_rect: screen_rect,
             is_input: false,
             is_button: false,
             is_checkbox: false,
@@ -3737,12 +4070,12 @@ mod tests {
         let find = |id: &str| root.children.iter().find(|b| b.node == doc.get_element_by_id(id).unwrap()).unwrap();
 
         let ic = find("ic");
-        assert!(matches!(&ic.kind, BoxKind::Svg { xml } if xml.contains("<svg")));
+        assert!(matches!(&ic.kind, BoxKind::Svg { xml, .. } if xml.contains("<svg")));
         assert!((ic.rect.w - 64.0).abs() < 0.5);
         assert!((ic.rect.h - 32.0).abs() < 0.5);
 
         let vid = find("vid");
-        assert!(matches!(&vid.kind, BoxKind::Video { src, poster, .. } if src == "movie.mp4" && poster.as_deref() == Some("p.jpg")));
+        assert!(matches!(&vid.kind, BoxKind::Video { src, poster, controls, .. } if src == "movie.mp4" && poster.as_deref() == Some("p.jpg") && !controls));
         assert!((vid.rect.w - 320.0).abs() < 0.5);
         assert!((vid.rect.h - 180.0).abs() < 0.5);
 
@@ -3766,5 +4099,124 @@ mod tests {
         assert_eq!(media[0].1, "movie.mp4");
         assert!(!media[1].2);
         assert_eq!(media[1].1, "song.mp3");
+    }
+
+    #[test]
+    fn wave3a_svg_zoom_pseudos_table_slot_and_hit_rect() {
+        let mut doc = html::parse_html(
+            r#"<body style="margin:0;">
+            <a id="lk" href="https://example.com"><svg id="ic" width="2em" height="2em" viewBox="0 0 16 16" style="color:#112233;"><path fill="currentColor" d="M0 0"/></svg></a>
+            <div id="sh" style="width:100px; height:40px; box-shadow:2px 4px 6px 1px #000000;"></div>
+            <span id="dot">Hi</span>
+            <div id="absbox" style="position:relative; width:200px; height:50px;">Body</div>
+            <table id="tbl" style="width:300px;">
+              <tr id="r1" style="background:#eeeeee;"><td id="c1" width="100px" rowspan="5">A</td><td id="c2">B</td></tr>
+              <tr id="rskip" style="display:none;"><td>Hidden</td></tr>
+              <tr id="r2"><td>C</td></tr>
+            </table>
+            <video id="vc" controls src="v.mp4" style="display:block; width:300px; height:160px;"></video>
+            <div id="host"></div>
+            </body>"#,
+        );
+        let host = doc.get_element_by_id("host").unwrap();
+        let light = doc.create_element("div", vec![("id".into(), "slotted".into())]);
+        let lt = doc.create_text("Slotted");
+        doc.append_child(light, lt);
+        doc.append_child(host, light);
+        let sr = doc.attach_shadow(host, true).unwrap();
+        let wrap = doc.create_element("div", vec![]);
+        let slot = doc.create_element("slot", vec![]);
+        doc.append_child(wrap, slot);
+        doc.append_child(sr, wrap);
+
+        let sheet = css::parse_css(
+            r#"
+            #dot::before { content: ""; display: inline-block; width: 8px; height: 8px; background: #ff0000; }
+            #absbox::after { content: "X"; position: absolute; right: 4px; top: 4px; width: 12px; height: 12px; }
+            "#,
+        );
+        let styles = css::compute_styles(&doc, &[sheet.clone()], false, 1000.0, 600.0, None, None);
+        let pseudos = css::compute_pseudo_styles(&doc, &[sheet], false, 1000.0, 600.0, None, None, &styles);
+        let (root, _) = build_layout_ext(
+            &doc,
+            &styles,
+            1000.0,
+            600.0,
+            2.0,
+            None,
+            &FixedMetrics,
+            &HashMap::new(),
+            &HashMap::new(),
+            Some(&pseudos),
+        );
+
+        let (root1, _) = build_layout_ext(
+            &doc,
+            &styles,
+            1000.0,
+            600.0,
+            1.0,
+            None,
+            &FixedMetrics,
+            &HashMap::new(),
+            &HashMap::new(),
+            Some(&pseudos),
+        );
+        let find_node = |r: &LayoutBox, nid: NodeId| -> Option<RectF> {
+            fn walk(b: &LayoutBox, nid: NodeId) -> Option<RectF> {
+                if b.node == nid {
+                    return Some(b.rect);
+                }
+                for c in &b.children {
+                    if let Some(rc) = walk(c, nid) {
+                        return Some(rc);
+                    }
+                }
+                None
+            }
+            walk(r, nid)
+        };
+        fn find_box<'a>(r: &'a LayoutBox, nid: NodeId) -> Option<&'a LayoutBox> {
+            if r.node == nid {
+                return Some(r);
+            }
+            for c in &r.children {
+                if let Some(x) = find_box(c, nid) {
+                    return Some(x);
+                }
+            }
+            None
+        }
+
+        let ic = find_box(&root1, doc.get_element_by_id("ic").unwrap()).unwrap();
+        assert!(matches!(&ic.kind, BoxKind::Svg { xml, link_href, .. } if xml.contains("color=\"#112233\"") && link_href.as_deref() == Some("https://example.com")));
+        assert!((ic.rect.w - 32.0).abs() < 0.5);
+        let ic_hit = hit_test(&root1, ic.rect.x + 4.0, ic.rect.y + 4.0, 0.0, 0.0, 600.0).unwrap();
+        assert_eq!(ic_hit.link_href.as_deref(), Some("https://example.com"));
+        assert!((ic_hit.box_rect.w - 32.0).abs() < 0.5);
+
+        let sh2 = find_box(&root, doc.get_element_by_id("sh").unwrap()).unwrap();
+        assert!((sh2.style.box_shadows[0].offset_x - 4.0).abs() < 0.1);
+        assert!((sh2.style.box_shadows[0].blur - 12.0).abs() < 0.1);
+        assert!((sh2.style.box_shadows[0].spread - 2.0).abs() < 0.1);
+
+        let dot = find_box(&root1, doc.get_element_by_id("dot").unwrap());
+        assert!(dot.is_some());
+        let absbox = find_box(&root1, doc.get_element_by_id("absbox").unwrap()).unwrap();
+        assert!(absbox.children.iter().any(|c| c.style.position == Position::Absolute));
+
+        let c1_rect = find_node(&root1, doc.get_element_by_id("c1").unwrap()).unwrap();
+        let c2_rect = find_node(&root1, doc.get_element_by_id("c2").unwrap()).unwrap();
+        assert!((c1_rect.w - 100.0).abs() < 1.0);
+        assert!((c2_rect.w - 200.0).abs() < 1.0);
+        assert!(find_node(&root1, doc.get_element_by_id("r1").unwrap()).is_some());
+        assert!(find_node(&root1, doc.get_element_by_id("rskip").unwrap()).is_none());
+
+        let vc = find_box(&root1, doc.get_element_by_id("vc").unwrap()).unwrap();
+        assert!(matches!(vc.kind, BoxKind::Video { controls: true, .. }));
+        let vhit = hit_test(&root1, vc.rect.x + 10.0, vc.rect.y + 10.0, 0.0, 0.0, 600.0).unwrap();
+        assert!((vhit.box_rect.w - 300.0).abs() < 0.5);
+
+        assert!(find_node(&root1, light).is_some());
     }
 }
