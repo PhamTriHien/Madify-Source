@@ -29,6 +29,8 @@ use crate::web::paint::{
     record_page_v2, textarea_visual_line_bounds, textarea_visual_move_vert, FindOverlay,
     FontCache, InputCaret, InspectorOverlay, PaintOverlay, QuickTip,
 };
+use crate::web::security::{check_x_frame_options, CspDirective, CspPolicySet, RequestMode};
+use crate::web::sqlite_store::{CacheStorageDb, IndexedDbStore};
 use crate::web::url::{
     b64_decode, b64_encode, encode_form_component, encode_uri_component, percent_decode,
     percent_decode_bytes, ParsedUrl,
@@ -338,6 +340,8 @@ struct EngineEnvCore {
     ext: Arc<ExtRuntime>,
     jar: Arc<CookieJar>,
     local_storage: Arc<OriginStorage>,
+    indexed_db: Arc<IndexedDbStore>,
+    cache_storage: Arc<CacheStorageDb>,
     private: bool,
     ext_initialized: Cell<bool>,
     known_ext_ids: RefCell<HashSet<String>>,
@@ -378,6 +382,22 @@ impl EngineEnvCore {
 }
 
 type EnvCore = Rc<EngineEnvCore>;
+
+fn open_indexed_db_store(dir: Option<&Path>) -> Arc<IndexedDbStore> {
+    let store = dir
+        .filter(|d| !d.as_os_str().is_empty())
+        .and_then(|d| IndexedDbStore::open(&d.join("indexeddb.sqlite")).ok())
+        .unwrap_or_else(|| IndexedDbStore::open_in_memory().expect("in-memory IndexedDbStore"));
+    Arc::new(store)
+}
+
+fn open_cache_storage_db(dir: Option<&Path>) -> Arc<CacheStorageDb> {
+    let store = dir
+        .filter(|d| !d.as_os_str().is_empty())
+        .and_then(|d| CacheStorageDb::open(&d.join("cache_storage.sqlite")).ok())
+        .unwrap_or_else(|| CacheStorageDb::open_in_memory().expect("in-memory CacheStorageDb"));
+    Arc::new(store)
+}
 
 struct PreparsedPage {
     raw_html: String,
@@ -446,6 +466,7 @@ enum NetEvent {
         url: String,
         html: String,
         parsed_doc: Option<Box<Document>>,
+        headers: Vec<(String, String)>,
         ok: bool,
     },
     IframeCssLoaded {
@@ -1176,7 +1197,8 @@ fn register_host_rpc_waiters(env: &EnvCore, target: &JsTarget, cmds: &[HostCmd])
             | HostCmd::BookmarkRemove { reply_id, .. }
             | HostCmd::CaptureVisibleTab { reply_id, .. }
             | HostCmd::CreateOffscreen { reply_id, .. }
-            | HostCmd::CloseOffscreen { reply_id, .. } => *reply_id,
+            | HostCmd::CloseOffscreen { reply_id, .. }
+            | HostCmd::PermissionsRequest { reply_id, .. } => *reply_id,
             _ => 0,
         };
         if rid != 0 {
@@ -1746,10 +1768,16 @@ pub fn create_env(dir: &Path, dns: &str, _grab: &str, _lean: bool, private: bool
     DNS_ON.with(|d| *d.borrow_mut() = dns.into());
     let _ = net::configure_doh(dns);
     sync_adblock_flag();
+    let storage_dir = (!private && !dir.as_os_str().is_empty()).then_some(dir);
+    if let Some(d) = storage_dir {
+        net::init_persistent_http_cache(d);
+    }
     let cookie_file = if private { None } else { Some(dir.join("cookies.json")) };
     let ls_file = if private { None } else { Some(dir.join("local_storage.json")) };
     let jar = CookieJar::new(cookie_file);
     let local_storage = OriginStorage::new(ls_file);
+    let indexed_db = open_indexed_db_store(storage_dir);
+    let cache_storage = open_cache_storage_db(storage_dir);
     let ext = ExtRuntime::new(dir.to_path_buf(), crate::lang::code(), jar.clone());
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
     let init_adblock = ADBLOCK.get();
@@ -1767,6 +1795,8 @@ pub fn create_env(dir: &Path, dns: &str, _grab: &str, _lean: bool, private: bool
                 w_ext,
                 w_jar,
                 w_ls,
+                indexed_db,
+                cache_storage,
                 private,
                 init_adblock,
                 init_look,
@@ -1943,6 +1973,7 @@ struct PageState {
     seen_scripts: HashSet<NodeId>,
     last_title: String,
     in_observer_flush: bool,
+    csp: CspPolicySet,
     js: JsEngine,
     ext_worlds: HashMap<(String, String), JsEngine>,
     ready_state: &'static str,
@@ -2027,7 +2058,67 @@ struct PageState {
     suspended: bool,
 }
 
+fn collect_script_nonces(doc: &Document, base: &ParsedUrl) -> Vec<Option<String>> {
+    let mut out = Vec::new();
+    for id in doc.iter_elements(doc.root) {
+        let Some(e) = doc.elem(id) else { continue };
+        if e.tag != "script" {
+            continue;
+        }
+        let kind = e.get_attr("type").unwrap_or("").trim().to_ascii_lowercase();
+        let is_module = kind == "module";
+        if !kind.is_empty()
+            && !is_module
+            && !matches!(kind.as_str(), "text/javascript" | "application/javascript")
+        {
+            continue;
+        }
+        let nonce = e.get_attr("nonce").map(str::to_string);
+        if let Some(src) = e.get_attr("src").filter(|s| !s.is_empty()) {
+            if base.resolve(src).is_some() {
+                out.push(nonce);
+            }
+        } else if !doc.text_content(id).trim().is_empty() {
+            out.push(nonce);
+        }
+    }
+    out
+}
+
+fn subframe_embedding_allowed(
+    headers: &[(String, String)],
+    parent_url: &str,
+    sub_url: &str,
+) -> bool {
+    let mut sub_csp = CspPolicySet::default();
+    let mut xfo_values: Vec<&str> = Vec::new();
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("content-security-policy") {
+            sub_csp.add_header(v, false);
+        } else if k.eq_ignore_ascii_case("content-security-policy-report-only") {
+            sub_csp.add_header(v, true);
+        } else if k.eq_ignore_ascii_case("x-frame-options") {
+            xfo_values.push(v.as_str());
+        }
+    }
+    if !sub_csp.allows_frame_ancestor(parent_url, sub_url) {
+        return false;
+    }
+    if !sub_csp.has_enforced_frame_ancestors() {
+        for xfo in xfo_values {
+            if !check_x_frame_options(xfo, parent_url, sub_url) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 impl PageState {
+    fn csp_allows_url(&self, directive: CspDirective, url: &str) -> bool {
+        self.csp.is_empty() || self.csp.allows_url(directive, url, &self.url)
+    }
+
     fn mark_dirty(&mut self) {
         self.frame_dirty = true;
     }
@@ -2590,6 +2681,9 @@ impl PageState {
                 let Some(e) = d.elem(id) else { continue };
                 if e.tag == "style" {
                     let css_txt = d.text_content(id);
+                    if !self.csp.is_empty() && !self.csp.allows_inline_style(e.get_attr("nonce"), &css_txt) {
+                        continue;
+                    }
                     let th = fnv1a_bytes(&[css_txt.as_bytes()]);
                     mix(&mut h, b"S");
                     mix(&mut h, &(id.0 as u64).to_le_bytes());
@@ -2704,13 +2798,14 @@ impl PageState {
                 if !kind.is_empty() && kind != "module" && !matches!(kind.as_str(), "text/javascript" | "application/javascript") {
                     continue;
                 }
+                let nonce = e.get_attr("nonce").map(str::to_string);
                 if let Some(src) = e.get_attr("src").filter(|s| !s.is_empty()) {
                     let full = base.as_ref().and_then(|b| b.resolve(src)).map(|u| u.raw).unwrap_or_else(|| src.to_string());
-                    scripts.push((id, Some(full), String::new(), kind == "module"));
+                    scripts.push((id, Some(full), String::new(), kind == "module", nonce));
                 } else {
                     let code = d.text_content(id);
                     if !code.trim().is_empty() {
-                        scripts.push((id, None, code, kind == "module"));
+                        scripts.push((id, None, code, kind == "module", nonce));
                     }
                 }
             }
@@ -2721,7 +2816,9 @@ impl PageState {
             post(Ev::Title(self.tab_id, title));
         }
         for css_url in css_urls {
-            if self.requested_css.insert(css_url.clone()) {
+            if self.csp_allows_url(CspDirective::StyleSrcElem, &css_url)
+                && self.requested_css.insert(css_url.clone())
+            {
                 self.spawn_subresource(seq, css_url, "stylesheet", String::new());
             }
         }
@@ -2731,9 +2828,12 @@ impl PageState {
             self.seen_scripts.insert(id);
             self.modules.add_import_map_json(&json_src, Some(&base_str));
         }
-        for (id, src_opt, code, is_module) in new_scripts {
+        for (id, src_opt, code, is_module, nonce) in new_scripts {
             self.seen_scripts.insert(id);
             if let Some(remote_url) = src_opt {
+                if !self.csp_allows_url(CspDirective::ScriptSrcElem, &remote_url) {
+                    continue;
+                }
                 if is_module {
                     self.modules.entries.push(remote_url.clone());
                     if !self.modules.has_url(&remote_url)
@@ -2745,20 +2845,25 @@ impl PageState {
                 } else {
                     self.spawn_subresource(seq, remote_url, "script", String::new());
                 }
-            } else if is_module {
-                let mod_url = format!("{}#dyn-module-{}", self.url, id.0);
-                self.modules.entries.push(mod_url.clone());
-                let deps = self.modules.register_source(mod_url, code);
-                for dep in deps { self.spawn_module_fetch(seq, dep); }
-                let more_mods = {
-                    let s = &mut *self;
-                    s.modules.eval_ready_sliced(&mut s.js, Duration::from_millis(TICK_ENGINE_BUDGET_MS), 2)
-                };
-                if more_mods {
-                    self.env.wake_net();
-                }
             } else {
-                let _ = self.js.eval(&code);
+                if !self.csp.is_empty() && !self.csp.allows_inline_script(nonce.as_deref(), &code) {
+                    continue;
+                }
+                if is_module {
+                    let mod_url = format!("{}#dyn-module-{}", self.url, id.0);
+                    self.modules.entries.push(mod_url.clone());
+                    let deps = self.modules.register_source(mod_url, code);
+                    for dep in deps { self.spawn_module_fetch(seq, dep); }
+                    let more_mods = {
+                        let s = &mut *self;
+                        s.modules.eval_ready_sliced(&mut s.js, Duration::from_millis(TICK_ENGINE_BUDGET_MS), 2)
+                    };
+                    if more_mods {
+                        self.env.wake_net();
+                    }
+                } else {
+                    let _ = self.js.eval(&code);
+                }
             }
         }
         self.start_autoplay_media();
@@ -2821,6 +2926,13 @@ impl PageState {
                     sf.js.set_cookie_jar(sf_jar.clone());
                     sf.js.set_local_storage(sf_ls.clone());
                     sf.js.set_session_storage(sf_ss.clone());
+                    if !next_opaque && !self.private && !self.burn {
+                        sf.js.set_indexed_db(self.env.indexed_db.clone());
+                        sf.js.set_cache_storage(self.env.cache_storage.clone());
+                    } else {
+                        sf.js.set_indexed_db(open_indexed_db_store(None));
+                        sf.js.set_cache_storage(open_cache_storage_db(None));
+                    }
                     let orig_val = if next_opaque {
                         "null".to_string()
                     } else {
@@ -2876,6 +2988,10 @@ impl PageState {
             }
             if self.requested_iframes.get(&nid).map(String::as_str) != Some(resolved.as_str()) {
                 self.requested_iframes.insert(nid, resolved.clone());
+                if !self.csp_allows_url(CspDirective::FrameSrc, &resolved) {
+                    self.subframes.remove(&nid);
+                    continue;
+                }
                 let jar_ov = sandbox.opaque_origin().then(|| CookieJar::new(None));
                 self.spawn_iframe_fetch_req(seq, nid, resolved, "GET", None, jar_ov, None);
             }
@@ -2909,6 +3025,22 @@ impl PageState {
         jar_override: Option<Arc<CookieJar>>,
         referer_override: Option<String>,
     ) {
+        if !self.csp_allows_url(CspDirective::FrameSrc, &url) {
+            let tx = self.env.net_tx.clone();
+            let waker = self.env.net_waker();
+            let _ = tx.send(NetEvent::IframeLoaded {
+                tab_id: self.tab_id,
+                seq,
+                node,
+                url,
+                html: String::new(),
+                parsed_doc: None,
+                headers: Vec::new(),
+                ok: false,
+            });
+            waker.wake();
+            return;
+        }
         sync_adblock_flag();
         let tx = self.env.net_tx.clone();
         let jar = jar_override.unwrap_or_else(|| self.jar.clone());
@@ -2938,7 +3070,7 @@ impl PageState {
                 "sub_frame",
                 &|| { GLOBAL_BLOCK_COUNT.fetch_add(1, Ordering::Relaxed); waker.wake(); },
             );
-            let (final_url, html, parsed_doc, ok) = match res {
+            let (final_url, html, parsed_doc, headers, ok) = match res {
                 Ok(resp) if resp.status < 400 => {
                     let ct = base_mime(&resp.content_type);
                     let body_html = if matches!(
@@ -2954,9 +3086,9 @@ impl PageState {
                         resp.text()
                     };
                     let doc = Box::new(html::parse_html(&body_html));
-                    (resp.final_url, body_html, Some(doc), true)
+                    (resp.final_url, body_html, Some(doc), resp.headers, true)
                 }
-                _ => (url, String::new(), None, false),
+                _ => (url, String::new(), None, Vec::new(), false),
             };
             let _ = tx.send(NetEvent::IframeLoaded {
                 tab_id,
@@ -2965,10 +3097,40 @@ impl PageState {
                 url: final_url,
                 html,
                 parsed_doc,
+                headers,
                 ok,
             });
             waker.wake();
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_iframe_loaded(
+        &mut self,
+        seq: u64,
+        node: NodeId,
+        url: String,
+        html: String,
+        parsed_doc: Option<Box<Document>>,
+        headers: Vec<(String, String)>,
+        ok: bool,
+    ) -> bool {
+        if self.nav_seq != seq || !is_node_attached(&self.doc.borrow(), node) {
+            return false;
+        }
+        self.record_net_log(if ok { 200 } else { 0 }, &url, html.len());
+        if ok {
+            if !subframe_embedding_allowed(&headers, &self.url, &url) {
+                self.init_subframe_parsed(node, "about:blank".into(), String::new(), None);
+                self.dispatch_event_all(node, "error");
+            } else {
+                self.init_subframe_parsed(node, url, html, parsed_doc);
+                self.dispatch_event_all(node, "load");
+            }
+        } else {
+            self.dispatch_event_all(node, "error");
+        }
+        true
     }
 
     fn init_subframe(&mut self, node: NodeId, url: String, html_src: String) {
@@ -3038,6 +3200,10 @@ impl PageState {
             Some(sf_ss.clone()),
             false,
         );
+        if !self.private && !self.burn && !sandbox.opaque_origin() {
+            js.set_indexed_db(self.env.indexed_db.clone());
+            js.set_cache_storage(self.env.cache_storage.clone());
+        }
         configure_js(
             &mut js,
             sf_jar.clone(),
@@ -3906,7 +4072,9 @@ impl PageState {
         let Some(base) = ParsedUrl::parse(base_str) else { return };
         for imp in &sheet.imports {
             if let Some(resolved) = base.resolve(imp) {
-                if self.requested_css.insert(resolved.raw.clone()) {
+                if self.csp_allows_url(CspDirective::StyleSrcElem, &resolved.raw)
+                    && self.requested_css.insert(resolved.raw.clone())
+                {
                     self.spawn_subresource(seq, resolved.raw, "stylesheet", String::new());
                 }
             }
@@ -5171,7 +5339,13 @@ impl PageState {
                 }
                 post_cross(CrossEv::ExtRpc(cmd));
             }
-            for req in out.fetches { spawn_js_fetch(&env, &jar, use_ext, JsTarget::Page(tab_id), seq, &initiator, req); }
+            for req in out.fetches {
+                if !self.csp_allows_url(CspDirective::ConnectSrc, &req.url) {
+                    self.js.resolve_fetch(req.fetch_id, Err(net::NetErr { code: ERR_BLOCKED }));
+                    continue;
+                }
+                spawn_js_fetch(&env, &jar, use_ext, JsTarget::Page(tab_id), seq, &initiator, req);
+            }
             dispatch_ws_cmds(&env, &jar, ext_ws.clone(), Some(tab_id), &mut self.ws_txs, JsTarget::Page(tab_id), seq, out.ws_cmds);
             for mcmd in out.media_cmds {
                 match mcmd {
@@ -5616,7 +5790,10 @@ impl PageState {
         let base_str = sheet.base_url.as_deref().unwrap_or(&self.url);
         let Some(base) = ParsedUrl::parse(base_str) else { return };
         for ff in &sheet.font_faces {
-            let urls = pick_font_urls(ff, &base);
+            let urls: Vec<String> = pick_font_urls(ff, &base)
+                .into_iter()
+                .filter(|u| self.csp_allows_url(CspDirective::FontSrc, u))
+                .collect();
             if let Some(first) = urls.first() {
                 let dedupe_key = format!("{}|{}|{}|{}|{first}", ff.family, ff.font_weight, ff.italic, ff.unicode_range.as_deref().unwrap_or(""));
                 if self.requested_fonts.insert(dedupe_key) {
@@ -5649,6 +5826,9 @@ impl PageState {
         for raw in urls {
             if self.requested_images.len() >= MAX_DOC_IMAGES { break; }
             if raw.starts_with("blob:") {
+                if !self.csp_allows_url(CspDirective::ImgSrc, raw) {
+                    continue;
+                }
                 if self.requested_images.insert(raw.clone()) {
                     if let Some((bytes, mime)) = self.js.resolve_blob_url(raw) {
                         if let (Some(img), svg_s) = decode_web_image(&bytes, &mime, scale) {
@@ -5660,6 +5840,9 @@ impl PageState {
                 continue;
             }
             if let Some(resolved) = base.as_ref().and_then(|b| b.resolve(raw)) {
+                if !self.csp_allows_url(CspDirective::ImgSrc, &resolved.raw) {
+                    continue;
+                }
                 if self.requested_images.insert(raw.clone()) {
                     if resolved.raw.starts_with("blob:") {
                         if let Some((bytes, mime)) = self.js.resolve_blob_url(&resolved.raw) {
@@ -5835,6 +6018,9 @@ impl PageState {
         let mut blob_decoded = false;
         for (raw_src, full_url) in img_srcs {
             if self.requested_images.len() >= MAX_DOC_IMAGES { break; }
+            if !self.csp_allows_url(CspDirective::ImgSrc, &full_url) {
+                continue;
+            }
             if self.requested_images.insert(raw_src.clone()) {
                 if full_url.starts_with("blob:") {
                     let decoded = self
@@ -5893,6 +6079,9 @@ impl PageState {
                     let _ = self.js.eval(&code);
                 }
                 PendingScript::External(url) => {
+                    if !self.csp_allows_url(CspDirective::ScriptSrcElem, &url) {
+                        continue;
+                    }
                     self.waiting_script = Some(url.clone());
                     self.spawn_subresource(seq, url, "script", String::new());
                     return false;
@@ -6169,6 +6358,10 @@ impl PageState {
     }
 
     fn spawn_module_fetch(&mut self, seq: u64, url: String) {
+        if !self.csp_allows_url(CspDirective::ScriptSrcElem, &url) {
+            self.modules.mark_failed(url);
+            return;
+        }
         if !self.modules.try_start_fetch(&url, MAX_PAGE_MODULES) {
             return;
         }
@@ -6319,6 +6512,7 @@ impl PageState {
         self.loaded_css.clear();
         self.inline_sheet_cache.clear();
         self.last_style_sig = 0;
+        self.csp = CspPolicySet::default();
         self.reset_page_transient_state();
 
         self.doc_seq = self.doc_seq.wrapping_add(1);
@@ -6410,6 +6604,25 @@ impl PageState {
             };
             html::parse_html(&parsed_html)
         };
+        for (k, v) in &resp.headers {
+            if k.eq_ignore_ascii_case("content-security-policy") {
+                self.csp.add_header(v, false);
+            } else if k.eq_ignore_ascii_case("content-security-policy-report-only") {
+                self.csp.add_header(v, true);
+            }
+        }
+        for id in doc.iter_elements(doc.root) {
+            let Some(e) = doc.elem(id) else { continue };
+            if e.tag == "meta"
+                && e.get_attr("http-equiv")
+                    .is_some_and(|hv| hv.trim().eq_ignore_ascii_case("content-security-policy"))
+            {
+                if let Some(content) = e.get_attr("content").filter(|c| !c.trim().is_empty()) {
+                    self.csp.add_meta(content);
+                }
+            }
+        }
+
         let title = doc.title();
         if !title.is_empty() {
             self.last_title = title.clone();
@@ -6436,6 +6649,10 @@ impl PageState {
         let ext_css = eff_base.as_ref().map(|b| doc.stylesheet_urls(b)).unwrap_or_default();
         let favs = eff_base.as_ref().map(|b| doc.favicon_urls(b)).unwrap_or_default();
         let scripts = eff_base.as_ref().map(|b| doc.scripts(b)).unwrap_or_default();
+        let script_nonces = eff_base
+            .as_ref()
+            .map(|b| collect_script_nonces(&doc, b))
+            .unwrap_or_default();
         self.seen_scripts = doc
             .iter_elements(doc.root)
             .into_iter()
@@ -6485,6 +6702,10 @@ impl PageState {
             Some(self.session_storage.clone()),
             false,
         );
+        if !self.private && !self.burn {
+            js.set_indexed_db(self.env.indexed_db.clone());
+            js.set_cache_storage(self.env.cache_storage.clone());
+        }
         configure_js(
             &mut js,
             self.jar.clone(),
@@ -6504,14 +6725,21 @@ impl PageState {
                 let _ = js.eval(code);
             }
         }
+        if !self.csp.is_empty() {
+            js.set_csp(self.csp.clone());
+        }
         self.js = js;
 
         self.run_content_phase("document_start");
 
         let mut mod_idx = 0usize;
-        for tag in scripts {
+        for (idx, tag) in scripts.into_iter().enumerate() {
+            let nonce = script_nonces.get(idx).and_then(|n| n.as_deref());
             if tag.is_module {
                 if let Some(remote_url) = tag.src {
+                    if !self.csp_allows_url(CspDirective::ScriptSrcElem, &remote_url) {
+                        continue;
+                    }
                     self.modules.entries.push(remote_url.clone());
                     if !self.modules.has_url(&remote_url)
                         && !self.modules.failed.contains(&remote_url)
@@ -6520,6 +6748,9 @@ impl PageState {
                         self.spawn_module_fetch(seq, remote_url);
                     }
                 } else {
+                    if !self.csp.is_empty() && !self.csp.allows_inline_script(nonce, &tag.code) {
+                        continue;
+                    }
                     mod_idx += 1;
                     let mod_url = format!("{}#inline-module-{mod_idx}", self.url);
                     self.modules.entries.push(mod_url.clone());
@@ -6527,6 +6758,9 @@ impl PageState {
                     for dep in deps { self.spawn_module_fetch(seq, dep); }
                 }
             } else if let Some(remote_url) = tag.src {
+                if !self.csp_allows_url(CspDirective::ScriptSrcElem, &remote_url) {
+                    continue;
+                }
                 if tag.is_async {
                     self.spawn_subresource(seq, remote_url, "script", String::new());
                 } else if tag.is_defer {
@@ -6535,6 +6769,9 @@ impl PageState {
                     self.pending_scripts.push_back(PendingScript::External(remote_url));
                 }
             } else {
+                if !self.csp.is_empty() && !self.csp.allows_inline_script(nonce, &tag.code) {
+                    continue;
+                }
                 self.pending_scripts.push_back(PendingScript::Inline(tag.code));
             }
         }
@@ -6562,7 +6799,9 @@ impl PageState {
         post(Ev::Loaded(self.tab_id, true, 0));
 
         for css_url in ext_css.into_iter().take(MAX_PAGE_STYLESHEETS) {
-            if self.requested_css.insert(css_url.clone()) {
+            if self.csp_allows_url(CspDirective::StyleSrcElem, &css_url)
+                && self.requested_css.insert(css_url.clone())
+            {
                 self.spawn_subresource(seq, css_url, "stylesheet", String::new());
             }
         }
@@ -6589,7 +6828,8 @@ impl PageState {
                     };
                     match hint.kind {
                         html::PreloadKind::Stylesheet => {
-                            if self.requested_css.len() < MAX_PAGE_STYLESHEETS
+                            if self.csp_allows_url(CspDirective::StyleSrcElem, &resolved)
+                                && self.requested_css.len() < MAX_PAGE_STYLESHEETS
                                 && self.requested_css.insert(resolved.clone())
                             {
                                 self.spawn_subresource(seq, resolved, "stylesheet", String::new());
@@ -6597,14 +6837,16 @@ impl PageState {
                         }
                         html::PreloadKind::Preload => match hint.as_type.as_deref() {
                             Some(t) if t.eq_ignore_ascii_case("style") => {
-                                if self.requested_css.len() < MAX_PAGE_STYLESHEETS
+                                if self.csp_allows_url(CspDirective::StyleSrcElem, &resolved)
+                                    && self.requested_css.len() < MAX_PAGE_STYLESHEETS
                                     && self.requested_css.insert(resolved.clone())
                                 {
                                     self.spawn_subresource(seq, resolved, "stylesheet", String::new());
                                 }
                             }
                             Some(t) if t.eq_ignore_ascii_case("image") => {
-                                if self.requested_images.len() < MAX_DOC_IMAGES
+                                if self.csp_allows_url(CspDirective::ImgSrc, &resolved)
+                                    && self.requested_images.len() < MAX_DOC_IMAGES
                                     && self.requested_images.insert(resolved.clone())
                                 {
                                     self.spawn_subresource(seq, resolved.clone(), "image", resolved);
@@ -7382,6 +7624,11 @@ fn spawn_js_fetch(
             | JsTarget::SubFrameWorld(tid, _, _) => Some(*tid),
             JsTarget::Background(_) | JsTarget::Offscreen(_) => None,
         };
+        let fetch_mode = if ParsedUrl::parse(&init).is_some_and(|u| u.scheme == "chrome-extension") {
+            RequestMode::Navigate
+        } else {
+            req.mode
+        };
         let hreq = HttpRequest {
             method: req.method,
             url: req.url,
@@ -7394,7 +7641,7 @@ fn spawn_js_fetch(
             caller_ext_id,
             stop_if_attachment: false,
         };
-        let result = net::fetch(&hreq, &jar_c, ext.as_deref(), adblock, Some(&init), "xmlhttprequest", &|| {
+        let result = net::fetch_with_mode(&hreq, fetch_mode, &jar_c, ext.as_deref(), adblock, Some(&init), "xmlhttprequest", &|| {
             GLOBAL_BLOCK_COUNT.fetch_add(1, Ordering::Relaxed);
             waker.wake();
         });
@@ -7663,6 +7910,10 @@ fn create_offscreen_local(env: &EnvCore, ext_id: String, url: String, reply_id: 
     }
     let doc_rc = Rc::new(RefCell::new(doc));
     let mut eng = JsEngine::new(Some(doc_rc), &page_url, Some(env.ext.clone()), Some(&ext_id));
+    if !env.private {
+        eng.set_indexed_db(env.indexed_db.clone());
+        eng.set_cache_storage(env.cache_storage.clone());
+    }
     configure_js(
         &mut eng,
         env.jar.clone(),
@@ -10124,6 +10375,10 @@ fn start_bg_worker(
         (None, u)
     };
     let mut eng = JsEngine::new(doc_opt, &bg_url, Some(env.ext.clone()), Some(id));
+    if !env.private {
+        eng.set_indexed_db(env.indexed_db.clone());
+        eng.set_cache_storage(env.cache_storage.clone());
+    }
     configure_js(
         &mut eng,
         env.jar.clone(),
@@ -10364,6 +10619,10 @@ fn create_page_local(
         Some(session_storage.clone()),
         false,
     );
+    if !private && !burn {
+        js.set_indexed_db(env.indexed_db.clone());
+        js.set_cache_storage(env.cache_storage.clone());
+    }
     configure_js(
         &mut js,
         jar.clone(),
@@ -10429,6 +10688,7 @@ fn create_page_local(
         seen_scripts: HashSet::new(),
         last_title: String::new(),
         in_observer_flush: false,
+        csp: CspPolicySet::default(),
         js,
         ext_worlds: HashMap::new(),
         ready_state: "complete",
@@ -10564,6 +10824,8 @@ fn run_engine_worker_loop(
     ext: Arc<ExtRuntime>,
     jar: Arc<CookieJar>,
     local_storage: Arc<OriginStorage>,
+    indexed_db: Arc<IndexedDbStore>,
+    cache_storage: Arc<CacheStorageDb>,
     private: bool,
     init_adblock: bool,
     init_look: (bool, u32),
@@ -10626,6 +10888,8 @@ fn run_engine_worker_loop(
         ext,
         jar,
         local_storage,
+        indexed_db,
+        cache_storage,
         private,
         ext_initialized: Cell::new(false),
         known_ext_ids: RefCell::new(HashSet::new()),
@@ -11060,17 +11324,10 @@ fn tick_engine_local() {
                     }
                 }
             }
-            NetEvent::IframeLoaded { tab_id, seq, node, url, html, parsed_doc, ok } => {
+            NetEvent::IframeLoaded { tab_id, seq, node, url, html, parsed_doc, headers, ok } => {
                 if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
                     if let Ok(mut st) = p.try_borrow_mut() {
-                        if st.nav_seq == seq && is_node_attached(&st.doc.borrow(), node) {
-                            st.record_net_log(if ok { 200 } else { 0 }, &url, html.len());
-                            if ok {
-                                st.init_subframe_parsed(node, url, html, parsed_doc);
-                                st.dispatch_event_all(node, "load");
-                            } else {
-                                st.dispatch_event_all(node, "error");
-                            }
+                        if st.on_iframe_loaded(seq, node, url, html, parsed_doc, headers, ok) {
                             st.flush_js_all();
                             if st.doc.borrow().mutation_ver != st.last_dom_ver {
                                 mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd_key);
@@ -17125,6 +17382,8 @@ mod tests {
             ext,
             jar,
             local_storage: ls,
+            indexed_db: open_indexed_db_store(None),
+            cache_storage: open_cache_storage_db(None),
             private: false,
             ext_initialized: Cell::new(false),
             known_ext_ids: RefCell::new(HashSet::new()),
@@ -17294,6 +17553,8 @@ mod tests {
             ext,
             jar,
             local_storage: ls,
+            indexed_db: open_indexed_db_store(None),
+            cache_storage: open_cache_storage_db(None),
             private: false,
             ext_initialized: Cell::new(false),
             known_ext_ids: RefCell::new(HashSet::new()),
@@ -17345,6 +17606,10 @@ mod tests {
             Some(session_storage.clone()),
             false,
         );
+        if !env.private {
+            js.set_indexed_db(env.indexed_db.clone());
+            js.set_cache_storage(env.cache_storage.clone());
+        }
         configure_js(
             &mut js,
             jar.clone(),
@@ -17409,6 +17674,7 @@ mod tests {
             seen_scripts: HashSet::new(),
             last_title: String::new(),
             in_observer_flush: false,
+            csp: CspPolicySet::default(),
             js,
             ext_worlds: HashMap::new(),
             ready_state: "complete",
@@ -19738,6 +20004,8 @@ mod tests {
                     ext,
                     jar,
                     ls,
+                    open_indexed_db_store(None),
+                    open_cache_storage_db(None),
                     false,
                     false,
                     (false, 0x00ff_ffff),
@@ -19950,6 +20218,156 @@ mod tests {
             assert!((s1_box.rect.h - 250.0).abs() < 1.0, "expected s1 height ~250, got {}", s1_box.rect.h);
             assert!((s2_box.rect.y - 250.0).abs() < 1.0, "expected s2 y ~250, got {}", s2_box.rect.y);
         }
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn phase4a_engine_csp_blocks_inline_script_and_disallowed_origin_and_xfo() {
+        crate::gfx::startup();
+        let tmp_root = std::env::temp_dir().join(format!("madify_phase4a_csp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+        let env = make_test_env(&tmp_root);
+        let page = make_test_page(&env, 973, 973, "about:blank", "");
+
+        let html_src = concat!(
+            "<!doctype html><html><head>",
+            "<link rel=\"icon\" href=\"data:image/png;base64,\">",
+            "<link rel=\"stylesheet\" href=\"https://evil.example/a.css\">",
+            "<style>.blocked { color: red; }</style>",
+            "<script>globalThis.badInline = 1;</script>",
+            "<script nonce=\"abc123\">globalThis.goodInline = 42;</script>",
+            "<script src=\"https://evil.example/x.js\"></script>",
+            "</head><body>",
+            "<img src=\"https://evil.example/pic.png\">",
+            "<iframe id=\"f1\"></iframe>",
+            "</body></html>"
+        );
+        let resp = HttpResponse {
+            final_url: "https://app.example/index.html".into(),
+            status: 200,
+            status_text: "OK".into(),
+            headers: vec![(
+                "Content-Security-Policy".into(),
+                "default-src 'self'; script-src 'nonce-abc123'".into(),
+            )],
+            content_type: "text/html; charset=utf-8".into(),
+            content_disposition: String::new(),
+            content_length: Some(html_src.len() as u64),
+            content_range: String::new(),
+            redirected: false,
+            body: html_src.as_bytes().to_vec(),
+        };
+
+        {
+            let mut st = page.borrow_mut();
+            let seq = st.nav_seq;
+            st.on_page_loaded(seq, "https://app.example/index.html".into(), Ok(resp), None);
+
+            assert!(!st.csp.is_empty());
+            assert_eq!(st.js.eval("typeof globalThis.badInline").unwrap().to_str_val(), "undefined");
+            assert_eq!(st.js.eval("globalThis.goodInline").unwrap().to_str_val(), "42");
+            assert_eq!(
+                st.js.eval("try { eval('1+1'); 'ok'; } catch (e) { e.name; }").unwrap().to_str_val(),
+                "EvalError"
+            );
+
+            assert!(!st.csp_allows_url(CspDirective::ScriptSrcElem, "https://evil.example/x.js"));
+            assert!(st.waiting_script.is_none());
+            assert!(st.pending_scripts.is_empty());
+            assert!(!st.requested_css.contains("https://evil.example/a.css"));
+            assert!(!st.requested_images.contains("https://evil.example/pic.png"));
+            assert!(!st.sheets.iter().any(|(o, _)| matches!(o, Some((a, _)) if a == "__page__")));
+
+            assert!(st.csp_allows_url(CspDirective::StyleSrcElem, "https://app.example/app.css"));
+            assert!(st.csp_allows_url(CspDirective::ImgSrc, "https://app.example/logo.png"));
+            assert!(st.csp_allows_url(CspDirective::ConnectSrc, "https://app.example/api"));
+            assert!(!st.csp_allows_url(CspDirective::ConnectSrc, "https://evil.example/api"));
+
+            st.js
+                .eval("globalThis.fetchBlocked = ''; fetch('https://evil.example/api').catch(e => { globalThis.fetchBlocked = e.message; });")
+                .unwrap();
+            st.flush_js_all();
+            assert!(st.js.eval("globalThis.fetchBlocked").unwrap().to_str_val().contains("Failed to fetch"));
+
+            let f1 = st.doc.borrow().get_element_by_id("f1").expect("f1 iframe");
+            assert!(st.on_iframe_loaded(
+                seq,
+                f1,
+                "https://other.example/embed".into(),
+                "<html><body>secret</body></html>".into(),
+                None,
+                vec![("X-Frame-Options".into(), "SAMEORIGIN".into())],
+                true,
+            ));
+            {
+                let sf = st.subframes.get(&f1).expect("blocked subframe");
+                assert_eq!(sf.url, "about:blank");
+                assert!(!sf.doc.borrow().text_content(sf.doc.borrow().root).contains("secret"));
+            }
+
+            assert!(st.on_iframe_loaded(
+                seq,
+                f1,
+                "https://app.example/inner".into(),
+                "<html><body>allowed</body></html>".into(),
+                None,
+                vec![("X-Frame-Options".into(), "SAMEORIGIN".into())],
+                true,
+            ));
+            {
+                let sf = st.subframes.get(&f1).expect("allowed subframe");
+                assert_eq!(sf.url, "https://app.example/inner");
+                assert!(sf.doc.borrow().text_content(sf.doc.borrow().root).contains("allowed"));
+            }
+
+            assert!(st.on_iframe_loaded(
+                seq,
+                f1,
+                "https://app.example/fa-none".into(),
+                "<html><body>hidden</body></html>".into(),
+                None,
+                vec![("Content-Security-Policy".into(), "frame-ancestors 'none'".into())],
+                true,
+            ));
+            {
+                let sf = st.subframes.get(&f1).expect("fa-blocked subframe");
+                assert_eq!(sf.url, "about:blank");
+                assert!(!sf.doc.borrow().text_content(sf.doc.borrow().root).contains("hidden"));
+            }
+
+            assert!(st.on_iframe_loaded(
+                seq,
+                f1,
+                "https://app.example/fa-allow".into(),
+                "<html><body>visible</body></html>".into(),
+                None,
+                vec![
+                    ("Content-Security-Policy".into(), "frame-ancestors https://app.example".into()),
+                    ("X-Frame-Options".into(), "DENY".into()),
+                ],
+                true,
+            ));
+            {
+                let sf = st.subframes.get(&f1).expect("fa-allowed subframe");
+                assert_eq!(sf.url, "https://app.example/fa-allow");
+                assert!(sf.doc.borrow().text_content(sf.doc.borrow().root).contains("visible"));
+            }
+        }
+
+        register_host_rpc_waiters(
+            &env,
+            &JsTarget::Background("ext_perm".into()),
+            &[HostCmd::PermissionsRequest {
+                ext_id: "ext_perm".into(),
+                ext_name: "PermExt".into(),
+                permissions: vec!["tabs".into()],
+                origins: Vec::new(),
+                reply_id: 9731,
+            }],
+        );
+        assert!(env.host_rpc_waiters.borrow().contains_key(&9731));
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

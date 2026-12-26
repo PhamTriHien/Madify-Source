@@ -1,6 +1,7 @@
 use crate::store::host_of;
 use crate::web::net::CookieJar;
 use crate::web::regex::{JsRegex, RegexFlags, RegexMatch};
+use crate::web::sqlite_store::OriginKvDb;
 use crate::web::url::{encode_uri_component, percent_decode, ParsedUrl};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -77,6 +78,13 @@ pub enum HostCmd {
     RemoveCss { ext_id: String, tab_id: u64, css_key: Option<String> },
     StorageChanged { ext_id: String, area: String, changes: Value },
     PermissionsChanged { ext_id: String, added: bool, permissions: Value },
+    PermissionsRequest {
+        ext_id: String,
+        ext_name: String,
+        permissions: Vec<String>,
+        origins: Vec<String>,
+        reply_id: u64,
+    },
     Notify { title: String, message: String },
     BookmarkCreate { title: String, url: String, folder: String, reply_id: u64 },
     BookmarkRemove { id: String, reply_id: u64 },
@@ -422,7 +430,6 @@ struct LoadedExt {
     dir: PathBuf,
     on: bool,
     manifest: Value,
-    #[cfg(test)]
     name: String,
     options_page: String,
     popup_page: String,
@@ -477,11 +484,17 @@ struct RuntimeInner {
 pub struct ExtRuntime {
     inner: Mutex<RuntimeInner>,
     jar: Arc<CookieJar>,
+    storage_db: Option<OriginKvDb>,
 }
 
 impl ExtRuntime {
     pub fn new(data_dir: PathBuf, locale: &str, jar: Arc<CookieJar>) -> Arc<Self> {
         let installed_versions = load_installed_versions(&data_dir);
+        let storage_db = if data_dir.as_os_str().is_empty() {
+            None
+        } else {
+            OriginKvDb::open(&ext_data_dir(&data_dir).join("ext_storage.sqlite")).ok()
+        };
         Arc::new(Self {
             inner: Mutex::new(RuntimeInner {
                 data_dir,
@@ -502,6 +515,7 @@ impl ExtRuntime {
                 initialized: false,
             }),
             jar,
+            storage_db,
         })
     }
 
@@ -594,7 +608,7 @@ impl ExtRuntime {
                 }
                 continue;
             }
-            match load_ext_from_dir(id, dir, &data_dir, &locale, *on) {
+            match load_ext_from_dir(id, dir, &data_dir, &locale, *on, self.storage_db.as_ref()) {
                 Ok(ext) => {
                     g.exts.insert(id.clone(), ext);
                     if !first_sync {
@@ -651,7 +665,7 @@ impl ExtRuntime {
                 }
                 !was_on && on
             } else {
-                match load_ext_from_dir(&id, &dir, &data_dir, &locale, on) {
+                match load_ext_from_dir(&id, &dir, &data_dir, &locale, on, self.storage_db.as_ref()) {
                     Ok(ext) => {
                         g.exts.insert(id.clone(), ext);
                         on
@@ -689,7 +703,7 @@ impl ExtRuntime {
         let mut g = self.inner.lock().ok()?;
         let data_dir = g.data_dir.clone();
         let locale = g.locale.clone();
-        let ext = load_ext_from_dir(&id, folder, &data_dir, &locale, on).ok()?;
+        let ext = load_ext_from_dir(&id, folder, &data_dir, &locale, on, self.storage_db.as_ref()).ok()?;
         g.wr_listeners_v2.retain(|l| l.ext_id != id);
         let enabled = ext.on;
         let cur_ver = ext.manifest["version"].as_str().unwrap_or("").to_string();
@@ -820,7 +834,7 @@ impl ExtRuntime {
         let mut g = self.inner.lock().map_err(|_| "lock poisoned".to_string())?;
         let data_dir = g.data_dir.clone();
         let locale = g.locale.clone();
-        let ext = load_ext_from_dir(id, dir, &data_dir, &locale, on)?;
+        let ext = load_ext_from_dir(id, dir, &data_dir, &locale, on, self.storage_db.as_ref())?;
         g.wr_listeners_v2.retain(|l| l.ext_id != id);
         let bg = (ext.on && !ext.service_worker.is_empty()).then(|| ext.service_worker.clone());
         g.exts.insert(id.to_string(), ext);
@@ -1495,6 +1509,30 @@ impl ExtRuntime {
             .map(|o| o.unwrap_or(Value::Null))
     }
 
+    pub fn commit_permissions_request(
+        &self,
+        ext_id: &str,
+        permissions: &[String],
+        origins: &[String],
+        granted: bool,
+        out_cmds: &mut Vec<HostCmd>,
+    ) -> bool {
+        if !granted {
+            return false;
+        }
+        let Ok(mut g) = self.inner.lock() else {
+            return false;
+        };
+        let data_dir = g.data_dir.clone();
+        let Some(ext) = g.exts.get_mut(ext_id) else {
+            return false;
+        };
+        apply_granted_permissions(ext, &data_dir, ext_id, permissions, origins, &mut |cmd| {
+            out_cmds.push(cmd);
+        });
+        true
+    }
+
     pub fn handle_rpc_with_reply(
         &self,
         ext_id: &str,
@@ -1563,11 +1601,17 @@ impl ExtRuntime {
                     _ => &mut ext.storage.local,
                 };
                 let mut changes = serde_json::Map::new();
+                let mut modified_pairs: Vec<(String, String)> = Vec::new();
                 for (k, v) in items {
                     if map.get(k) == Some(v) {
                         continue;
                     }
                     let old = map.insert(k.clone(), v.clone());
+                    if area != "session" {
+                        if let Ok(serialized) = serde_json::to_string(v) {
+                            modified_pairs.push((k.clone(), serialized));
+                        }
+                    }
                     let mut entry = serde_json::Map::new();
                     if let Some(ov) = old {
                         entry.insert("oldValue".into(), ov);
@@ -1577,7 +1621,12 @@ impl ExtRuntime {
                 }
                 if !changes.is_empty() {
                     if area != "session" {
-                        save_storage(&data_dir, ext_id, &ext.storage);
+                        if let Some(db) = self.storage_db.as_ref() {
+                            let scope = storage_scope(ext_id, &area);
+                            let _ = db.set_batch(&scope, &modified_pairs);
+                        } else {
+                            save_storage(&data_dir, ext_id, &ext.storage);
+                        }
                     }
                     emit_host(HostCmd::StorageChanged {
                         ext_id: ext_id.into(),
@@ -1602,13 +1651,22 @@ impl ExtRuntime {
                     _ => &mut ext.storage.local,
                 };
                 let mut changes = serde_json::Map::new();
+                let mut removed_keys: Vec<String> = Vec::new();
                 for k in keys {
                     if let Some(ov) = map.remove(&k) {
+                        removed_keys.push(k.clone());
                         changes.insert(k, json!({ "oldValue": ov }));
                     }
                 }
-                if area != "session" {
-                    save_storage(&data_dir, ext_id, &ext.storage);
+                if !removed_keys.is_empty() && area != "session" {
+                    if let Some(db) = self.storage_db.as_ref() {
+                        let scope = storage_scope(ext_id, &area);
+                        for k in &removed_keys {
+                            let _ = db.remove(&scope, k);
+                        }
+                    } else {
+                        save_storage(&data_dir, ext_id, &ext.storage);
+                    }
                 }
                 if !changes.is_empty() {
                     emit_host(HostCmd::StorageChanged {
@@ -1633,7 +1691,12 @@ impl ExtRuntime {
                     changes.insert(k, json!({ "oldValue": v }));
                 }
                 if area != "session" {
-                    save_storage(&data_dir, ext_id, &ext.storage);
+                    if let Some(db) = self.storage_db.as_ref() {
+                        let scope = storage_scope(ext_id, &area);
+                        let _ = db.clear_scope(&scope);
+                    } else {
+                        save_storage(&data_dir, ext_id, &ext.storage);
+                    }
                 }
                 if !changes.is_empty() {
                     emit_host(HostCmd::StorageChanged {
@@ -2340,36 +2403,58 @@ impl ExtRuntime {
             "permissions.contains" => {
                 let ext = g.exts.get(ext_id).unwrap();
                 let has_p = args["permissions"].as_array().into_iter().flatten().filter_map(Value::as_str).all(|p| ext.permissions.iter().any(|h| h == p) || ext.optional_granted.contains(p));
-                let origin_covered = |h: &str, o: &str| h == o || h == "<all_urls>" || match_pattern(h, o);
                 let has_o = args["origins"].as_array().into_iter().flatten().filter_map(Value::as_str).all(|o| {
-                    ext.permissions.iter().any(|h| origin_covered(h, o))
-                        || ext.optional_granted.iter().any(|h| origin_covered(h, o))
+                    ext.permissions.iter().any(|h| origin_pattern_covered(h, o))
+                        || ext.optional_granted.iter().any(|h| origin_pattern_covered(h, o))
                 });
                 Ok(Value::Bool(has_p && has_o))
             }
             "permissions.request" => {
+                let mut req_perms: Vec<String> = Vec::new();
+                for p in args["permissions"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    if !req_perms.iter().any(|x| x == p) {
+                        req_perms.push(p.to_string());
+                    }
+                }
+                let mut req_origins: Vec<String> = Vec::new();
+                for o in args["origins"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    if !req_origins.iter().any(|x| x == o) {
+                        req_origins.push(o.to_string());
+                    }
+                }
                 let data_dir = g.data_dir.clone();
                 let ext = g.exts.get_mut(ext_id).unwrap();
-                let mut added_perms = Vec::new();
-                let mut added_origins = Vec::new();
-                for p in args["permissions"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                    if !UNSUPPORTED_APIS.contains(&p) && ext.optional_granted.insert(p.to_string()) {
-                        added_perms.push(p.to_string());
+                for p in &req_perms {
+                    if !manifest_declares_permission(&ext.manifest, p) {
+                        return Err(format!("Optional permission not declared in manifest: {p}"));
                     }
                 }
-                for o in args["origins"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                    if ext.optional_granted.insert(o.to_string()) {
-                        added_origins.push(o.to_string());
+                for o in &req_origins {
+                    if !manifest_declares_origin(&ext.manifest, o) {
+                        return Err(format!("Optional permission not declared in manifest: {o}"));
                     }
                 }
-                if !added_perms.is_empty() || !added_origins.is_empty() {
-                    save_optional_permissions(&data_dir, ext_id, &ext.optional_granted);
-                    emit_host(HostCmd::PermissionsChanged {
+                let has_p = req_perms
+                    .iter()
+                    .all(|p| ext.permissions.iter().any(|h| h == p) || ext.optional_granted.contains(p));
+                let has_o = req_origins.iter().all(|o| {
+                    ext.permissions.iter().any(|h| origin_pattern_covered(h, o))
+                        || ext.optional_granted.iter().any(|h| origin_pattern_covered(h, o))
+                });
+                if has_p && has_o {
+                    return Ok(Some(Value::Bool(true)));
+                }
+                if reply_id != 0 {
+                    emit_host(HostCmd::PermissionsRequest {
                         ext_id: ext_id.into(),
-                        added: true,
-                        permissions: json!({ "permissions": added_perms, "origins": added_origins }),
+                        ext_name: ext.name.clone(),
+                        permissions: req_perms,
+                        origins: req_origins,
+                        reply_id,
                     });
+                    return Ok(None);
                 }
+                apply_granted_permissions(ext, &data_dir, ext_id, &req_perms, &req_origins, emit_host);
                 Ok(Value::Bool(true))
             }
             "permissions.remove" => {
@@ -3554,7 +3639,14 @@ fn extract_bg_page_scripts(html: &str, base_dir: &str) -> Vec<String> {
     out
 }
 
-fn load_ext_from_dir(id: &str, dir: &Path, data_dir: &Path, locale: &str, on: bool) -> Result<LoadedExt, String> {
+fn load_ext_from_dir(
+    id: &str,
+    dir: &Path,
+    data_dir: &Path,
+    locale: &str,
+    on: bool,
+    storage_db: Option<&OriginKvDb>,
+) -> Result<LoadedExt, String> {
     let manifest_raw = std::fs::read(dir.join("manifest.json")).map_err(|e| e.to_string())?;
     let mut manifest: Value = serde_json::from_slice(manifest_raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&manifest_raw)).map_err(|e| e.to_string())?;
     let mv = manifest["manifest_version"].as_u64().unwrap_or(0);
@@ -3705,15 +3797,13 @@ fn load_ext_from_dir(id: &str, dir: &Path, data_dir: &Path, locale: &str, on: bo
     if let Some(default_path) = manifest["side_panel"]["default_path"].as_str().filter(|s| !s.is_empty()) {
         side_panel_options.insert(None, json!({ "path": default_path, "enabled": true }));
     }
-    #[cfg(test)]
-    let name = manifest["name"].as_str().unwrap_or(id).to_string();
+    let name = manifest["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(id).to_string();
 
     Ok(LoadedExt {
         id: id.into(),
         dir: dir.to_path_buf(),
         on,
         manifest: manifest.clone(),
-        #[cfg(test)]
         name,
         options_page,
         popup_page: popup_page.clone(),
@@ -3733,7 +3823,7 @@ fn load_ext_from_dir(id: &str, dir: &Path, data_dir: &Path, locale: &str, on: bo
         dnr_dynamic: load_dnr_dynamic(data_dir, id),
         dnr_session: Vec::new(),
         locales,
-        storage: load_storage(data_dir, id),
+        storage: load_storage(data_dir, id, storage_db),
         alarms: HashMap::new(),
         action: ActionState {
             popup: popup_page,
@@ -3940,14 +4030,77 @@ fn save_installed_versions(data_dir: &Path, versions: &HashMap<String, String>) 
     }
 }
 
-fn load_storage(data_dir: &Path, id: &str) -> ExtStorage {
-    std::fs::read(ext_data_dir(data_dir).join(format!("{id}.storage.json")))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+fn storage_scope(ext_id: &str, area: &str) -> String {
+    let norm = if area == "sync" { "sync" } else { "local" };
+    format!("{ext_id}:{norm}")
+}
+
+fn load_legacy_storage(data_dir: &Path, id: &str) -> Option<ExtStorage> {
+    if data_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let bytes = std::fs::read(ext_data_dir(data_dir).join(format!("{id}.storage.json"))).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn serialize_storage_entries(map: &BTreeMap<String, Value>) -> Vec<(String, String)> {
+    map.iter()
+        .filter_map(|(k, v)| serde_json::to_string(v).ok().map(|s| (k.clone(), s)))
+        .collect()
+}
+
+fn load_storage(data_dir: &Path, id: &str, db: Option<&OriginKvDb>) -> ExtStorage {
+    if let Some(kv) = db {
+        if let Ok(all) = kv.load_all() {
+            let local_scope = storage_scope(id, "local");
+            let sync_scope = storage_scope(id, "sync");
+            let mut local = BTreeMap::new();
+            if let Some(entries) = all.get(&local_scope) {
+                for (k, raw) in entries {
+                    if let Ok(v) = serde_json::from_str::<Value>(raw) {
+                        local.insert(k.clone(), v);
+                    }
+                }
+            }
+            let mut sync = BTreeMap::new();
+            if let Some(entries) = all.get(&sync_scope) {
+                for (k, raw) in entries {
+                    if let Ok(v) = serde_json::from_str::<Value>(raw) {
+                        sync.insert(k.clone(), v);
+                    }
+                }
+            }
+            if !local.is_empty() || !sync.is_empty() {
+                return ExtStorage {
+                    local,
+                    sync,
+                    session: BTreeMap::new(),
+                };
+            }
+            if let Some(legacy) = load_legacy_storage(data_dir, id) {
+                let local_pairs = serialize_storage_entries(&legacy.local);
+                let sync_pairs = serialize_storage_entries(&legacy.sync);
+                let local_ok = kv.set_batch(&local_scope, &local_pairs).is_ok();
+                let sync_ok = kv.set_batch(&sync_scope, &sync_pairs).is_ok();
+                if local_ok && sync_ok {
+                    let _ = std::fs::remove_file(ext_data_dir(data_dir).join(format!("{id}.storage.json")));
+                }
+                return ExtStorage {
+                    local: legacy.local,
+                    sync: legacy.sync,
+                    session: BTreeMap::new(),
+                };
+            }
+            return ExtStorage::default();
+        }
+    }
+    load_legacy_storage(data_dir, id).unwrap_or_default()
 }
 
 fn save_storage(data_dir: &Path, id: &str, storage: &ExtStorage) {
+    if data_dir.as_os_str().is_empty() {
+        return;
+    }
     let dir = ext_data_dir(data_dir);
     let _ = std::fs::create_dir_all(&dir);
     let tmp = dir.join(format!("{id}.storage.tmp"));
@@ -4061,6 +4214,111 @@ fn save_optional_permissions(data_dir: &Path, id: &str, perms: &HashSet<String>)
     list.sort();
     if let Ok(bytes) = serde_json::to_vec(&list) {
         let _ = std::fs::write(dir.join(format!("{id}.permissions.json")), bytes);
+    }
+}
+
+fn is_host_pattern(s: &str) -> bool {
+    s == "<all_urls>" || s.contains("://")
+}
+
+fn origin_pattern_covered(declared: &str, requested: &str) -> bool {
+    if declared == requested {
+        return true;
+    }
+    if declared == "<all_urls>" {
+        return requested == "<all_urls>"
+            || requested.starts_with("*://")
+            || requested.starts_with("http://")
+            || requested.starts_with("https://")
+            || requested.starts_with("file://")
+            || requested.starts_with("ftp://");
+    }
+    if match_pattern(declared, requested) {
+        return true;
+    }
+    let (Some(d_rest), Some(r_rest)) = (declared.strip_prefix("*://"), requested.strip_prefix("*://")) else {
+        return false;
+    };
+    match_pattern(&format!("https://{d_rest}"), &format!("https://{r_rest}"))
+}
+
+fn manifest_declares_permission(manifest: &Value, perm: &str) -> bool {
+    for key in ["optional_permissions", "permissions"] {
+        if manifest[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|d| d == perm)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn manifest_declares_origin(manifest: &Value, origin: &str) -> bool {
+    if !is_host_pattern(origin) {
+        return false;
+    }
+    for key in ["optional_host_permissions", "host_permissions"] {
+        if manifest[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|d| origin_pattern_covered(d, origin))
+        {
+            return true;
+        }
+    }
+    for key in ["optional_permissions", "permissions"] {
+        if manifest[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|d| is_host_pattern(d))
+            .any(|d| origin_pattern_covered(d, origin))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn apply_granted_permissions(
+    ext: &mut LoadedExt,
+    data_dir: &Path,
+    ext_id: &str,
+    permissions: &[String],
+    origins: &[String],
+    emit_host: &mut dyn FnMut(HostCmd),
+) {
+    let mut added_perms = Vec::new();
+    let mut added_origins = Vec::new();
+    for p in permissions {
+        if !UNSUPPORTED_APIS.contains(&p.as_str())
+            && !ext.permissions.iter().any(|h| h == p)
+            && ext.optional_granted.insert(p.clone())
+        {
+            added_perms.push(p.clone());
+        }
+    }
+    for o in origins {
+        if !ext.permissions.iter().any(|h| origin_pattern_covered(h, o))
+            && ext.optional_granted.insert(o.clone())
+        {
+            added_origins.push(o.clone());
+        }
+    }
+    if !added_perms.is_empty() || !added_origins.is_empty() {
+        save_optional_permissions(data_dir, ext_id, &ext.optional_granted);
+        emit_host(HostCmd::PermissionsChanged {
+            ext_id: ext_id.into(),
+            added: true,
+            permissions: json!({ "permissions": added_perms, "origins": added_origins }),
+        });
     }
 }
 
@@ -5850,7 +6108,7 @@ mod tests {
         std::fs::create_dir_all(&ext_dir).unwrap();
         std::fs::write(
             ext_dir.join("manifest.json"),
-            r#"{"manifest_version":3,"name":"W1C","version":"1.0","action":{"default_title":"DefTitle"}}"#,
+            r#"{"manifest_version":3,"name":"W1C","version":"1.0","optional_permissions":["bookmarks"],"optional_host_permissions":["https://*.example.com/*"],"action":{"default_title":"DefTitle"}}"#,
         ).unwrap();
 
         let rt = ExtRuntime::new(tmp.clone(), "vi-VN", CookieJar::new(None));
@@ -6368,7 +6626,7 @@ mod tests {
 
         std::fs::write(
             ext_mv3.join("manifest.json"),
-            r#"{"manifest_version":3,"name":"H3","version":"1.0","permissions":["storage","contextMenus"],"host_permissions":["https://api.example.com/*"]}"#,
+            r#"{"manifest_version":3,"name":"H3","version":"1.0","permissions":["storage","contextMenus"],"host_permissions":["https://api.example.com/*"],"optional_host_permissions":["*://dyn.example/*"]}"#,
         ).unwrap();
         std::fs::write(
             ext_mv2.join("manifest.json"),
@@ -7046,6 +7304,227 @@ mod tests {
         assert_eq!(sub_idle.len(), 1);
         assert_eq!(sub_idle[0].world, "USER_SCRIPT:u_af");
         assert_eq!(sub_idle[0].js, vec!["globalThis.usAf = 1;"]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase4a_ext_storage_sqlite_wal_persistence_and_permissions_request_prompt() {
+        let tmp = std::env::temp_dir().join(format!("madify-p4a-ext-{}", std::process::id()));
+        let ext_dir = tmp.join("ext_p4a");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{
+                "manifest_version": 3,
+                "name": "Phase4A Ext",
+                "version": "1.0",
+                "permissions": ["storage"],
+                "optional_permissions": ["bookmarks", "downloads"],
+                "optional_host_permissions": ["https://*.example.com/*"]
+            }"#,
+        )
+        .unwrap();
+
+        let data_dir = ext_data_dir(&tmp);
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let legacy_path = data_dir.join("ext_p4a.storage.json");
+        std::fs::write(
+            &legacy_path,
+            r#"{"local":{"legacy":"from_json"},"sync":{"s1":10}}"#,
+        )
+        .unwrap();
+
+        {
+            let rt1 = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+            rt1.sync(&[("ext_p4a".into(), ext_dir.clone(), true, false)]);
+            assert!(data_dir.join("ext_storage.sqlite").is_file());
+            assert!(!legacy_path.exists());
+            assert_eq!(
+                rt1.handle_rpc("ext_p4a", "storage.get", json!({"area":"local","keys":["legacy"]}), &mut |_| {}).unwrap(),
+                json!({"legacy": "from_json"})
+            );
+            assert_eq!(
+                rt1.handle_rpc("ext_p4a", "storage.get", json!({"area":"sync","keys":["s1"]}), &mut |_| {}).unwrap(),
+                json!({"s1": 10})
+            );
+
+            rt1.handle_rpc(
+                "ext_p4a",
+                "storage.set",
+                json!({"area":"local","items":{"a":1,"b":{"nested":true}}}),
+                &mut |_| {},
+            )
+            .unwrap();
+            rt1.handle_rpc(
+                "ext_p4a",
+                "storage.set",
+                json!({"area":"sync","items":{"s2":"ok"}}),
+                &mut |_| {},
+            )
+            .unwrap();
+            rt1.handle_rpc(
+                "ext_p4a",
+                "storage.remove",
+                json!({"area":"local","keys":["a"]}),
+                &mut |_| {},
+            )
+            .unwrap();
+        }
+
+        {
+            let rt2 = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+            rt2.sync(&[("ext_p4a".into(), ext_dir.clone(), true, false)]);
+            assert_eq!(
+                rt2.handle_rpc("ext_p4a", "storage.get", json!({"area":"local","keys":null}), &mut |_| {}).unwrap(),
+                json!({"legacy": "from_json", "b": {"nested": true}})
+            );
+            assert_eq!(
+                rt2.handle_rpc("ext_p4a", "storage.get", json!({"area":"sync","keys":null}), &mut |_| {}).unwrap(),
+                json!({"s1": 10, "s2": "ok"})
+            );
+
+            let kv = OriginKvDb::open(&data_dir.join("ext_storage.sqlite")).unwrap();
+            let rows = kv.load_all().unwrap();
+            assert_eq!(rows.get("ext_p4a:local").and_then(|m| m.get("legacy")).map(String::as_str), Some("\"from_json\""));
+            assert!(rows.get("ext_p4a:local").and_then(|m| m.get("a")).is_none());
+            assert_eq!(rows.get("ext_p4a:sync").and_then(|m| m.get("s2")).map(String::as_str), Some("\"ok\""));
+
+            rt2.handle_rpc("ext_p4a", "storage.clear", json!({"area":"local"}), &mut |_| {}).unwrap();
+        }
+
+        {
+            let rt3 = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+            rt3.sync(&[("ext_p4a".into(), ext_dir.clone(), true, false)]);
+            assert_eq!(
+                rt3.handle_rpc("ext_p4a", "storage.get", json!({"area":"local","keys":null}), &mut |_| {}).unwrap(),
+                json!({})
+            );
+            assert_eq!(
+                rt3.handle_rpc("ext_p4a", "storage.get", json!({"area":"sync","keys":null}), &mut |_| {}).unwrap(),
+                json!({"s1": 10, "s2": "ok"})
+            );
+
+            let mut cmds = Vec::new();
+            let err_p = rt3
+                .handle_rpc_with_reply(
+                    "ext_p4a",
+                    "permissions.request",
+                    json!({"permissions":["history"]}),
+                    None,
+                    101,
+                    &mut |c| cmds.push(c),
+                )
+                .unwrap_err();
+            assert!(err_p.contains("Optional permission not declared in manifest"));
+            assert!(cmds.is_empty());
+
+            let err_o = rt3
+                .handle_rpc_with_reply(
+                    "ext_p4a",
+                    "permissions.request",
+                    json!({"origins":["https://evil.test/*"]}),
+                    None,
+                    102,
+                    &mut |c| cmds.push(c),
+                )
+                .unwrap_err();
+            assert!(err_o.contains("Optional permission not declared in manifest"));
+            assert!(cmds.is_empty());
+
+            let already = rt3
+                .handle_rpc_with_reply(
+                    "ext_p4a",
+                    "permissions.request",
+                    json!({"permissions":["storage"]}),
+                    None,
+                    103,
+                    &mut |c| cmds.push(c),
+                )
+                .unwrap();
+            assert_eq!(already, Some(json!(true)));
+            assert!(cmds.is_empty());
+
+            let pending = rt3
+                .handle_rpc_with_reply(
+                    "ext_p4a",
+                    "permissions.request",
+                    json!({"permissions":["bookmarks"],"origins":["https://api.example.com/*"]}),
+                    None,
+                    104,
+                    &mut |c| cmds.push(c),
+                )
+                .unwrap();
+            assert_eq!(pending, None);
+            assert_eq!(cmds.len(), 1);
+            assert!(matches!(
+                &cmds[0],
+                HostCmd::PermissionsRequest { ext_id, ext_name, permissions, origins, reply_id: 104 }
+                if ext_id == "ext_p4a"
+                    && ext_name == "Phase4A Ext"
+                    && permissions == &vec!["bookmarks".to_string()]
+                    && origins == &vec!["https://api.example.com/*".to_string()]
+            ));
+            assert_eq!(
+                rt3.handle_rpc("ext_p4a", "permissions.contains", json!({"permissions":["bookmarks"],"origins":["https://api.example.com/v1"]}), &mut |_| {}).unwrap(),
+                json!(false)
+            );
+
+            let mut deny_cmds = Vec::new();
+            assert!(!rt3.commit_permissions_request(
+                "ext_p4a",
+                &["bookmarks".into()],
+                &["https://api.example.com/*".into()],
+                false,
+                &mut deny_cmds,
+            ));
+            assert!(deny_cmds.is_empty());
+            assert_eq!(
+                rt3.handle_rpc("ext_p4a", "permissions.contains", json!({"permissions":["bookmarks"]}), &mut |_| {}).unwrap(),
+                json!(false)
+            );
+
+            let mut grant_cmds = Vec::new();
+            assert!(rt3.commit_permissions_request(
+                "ext_p4a",
+                &["bookmarks".into()],
+                &["https://api.example.com/*".into()],
+                true,
+                &mut grant_cmds,
+            ));
+            assert!(grant_cmds.iter().any(|c| matches!(
+                c,
+                HostCmd::PermissionsChanged { ext_id, added: true, .. } if ext_id == "ext_p4a"
+            )));
+            assert_eq!(
+                rt3.handle_rpc("ext_p4a", "permissions.contains", json!({"permissions":["bookmarks"],"origins":["https://api.example.com/v1"]}), &mut |_| {}).unwrap(),
+                json!(true)
+            );
+
+            cmds.clear();
+            let re_req = rt3
+                .handle_rpc_with_reply(
+                    "ext_p4a",
+                    "permissions.request",
+                    json!({"permissions":["bookmarks"],"origins":["https://api.example.com/*"]}),
+                    None,
+                    105,
+                    &mut |c| cmds.push(c),
+                )
+                .unwrap();
+            assert_eq!(re_req, Some(json!(true)));
+            assert!(cmds.is_empty());
+        }
+
+        {
+            let rt4 = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
+            rt4.sync(&[("ext_p4a".into(), ext_dir, true, false)]);
+            assert_eq!(
+                rt4.handle_rpc("ext_p4a", "permissions.contains", json!({"permissions":["bookmarks"],"origins":["https://api.example.com/v1"]}), &mut |_| {}).unwrap(),
+                json!(true)
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

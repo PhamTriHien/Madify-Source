@@ -1,3 +1,4 @@
+pub mod compress;
 pub mod css;
 pub mod display_list;
 pub mod dom;
@@ -12,5 +13,7 @@ pub mod os_d2d;
 pub mod os_media;
 pub mod paint;
 pub mod regex;
+pub mod security;
+pub mod sqlite_store;
 pub mod url;
 pub mod worker_pool;

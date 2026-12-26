@@ -50,6 +50,7 @@ thread_local! {
     /// memintanya juga saat `APP` sedang dipinjam (kalau gagal, kotaknya jadi putih).
     pub static EDIT_COLORS: Cell<(COLORREF, COLORREF, HBRUSH)> =
         const { Cell::new((COLORREF(0), COLORREF(0), HBRUSH(std::ptr::null_mut()))) };
+    static PERM_CBT_HOOK: Cell<HHOOK> = const { Cell::new(HHOOK(std::ptr::null_mut())) };
 }
 
 pub const WM_DRAIN: u32 = WM_APP + 1;
@@ -272,6 +273,13 @@ pub enum Ev {
     MediaDlReady(crate::media::MediaItem),
     MediaProbeReady(u64, crate::media::MediaItem),
     ExtRpc(crate::web::ext_runtime::HostCmd),
+    ExtPermissionsDecision {
+        ext_id: String,
+        permissions: Vec<String>,
+        origins: Vec<String>,
+        reply_id: u64,
+        granted: bool,
+    },
     Print(u64),
     TranslatePage(u64),
     ExtCommand(bool, bool, bool, u32),
@@ -316,6 +324,13 @@ pub enum Modal {
     ConfirmQuit,
     ConfirmClearHistory,
     ConfirmClearData,
+    ExtPermissions {
+        ext_id: String,
+        ext_name: String,
+        permissions: Vec<String>,
+        origins: Vec<String>,
+        reply_id: u64,
+    },
     Private,
     Destroy,
 }
@@ -460,6 +475,14 @@ impl Fonts {
     }
 }
 
+struct PendingPermPrompt {
+    ext_id: String,
+    ext_name: String,
+    permissions: Vec<String>,
+    origins: Vec<String>,
+    reply_id: u64,
+}
+
 pub struct App {
     hwnd: HWND,
     pub edit: HWND,
@@ -584,6 +607,8 @@ pub struct App {
     tr_rx: std::sync::mpsc::Receiver<(u64, String)>,
     media_tx: std::sync::mpsc::Sender<(u64, Option<String>, Vec<crate::media::MediaItem>)>,
     media_rx: std::sync::mpsc::Receiver<(u64, Option<String>, Vec<crate::media::MediaItem>)>,
+    perm_prompt_active: bool,
+    pending_perm_prompts: VecDeque<PendingPermPrompt>,
 }
 
 pub fn post(ev: Ev) {
@@ -839,6 +864,8 @@ impl App {
             tr_rx,
             media_tx,
             media_rx,
+            perm_prompt_active: false,
+            pending_perm_prompts: VecDeque::new(),
         };
         if app.ensure_mark_ids() && had_marks_file {
             app.save_marks();
@@ -1162,6 +1189,7 @@ impl App {
         self.ext_pop = None;
         self.ext_synced = false;
         self.page_full = false;
+        self.deny_pending_ext_permissions();
         engine::shutdown();
         self.env = None;
         self.env_creating = true;
@@ -1366,6 +1394,7 @@ impl App {
         if self.dl_busy(None) {
             self.modals.push(Modal::ConfirmQuit);
         } else {
+            self.deny_pending_ext_permissions();
             self.dl_guard(None);
             self.save_all();
             self.modals.push(Modal::Destroy);
@@ -2035,6 +2064,21 @@ impl App {
             Ev::Ext(e) => self.ext_event(e),
             Ev::ExtMsg => self.ext_msg(),
             Ev::ExtRpc(cmd) => self.handle_ext_rpc(cmd),
+            Ev::ExtPermissionsDecision { ext_id, permissions, origins, reply_id, granted } => {
+                self.finish_ext_permissions(&ext_id, &permissions, &origins, reply_id, granted);
+                if let Some(next) = self.pending_perm_prompts.pop_front() {
+                    self.modals.push(Modal::ExtPermissions {
+                        ext_id: next.ext_id,
+                        ext_name: next.ext_name,
+                        permissions: next.permissions,
+                        origins: next.origins,
+                        reply_id: next.reply_id,
+                    });
+                } else {
+                    self.perm_prompt_active = false;
+                }
+                paint = false;
+            }
             Ev::Print(id) => {
                 if let Some(v) = self.index(id).and_then(|i| self.tabs[i].view.as_ref()) {
                     v.print();
@@ -2431,6 +2475,7 @@ impl App {
             }
             Ev::PickImage => self.modals.push(Modal::PickImage),
             Ev::ForceQuit => {
+                self.deny_pending_ext_permissions();
                 self.dl_guard(None);
                 self.save_all();
                 self.modals.push(Modal::Destroy);
@@ -2614,6 +2659,35 @@ impl App {
             })
             .collect();
         env.ext.sync_history(items);
+    }
+
+    fn finish_ext_permissions(
+        &mut self,
+        ext_id: &str,
+        permissions: &[String],
+        origins: &[String],
+        reply_id: u64,
+        granted: bool,
+    ) {
+        let mut follow_cmds = Vec::new();
+        let ok = if let Some(env) = &self.env {
+            env.ext.commit_permissions_request(ext_id, permissions, origins, granted, &mut follow_cmds)
+        } else {
+            false
+        };
+        for follow in follow_cmds {
+            self.handle_ext_rpc(follow);
+        }
+        if reply_id != 0 {
+            engine::resolve_host_rpc_reply(reply_id, Ok(serde_json::json!(ok)));
+        }
+    }
+
+    fn deny_pending_ext_permissions(&mut self) {
+        let pending: Vec<PendingPermPrompt> = self.pending_perm_prompts.drain(..).collect();
+        for req in pending {
+            self.finish_ext_permissions(&req.ext_id, &req.permissions, &req.origins, req.reply_id, false);
+        }
     }
 
     fn handle_ext_rpc(&mut self, cmd: crate::web::ext_runtime::HostCmd) {
@@ -3065,6 +3139,41 @@ impl App {
             }
             HostCmd::PermissionsChanged { ext_id, added, permissions } => {
                 engine::broadcast_permissions_changed(&ext_id, added, &permissions);
+            }
+            HostCmd::PermissionsRequest { ext_id, ext_name, permissions, origins, reply_id } => {
+                if self.env.is_none() {
+                    if reply_id != 0 {
+                        engine::resolve_host_rpc_reply(reply_id, Ok(serde_json::json!(false)));
+                    }
+                    return;
+                }
+                let display_name = if !ext_name.trim().is_empty() {
+                    ext_name
+                } else {
+                    self.exts
+                        .iter()
+                        .find(|e| e.id == ext_id && !e.gone && !e.info.name.trim().is_empty())
+                        .map(|e| e.info.name.clone())
+                        .unwrap_or_else(|| ext_id.clone())
+                };
+                if self.perm_prompt_active {
+                    self.pending_perm_prompts.push_back(PendingPermPrompt {
+                        ext_id,
+                        ext_name: display_name,
+                        permissions,
+                        origins,
+                        reply_id,
+                    });
+                } else {
+                    self.perm_prompt_active = true;
+                    self.modals.push(Modal::ExtPermissions {
+                        ext_id,
+                        ext_name: display_name,
+                        permissions,
+                        origins,
+                        reply_id,
+                    });
+                }
             }
             HostCmd::Notify { title, message } => {
                 self.modals.push(Modal::Msg(format!("{title}\n\n{message}")));
@@ -3988,6 +4097,23 @@ fn run_modal(m: Modal) {
         Modal::Msg(t) => unsafe {
             MessageBoxW(Some(MAIN.get()), &HSTRING::from(t), w!("Madify"), MB_OK | MB_ICONINFORMATION);
         },
+        Modal::ExtPermissions { ext_id, ext_name, permissions, origins, reply_id } => {
+            let granted = prompt_ext_permissions(MAIN.get(), &ext_name, &ext_id, &permissions, &origins);
+            let alive = APP.with(|a| a.try_borrow().map_or(true, |g| g.is_some()));
+            if alive {
+                QUEUE.with_borrow_mut(|q| {
+                    q.push_front(Ev::ExtPermissionsDecision {
+                        ext_id,
+                        permissions,
+                        origins,
+                        reply_id,
+                        granted,
+                    });
+                });
+            } else if reply_id != 0 {
+                engine::resolve_host_rpc_reply(reply_id, Ok(serde_json::json!(false)));
+            }
+        }
         Modal::Private => {
             let r = std::env::current_exe().and_then(|e| {
                 // Jendela privat memakai pengaturan profil yang membukanya.
@@ -4002,6 +4128,150 @@ fn run_modal(m: Modal) {
             let _ = unsafe { DestroyWindow(MAIN.get()) };
         }
         _ => {}
+    }
+}
+
+fn describe_ext_permission(perm: &str) -> &str {
+    match perm {
+        "tabs" => "Read your open tabs",
+        "activeTab" => "Access the current tab when you use the extension",
+        "bookmarks" => "Read and change your bookmarks",
+        "history" => "Read and change your browsing history",
+        "downloads" => "Manage your downloads",
+        "cookies" => "Read and change site cookies",
+        "clipboardRead" => "Read data you copy and paste",
+        "clipboardWrite" => "Modify data you copy and paste",
+        "notifications" => "Display notifications",
+        "webNavigation" => "Monitor your browsing activity",
+        "scripting" => "Run scripts on pages you visit",
+        "webRequest" | "declarativeNetRequest" => "Inspect or modify network requests",
+        "tabCapture" => "Capture audio or video from the current tab",
+        "management" => "Manage your extensions",
+        "browsingData" => "Clear your browsing data",
+        "sessions" => "Access recently closed tabs",
+        "topSites" => "Read a list of your most frequently visited sites",
+        "nativeMessaging" => "Communicate with cooperating native applications",
+        "proxy" => "Control your proxy settings",
+        "debugger" => "Access and debug open pages",
+        "userScripts" => "Run custom scripts you add",
+        "privacy" => "Change your privacy settings",
+        "storage" => "Store extension data",
+        "contextMenus" => "Add items to the right-click menu",
+        "alarms" => "Schedule background tasks",
+        "offscreen" => "Run background helper pages",
+        other => other,
+    }
+}
+
+fn format_ext_permissions_prompt(
+    ext_name: &str,
+    ext_id: &str,
+    permissions: &[String],
+    origins: &[String],
+) -> String {
+    let name = if ext_name.trim().is_empty() { ext_id } else { ext_name.trim() };
+    let mut lines: Vec<String> = Vec::new();
+    let mut push_unique = |line: String| {
+        if !line.is_empty() && !lines.iter().any(|existing| existing == &line) {
+            lines.push(line);
+        }
+    };
+
+    let covers_all = origins.iter().any(|o| {
+        o == "<all_urls>"
+            || o.split_once("://").is_some_and(|(_, rest)| rest == "*" || rest.starts_with("*/"))
+    });
+    if covers_all {
+        push_unique("Read and change data on all websites you visit".to_string());
+    } else {
+        let mut sites: Vec<String> = Vec::new();
+        for origin in origins {
+            let site = origin
+                .split_once("://")
+                .and_then(|(_, rest)| rest.split('/').next())
+                .map(|host| host.trim_start_matches("*."))
+                .filter(|host| !host.is_empty())
+                .unwrap_or(origin.as_str())
+                .to_string();
+            if !sites.iter().any(|s| s == &site) {
+                sites.push(site);
+            }
+        }
+        const MAX_SITES: usize = 8;
+        for site in sites.iter().take(MAX_SITES) {
+            push_unique(format!("Read and change data on {site}"));
+        }
+        if sites.len() > MAX_SITES {
+            push_unique(format!("And {} more websites", sites.len() - MAX_SITES));
+        }
+    }
+
+    for perm in permissions {
+        let trimmed = perm.trim();
+        if !trimmed.is_empty() {
+            push_unique(describe_ext_permission(trimmed).to_string());
+        }
+    }
+
+    if lines.is_empty() {
+        return format!("Allow extension '{name}' to access additional permissions?");
+    }
+    let bullets = lines
+        .into_iter()
+        .map(|line| format!("\u{2022} {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("Allow extension '{name}' to access the following?\n\n{bullets}")
+}
+
+unsafe extern "system" fn ext_perm_cbt_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let hook = PERM_CBT_HOOK.get();
+    let next = (!hook.is_invalid()).then_some(hook);
+    if code == HCBT_ACTIVATE as i32 {
+        let dlg = HWND(wparam.0 as *mut _);
+        let mut cls = [0u16; 16];
+        let n = GetClassNameW(dlg, &mut cls);
+        if n > 0 && &cls[..n as usize] == w!("#32770").as_wide() {
+            let _ = SetDlgItemTextW(dlg, IDOK.0, w!("Allow"));
+            let _ = SetDlgItemTextW(dlg, IDCANCEL.0, w!("Deny"));
+            let res = CallNextHookEx(next, code, wparam, lparam);
+            PERM_CBT_HOOK.set(HHOOK(std::ptr::null_mut()));
+            if !hook.is_invalid() {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+            return res;
+        }
+    }
+    CallNextHookEx(next, code, wparam, lparam)
+}
+
+fn prompt_ext_permissions(
+    owner: HWND,
+    ext_name: &str,
+    ext_id: &str,
+    permissions: &[String],
+    origins: &[String],
+) -> bool {
+    unsafe {
+        if !IsWindow(Some(owner)).as_bool() {
+            return false;
+        }
+        let body = format_ext_permissions_prompt(ext_name, ext_id, permissions, origins);
+        let tid = windows::Win32::System::Threading::GetCurrentThreadId();
+        if let Ok(h) = SetWindowsHookExW(WH_CBT, Some(ext_perm_cbt_proc), None, tid) {
+            PERM_CBT_HOOK.set(h);
+        }
+        let res = MessageBoxW(
+            Some(owner),
+            &HSTRING::from(body),
+            w!("Permission Request"),
+            MB_OKCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+        );
+        let leftover = PERM_CBT_HOOK.replace(HHOOK(std::ptr::null_mut()));
+        if !leftover.is_invalid() {
+            let _ = UnhookWindowsHookEx(leftover);
+        }
+        res == IDOK
     }
 }
 
@@ -4072,5 +4342,26 @@ mod tests {
         assert!(Page::from_url("madify://pengaturan") == Page::Settings);
         assert!(Page::from_url("madify://ngawur") == Page::Home);
         assert_eq!(cr(0x112233).0, 0x332211);
+    }
+
+    #[test]
+    fn ext_permissions_prompt_format() {
+        let msg = format_ext_permissions_prompt(
+            "Reader",
+            "ext_1",
+            &["tabs".into(), "customPerm".into()],
+            &["https://*.example.com/*".into()],
+        );
+        assert!(msg.contains("Reader"));
+        assert!(msg.contains("example.com"));
+        assert!(msg.contains("Read your open tabs"));
+        assert!(msg.contains("customPerm"));
+
+        let fallback = format_ext_permissions_prompt("", "ext_fallback", &[], &["<all_urls>".into()]);
+        assert!(fallback.contains("ext_fallback"));
+        assert!(fallback.contains("all websites"));
+
+        let empty = format_ext_permissions_prompt("Helper", "ext_2", &[], &[]);
+        assert!(empty.contains("Helper"));
     }
 }

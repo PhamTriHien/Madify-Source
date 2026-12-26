@@ -13,6 +13,8 @@ use crate::web::ext_runtime::{ExtRuntime, HostCmd};
 use crate::web::html;
 use crate::web::net::{self, CookieJar, CredentialsMode, HttpRequest, HttpResponse, NetErr, RedirectMode, WsEvent};
 use crate::web::regex::{JsRegex, RegexFlags};
+use crate::web::security::{CspPolicySet, RequestMode};
+use crate::web::sqlite_store::{CacheStorageDb, CacheStorageEntry, IndexedDbStore, OriginKvDb};
 use crate::web::url::{b64_decode, b64_encode, encode_uri_component, parse_query, percent_decode, ParsedUrl};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
@@ -2068,6 +2070,7 @@ pub struct PendingFetch {
     pub body: Option<Vec<u8>>,
     pub redirect: RedirectMode,
     pub credentials: CredentialsMode,
+    pub mode: RequestMode,
 }
 
 #[derive(Clone, Debug)]
@@ -2093,10 +2096,37 @@ pub enum OutExtMsg {
 pub struct OriginStorage {
     data: Mutex<HashMap<String, BTreeMap<String, String>>>,
     file: Option<PathBuf>,
+    db: Option<OriginKvDb>,
 }
 
 impl OriginStorage {
     pub fn new(file: Option<PathBuf>) -> Arc<Self> {
+        if let Some(p) = file.as_ref() {
+            let sqlite_path = p.with_extension("sqlite");
+            let sqlite_existed = sqlite_path.exists();
+            if let Some(parent) = sqlite_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(kv_db) = OriginKvDb::open(&sqlite_path) {
+                let mut loaded = kv_db.load_all().unwrap_or_default();
+                if !sqlite_existed && loaded.is_empty() && p != &sqlite_path && p.exists() {
+                    if let Ok(s) = std::fs::read_to_string(p) {
+                        if let Ok(legacy) = serde_json::from_str::<HashMap<String, BTreeMap<String, String>>>(&s) {
+                            for (scope, kvs) in &legacy {
+                                let batch: Vec<(String, String)> = kvs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                                let _ = kv_db.set_batch(scope, &batch);
+                            }
+                            loaded = legacy;
+                        }
+                    }
+                }
+                return Arc::new(Self {
+                    data: Mutex::new(loaded),
+                    file,
+                    db: Some(kv_db),
+                });
+            }
+        }
         let loaded = file
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -2105,6 +2135,7 @@ impl OriginStorage {
         Arc::new(Self {
             data: Mutex::new(loaded),
             file,
+            db: None,
         })
     }
 
@@ -2123,6 +2154,14 @@ impl OriginStorage {
 
     pub fn clear(&self) {
         let mut g = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(db) = &self.db {
+            let scopes: Vec<String> = g.keys().cloned().collect();
+            for scope in scopes {
+                let _ = db.clear_scope(&scope);
+            }
+            g.clear();
+            return;
+        }
         g.clear();
         if let Some(path) = &self.file {
             if let Some(parent) = path.parent() {
@@ -2141,8 +2180,13 @@ impl OriginStorage {
 
     fn set(&self, origin: &str, key: String, val: String) {
         let mut g = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(db) = &self.db {
+            let _ = db.set(origin, &key, &val);
+        }
         g.entry(origin.to_string()).or_default().insert(key, val);
-        self.save_locked(&g);
+        if self.db.is_none() {
+            self.save_locked(&g);
+        }
     }
 
     fn remove(&self, origin: &str, key: &str) {
@@ -2150,14 +2194,22 @@ impl OriginStorage {
         if let Some(m) = g.get_mut(origin) {
             m.remove(key);
             if m.is_empty() { g.remove(origin); }
-            self.save_locked(&g);
+            if let Some(db) = &self.db {
+                let _ = db.remove(origin, key);
+            } else {
+                self.save_locked(&g);
+            }
         }
     }
 
     fn clear_origin(&self, origin: &str) {
         let mut g = self.data.lock().unwrap_or_else(|e| e.into_inner());
         if g.remove(origin).is_some() {
-            self.save_locked(&g);
+            if let Some(db) = &self.db {
+                let _ = db.clear_scope(origin);
+            } else {
+                self.save_locked(&g);
+            }
         }
     }
 
@@ -3307,6 +3359,9 @@ pub struct JsCtx {
     pub jar: Option<Arc<CookieJar>>,
     pub local_storage: Arc<OriginStorage>,
     pub session_storage: Arc<OriginStorage>,
+    pub indexed_db: Arc<IndexedDbStore>,
+    pub cache_storage: Arc<CacheStorageDb>,
+    pub csp: Option<CspPolicySet>,
     pub host_cmds: Vec<HostCmd>,
     pub logs: Vec<String>,
     pub nav_request: Option<String>,
@@ -3414,6 +3469,7 @@ impl JsCtx {
         self.blob_urls.clear();
         self.history_stack.clear();
         self.eval_fn = None;
+        self.csp = None;
         self.vm_runtime = None;
     }
     fn new_promise(&self) -> PromiseHandle {
@@ -3631,6 +3687,9 @@ impl JsEngine {
             jar: None,
             local_storage: local_storage.unwrap_or_else(|| OriginStorage::new(None)),
             session_storage: session_storage.unwrap_or_else(|| OriginStorage::new(None)),
+            indexed_db: Arc::new(IndexedDbStore::open_in_memory().expect("in-memory IndexedDbStore")),
+            cache_storage: Arc::new(CacheStorageDb::open_in_memory().expect("in-memory CacheStorageDb")),
+            csp: None,
             host_cmds: Vec::new(),
             logs: Vec::new(),
             nav_request: None,
@@ -3709,6 +3768,9 @@ impl JsEngine {
     pub fn set_cookie_jar(&mut self, jar: Arc<CookieJar>) { self.ctx.jar = Some(jar); }
     pub fn set_local_storage(&mut self, store: Arc<OriginStorage>) { self.ctx.local_storage = store; }
     pub fn set_session_storage(&mut self, store: Arc<OriginStorage>) { self.ctx.session_storage = store; }
+    pub fn set_indexed_db(&mut self, store: Arc<IndexedDbStore>) { self.ctx.indexed_db = store; }
+    pub fn set_cache_storage(&mut self, store: Arc<CacheStorageDb>) { self.ctx.cache_storage = store; }
+    pub fn set_csp(&mut self, csp: CspPolicySet) { self.ctx.csp = Some(csp); }
     pub fn set_layout_bridge(&mut self, bridge: Rc<RefCell<LayoutBridge>>) { self.ctx.layout_bridge = Some(bridge); }
     pub fn set_shared_mutation_pump(&mut self, on: bool) { self.ctx.shared_mutation_pump = on; }
     pub fn has_mutation_observers(&self) -> bool { self.ctx.mutation_observers.values().any(|e| e.active) }
@@ -5764,7 +5826,9 @@ fn consume_response_body(ctx: &mut JsCtx, resp_o: &Rc<RefCell<JsObject>>) -> boo
 }
 
 fn make_response_obj(resp: HttpResponse, protos: &Intrinsics) -> JsVal {
-    let ok = (200..300).contains(&resp.status);
+    let is_opaque = resp.status == 0;
+    let ok = !is_opaque && (200..300).contains(&resp.status);
+    let resp_type = if is_opaque { "opaque" } else { "basic" };
     let url_s = resp.final_url.clone();
     let status = resp.status as f64;
     let status_text = resp.status_text.clone();
@@ -5782,7 +5846,7 @@ fn make_response_obj(resp: HttpResponse, protos: &Intrinsics) -> JsVal {
         p.props.insert("url".into(), JsVal::Str(url_s));
         p.props.insert("redirected".into(), JsVal::Bool(redirected));
         p.props.insert("headers".into(), headers_obj);
-        p.props.insert("type".into(), JsVal::Str("basic".into()));
+        p.props.insert("type".into(), JsVal::Str(resp_type.into()));
         p.props.insert("bodyUsed".into(), JsVal::Bool(false));
         p.getters.insert("body".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
             let Some(resp_o) = o_weak.upgrade() else {
@@ -5958,6 +6022,992 @@ fn make_origin_storage_obj(proto: Rc<RefCell<JsObject>>, is_local: bool) -> JsVa
             let store = if is_local { &c.local_storage } else { &c.session_storage };
             Ok(JsVal::Num(store.len(&origin) as f64))
         }))));
+    }
+    JsVal::Obj(o)
+}
+
+const IDB_SCHEMA_DB_NAME: &str = "__madify_idb_schema__";
+
+fn current_storage_origin(ctx: &JsCtx) -> String {
+    ParsedUrl::parse(&ctx.page_url).map(|u| u.origin()).unwrap_or_default()
+}
+
+fn idb_extract_key_path(val: &Value, path: &str) -> Option<Value> {
+    let mut cur = val;
+    for seg in path.split('.') {
+        let Value::Object(map) = cur else { return None };
+        cur = map.get(seg)?;
+    }
+    if cur.is_null() { None } else { Some(cur.clone()) }
+}
+
+fn idb_inject_key_path(val: &mut Value, path: &str, key_val: Value) {
+    let segs: Vec<&str> = path.split('.').collect();
+    if segs.is_empty() {
+        return;
+    }
+    let mut cur = val;
+    for seg in &segs[..segs.len() - 1] {
+        let Value::Object(map) = cur else { return };
+        cur = map
+            .entry((*seg).to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    }
+    if let Value::Object(map) = cur {
+        map.insert(segs[segs.len() - 1].to_string(), key_val);
+    }
+}
+
+fn idb_key_rank(v: &Value) -> u8 {
+    match v {
+        Value::Number(_) => 0,
+        Value::String(_) => 1,
+        Value::Array(_) => 2,
+        _ => 3,
+    }
+}
+
+fn idb_cmp_json_key(a: &Value, b: &Value) -> std::cmp::Ordering {
+    let ra = idb_key_rank(a);
+    let rb = idb_key_rank(b);
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
+    match (a, b) {
+        (Value::Number(na), Value::Number(nb)) => {
+            na.as_f64().unwrap_or(0.0).total_cmp(&nb.as_f64().unwrap_or(0.0))
+        }
+        (Value::String(sa), Value::String(sb)) => sa.cmp(sb),
+        (Value::Array(aa), Value::Array(ab)) => {
+            for (xa, xb) in aa.iter().zip(ab.iter()) {
+                let ord = idb_cmp_json_key(xa, xb);
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            aa.len().cmp(&ab.len())
+        }
+        _ => a.to_string().cmp(&b.to_string()),
+    }
+}
+
+fn idb_load_store_meta(
+    store: &IndexedDbStore,
+    origin: &str,
+    db_name: &str,
+    store_name: &str,
+) -> (Option<String>, bool) {
+    let key_json = serde_json::to_string(store_name).unwrap_or_default();
+    let Ok(Some(raw)) = store.get(origin, IDB_SCHEMA_DB_NAME, db_name, &key_json) else {
+        return (None, false);
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+        return (None, false);
+    };
+    let key_path = map
+        .get("keyPath")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let auto_inc = map
+        .get("autoIncrement")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    (key_path, auto_inc)
+}
+
+fn idb_save_store_meta(
+    store: &IndexedDbStore,
+    origin: &str,
+    db_name: &str,
+    store_name: &str,
+    key_path: Option<&str>,
+    auto_inc: bool,
+) {
+    let key_json = serde_json::to_string(store_name).unwrap_or_default();
+    let meta = json!({
+        "keyPath": key_path,
+        "autoIncrement": auto_inc,
+    })
+    .to_string();
+    let _ = store.put(origin, IDB_SCHEMA_DB_NAME, db_name, Some(&key_json), &meta);
+}
+
+fn make_idb_string_list(names: Vec<String>) -> JsVal {
+    let elems: Vec<JsVal> = names.iter().cloned().map(JsVal::Str).collect();
+    let arr = JsArray::from_vec(elems);
+    let names_rc = Rc::new(names);
+    let n1 = names_rc.clone();
+    arr.borrow_mut().set_prop("contains".into(), nf(move |_, _, a| {
+        let target = a.first().map(JsVal::to_str_val).unwrap_or_default();
+        Ok(JsVal::Bool(n1.iter().any(|s| s == &target)))
+    }));
+    let n2 = names_rc;
+    arr.borrow_mut().set_prop("item".into(), nf(move |_, _, a| {
+        let idx = a.first().map_or(0.0, JsVal::to_num);
+        if !idx.is_finite() || idx < 0.0 {
+            return Ok(JsVal::Null);
+        }
+        Ok(n2.get(idx as usize).cloned().map(JsVal::Str).unwrap_or(JsVal::Null))
+    }));
+    JsVal::Arr(arr)
+}
+
+#[derive(Clone)]
+struct IdbTxTrack {
+    tx: Rc<RefCell<JsObject>>,
+    pending: Rc<Cell<usize>>,
+    completed: Rc<Cell<bool>>,
+}
+
+fn make_idb_event(
+    protos: &Intrinsics,
+    ev_type: &str,
+    target: &Rc<RefCell<JsObject>>,
+    versions: Option<(u64, u64)>,
+) -> JsVal {
+    let ev = JsObject::with_proto(protos.event_proto.clone());
+    {
+        let mut g = ev.borrow_mut();
+        g.props.insert("type".into(), JsVal::Str(ev_type.into()));
+        g.props.insert("target".into(), JsVal::Obj(target.clone()));
+        g.props.insert("currentTarget".into(), JsVal::Obj(target.clone()));
+        g.props.insert("bubbles".into(), JsVal::Bool(false));
+        g.props.insert("cancelable".into(), JsVal::Bool(false));
+        g.props.insert("defaultPrevented".into(), JsVal::Bool(false));
+        if let Some((old_v, new_v)) = versions {
+            g.props.insert("oldVersion".into(), JsVal::Num(old_v as f64));
+            g.props.insert("newVersion".into(), JsVal::Num(new_v as f64));
+        }
+    }
+    JsVal::Obj(ev)
+}
+
+fn make_idb_request(
+    protos: &Intrinsics,
+    source: JsVal,
+    tx: JsVal,
+    is_open_req: bool,
+) -> Rc<RefCell<JsObject>> {
+    let req = JsObject::with_proto(protos.event_target_proto.clone());
+    {
+        let mut g = req.borrow_mut();
+        g.props.insert("result".into(), JsVal::Undef);
+        g.props.insert("error".into(), JsVal::Null);
+        g.props.insert("readyState".into(), JsVal::Str("pending".into()));
+        g.props.insert("source".into(), source);
+        g.props.insert("transaction".into(), tx);
+        g.props.insert("onsuccess".into(), JsVal::Null);
+        g.props.insert("onerror".into(), JsVal::Null);
+        if is_open_req {
+            g.props.insert("onupgradeneeded".into(), JsVal::Null);
+            g.props.insert("onblocked".into(), JsVal::Null);
+        }
+    }
+    req
+}
+
+fn finish_idb_request(
+    ctx: &mut JsCtx,
+    req: &Rc<RefCell<JsObject>>,
+    outcome: Result<JsVal, (&str, String)>,
+    tx_track: Option<&IdbTxTrack>,
+) {
+    match outcome {
+        Ok(val) => {
+            {
+                let mut g = req.borrow_mut();
+                g.props.insert("result".into(), val);
+                g.props.insert("error".into(), JsVal::Null);
+                g.props.insert("readyState".into(), JsVal::Str("done".into()));
+            }
+            let ev = make_idb_event(&ctx.protos, "success", req, None);
+            fire_obj_event(ctx, req, "success", ev);
+        }
+        Err((kind, msg)) => {
+            let err = make_error_obj_with_proto(ctx.protos.error_proto.clone(), kind, &msg);
+            {
+                let mut g = req.borrow_mut();
+                g.props.insert("error".into(), err);
+                g.props.insert("readyState".into(), JsVal::Str("done".into()));
+            }
+            let ev = make_idb_event(&ctx.protos, "error", req, None);
+            fire_obj_event(ctx, req, "error", ev);
+        }
+    }
+    if let Some(tr) = tx_track {
+        let rem = tr.pending.get().saturating_sub(1);
+        tr.pending.set(rem);
+        if rem == 0 && !tr.completed.get() {
+            let tr_c = tr.clone();
+            ctx.microtasks.push_back(Microtask::Call {
+                func: nf(move |c2, _, _| {
+                    if tr_c.pending.get() == 0 && !tr_c.completed.replace(true) {
+                        let ev = make_idb_event(&c2.protos, "complete", &tr_c.tx, None);
+                        fire_obj_event(c2, &tr_c.tx, "complete", ev);
+                    }
+                    Ok(JsVal::Undef)
+                }),
+                this: JsVal::Undef,
+                args: Vec::new(),
+                next: None,
+            });
+        }
+    }
+}
+
+fn enqueue_idb_request<F>(
+    ctx: &mut JsCtx,
+    source: JsVal,
+    tx_track: Option<IdbTxTrack>,
+    work: F,
+) -> JsVal
+where
+    F: FnOnce(&mut JsCtx) -> Result<JsVal, (&'static str, String)> + 'static,
+{
+    let tx_val = tx_track
+        .as_ref()
+        .map(|t| JsVal::Obj(t.tx.clone()))
+        .unwrap_or(JsVal::Null);
+    if let Some(ref tr) = tx_track {
+        tr.pending.set(tr.pending.get() + 1);
+    }
+    let req = make_idb_request(&ctx.protos, source, tx_val, false);
+    let req_c = req.clone();
+    let work_cell = Rc::new(RefCell::new(Some(work)));
+    ctx.microtasks.push_back(Microtask::Call {
+        func: nf(move |c, _, _| {
+            if let Some(f) = work_cell.borrow_mut().take() {
+                let res = f(c);
+                finish_idb_request(c, &req_c, res, tx_track.as_ref());
+            }
+            Ok(JsVal::Undef)
+        }),
+        this: JsVal::Undef,
+        args: Vec::new(),
+        next: None,
+    });
+    JsVal::Obj(req)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn idb_store_write_req(
+    ctx: &mut JsCtx,
+    source: JsVal,
+    origin: String,
+    db_name: String,
+    store_name: String,
+    readwrite: bool,
+    key_path: Option<String>,
+    auto_inc: bool,
+    tx_track: Option<IdbTxTrack>,
+    args: Vec<JsVal>,
+    is_add: bool,
+) -> Result<JsVal, JsErr> {
+    if !readwrite {
+        return Err(JsErr::Throw(make_error_obj_with_proto(
+            ctx.protos.error_proto.clone(),
+            "ReadOnlyError",
+            "The transaction is read-only",
+        )));
+    }
+    let val = args.first().cloned().unwrap_or(JsVal::Undef);
+    let key_arg = args.get(1).filter(|v| !matches!(v, JsVal::Undef)).cloned();
+    let mut val_json = val.to_json();
+    let resolved_key = if let Some(k) = key_arg {
+        if key_path.is_some() {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                ctx.protos.error_proto.clone(),
+                "DataError",
+                "The object store uses in-line keys and the key parameter was provided",
+            )));
+        }
+        Some(serde_json::to_string(&k.to_json()).unwrap_or_else(|_| "null".into()))
+    } else if let Some(ref kp) = key_path {
+        if let Some(extracted) = idb_extract_key_path(&val_json, kp) {
+            Some(serde_json::to_string(&extracted).unwrap_or_else(|_| "null".into()))
+        } else if auto_inc {
+            None
+        } else {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                ctx.protos.error_proto.clone(),
+                "DataError",
+                "Evaluating the object store's key path did not yield a value",
+            )));
+        }
+    } else if auto_inc {
+        None
+    } else {
+        return Err(JsErr::Throw(make_error_obj_with_proto(
+            ctx.protos.error_proto.clone(),
+            "DataError",
+            "The object store uses out-of-line keys and has no key generator and the key parameter was not provided",
+        )));
+    };
+    Ok(enqueue_idb_request(ctx, source, tx_track, move |c2| {
+        let idb = c2.indexed_db.clone();
+        if is_add {
+            if let Some(ref k_json) = resolved_key {
+                match idb.get(&origin, &db_name, &store_name, k_json) {
+                    Ok(Some(_)) => {
+                        return Err(("ConstraintError", "Key already exists in the object store.".into()));
+                    }
+                    Ok(None) => {}
+                    Err(e) => return Err(("UnknownError", e)),
+                }
+            }
+        }
+        let val_str = serde_json::to_string(&val_json).unwrap_or_else(|_| "null".into());
+        let used_key = idb
+            .put(&origin, &db_name, &store_name, resolved_key.as_deref(), &val_str)
+            .map_err(|e| ("UnknownError", e))?;
+        if resolved_key.is_none() {
+            if let Some(ref kp) = key_path {
+                if let Ok(key_val) = serde_json::from_str::<Value>(&used_key) {
+                    idb_inject_key_path(&mut val_json, kp, key_val);
+                    let updated_str = serde_json::to_string(&val_json).unwrap_or(val_str);
+                    let _ = idb.put(&origin, &db_name, &store_name, Some(&used_key), &updated_str);
+                }
+            }
+        }
+        let key_js = serde_json::from_str::<Value>(&used_key)
+            .map(|v| JsVal::from_json_with_protos(&v, &c2.protos))
+            .unwrap_or_else(|_| JsVal::Str(used_key));
+        Ok(key_js)
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_idb_object_store_obj(
+    ctx: &JsCtx,
+    origin: String,
+    db_name: String,
+    store_name: String,
+    readwrite: bool,
+    key_path: Option<String>,
+    auto_inc: bool,
+    tx_track: Option<IdbTxTrack>,
+) -> JsVal {
+    let o = JsObject::with_proto(ctx.protos.object_proto.clone());
+    let tx_val = tx_track
+        .as_ref()
+        .map(|t| JsVal::Obj(t.tx.clone()))
+        .unwrap_or(JsVal::Null);
+    {
+        let mut g = o.borrow_mut();
+        g.props.insert("name".into(), JsVal::Str(store_name.clone()));
+        g.props.insert(
+            "keyPath".into(),
+            key_path.clone().map(JsVal::Str).unwrap_or(JsVal::Null),
+        );
+        g.props.insert("autoIncrement".into(), JsVal::Bool(auto_inc));
+        g.props.insert("transaction".into(), tx_val);
+
+        let (o1, d1, s1, kp1, tr1) = (origin.clone(), db_name.clone(), store_name.clone(), key_path.clone(), tx_track.clone());
+        g.props.insert("put".into(), nf(move |c, this, a| {
+            idb_store_write_req(c, this, o1.clone(), d1.clone(), s1.clone(), readwrite, kp1.clone(), auto_inc, tr1.clone(), a, false)
+        }));
+
+        let (o2, d2, s2, kp2, tr2) = (origin.clone(), db_name.clone(), store_name.clone(), key_path, tx_track.clone());
+        g.props.insert("add".into(), nf(move |c, this, a| {
+            idb_store_write_req(c, this, o2.clone(), d2.clone(), s2.clone(), readwrite, kp2.clone(), auto_inc, tr2.clone(), a, true)
+        }));
+
+        let (o3, d3, s3, tr3) = (origin.clone(), db_name.clone(), store_name.clone(), tx_track.clone());
+        g.props.insert("get".into(), nf(move |c, this, a| {
+            let key_json = serde_json::to_string(&a.first().cloned().unwrap_or(JsVal::Undef).to_json()).unwrap_or_else(|_| "null".into());
+            let (oo, dd, ss) = (o3.clone(), d3.clone(), s3.clone());
+            Ok(enqueue_idb_request(c, this, tr3.clone(), move |c2| {
+                match c2.indexed_db.get(&oo, &dd, &ss, &key_json) {
+                    Ok(Some(raw)) => {
+                        let val = serde_json::from_str::<Value>(&raw)
+                            .map(|v| JsVal::from_json_with_protos(&v, &c2.protos))
+                            .unwrap_or(JsVal::Undef);
+                        Ok(val)
+                    }
+                    Ok(None) => Ok(JsVal::Undef),
+                    Err(e) => Err(("UnknownError", e)),
+                }
+            }))
+        }));
+
+        let (o4, d4, s4, tr4) = (origin.clone(), db_name.clone(), store_name.clone(), tx_track.clone());
+        g.props.insert("delete".into(), nf(move |c, this, a| {
+            if !readwrite {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "ReadOnlyError",
+                    "The transaction is read-only",
+                )));
+            }
+            let key_json = serde_json::to_string(&a.first().cloned().unwrap_or(JsVal::Undef).to_json()).unwrap_or_else(|_| "null".into());
+            let (oo, dd, ss) = (o4.clone(), d4.clone(), s4.clone());
+            Ok(enqueue_idb_request(c, this, tr4.clone(), move |c2| {
+                c2.indexed_db
+                    .delete(&oo, &dd, &ss, &key_json)
+                    .map(|()| JsVal::Undef)
+                    .map_err(|e| ("UnknownError", e))
+            }))
+        }));
+
+        let (o5, d5, s5, tr5) = (origin.clone(), db_name.clone(), store_name.clone(), tx_track.clone());
+        g.props.insert("clear".into(), nf(move |c, this, _| {
+            if !readwrite {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "ReadOnlyError",
+                    "The transaction is read-only",
+                )));
+            }
+            let (oo, dd, ss) = (o5.clone(), d5.clone(), s5.clone());
+            Ok(enqueue_idb_request(c, this, tr5.clone(), move |c2| {
+                c2.indexed_db
+                    .clear(&oo, &dd, &ss)
+                    .map(|()| JsVal::Undef)
+                    .map_err(|e| ("UnknownError", e))
+            }))
+        }));
+
+        let (o6, d6, s6, tr6) = (origin.clone(), db_name.clone(), store_name.clone(), tx_track.clone());
+        g.props.insert("getAll".into(), nf(move |c, this, _| {
+            let (oo, dd, ss) = (o6.clone(), d6.clone(), s6.clone());
+            Ok(enqueue_idb_request(c, this, tr6.clone(), move |c2| {
+                let rows = c2.indexed_db.get_all(&oo, &dd, &ss).map_err(|e| ("UnknownError", e))?;
+                let mut parsed: Vec<(Value, Value)> = rows
+                    .into_iter()
+                    .map(|(k, v)| {
+                        let kv = serde_json::from_str::<Value>(&k).unwrap_or(Value::String(k));
+                        let vv = serde_json::from_str::<Value>(&v).unwrap_or(Value::Null);
+                        (kv, vv)
+                    })
+                    .collect();
+                parsed.sort_by(|(ka, _), (kb, _)| idb_cmp_json_key(ka, kb));
+                let vals = parsed
+                    .into_iter()
+                    .map(|(_, v)| JsVal::from_json_with_protos(&v, &c2.protos))
+                    .collect();
+                Ok(js_arr(vals))
+            }))
+        }));
+
+        let (o7, d7, s7, tr7) = (origin.clone(), db_name.clone(), store_name.clone(), tx_track.clone());
+        g.props.insert("getAllKeys".into(), nf(move |c, this, _| {
+            let (oo, dd, ss) = (o7.clone(), d7.clone(), s7.clone());
+            Ok(enqueue_idb_request(c, this, tr7.clone(), move |c2| {
+                let rows = c2.indexed_db.get_all(&oo, &dd, &ss).map_err(|e| ("UnknownError", e))?;
+                let mut keys: Vec<Value> = rows
+                    .into_iter()
+                    .map(|(k, _)| serde_json::from_str::<Value>(&k).unwrap_or(Value::String(k)))
+                    .collect();
+                keys.sort_by(idb_cmp_json_key);
+                let out = keys
+                    .into_iter()
+                    .map(|k| JsVal::from_json_with_protos(&k, &c2.protos))
+                    .collect();
+                Ok(js_arr(out))
+            }))
+        }));
+
+        let (o8, d8, s8, tr8) = (origin, db_name, store_name, tx_track);
+        g.props.insert("count".into(), nf(move |c, this, _| {
+            let (oo, dd, ss) = (o8.clone(), d8.clone(), s8.clone());
+            Ok(enqueue_idb_request(c, this, tr8.clone(), move |c2| {
+                let n = c2.indexed_db.count(&oo, &dd, &ss).map_err(|e| ("UnknownError", e))?;
+                Ok(JsVal::Num(n as f64))
+            }))
+        }));
+    }
+    JsVal::Obj(o)
+}
+
+fn make_idb_transaction_obj(
+    ctx: &mut JsCtx,
+    origin: String,
+    db_name: String,
+    scope_stores: Vec<String>,
+    mode: String,
+    db_val: JsVal,
+    schedule_auto_complete: bool,
+) -> Rc<RefCell<JsObject>> {
+    let tx = JsObject::with_proto(ctx.protos.event_target_proto.clone());
+    let pending = Rc::new(Cell::new(0usize));
+    let completed = Rc::new(Cell::new(false));
+    let readwrite = mode == "readwrite" || mode == "versionchange";
+    {
+        let mut g = tx.borrow_mut();
+        g.props.insert("mode".into(), JsVal::Str(mode));
+        g.props.insert("db".into(), db_val);
+        g.props.insert("objectStoreNames".into(), make_idb_string_list(scope_stores.clone()));
+        g.props.insert("oncomplete".into(), JsVal::Null);
+        g.props.insert("onerror".into(), JsVal::Null);
+        g.props.insert("onabort".into(), JsVal::Null);
+        let (o1, d1, p1, c1) = (origin, db_name, pending.clone(), completed.clone());
+        let scope_rc = Rc::new(scope_stores);
+        g.props.insert("objectStore".into(), nf(move |c, this, a| {
+            let name = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            let in_scope = scope_rc.is_empty() || scope_rc.iter().any(|s| s == &name);
+            let exists = c.indexed_db.list_stores(&o1, &d1).unwrap_or_default().iter().any(|s| s == &name);
+            if !in_scope || !exists {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "NotFoundError",
+                    &format!("No objectStore named {name} in this transaction"),
+                )));
+            }
+            let (key_path, auto_inc) = idb_load_store_meta(&c.indexed_db, &o1, &d1, &name);
+            let track = match this {
+                JsVal::Obj(tx_o) => Some(IdbTxTrack {
+                    tx: tx_o,
+                    pending: p1.clone(),
+                    completed: c1.clone(),
+                }),
+                _ => None,
+            };
+            Ok(make_idb_object_store_obj(c, o1.clone(), d1.clone(), name, readwrite, key_path, auto_inc, track))
+        }));
+        let c_abort = completed.clone();
+        g.props.insert("abort".into(), nf(move |c, this, _| {
+            if let JsVal::Obj(tx_o) = this {
+                if !c_abort.replace(true) {
+                    let ev = make_idb_event(&c.protos, "abort", &tx_o, None);
+                    fire_obj_event(c, &tx_o, "abort", ev);
+                }
+            }
+            Ok(JsVal::Undef)
+        }));
+        g.props.insert("commit".into(), nf(|_, _, _| Ok(JsVal::Undef)));
+    }
+    if schedule_auto_complete {
+        let tx_c = tx.clone();
+        let p_c = pending;
+        let comp_c = completed;
+        ctx.microtasks.push_back(Microtask::Call {
+            func: nf(move |c2, _, _| {
+                if p_c.get() == 0 && !comp_c.replace(true) {
+                    let ev = make_idb_event(&c2.protos, "complete", &tx_c, None);
+                    fire_obj_event(c2, &tx_c, "complete", ev);
+                }
+                Ok(JsVal::Undef)
+            }),
+            this: JsVal::Undef,
+            args: Vec::new(),
+            next: None,
+        });
+    }
+    tx
+}
+
+fn make_idb_database_obj(ctx: &JsCtx, origin: String, db_name: String, version: u64) -> Rc<RefCell<JsObject>> {
+    let db = JsObject::with_proto(ctx.protos.event_target_proto.clone());
+    {
+        let mut g = db.borrow_mut();
+        g.props.insert("name".into(), JsVal::Str(db_name.clone()));
+        g.props.insert("version".into(), JsVal::Num(version as f64));
+        g.props.insert("onclose".into(), JsVal::Null);
+        g.props.insert("onerror".into(), JsVal::Null);
+        g.props.insert("onversionchange".into(), JsVal::Null);
+
+        let (o_names, d_names) = (origin.clone(), db_name.clone());
+        g.getters.insert("objectStoreNames".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+            let stores = c.indexed_db.list_stores(&o_names, &d_names).unwrap_or_default();
+            Ok(make_idb_string_list(stores))
+        }))));
+
+        let (o_create, d_create) = (origin.clone(), db_name.clone());
+        g.props.insert("createObjectStore".into(), nf(move |c, _, a| {
+            let store_name = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            let mut key_path: Option<String> = None;
+            let mut auto_inc = false;
+            if let Some(JsVal::Obj(opts)) = a.get(1) {
+                let og = opts.borrow();
+                if let Some(kp) = og.props.get("keyPath") {
+                    if !matches!(kp, JsVal::Null | JsVal::Undef) {
+                        let s = kp.to_str_val();
+                        if !s.is_empty() {
+                            key_path = Some(s);
+                        }
+                    }
+                }
+                auto_inc = og.props.get("autoIncrement").is_some_and(JsVal::is_truthy);
+            }
+            c.indexed_db
+                .create_store(&o_create, &d_create, &store_name, key_path.as_deref(), auto_inc)
+                .map_err(|e| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "UnknownError", &e)))?;
+            idb_save_store_meta(&c.indexed_db, &o_create, &d_create, &store_name, key_path.as_deref(), auto_inc);
+            Ok(make_idb_object_store_obj(c, o_create.clone(), d_create.clone(), store_name, true, key_path, auto_inc, None))
+        }));
+
+        let (o_del, d_del) = (origin.clone(), db_name.clone());
+        g.props.insert("deleteObjectStore".into(), nf(move |c, _, a| {
+            let store_name = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            c.indexed_db
+                .delete_store(&o_del, &d_del, &store_name)
+                .map_err(|e| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "UnknownError", &e)))?;
+            let key_json = serde_json::to_string(&store_name).unwrap_or_default();
+            let _ = c.indexed_db.delete(&o_del, IDB_SCHEMA_DB_NAME, &d_del, &key_json);
+            Ok(JsVal::Undef)
+        }));
+
+        let (o_tx, d_tx) = (origin, db_name);
+        g.props.insert("transaction".into(), nf(move |c, this, a| {
+            let scope_stores = match a.first() {
+                Some(JsVal::Arr(arr)) => arr.borrow().elems.iter().map(JsVal::to_str_val).collect::<Vec<_>>(),
+                Some(v) if !matches!(v, JsVal::Undef | JsVal::Null) => vec![v.to_str_val()],
+                _ => Vec::new(),
+            };
+            let mode = a
+                .get(1)
+                .filter(|v| !matches!(v, JsVal::Undef))
+                .map(JsVal::to_str_val)
+                .unwrap_or_else(|| "readonly".into());
+            let tx = make_idb_transaction_obj(c, o_tx.clone(), d_tx.clone(), scope_stores, mode, this, true);
+            Ok(JsVal::Obj(tx))
+        }));
+
+        g.props.insert("close".into(), nf(|_, _, _| Ok(JsVal::Undef)));
+    }
+    db
+}
+
+fn make_indexed_db_obj(proto: Rc<RefCell<JsObject>>) -> JsVal {
+    let o = JsObject::with_proto(proto);
+    {
+        let mut g = o.borrow_mut();
+        g.props.insert("open".into(), nf(|c, _, a| {
+            let name = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            let requested_version = match a.get(1) {
+                None | Some(JsVal::Undef) => None,
+                Some(v) => {
+                    let n = v.to_num();
+                    if !n.is_finite() || n < 1.0 {
+                        return Err(JsErr::Throw(make_error_obj_with_proto(
+                            c.protos.error_proto.clone(),
+                            "TypeError",
+                            "The version provided must not be 0.",
+                        )));
+                    }
+                    Some(n as u64)
+                }
+            };
+            let origin = current_storage_origin(c);
+            let req = make_idb_request(&c.protos, JsVal::Null, JsVal::Null, true);
+            let req_c = req.clone();
+            c.microtasks.push_back(Microtask::Call {
+                func: nf(move |c2, _, _| {
+                    let current_version = match c2.indexed_db.get_db_version(&origin, &name) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            finish_idb_request(c2, &req_c, Err(("UnknownError", e)), None);
+                            return Ok(JsVal::Undef);
+                        }
+                    };
+                    let target_version = match requested_version {
+                        Some(v) => {
+                            if current_version > 0 && v < current_version {
+                                finish_idb_request(
+                                    c2,
+                                    &req_c,
+                                    Err(("VersionError", "The requested version is less than the existing version.".into())),
+                                    None,
+                                );
+                                return Ok(JsVal::Undef);
+                            }
+                            v
+                        }
+                        None => if current_version == 0 { 1 } else { current_version },
+                    };
+                    let needs_upgrade = current_version == 0 || target_version > current_version;
+                    if needs_upgrade {
+                        if let Err(e) = c2.indexed_db.set_db_version(&origin, &name, target_version) {
+                            finish_idb_request(c2, &req_c, Err(("UnknownError", e)), None);
+                            return Ok(JsVal::Undef);
+                        }
+                    }
+                    let db_obj = make_idb_database_obj(c2, origin.clone(), name.clone(), target_version);
+                    if needs_upgrade {
+                        let upgrade_tx = make_idb_transaction_obj(
+                            c2,
+                            origin.clone(),
+                            name.clone(),
+                            Vec::new(),
+                            "versionchange".into(),
+                            JsVal::Obj(db_obj.clone()),
+                            false,
+                        );
+                        {
+                            let mut rg = req_c.borrow_mut();
+                            rg.props.insert("result".into(), JsVal::Obj(db_obj));
+                            rg.props.insert("transaction".into(), JsVal::Obj(upgrade_tx));
+                            rg.props.insert("readyState".into(), JsVal::Str("done".into()));
+                        }
+                        let upg_ev = make_idb_event(&c2.protos, "upgradeneeded", &req_c, Some((current_version, target_version)));
+                        fire_obj_event(c2, &req_c, "upgradeneeded", upg_ev);
+                        let req_ok = req_c.clone();
+                        c2.microtasks.push_back(Microtask::Call {
+                            func: nf(move |c3, _, _| {
+                                {
+                                    let mut rg = req_ok.borrow_mut();
+                                    rg.props.insert("transaction".into(), JsVal::Null);
+                                    rg.props.insert("readyState".into(), JsVal::Str("done".into()));
+                                }
+                                let ev = make_idb_event(&c3.protos, "success", &req_ok, None);
+                                fire_obj_event(c3, &req_ok, "success", ev);
+                                Ok(JsVal::Undef)
+                            }),
+                            this: JsVal::Undef,
+                            args: Vec::new(),
+                            next: None,
+                        });
+                    } else {
+                        finish_idb_request(c2, &req_c, Ok(JsVal::Obj(db_obj)), None);
+                    }
+                    Ok(JsVal::Undef)
+                }),
+                this: JsVal::Undef,
+                args: Vec::new(),
+                next: None,
+            });
+            Ok(JsVal::Obj(req))
+        }));
+        g.props.insert("deleteDatabase".into(), nf(|c, _, a| {
+            let name = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            let origin = current_storage_origin(c);
+            let req = make_idb_request(&c.protos, JsVal::Null, JsVal::Null, true);
+            let req_c = req.clone();
+            c.microtasks.push_back(Microtask::Call {
+                func: nf(move |c2, _, _| {
+                    let _ = c2.indexed_db.delete_store(&origin, IDB_SCHEMA_DB_NAME, &name);
+                    let res = c2
+                        .indexed_db
+                        .delete_db(&origin, &name)
+                        .map(|()| JsVal::Undef)
+                        .map_err(|e| ("UnknownError", e));
+                    finish_idb_request(c2, &req_c, res, None);
+                    Ok(JsVal::Undef)
+                }),
+                this: JsVal::Undef,
+                args: Vec::new(),
+                next: None,
+            });
+            Ok(JsVal::Obj(req))
+        }));
+    }
+    JsVal::Obj(o)
+}
+
+fn resolve_cache_req_url(ctx: &mut JsCtx, arg: Option<&JsVal>) -> String {
+    let raw = match arg {
+        Some(JsVal::Obj(o)) => {
+            let from_prop = o.borrow().props.get("url").map(JsVal::to_str_val);
+            match from_prop {
+                Some(u) => u,
+                None => val_to_url_string(ctx, arg.unwrap()),
+            }
+        }
+        Some(v) => val_to_url_string(ctx, v),
+        None => String::new(),
+    };
+    ParsedUrl::parse(&ctx.page_url)
+        .and_then(|b| b.resolve(&raw))
+        .map(|u| u.raw)
+        .unwrap_or(raw)
+}
+
+fn cache_entry_to_response(entry: CacheStorageEntry, protos: &Intrinsics) -> JsVal {
+    let headers: Vec<(String, String)> = serde_json::from_str(&entry.headers_json).unwrap_or_default();
+    let content_type = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    let content_length = Some(entry.body.len() as u64);
+    make_response_obj(
+        HttpResponse {
+            final_url: entry.req_url,
+            status: entry.status,
+            status_text: entry.status_text,
+            headers,
+            content_type,
+            content_disposition: String::new(),
+            content_length,
+            content_range: String::new(),
+            redirected: false,
+            body: entry.body,
+        },
+        protos,
+    )
+}
+
+fn make_cache_request_obj(protos: &Intrinsics, url: String) -> JsVal {
+    let o = JsObject::with_proto(protos.request_proto.clone());
+    {
+        let mut g = o.borrow_mut();
+        g.props.insert("__madify_request".into(), JsVal::Bool(true));
+        g.props.insert("url".into(), JsVal::Str(url));
+        g.props.insert("method".into(), JsVal::Str("GET".into()));
+        g.props.insert("headers".into(), make_headers_obj(Vec::new()));
+        g.props.insert("credentials".into(), JsVal::Str("same-origin".into()));
+        g.props.insert("redirect".into(), JsVal::Str("follow".into()));
+        g.props.insert("mode".into(), JsVal::Str("cors".into()));
+        g.props.insert("body".into(), JsVal::Null);
+        g.props.insert("bodyUsed".into(), JsVal::Bool(false));
+    }
+    JsVal::Obj(o)
+}
+
+fn make_cache_obj(ctx: &JsCtx, origin: String, cache_name: String) -> JsVal {
+    let o = JsObject::with_proto(ctx.protos.object_proto.clone());
+    {
+        let mut g = o.borrow_mut();
+        let (o1, cn1) = (origin.clone(), cache_name.clone());
+        g.props.insert("put".into(), nf(move |c, _, a| {
+            let p = c.new_promise();
+            let req_url = resolve_cache_req_url(c, a.first());
+            let Some(JsVal::Obj(resp_o)) = a.get(1) else {
+                c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Cache.put requires a Response object"));
+                return Ok(JsVal::Promise(p));
+            };
+            if resp_o.borrow().resp_data.is_none() {
+                c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Cache.put requires a Response object"));
+                return Ok(JsVal::Promise(p));
+            }
+            if !consume_response_body(c, resp_o) {
+                c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Response body is already used"));
+                return Ok(JsVal::Promise(p));
+            }
+            let extracted = {
+                let rg = resp_o.borrow();
+                rg.resp_data.as_ref().map(|rd| {
+                    let mut headers = rd.headers.clone();
+                    if let Some(JsVal::Obj(ho)) = rg.props.get("headers") {
+                        if let Some(st) = &ho.borrow().headers_store {
+                            headers = st.borrow().clone();
+                        }
+                    }
+                    let headers_json = serde_json::to_string(&headers).unwrap_or_else(|_| "[]".into());
+                    CacheStorageEntry {
+                        origin: o1.clone(),
+                        cache_name: cn1.clone(),
+                        req_url,
+                        status: rd.status,
+                        status_text: rd.status_text.clone(),
+                        headers_json,
+                        body: rd.body.clone(),
+                    }
+                })
+            };
+            let Some(entry) = extracted else {
+                c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Cache.put requires a Response object"));
+                return Ok(JsVal::Promise(p));
+            };
+            match c.cache_storage.put(&entry) {
+                Ok(()) => c.resolve_promise(&p, JsVal::Undef),
+                Err(e) => c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "Error", &e)),
+            }
+            Ok(JsVal::Promise(p))
+        }));
+
+        let (o2, cn2) = (origin.clone(), cache_name.clone());
+        g.props.insert("match".into(), nf(move |c, _, a| {
+            let p = c.new_promise();
+            let req_url = resolve_cache_req_url(c, a.first());
+            match c.cache_storage.match_entry(&o2, Some(&cn2), &req_url) {
+                Ok(Some(entry)) => {
+                    let resp = cache_entry_to_response(entry, &c.protos);
+                    c.resolve_promise(&p, resp);
+                }
+                Ok(None) => c.resolve_promise(&p, JsVal::Undef),
+                Err(e) => c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "Error", &e)),
+            }
+            Ok(JsVal::Promise(p))
+        }));
+
+        let (o3, cn3) = (origin.clone(), cache_name.clone());
+        g.props.insert("delete".into(), nf(move |c, _, a| {
+            let p = c.new_promise();
+            let req_url = resolve_cache_req_url(c, a.first());
+            match c.cache_storage.delete_entry(&o3, &cn3, &req_url) {
+                Ok(removed) => c.resolve_promise(&p, JsVal::Bool(removed)),
+                Err(e) => c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "Error", &e)),
+            }
+            Ok(JsVal::Promise(p))
+        }));
+
+        g.props.insert("keys".into(), nf(move |c, _, _| {
+            let p = c.new_promise();
+            match c.cache_storage.keys(&origin, &cache_name) {
+                Ok(urls) => {
+                    let reqs = urls.into_iter().map(|u| make_cache_request_obj(&c.protos, u)).collect();
+                    c.resolve_promise(&p, js_arr(reqs));
+                }
+                Err(e) => c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "Error", &e)),
+            }
+            Ok(JsVal::Promise(p))
+        }));
+    }
+    JsVal::Obj(o)
+}
+
+fn make_cache_storage_obj(proto: Rc<RefCell<JsObject>>) -> JsVal {
+    let o = JsObject::with_proto(proto);
+    {
+        let mut g = o.borrow_mut();
+        g.props.insert("open".into(), nf(|c, _, a| {
+            let p = c.new_promise();
+            let origin = current_storage_origin(c);
+            let name = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            match c.cache_storage.ensure_cache(&origin, &name) {
+                Ok(()) => {
+                    let cache_obj = make_cache_obj(c, origin, name);
+                    c.resolve_promise(&p, cache_obj);
+                }
+                Err(e) => c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "Error", &e)),
+            }
+            Ok(JsVal::Promise(p))
+        }));
+        g.props.insert("has".into(), nf(|c, _, a| {
+            let p = c.new_promise();
+            let origin = current_storage_origin(c);
+            let name = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            match c.cache_storage.has_cache(&origin, &name) {
+                Ok(found) => c.resolve_promise(&p, JsVal::Bool(found)),
+                Err(e) => c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "Error", &e)),
+            }
+            Ok(JsVal::Promise(p))
+        }));
+        g.props.insert("delete".into(), nf(|c, _, a| {
+            let p = c.new_promise();
+            let origin = current_storage_origin(c);
+            let name = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            match c.cache_storage.delete_cache(&origin, &name) {
+                Ok(removed) => c.resolve_promise(&p, JsVal::Bool(removed)),
+                Err(e) => c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "Error", &e)),
+            }
+            Ok(JsVal::Promise(p))
+        }));
+        g.props.insert("keys".into(), nf(|c, _, _| {
+            let p = c.new_promise();
+            let origin = current_storage_origin(c);
+            match c.cache_storage.cache_names(&origin) {
+                Ok(names) => c.resolve_promise(&p, js_arr(names.into_iter().map(JsVal::Str).collect())),
+                Err(e) => c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "Error", &e)),
+            }
+            Ok(JsVal::Promise(p))
+        }));
+        g.props.insert("match".into(), nf(|c, _, a| {
+            let p = c.new_promise();
+            let origin = current_storage_origin(c);
+            let req_url = resolve_cache_req_url(c, a.first());
+            match c.cache_storage.match_entry(&origin, None, &req_url) {
+                Ok(Some(entry)) => {
+                    let resp = cache_entry_to_response(entry, &c.protos);
+                    c.resolve_promise(&p, resp);
+                }
+                Ok(None) => c.resolve_promise(&p, JsVal::Undef),
+                Err(e) => c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "Error", &e)),
+            }
+            Ok(JsVal::Promise(p))
+        }));
     }
     JsVal::Obj(o)
 }
@@ -9274,7 +10324,19 @@ fn parse_err_to_js_err(ctx: &JsCtx, e: String) -> JsErr {
     }
 }
 
+fn check_csp_eval(ctx: &JsCtx) -> Result<(), JsErr> {
+    if ctx.csp.as_ref().is_some_and(|c| !c.allows_eval()) {
+        return Err(JsErr::Throw(make_error_obj_with_proto(
+            ctx.protos.error_proto.clone(),
+            "EvalError",
+            "Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script in the Content Security Policy",
+        )));
+    }
+    Ok(())
+}
+
 fn compile_function_ctor(ctx: &mut JsCtx, args: Vec<JsVal>) -> Result<JsVal, JsErr> {
+    check_csp_eval(ctx)?;
     let (params_src, body_src) = if args.is_empty() {
         (String::new(), String::new())
     } else {
@@ -9319,6 +10381,7 @@ fn parse_eval_stmts(src: &str, deadline: Option<Instant>) -> Result<Vec<Stmt>, S
 
 fn eval_code_in(ctx: &mut JsCtx, code_arg: JsVal, env: &EnvRef, this_val: JsVal, bs: Option<Rc<JsClass>>) -> Result<JsVal, JsErr> {
     let JsVal::Str(src) = code_arg else { return Ok(code_arg) };
+    check_csp_eval(ctx)?;
     if ctx.depth >= 32 {
         return Err(JsErr::Throw(make_error_obj_with_proto(
             ctx.protos.error_proto.clone(),
@@ -11040,6 +12103,8 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
 
     global.borrow_mut().define("localStorage".into(), make_origin_storage_obj(protos.object_proto.clone(), true), false);
     global.borrow_mut().define("sessionStorage".into(), make_origin_storage_obj(protos.object_proto.clone(), false), false);
+    global.borrow_mut().define("indexedDB".into(), make_indexed_db_obj(protos.object_proto.clone()), false);
+    global.borrow_mut().define("caches".into(), make_cache_storage_obj(protos.object_proto.clone()), false);
 
     let nav = make_obj_ctx(ctx);
     {
@@ -11135,6 +12200,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 body,
                 redirect: RedirectMode::Follow,
                 credentials: CredentialsMode::Include,
+                mode: RequestMode::NoCors,
             });
             Ok(JsVal::Bool(true))
         }));
@@ -12146,7 +13212,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
 
     let err_proto = protos.error_proto.clone();
     let mut err_base_statics = None;
-    for err_name in ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "AggregateError"] {
+    for err_name in ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError", "AggregateError"] {
         let proto = if err_name == "Error" { err_proto.clone() } else {
             let p = JsObject::with_proto(err_proto.clone());
             set_non_enum(&p, "name", JsVal::Str(err_name.into()));
@@ -13062,7 +14128,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             }
             _ => false,
         };
-        let (url, mut method, mut headers, mut creds, mut redir, mut body) = if is_req_input {
+        let (url, mut method, mut headers, mut creds, mut redir, mut mode_str, mut body) = if is_req_input {
             let Some(JsVal::Obj(src)) = a.first() else { unreachable!() };
             let g = src.borrow();
             let u = g.props.get("url").map(JsVal::to_str_val).unwrap_or_default();
@@ -13075,20 +14141,22 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             }
             let cr = g.props.get("credentials").map(JsVal::to_str_val).unwrap_or_else(|| "same-origin".into());
             let rd = g.props.get("redirect").map(JsVal::to_str_val).unwrap_or_else(|| "follow".into());
+            let md = g.props.get("mode").map(JsVal::to_str_val).unwrap_or_else(|| "cors".into());
             let bd = g.props.get("body").cloned().unwrap_or(JsVal::Null);
-            (u, m, make_headers_obj(h_pairs), cr, rd, bd)
+            (u, m, make_headers_obj(h_pairs), cr, rd, md, bd)
         } else if let Some(v) = a.first() {
             let raw = val_to_url_string(c, v);
             let resolved = ParsedUrl::parse(&c.page_url).and_then(|b| b.resolve(&raw)).map(|u| u.raw).unwrap_or(raw);
-            (resolved, "GET".into(), make_headers_obj(Vec::new()), "same-origin".into(), "follow".into(), JsVal::Null)
+            (resolved, "GET".into(), make_headers_obj(Vec::new()), "same-origin".into(), "follow".into(), "cors".into(), JsVal::Null)
         } else {
-            (String::new(), "GET".into(), make_headers_obj(Vec::new()), "same-origin".into(), "follow".into(), JsVal::Null)
+            (String::new(), "GET".into(), make_headers_obj(Vec::new()), "same-origin".into(), "follow".into(), "cors".into(), JsVal::Null)
         };
         if let Some(JsVal::Obj(init)) = a.get(1) {
             let g = init.borrow();
             if let Some(m) = g.props.get("method") { method = m.to_str_val().to_ascii_uppercase(); }
             if let Some(cr) = g.props.get("credentials") { creds = cr.to_str_val(); }
             if let Some(rd) = g.props.get("redirect") { redir = rd.to_str_val(); }
+            if let Some(md) = g.props.get("mode") { mode_str = md.to_str_val(); }
             if let Some(bv) = g.props.get("body") {
                 body = if matches!(bv, JsVal::Undef) { JsVal::Null } else { bv.clone() };
             }
@@ -13122,6 +14190,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         g.props.insert("headers".into(), headers);
         g.props.insert("credentials".into(), JsVal::Str(creds));
         g.props.insert("redirect".into(), JsVal::Str(redir));
+        g.props.insert("mode".into(), JsVal::Str(mode_str));
         g.props.insert("body".into(), body);
         g.props.insert("bodyUsed".into(), JsVal::Bool(false));
         drop(g);
@@ -13819,6 +14888,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         let mut body_val: Option<JsVal> = None;
         let mut redirect = RedirectMode::Follow;
         let mut credentials = CredentialsMode::SameOrigin;
+        let mut mode = RequestMode::Cors;
         let mut signal_id: Option<u64> = None;
         let is_req_input = match a.first() {
             Some(JsVal::Obj(ro)) => {
@@ -13852,6 +14922,9 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 }
                 if let Some(cr) = g.props.get("credentials") {
                     credentials = match cr.to_str_val().as_str() { "omit" => CredentialsMode::Omit, "include" => CredentialsMode::Include, _ => CredentialsMode::SameOrigin };
+                }
+                if let Some(md) = g.props.get("mode") {
+                    mode = RequestMode::parse(&md.to_str_val());
                 }
             }
         } else if let Some(first) = a.first() {
@@ -13897,6 +14970,9 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             if let Some(cr) = g.props.get("credentials") {
                 credentials = match cr.to_str_val().as_str() { "omit" => CredentialsMode::Omit, "include" => CredentialsMode::Include, _ => CredentialsMode::SameOrigin };
             }
+            if let Some(md) = g.props.get("mode") {
+                mode = RequestMode::parse(&md.to_str_val());
+            }
         }
         let mut body = None;
         if let Some(bv) = body_val {
@@ -13940,7 +15016,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 st.fetch_ids.push(id);
             }
         }
-        c.pending_fetches.push(PendingFetch { fetch_id: id, url: resolved, method, headers, body, redirect, credentials });
+        c.pending_fetches.push(PendingFetch { fetch_id: id, url: resolved, method, headers, body, redirect, credentials, mode });
         Ok(JsVal::Promise(p))
     }), false);
 
@@ -14071,6 +15147,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                     body,
                     redirect: RedirectMode::Follow,
                     credentials,
+                    mode: RequestMode::Cors,
                 });
             } else {
                 let req = HttpRequest {
@@ -33817,5 +34894,273 @@ mod tests {
             dt_vm < dt_ast,
             "expected Bytecode VM ({dt_vm:?}) to complete faster than AST interpreter ({dt_ast:?})"
         );
+    }
+
+    #[test]
+    fn phase4a_js_indexeddb_cache_storage_csp_eval_and_sqlite_localstorage() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "madify_phase4a_js_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. IndexedDB persistence across two JsEngine instances sharing IndexedDbStore
+        {
+            let idb_path = tmp_dir.join("idb.sqlite");
+            let idb_store = Arc::new(IndexedDbStore::open(&idb_path).unwrap());
+            let mut eng1 = JsEngine::new(None, "https://example.com/app", None, None);
+            eng1.set_indexed_db(idb_store.clone());
+            eng1.eval(
+                r#"
+                globalThis.__idb = {};
+                const req = indexedDB.open("appdb", 1);
+                req.onupgradeneeded = (e) => {
+                    globalThis.__idb.upg = [e.oldVersion, e.newVersion];
+                    const db = e.target.result;
+                    db.createObjectStore("items", { keyPath: "id", autoIncrement: true });
+                    globalThis.__idb.stores = db.objectStoreNames.contains("items");
+                };
+                req.onsuccess = (e) => {
+                    const db = e.target.result;
+                    const tx = db.transaction("items", "readwrite");
+                    const st = tx.objectStore("items");
+                    const r1 = st.put({ name: "alpha" });
+                    r1.onsuccess = () => {
+                        globalThis.__idb.k1 = r1.result;
+                        const r2 = st.add({ id: 2, name: "beta" });
+                        r2.onsuccess = () => {
+                            globalThis.__idb.k2 = r2.result;
+                            const rDup = st.add({ id: 2, name: "dup" });
+                            rDup.onerror = () => {
+                                globalThis.__idb.dupErr = rDup.error.name;
+                            };
+                            const rGet = st.get(1);
+                            rGet.onsuccess = () => { globalThis.__idb.g1 = rGet.result.name + ":" + rGet.result.id; };
+                            const rAll = st.getAll();
+                            rAll.onsuccess = () => { globalThis.__idb.allLen = rAll.result.length; };
+                            const rKeys = st.getAllKeys();
+                            rKeys.onsuccess = () => { globalThis.__idb.keys = rKeys.result.join(","); };
+                            const rCnt1 = st.count();
+                            rCnt1.onsuccess = () => { globalThis.__idb.cnt1 = rCnt1.result; };
+                            const rDel = st.delete(1);
+                            rDel.onsuccess = () => {
+                                const rCnt2 = st.count();
+                                rCnt2.onsuccess = () => { globalThis.__idb.cnt2 = rCnt2.result; };
+                            };
+                        };
+                    };
+                };
+                "#,
+            )
+            .unwrap();
+            eng1.drain_microtasks();
+            let summary1 = eng1
+                .eval(
+                    "[__idb.upg.join('>'), __idb.stores, __idb.k1, __idb.k2, __idb.dupErr, __idb.g1, __idb.allLen, __idb.keys, __idb.cnt1, __idb.cnt2].join('|')",
+                )
+                .unwrap()
+                .to_str_val();
+            assert_eq!(summary1, "0>1|true|1|2|ConstraintError|alpha:1|2|1,2|2|1");
+
+            let mut eng2 = JsEngine::new(None, "https://example.com/other", None, None);
+            eng2.set_indexed_db(idb_store);
+            eng2.eval(
+                r#"
+                globalThis.__idb2 = { upgFired: false };
+                const req = indexedDB.open("appdb");
+                req.onupgradeneeded = () => { globalThis.__idb2.upgFired = true; };
+                req.onsuccess = (e) => {
+                    const db = e.target.result;
+                    const tx = db.transaction("items", "readwrite");
+                    const st = tx.objectStore("items");
+                    const rGet = st.get(2);
+                    rGet.onsuccess = () => { globalThis.__idb2.g2 = rGet.result.name; };
+                    const rPut = st.put({ name: "gamma" });
+                    rPut.onsuccess = () => {
+                        globalThis.__idb2.k3 = rPut.result;
+                        const rCnt = st.count();
+                        rCnt.onsuccess = () => { globalThis.__idb2.cnt = rCnt.result; };
+                    };
+                };
+                "#,
+            )
+            .unwrap();
+            eng2.drain_microtasks();
+            let summary2 = eng2
+                .eval("[__idb2.upgFired, __idb2.g2, __idb2.k3, __idb2.cnt].join('|')")
+                .unwrap()
+                .to_str_val();
+            assert_eq!(summary2, "false|beta|3|2");
+        }
+
+        // 2. CacheStorage (window.caches) backed by SQLite CacheStorageDb
+        {
+            let cache_path = tmp_dir.join("caches.sqlite");
+            let cache_store = Arc::new(CacheStorageDb::open(&cache_path).unwrap());
+            let mut eng = JsEngine::new(None, "https://example.com/", None, None);
+            eng.set_cache_storage(cache_store.clone());
+            eng.eval(
+                r#"
+                globalThis.__cacheOut = "";
+                (async () => {
+                    const cache = await caches.open("v1");
+                    await cache.put(
+                        "https://example.com/a.json",
+                        new Response('{"ok":1}', { status: 200, headers: { "Content-Type": "application/json" } })
+                    );
+                    const hasV1 = await caches.has("v1");
+                    const names = await caches.keys();
+                    const reqKeys = await cache.keys();
+                    const matched = await caches.match("https://example.com/a.json");
+                    const bodyText = await matched.text();
+                    globalThis.__cacheOut = [
+                        hasV1,
+                        names.join(","),
+                        reqKeys.map((r) => r.url).join(","),
+                        matched.status,
+                        matched.headers.get("content-type"),
+                        bodyText,
+                    ].join("|");
+                })();
+                "#,
+            )
+            .unwrap();
+            eng.drain_microtasks();
+            assert_eq!(
+                eng.eval("__cacheOut").unwrap().to_str_val(),
+                "true|v1|https://example.com/a.json|200|application/json|{\"ok\":1}"
+            );
+
+            let mut eng_reopen = JsEngine::new(None, "https://example.com/", None, None);
+            eng_reopen.set_cache_storage(cache_store);
+            eng_reopen
+                .eval(
+                    r#"
+                    globalThis.__cacheReopen = "";
+                    (async () => {
+                        const hit = await caches.match("https://example.com/a.json");
+                        const txt = await hit.text();
+                        const delEntry = await (await caches.open("v1")).delete("https://example.com/a.json");
+                        const miss = await caches.match("https://example.com/a.json");
+                        const delCache = await caches.delete("v1");
+                        globalThis.__cacheReopen = [txt, delEntry, miss === undefined, delCache].join("|");
+                    })();
+                    "#,
+                )
+                .unwrap();
+            eng_reopen.drain_microtasks();
+            assert_eq!(
+                eng_reopen.eval("__cacheReopen").unwrap().to_str_val(),
+                "{\"ok\":1}|true|true|true"
+            );
+        }
+
+        // 3. CSP 'unsafe-eval' enforcement + fetch(url, { mode }) + opaque status==0 response
+        {
+            let mut eng = JsEngine::new(None, "https://example.com/", None, None);
+            let mut strict_csp = CspPolicySet::new();
+            strict_csp.add_header("script-src 'self'", false);
+            eng.set_csp(strict_csp);
+            let blocked = eng
+                .eval(
+                    r#"
+                    let e1 = "ok", e2 = "ok";
+                    try { eval("1+1"); } catch (err) { e1 = err.name + ":" + (err instanceof EvalError); }
+                    try { new Function("return 1")(); } catch (err) { e2 = err.name + ":" + (err instanceof EvalError); }
+                    e1 + "|" + e2;
+                    "#,
+                )
+                .unwrap()
+                .to_str_val();
+            assert_eq!(blocked, "EvalError:true|EvalError:true");
+
+            let mut allow_csp = CspPolicySet::new();
+            allow_csp.add_header("script-src 'self' 'unsafe-eval'", false);
+            eng.set_csp(allow_csp);
+            let allowed = eng
+                .eval("eval('1+1') + '|' + new Function('return 40 + 2')()")
+                .unwrap()
+                .to_str_val();
+            assert_eq!(allowed, "2|42");
+
+            eng.eval(
+                r#"
+                globalThis.__opaqueRes = "";
+                fetch("https://cdn.other.test/a", { mode: "no-cors" }).then((r) => {
+                    globalThis.__opaqueRes = r.type + "|" + r.ok + "|" + r.status;
+                });
+                fetch("https://example.com/b", { mode: "same-origin" });
+                fetch("https://example.com/c");
+                "#,
+            )
+            .unwrap();
+            let fetches = std::mem::take(&mut eng.ctx.pending_fetches);
+            assert_eq!(fetches.len(), 3);
+            assert_eq!(fetches[0].mode, RequestMode::NoCors);
+            assert_eq!(fetches[1].mode, RequestMode::SameOrigin);
+            assert_eq!(fetches[2].mode, RequestMode::Cors);
+
+            eng.resolve_fetch(
+                fetches[0].fetch_id,
+                Ok(HttpResponse {
+                    final_url: String::new(),
+                    status: 0,
+                    status_text: String::new(),
+                    headers: Vec::new(),
+                    content_type: String::new(),
+                    content_disposition: String::new(),
+                    content_length: Some(0),
+                    content_range: String::new(),
+                    redirected: false,
+                    body: Vec::new(),
+                }),
+            );
+            assert_eq!(eng.eval("__opaqueRes").unwrap().to_str_val(), "opaque|false|0");
+        }
+
+        // 4. SQLite WAL OriginStorage with legacy JSON migration and reload persistence
+        {
+            let ls_json = tmp_dir.join("local_storage.json");
+            std::fs::write(&ls_json, r#"{"https://example.com":{"legacy":"yes"}}"#).unwrap();
+            {
+                let ls1 = OriginStorage::new(Some(ls_json.clone()));
+                let mut eng1 = JsEngine::new_with_session(
+                    None,
+                    "https://example.com/page",
+                    None,
+                    None,
+                    Some(ls1),
+                    None,
+                    false,
+                );
+                let before = eng1.eval("localStorage.getItem('legacy')").unwrap().to_str_val();
+                assert_eq!(before, "yes");
+                eng1.eval("localStorage.setItem('theme', 'dark'); localStorage.setItem('dropme', '1'); localStorage.removeItem('dropme');").unwrap();
+            }
+            assert!(ls_json.with_extension("sqlite").exists());
+            {
+                let ls2 = OriginStorage::new(Some(ls_json.clone()));
+                let mut eng2 = JsEngine::new_with_session(
+                    None,
+                    "https://example.com/page2",
+                    None,
+                    None,
+                    Some(ls2),
+                    None,
+                    false,
+                );
+                let reloaded = eng2
+                    .eval("[localStorage.getItem('legacy'), localStorage.getItem('theme'), localStorage.getItem('dropme') === null].join('|')")
+                    .unwrap()
+                    .to_str_val();
+                assert_eq!(reloaded, "yes|dark|true");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
