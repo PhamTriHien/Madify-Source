@@ -3557,6 +3557,7 @@ pub fn extract_module_imports(source: &str) -> Result<Vec<String>, String> {
 }
 
 fn drain_microtasks_ctx(ctx: &mut JsCtx) {
+    let prev_depth = ctx.depth;
     let prev_dl = ctx.deadline;
     if prev_dl.is_none() {
         ctx.deadline = Some(Instant::now() + Duration::from_millis(350));
@@ -3568,7 +3569,7 @@ fn drain_microtasks_ctx(ctx: &mut JsCtx) {
             let Some(task) = ctx.microtasks.pop_front() else { break };
             executed += 1;
             ctx.steps = 0;
-            ctx.depth = 0;
+            ctx.depth = prev_depth;
             match task {
                 Microtask::Call { func, this, args, next } => {
                     let res = call_val(ctx, &func, this, args);
@@ -3613,13 +3614,14 @@ fn drain_microtasks_ctx(ctx: &mut JsCtx) {
                 ep.props.insert("timeStamp".into(), JsVal::Num(ts));
             }
             ctx.steps = 0;
-            ctx.depth = 0;
+            ctx.depth = prev_depth;
             dispatch_node_event_obj(ctx, WINDOW_NODE_ID, &ev);
         }
         if !fired_any || ctx.microtasks.is_empty() {
             break;
         }
     }
+    ctx.depth = prev_depth;
     ctx.deadline = prev_dl;
 }
 
@@ -30520,5 +30522,102 @@ mod tests {
         }
         js.eval("var keptRoot = new Promise(() => {}); var keptCur = keptRoot; for (let i = 0; i < 20000; i++) keptCur = (async () => await keptCur)();").unwrap();
         drop(js);
+    }
+
+    #[test]
+    fn pass11_p0_importscripts_drain_microtasks_preserves_depth() {
+        let tmp = std::env::temp_dir().join(format!("madify_js_p11_importscripts_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ext_dir = tmp.join("p11_ext");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"P11ImportScripts","version":"1.0"}"#,
+        ).unwrap();
+        std::fs::write(
+            ext_dir.join("helper.js"),
+            r#"Promise.resolve(1).then(() => {});"#,
+        ).unwrap();
+        std::fs::write(
+            ext_dir.join("reject_helper.js"),
+            r#"Promise.reject("e");"#,
+        ).unwrap();
+        std::fs::write(
+            ext_dir.join("loop.js"),
+            r#"loopCount++; Promise.resolve().then(() => importScripts("./loop.js"));"#,
+        ).unwrap();
+        std::fs::write(
+            ext_dir.join("loop_caught.js"),
+            r#"loopCaughtCount++; Promise.resolve().then(() => { try { importScripts("./loop_caught.js"); } catch (e) { if (!loopCaughtErr) loopCaughtErr = e.name; } });"#,
+        ).unwrap();
+
+        let ext_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let rt = ExtRuntime::new(tmp.clone(), "en-US", CookieJar::new(None));
+        rt.sync(&[(ext_id.into(), ext_dir, true, false)]);
+        let mut js = JsEngine::new(
+            None,
+            &format!("chrome-extension://{ext_id}/bg.js"),
+            Some(rt),
+            Some(ext_id),
+        );
+
+        let r1 = js.eval(r#"importScripts("./helper.js"); (() => 42)();"#).unwrap();
+        assert_eq!(r1.to_num(), 42.0);
+        assert_eq!(js.ctx.depth, 0);
+
+        let r2 = js.eval(
+            r#"
+            var rejSeen = "";
+            var loopRejErr = "";
+            window.addEventListener("unhandledrejection", (e) => {
+                if (typeof e.reason === "string") {
+                    rejSeen = rejSeen ? rejSeen + "," + e.reason : e.reason;
+                } else if (e.reason && e.reason.name && !loopRejErr) {
+                    loopRejErr = e.reason.name;
+                }
+            });
+            importScripts("./reject_helper.js");
+            (() => 42)();
+            "#,
+        ).unwrap();
+        assert_eq!(r2.to_num(), 42.0);
+        assert_eq!(js.ctx.depth, 0);
+        assert_eq!(js.eval("rejSeen").unwrap().to_str_val(), "e");
+
+        let r3 = js.eval(
+            r#"eval('importScripts("./helper.js"); importScripts("./reject_helper.js");'); (() => 42)();"#,
+        ).unwrap();
+        assert_eq!(r3.to_num(), 42.0);
+        assert_eq!(js.ctx.depth, 0);
+        assert_eq!(js.eval("rejSeen").unwrap().to_str_val(), "e,e");
+
+        let r4 = js.eval(
+            r#"
+            var loopCount = 0;
+            importScripts("./loop.js");
+            (() => 42)();
+            "#,
+        ).unwrap();
+        assert_eq!(r4.to_num(), 42.0);
+        assert_eq!(js.ctx.depth, 0);
+        assert_eq!(js.eval("loopRejErr").unwrap().to_str_val(), "RangeError");
+        let lc = js.eval("loopCount").unwrap().to_num() as usize;
+        assert!(lc > 0 && lc <= MAX_DEPTH);
+
+        let r5 = js.eval(
+            r#"
+            var loopCaughtCount = 0;
+            var loopCaughtErr = "";
+            importScripts("./loop_caught.js");
+            (() => 42)();
+            "#,
+        ).unwrap();
+        assert_eq!(r5.to_num(), 42.0);
+        assert_eq!(js.ctx.depth, 0);
+        assert_eq!(js.eval("loopCaughtErr").unwrap().to_str_val(), "RangeError");
+        let lcc = js.eval("loopCaughtCount").unwrap().to_num() as usize;
+        assert!(lcc > 0 && lcc <= MAX_DEPTH);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

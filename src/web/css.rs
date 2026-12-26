@@ -7,6 +7,8 @@ const MAX_CSS_DEPTH: usize = 64;
 const MAX_GRID_TRACKS: usize = 512;
 const MAX_CSS_VAR_LEN: usize = 16_384;
 const MAX_CSS_VAR_EXPANSIONS: usize = 4_096;
+const MAX_CSS_VAR_SCAN_BYTES: usize = 65_536;
+const PAREN_MAP_LAZY_THRESHOLD: usize = 256;
 const MAX_CALC_NODES: usize = 256;
 
 fn strip_prefix_ascii_ci<'a>(s: &'a str, pfx: &str) -> Option<&'a str> {
@@ -1159,30 +1161,40 @@ fn compute_paren_closes(s: &str) -> HashMap<usize, usize> {
     closes
 }
 
+fn lookup_in_paren_map(
+    closes: &HashMap<usize, usize>,
+    open_idx: usize,
+    end_bound: usize,
+) -> Option<usize> {
+    if closes.is_empty() {
+        return None;
+    }
+    let content_start = open_idx + 1;
+    closes
+        .get(&open_idx)
+        .copied()
+        .filter(|&c| c >= content_start && c < end_bound)
+        .map(|c| c - content_start)
+}
+
 fn lookup_matching_paren(
     root: &str,
     open_idx: usize,
     end_bound: usize,
     paren_closes: &mut Option<HashMap<usize, usize>>,
 ) -> Option<usize> {
+    if let Some(closes) = paren_closes.as_ref() {
+        return lookup_in_paren_map(closes, open_idx, end_bound);
+    }
     let content_start = open_idx + 1;
-    if root.len() > 256 || paren_closes.is_some() {
-        let closes = paren_closes.get_or_insert_with(|| compute_paren_closes(root));
-        if closes.is_empty() {
-            return None;
-        }
-        closes
-            .get(&open_idx)
-            .copied()
-            .filter(|&c| c >= content_start && c < end_bound)
-            .map(|c| c - content_start)
-    } else {
-        let found = find_matching_paren(&root[content_start..end_bound]);
-        if found.is_none() {
+    let found = find_matching_paren(&root[content_start..end_bound]);
+    match found {
+        Some(rel) if rel <= PAREN_MAP_LAZY_THRESHOLD => {}
+        _ => {
             *paren_closes = Some(compute_paren_closes(root));
         }
-        found
     }
+    found
 }
 
 fn unquote(s: &str) -> &str {
@@ -1684,10 +1696,18 @@ fn apply_presentational_attrs(doc: &Document, id: NodeId, st: &mut ComputedStyle
         }
     }
     if e.tag == "img" {
-        if let Some(w) = e.get_attr("width").and_then(|v| v.parse::<f32>().ok()) {
+        if let Some(w) = e
+            .get_attr("width")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+        {
             st.width = SizeVal::Px(w);
         }
-        if let Some(h) = e.get_attr("height").and_then(|v| v.parse::<f32>().ok()) {
+        if let Some(h) = e
+            .get_attr("height")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+        {
             st.height = SizeVal::Px(h);
         }
     }
@@ -1767,48 +1787,101 @@ fn insert_custom_var(
     }
 }
 
-fn resolve_vars(val: &str, vars: &HashMap<String, String>, depth: u8) -> Option<String> {
-    let mut rem_bytes = MAX_CSS_VAR_LEN;
-    let mut rem_steps = MAX_CSS_VAR_EXPANSIONS;
-    let mut paren_closes: Option<HashMap<usize, usize>> = None;
-    resolve_vars_inner(
-        val,
-        0,
-        val.len(),
-        vars,
-        depth,
-        &mut rem_bytes,
-        &mut rem_steps,
-        &mut paren_closes,
-    )
-    .ok()
-    .flatten()
+struct VarResolveCtx<'a> {
+    vars: &'a HashMap<String, String>,
+    rem_bytes: usize,
+    rem_steps: usize,
+    rem_scan_bytes: usize,
+    root_parens: Option<HashMap<usize, usize>>,
+    var_parens: HashMap<&'a str, HashMap<usize, usize>>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_vars_inner(
+impl<'a> VarResolveCtx<'a> {
+    fn charge_scan(&mut self, bytes: usize) -> Result<(), ()> {
+        if bytes > self.rem_scan_bytes {
+            self.rem_scan_bytes = 0;
+            return Err(());
+        }
+        self.rem_scan_bytes -= bytes;
+        Ok(())
+    }
+
+    fn lookup_paren(
+        &mut self,
+        root: &str,
+        open_idx: usize,
+        end_bound: usize,
+        root_var_key: Option<&'a str>,
+    ) -> Result<Option<usize>, ()> {
+        let cached = match root_var_key {
+            Some(k) => self.var_parens.get(k),
+            None => self.root_parens.as_ref(),
+        };
+        if let Some(closes) = cached {
+            return Ok(lookup_in_paren_map(closes, open_idx, end_bound));
+        }
+        if self.rem_scan_bytes == 0 {
+            return Err(());
+        }
+        let content_start = open_idx + 1;
+        let found = find_matching_paren(&root[content_start..end_bound]);
+        let scanned = found.map_or(end_bound - content_start, |rel| rel + 1);
+        self.charge_scan(scanned)?;
+        match found {
+            Some(rel) if rel <= PAREN_MAP_LAZY_THRESHOLD => {}
+            _ => {
+                self.charge_scan(root.len())?;
+                let map = compute_paren_closes(root);
+                match root_var_key {
+                    Some(k) => {
+                        self.var_parens.insert(k, map);
+                    }
+                    None => {
+                        self.root_parens = Some(map);
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+
+fn resolve_vars(val: &str, vars: &HashMap<String, String>, depth: u8) -> Option<String> {
+    let mut ctx = VarResolveCtx {
+        vars,
+        rem_bytes: MAX_CSS_VAR_LEN,
+        rem_steps: MAX_CSS_VAR_EXPANSIONS,
+        rem_scan_bytes: MAX_CSS_VAR_SCAN_BYTES,
+        root_parens: None,
+        var_parens: HashMap::new(),
+    };
+    resolve_vars_inner(val, 0, val.len(), None, depth, &mut ctx)
+        .ok()
+        .flatten()
+}
+
+fn resolve_vars_inner<'a>(
     root: &str,
     start: usize,
     end_bound: usize,
-    vars: &HashMap<String, String>,
+    root_var_key: Option<&'a str>,
     depth: u8,
-    rem_bytes: &mut usize,
-    rem_steps: &mut usize,
-    paren_closes: &mut Option<HashMap<usize, usize>>,
+    ctx: &mut VarResolveCtx<'a>,
 ) -> Result<Option<String>, ()> {
     if depth >= 16 {
         return Ok(None);
     }
     let val = &root[start..end_bound];
-    if val.len() > MAX_CSS_VAR_LEN || *rem_steps == 0 {
+    if val.len() > MAX_CSS_VAR_LEN || ctx.rem_steps == 0 || ctx.rem_scan_bytes == 0 {
         return Err(());
     }
-    *rem_steps -= 1;
+    ctx.rem_steps -= 1;
     if val.len() < 5 {
-        if val.len() > *rem_bytes {
+        ctx.charge_scan(val.len())?;
+        if val.len() > ctx.rem_bytes {
             return Err(());
         }
-        *rem_bytes -= val.len();
+        ctx.rem_bytes -= val.len();
         return Ok(Some(val.to_string()));
     }
     let bytes = val.as_bytes();
@@ -1822,29 +1895,19 @@ fn resolve_vars_inner(
             && i + 4 <= bytes.len()
             && bytes[i..i + 4].eq_ignore_ascii_case(b"var(")
         {
-            if let Some(end) =
-                lookup_matching_paren(root, start + i + 3, end_bound, paren_closes)
-            {
+            if let Some(end) = ctx.lookup_paren(root, start + i + 3, end_bound, root_var_key)? {
+                ctx.charge_scan(5)?;
                 let inner_start = start + i + 4;
                 let inner = &root[inner_start..inner_start + end];
                 let (name, fallback) = split_first_top_level_comma(inner);
-                let mut replaced = match vars
-                    .get(name.trim())
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(raw) => {
-                        let mut raw_parens: Option<HashMap<usize, usize>> = None;
-                        resolve_vars_inner(
-                            raw,
-                            0,
-                            raw.len(),
-                            vars,
-                            depth + 1,
-                            rem_bytes,
-                            rem_steps,
-                            &mut raw_parens,
-                        )?
+                ctx.charge_scan(name.len() + usize::from(fallback.is_some()))?;
+                let found_var = ctx.vars.get_key_value(name.trim()).and_then(|(k, v)| {
+                    let raw = v.trim();
+                    (!raw.is_empty()).then_some((k.as_str(), raw))
+                });
+                let mut replaced = match found_var {
+                    Some((var_key, raw)) => {
+                        resolve_vars_inner(raw, 0, raw.len(), Some(var_key), depth + 1, ctx)?
                     }
                     None => None,
                 };
@@ -1855,15 +1918,14 @@ fn resolve_vars_inner(
                         let lead = fb.len() - fb_trim_start.len();
                         let fb_trimmed = fb_trim_start.trim_end();
                         let trimmed_start = fb_start + lead;
+                        ctx.charge_scan(fb.len() - fb_trimmed.len())?;
                         replaced = resolve_vars_inner(
                             root,
                             trimmed_start,
                             trimmed_start + fb_trimmed.len(),
-                            vars,
+                            root_var_key,
                             depth + 1,
-                            rem_bytes,
-                            rem_steps,
-                            paren_closes,
+                            ctx,
                         )?;
                     }
                 }
@@ -1881,10 +1943,11 @@ fn resolve_vars_inner(
         }
         let ch = val[i..].chars().next().unwrap();
         let clen = ch.len_utf8();
-        if clen > *rem_bytes || out.len().saturating_add(clen) > MAX_CSS_VAR_LEN {
+        ctx.charge_scan(clen)?;
+        if clen > ctx.rem_bytes || out.len().saturating_add(clen) > MAX_CSS_VAR_LEN {
             return Err(());
         }
-        *rem_bytes -= clen;
+        ctx.rem_bytes -= clen;
         out.push(ch);
         i += clen;
     }
@@ -1986,11 +2049,12 @@ fn extract_media_px(low: &str, needle: &str) -> Option<f32> {
     let num_end = rest.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len());
     let val = rest[..num_end].parse::<f32>().ok()?;
     let unit = rest[num_end..].trim();
-    if unit.starts_with("rem") || unit.starts_with("em") {
-        Some(val * 16.0)
+    let px = if unit.starts_with("rem") || unit.starts_with("em") {
+        val * 16.0
     } else {
-        Some(val)
-    }
+        val
+    };
+    px.is_finite().then_some(px)
 }
 
 fn selector_matches_pseudo(
@@ -3300,7 +3364,11 @@ fn parse_bg_pos_axis(tok: &str, vertical: bool, em: f32, rem: f32, vw: f32, vh: 
 fn is_bg_pos_token(tok: &str, em: f32, rem: f32, vw: f32, vh: f32) -> bool {
     let tl = tok.trim().to_ascii_lowercase();
     matches!(tl.as_str(), "left" | "right" | "top" | "bottom" | "center")
-        || tl.strip_suffix('%').and_then(|s| s.trim().parse::<f32>().ok()).is_some()
+        || tl
+            .strip_suffix('%')
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|p| p.is_finite())
+            .is_some()
         || parse_len(&tl, em, rem, vw, vh).is_some()
 }
 
@@ -3448,7 +3516,8 @@ fn parse_aspect_ratio(vl: &str) -> Option<f32> {
         let num = a.trim().parse::<f32>().ok()?;
         let den = b.trim().parse::<f32>().ok()?;
         if num.is_finite() && den.is_finite() && num > 0.0 && den > 0.0 {
-            return Some(num / den);
+            let r = num / den;
+            return r.is_finite().then_some(r);
         }
         return None;
     }
@@ -3623,16 +3692,32 @@ fn parse_transform(v: &str, em: f32, rem: f32, vw: f32, vh: f32) -> Vec<Transfor
                 ops.push(TransformOp::Translate(SizeVal::Px(0.0), y));
             }
             "scale" => {
-                let sx = args.first().and_then(|a| a.parse::<f32>().ok()).unwrap_or(1.0);
-                let sy = args.get(1).and_then(|a| a.parse::<f32>().ok()).unwrap_or(sx);
+                let sx = args
+                    .first()
+                    .and_then(|a| a.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0);
+                let sy = args
+                    .get(1)
+                    .and_then(|a| a.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(sx);
                 ops.push(TransformOp::Scale(sx, sy));
             }
             "scalex" => {
-                let sx = args.first().and_then(|a| a.parse::<f32>().ok()).unwrap_or(1.0);
+                let sx = args
+                    .first()
+                    .and_then(|a| a.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0);
                 ops.push(TransformOp::Scale(sx, 1.0));
             }
             "scaley" => {
-                let sy = args.first().and_then(|a| a.parse::<f32>().ok()).unwrap_or(1.0);
+                let sy = args
+                    .first()
+                    .and_then(|a| a.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0);
                 ops.push(TransformOp::Scale(1.0, sy));
             }
             "rotate" => {
@@ -3657,7 +3742,7 @@ fn parse_transform(v: &str, em: f32, rem: f32, vw: f32, vh: f32) -> Vec<Transfor
                 let mut m = [0.0f32; 6];
                 let mut ok = true;
                 for (i, a) in args.iter().enumerate() {
-                    if let Ok(n) = a.parse::<f32>() {
+                    if let Some(n) = a.parse::<f32>().ok().filter(|v| v.is_finite()) {
                         m[i] = n;
                     } else {
                         ok = false;
@@ -3679,19 +3764,18 @@ fn parse_angle(s: &str) -> Option<f32> {
     if t == "0" {
         return Some(0.0);
     }
-    if let Some(n) = t.strip_suffix("deg") {
-        return n.trim().parse::<f32>().ok().map(|d| d.to_radians());
-    }
-    if let Some(n) = t.strip_suffix("rad") {
-        return n.trim().parse::<f32>().ok();
-    }
-    if let Some(n) = t.strip_suffix("turn") {
-        return n.trim().parse::<f32>().ok().map(|u| u * std::f32::consts::TAU);
-    }
-    if let Some(n) = t.strip_suffix("grad") {
-        return n.trim().parse::<f32>().ok().map(|g| g * std::f32::consts::PI / 200.0);
-    }
-    None
+    let rad = if let Some(n) = t.strip_suffix("deg") {
+        n.trim().parse::<f32>().ok().map(|d| d.to_radians())
+    } else if let Some(n) = t.strip_suffix("rad") {
+        n.trim().parse::<f32>().ok()
+    } else if let Some(n) = t.strip_suffix("turn") {
+        n.trim().parse::<f32>().ok().map(|u| u * std::f32::consts::TAU)
+    } else if let Some(n) = t.strip_suffix("grad") {
+        n.trim().parse::<f32>().ok().map(|g| g * std::f32::consts::PI / 200.0)
+    } else {
+        None
+    };
+    rad.filter(|v| v.is_finite())
 }
 
 fn parse_transform_origin(v: &str, em: f32, rem: f32, vw: f32, vh: f32) -> (SizeVal, SizeVal) {
@@ -4107,7 +4191,7 @@ fn parse_gradient_angle_or_dir(arg: &str) -> Option<f32> {
     }
     if low.ends_with("deg") || low.ends_with("rad") || low.ends_with("turn") || low.ends_with("grad")
     {
-        return parse_angle(&low).map(|r| r.to_degrees());
+        return parse_angle(&low).map(|r| r.to_degrees()).filter(|v| v.is_finite());
     }
     None
 }
@@ -4122,6 +4206,7 @@ fn parse_gradient_stops(args: &[&str], current: Color) -> Vec<GradientStop> {
             .get(1)
             .and_then(|p| p.strip_suffix('%'))
             .and_then(|n| n.trim().parse::<f32>().ok())
+            .filter(|p| p.is_finite())
             .map(|p| (p / 100.0).clamp(0.0, 1.0));
         stops.push(GradientStop { color, pos });
     }
@@ -4608,19 +4693,18 @@ fn parse_color_with_current(s: &str, current: Color) -> Option<Color> {
 
 fn parse_hue_deg(s: &str) -> Option<f32> {
     let t = s.trim();
-    if let Some(n) = t.strip_suffix("deg") {
-        return n.trim().parse::<f32>().ok();
-    }
-    if let Some(n) = t.strip_suffix("rad") {
-        return n.trim().parse::<f32>().ok().map(|r| r.to_degrees());
-    }
-    if let Some(n) = t.strip_suffix("turn") {
-        return n.trim().parse::<f32>().ok().map(|u| u * 360.0);
-    }
-    if let Some(n) = t.strip_suffix("grad") {
-        return n.trim().parse::<f32>().ok().map(|g| g * 0.9);
-    }
-    t.parse::<f32>().ok()
+    let deg = if let Some(n) = t.strip_suffix("deg") {
+        n.trim().parse::<f32>().ok()
+    } else if let Some(n) = t.strip_suffix("rad") {
+        n.trim().parse::<f32>().ok().map(|r| r.to_degrees())
+    } else if let Some(n) = t.strip_suffix("turn") {
+        n.trim().parse::<f32>().ok().map(|u| u * 360.0)
+    } else if let Some(n) = t.strip_suffix("grad") {
+        n.trim().parse::<f32>().ok().map(|g| g * 0.9)
+    } else {
+        t.parse::<f32>().ok()
+    };
+    deg.filter(|v| v.is_finite())
 }
 
 fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (u8, u8, u8) {
@@ -4684,16 +4768,39 @@ pub fn parse_color(s: &str) -> Option<Color> {
         if parts.len() >= 3 {
             let chan = |p: &str| -> Option<u8> {
                 if let Some(pct) = p.strip_suffix('%') {
-                    Some((pct.parse::<f32>().ok()?.clamp(0.0, 100.0) * 2.55).round() as u8)
+                    Some(
+                        (pct.parse::<f32>()
+                            .ok()
+                            .filter(|v| v.is_finite())?
+                            .clamp(0.0, 100.0)
+                            * 2.55)
+                            .round() as u8,
+                    )
                 } else {
-                    Some(p.parse::<f32>().ok()?.clamp(0.0, 255.0).round() as u8)
+                    Some(
+                        p.parse::<f32>()
+                            .ok()
+                            .filter(|v| v.is_finite())?
+                            .clamp(0.0, 255.0)
+                            .round() as u8,
+                    )
                 }
             };
             let a = if let Some(ap) = parts.get(3) {
                 if let Some(pct) = ap.strip_suffix('%') {
-                    (pct.parse::<f32>().ok()?.clamp(0.0, 100.0) * 2.55).round() as u8
+                    (pct.parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite())?
+                        .clamp(0.0, 100.0)
+                        * 2.55)
+                        .round() as u8
                 } else {
-                    (ap.parse::<f32>().ok()?.clamp(0.0, 1.0) * 255.0).round() as u8
+                    (ap.parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite())?
+                        .clamp(0.0, 1.0)
+                        * 255.0)
+                        .round() as u8
                 }
             } else {
                 255
@@ -4712,13 +4819,35 @@ pub fn parse_color(s: &str) -> Option<Color> {
             .collect();
         if parts.len() >= 3 {
             let h = parse_hue_deg(parts[0])?;
-            let sat = parts[1].strip_suffix('%')?.parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0;
-            let lit = parts[2].strip_suffix('%')?.parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0;
+            let sat = parts[1]
+                .strip_suffix('%')?
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())?
+                .clamp(0.0, 100.0)
+                / 100.0;
+            let lit = parts[2]
+                .strip_suffix('%')?
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())?
+                .clamp(0.0, 100.0)
+                / 100.0;
             let a = if let Some(ap) = parts.get(3) {
                 if let Some(pct) = ap.strip_suffix('%') {
-                    (pct.parse::<f32>().ok()?.clamp(0.0, 100.0) * 2.55).round() as u8
+                    (pct.parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite())?
+                        .clamp(0.0, 100.0)
+                        * 2.55)
+                        .round() as u8
                 } else {
-                    (ap.parse::<f32>().ok()?.clamp(0.0, 1.0) * 255.0).round() as u8
+                    (ap.parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite())?
+                        .clamp(0.0, 1.0)
+                        * 255.0)
+                        .round() as u8
                 }
             } else {
                 255
@@ -5615,5 +5744,122 @@ mod tests {
         assert_eq!(styles_unclosed[doc.get_element_by_id("nested-a").unwrap().0].font_size, 28.0);
         assert_eq!(styles_unclosed[doc.get_element_by_id("nested-long").unwrap().0].font_size, 16.0);
         assert_eq!(styles_unclosed[doc.get_element_by_id("nested-utf8").unwrap().0].font_size, 18.0);
+    }
+
+    #[test]
+    fn pass11_gradient_nan_stop_filtered_and_var_lookup_cache_bounded() {
+        use std::time::{Duration, Instant};
+
+        let grad_doc = html::parse_html(
+            r#"<html><body><div id="lin"></div><div id="rad"></div><div id="inf"></div><div id="tf"></div><img id="img" width="NaN" height="inf"></body></html>"#,
+        );
+        let grad_sheet = parse_css(
+            r#"
+            #lin { background-image: linear-gradient(red NaN%, blue); }
+            #rad { background-image: radial-gradient(red nan%, blue); }
+            #inf { background-image: linear-gradient(NaNdeg, red inf%, blue -inf%); }
+            #tf { transform: scale(NaN) rotate(NaNdeg) matrix(NaN, 0, 0, 1, 0, 0); }
+            "#,
+        );
+        let grad_styles = compute_styles(&grad_doc, &[grad_sheet], false, 800.0, 600.0, None, None);
+
+        match &grad_styles[grad_doc.get_element_by_id("lin").unwrap().0].background_image {
+            BackgroundImage::LinearGradient { angle_deg, stops } => {
+                assert!(angle_deg.is_finite());
+                assert_eq!(stops.len(), 2);
+                assert_eq!(stops[0].pos, None);
+                assert_eq!(stops[1].pos, None);
+                let norm = crate::web::paint::normalize_gradient_stops(stops);
+                assert_eq!(norm.len(), 2);
+                assert_eq!(norm[0].0, 0.0);
+                assert_eq!(norm[1].0, 1.0);
+            }
+            other => panic!("expected LinearGradient, got {other:?}"),
+        }
+        match &grad_styles[grad_doc.get_element_by_id("rad").unwrap().0].background_image {
+            BackgroundImage::RadialGradient { stops } => {
+                assert_eq!(stops.len(), 2);
+                assert_eq!(stops[0].pos, None);
+                assert_eq!(stops[1].pos, None);
+                let norm = crate::web::paint::normalize_gradient_stops(stops);
+                assert_eq!(norm.len(), 2);
+                assert_eq!(norm[0].0, 0.0);
+                assert_eq!(norm[1].0, 1.0);
+            }
+            other => panic!("expected RadialGradient, got {other:?}"),
+        }
+        match &grad_styles[grad_doc.get_element_by_id("inf").unwrap().0].background_image {
+            BackgroundImage::LinearGradient { angle_deg, stops } => {
+                assert_eq!(*angle_deg, 180.0);
+                assert_eq!(stops.len(), 2);
+                assert_eq!(stops[0].pos, None);
+                assert_eq!(stops[1].pos, None);
+                let norm = crate::web::paint::normalize_gradient_stops(stops);
+                assert_eq!(norm.len(), 2);
+                assert!(norm.iter().all(|(p, _, _)| p.is_finite() && (0.0..=1.0).contains(p)));
+            }
+            other => panic!("expected LinearGradient, got {other:?}"),
+        }
+        assert_eq!(
+            grad_styles[grad_doc.get_element_by_id("tf").unwrap().0].transform,
+            vec![TransformOp::Scale(1.0, 1.0)]
+        );
+        let img_st = &grad_styles[grad_doc.get_element_by_id("img").unwrap().0];
+        assert_eq!(img_st.width, SizeVal::Auto);
+        assert_eq!(img_st.height, SizeVal::Auto);
+        assert_eq!(parse_color("rgb(NaN, 0, 0)"), None);
+        assert_eq!(parse_color("rgba(0, 0, 0, NaN)"), None);
+        assert_eq!(parse_color("hsl(NaN, 50%, 50%)"), None);
+        assert_eq!(parse_color("hsl(120, NaN%, 50%)"), None);
+
+        let bad_var = format!("var(--x){}", "()".repeat(8_187));
+        let bad_var_long = format!("var(--{}){}", "x".repeat(300), "()".repeat(8_000));
+        let trigger = "var(--a,)".repeat(1_820);
+        let nested_closed = format!("{}1px{}", "var(--x, ".repeat(1_000), ")".repeat(1_000));
+        assert!(bad_var.len() <= MAX_CSS_VAR_LEN);
+        assert!(bad_var_long.len() <= MAX_CSS_VAR_LEN);
+        assert!(trigger.len() <= MAX_CSS_VAR_LEN);
+        assert!(nested_closed.len() <= MAX_CSS_VAR_LEN);
+
+        let mut html_src = String::from("<html><body>");
+        for i in 0..200 {
+            html_src.push_str(&format!("<div id=\"u{i}\" class=\"u\"></div>"));
+        }
+        html_src.push_str("</body></html>");
+        let doc = html::parse_html(&html_src);
+        let sheet_amp = parse_css(&format!(
+            "body {{ font-size: 12px; }} div.u {{ --a: {bad_var}; font-size: {trigger}; }}"
+        ));
+        let sheet_long = parse_css(&format!(
+            "body {{ font-size: 12px; }} div.u {{ --a: {bad_var_long}; font-size: {trigger}; }}"
+        ));
+        let sheet_nested = parse_css(&format!(
+            "body {{ font-size: 12px; }} div.u {{ font-size: {nested_closed}; }}"
+        ));
+
+        let started = Instant::now();
+        let styles_amp = compute_styles(&doc, &[sheet_amp], false, 800.0, 600.0, None, None);
+        let styles_long = compute_styles(&doc, &[sheet_long], false, 800.0, 600.0, None, None);
+        let styles_nested = compute_styles(&doc, &[sheet_nested], false, 800.0, 600.0, None, None);
+        let empty_vars = HashMap::new();
+        assert_eq!(resolve_vars(&nested_closed, &empty_vars, 0), None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        assert_eq!(styles_amp[doc.get_element_by_id("u0").unwrap().0].font_size, 12.0);
+        assert_eq!(styles_amp[doc.get_element_by_id("u199").unwrap().0].font_size, 12.0);
+        assert_eq!(styles_long[doc.get_element_by_id("u0").unwrap().0].font_size, 12.0);
+        assert_eq!(styles_nested[doc.get_element_by_id("u0").unwrap().0].font_size, 12.0);
+
+        let mut vars = HashMap::new();
+        vars.insert("--a".to_string(), "var(--b)".to_string());
+        vars.insert("--b".to_string(), "var(--c, 20px)".to_string());
+        assert_eq!(resolve_vars("var(--a)", &vars, 0).as_deref(), Some("20px"));
+        let long_valid_nested = format!(
+            "var(--{}, {}14px{})",
+            "k".repeat(300),
+            "var(--m, ".repeat(10),
+            ")".repeat(10)
+        );
+        assert_eq!(resolve_vars(&long_valid_nested, &empty_vars, 0).as_deref(), Some("14px"));
     }
 }

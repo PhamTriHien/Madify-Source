@@ -715,12 +715,15 @@ fn paint_stacking_path(
     }
 }
 
-fn normalize_gradient_stops(stops: &[GradientStop]) -> Vec<(f32, u32, u8)> {
+pub(crate) fn normalize_gradient_stops(stops: &[GradientStop]) -> Vec<(f32, u32, u8)> {
     if stops.is_empty() {
         return Vec::new();
     }
     let n = stops.len();
-    let mut positions: Vec<Option<f32>> = stops.iter().map(|s| s.pos.map(|p| p.clamp(0.0, 1.0))).collect();
+    let mut positions: Vec<Option<f32>> = stops
+        .iter()
+        .map(|s| s.pos.filter(|p| p.is_finite()).map(|p| p.clamp(0.0, 1.0)))
+        .collect();
     if positions[0].is_none() {
         positions[0] = Some(0.0);
     }
@@ -749,7 +752,12 @@ fn normalize_gradient_stops(stops: &[GradientStop]) -> Vec<(f32, u32, u8)> {
     let mut prev = 0.0f32;
     let mut out = Vec::with_capacity(n.max(2));
     for (stop, opt_p) in stops.iter().zip(positions.into_iter()) {
-        let p = opt_p.unwrap_or(prev).clamp(prev, 1.0);
+        prev = if prev.is_finite() { prev.clamp(0.0, 1.0) } else { 0.0 };
+        let p = opt_p
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(prev)
+            .clamp(prev, 1.0);
         prev = p;
         out.push((p, stop.color.rgb(), stop.color.a));
     }
@@ -2991,5 +2999,42 @@ mod tests {
         let xml = doc.serialize_svg_xml_styled(doc.get_element_by_id("u").unwrap(), &styles);
         let (_, _, px) = rasterize_svg(&xml, 16, 16).expect("d2d rasterize cross-svg use");
         assert!(px.iter().any(|&p| p != 0), "expected rendered sprite pixels, xml={xml}");
+    }
+
+    #[test]
+    fn pass11_normalize_gradient_stops_ignores_nan_and_out_of_range() {
+        let stops = vec![
+            GradientStop { color: Color { r: 255, g: 0, b: 0, a: 255 }, pos: Some(f32::NAN) },
+            GradientStop { color: Color { r: 0, g: 255, b: 0, a: 255 }, pos: Some(f32::INFINITY) },
+            GradientStop { color: Color { r: 0, g: 0, b: 255, a: 255 }, pos: Some(f32::NEG_INFINITY) },
+        ];
+        let norm = normalize_gradient_stops(&stops);
+        assert_eq!(norm.len(), 3);
+        assert!(norm.iter().all(|(p, _, _)| p.is_finite() && (0.0..=1.0).contains(p)));
+        assert!(norm.windows(2).all(|w| w[0].0 <= w[1].0));
+        assert!((norm[0].0 - 0.0).abs() < 1e-6);
+        assert!((norm[1].0 - 0.5).abs() < 1e-6);
+        assert!((norm[2].0 - 1.0).abs() < 1e-6);
+
+        let mixed = vec![
+            GradientStop { color: Color::WHITE, pos: Some(0.8) },
+            GradientStop { color: Color::BLACK, pos: Some(f32::NAN) },
+            GradientStop { color: Color::WHITE, pos: Some(-0.5) },
+            GradientStop { color: Color::BLACK, pos: Some(2.5) },
+        ];
+        let norm_mixed = normalize_gradient_stops(&mixed);
+        assert_eq!(norm_mixed.len(), 4);
+        assert!(norm_mixed.iter().all(|(p, _, _)| p.is_finite() && (0.0..=1.0).contains(p)));
+        assert!(norm_mixed.windows(2).all(|w| w[0].0 <= w[1].0));
+        assert!((norm_mixed[0].0 - 0.8).abs() < 1e-6);
+        assert!((norm_mixed[1].0 - 0.8).abs() < 1e-6);
+        assert!((norm_mixed[2].0 - 0.8).abs() < 1e-6);
+        assert!((norm_mixed[3].0 - 1.0).abs() < 1e-6);
+
+        let single_nan = vec![GradientStop { color: Color::WHITE, pos: Some(f32::NAN) }];
+        let norm_single = normalize_gradient_stops(&single_nan);
+        assert_eq!(norm_single.len(), 2);
+        assert_eq!(norm_single[0].0, 0.0);
+        assert_eq!(norm_single[1].0, 1.0);
     }
 }
