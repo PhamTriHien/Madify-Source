@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 const MAX_REGEX_STEPS: usize = 200_000;
-const MAX_GROUPS: usize = 64;
+const MAX_GROUPS: usize = 256;
 const MAX_REGEX_DEPTH: usize = 128;
 const MAX_REGEX_REC_DEPTH: usize = 256;
 
@@ -148,6 +148,11 @@ enum UnicodeProp {
     AsciiHexDigit,
     Alphabetic,
     Emoji,
+    RegionalIndicator,
+    EmojiModifier,
+    EmojiComponent,
+    EmojiPresentation,
+    EmojiModifierBase,
     IdStart,
     IdContinue,
     WhiteSpace,
@@ -203,6 +208,11 @@ impl UnicodeProp {
             "ascii_hex_digit" | "ahex" => Ok(Self::AsciiHexDigit),
             "alpha" | "alphabetic" => Ok(Self::Alphabetic),
             "emoji" => Ok(Self::Emoji),
+            "ri" | "regional_indicator" => Ok(Self::RegionalIndicator),
+            "emod" | "emoji_modifier" => Ok(Self::EmojiModifier),
+            "ecomp" | "emoji_component" => Ok(Self::EmojiComponent),
+            "epres" | "emoji_presentation" => Ok(Self::EmojiPresentation),
+            "ebase" | "emoji_modifier_base" => Ok(Self::EmojiModifierBase),
             "id_start" | "ids" => Ok(Self::IdStart),
             "id_continue" | "idc" => Ok(Self::IdContinue),
             "white_space" | "space" | "wspace" => Ok(Self::WhiteSpace),
@@ -272,6 +282,11 @@ impl UnicodeProp {
             Self::Ascii => ch.is_ascii(),
             Self::AsciiHexDigit => ch.is_ascii_hexdigit(),
             Self::Emoji => in_ranges(ch, EMOJI_RANGES),
+            Self::RegionalIndicator => matches!(ch, '\u{1F1E6}'..='\u{1F1FF}'),
+            Self::EmojiModifier => matches!(ch, '\u{1F3FB}'..='\u{1F3FF}'),
+            Self::EmojiComponent => in_ranges(ch, EMOJI_COMPONENT),
+            Self::EmojiPresentation => in_ranges(ch, EMOJI_PRESENTATION),
+            Self::EmojiModifierBase => in_ranges(ch, EMOJI_MODIFIER_BASE),
             Self::IdStart => is_id_start(ch),
             Self::IdContinue => is_id_continue(ch),
             Self::WhiteSpace => ch.is_whitespace(),
@@ -1768,11 +1783,13 @@ impl<'a> Parser<'a> {
             }
             '1'..='9' => {
                 let mut num = (ch as u8 - b'0') as usize;
-                if let Some(d @ '0'..='9') = self.peek() {
+                while let Some(d @ '0'..='9') = self.peek() {
                     let cand = num * 10 + (d as u8 - b'0') as usize;
                     if cand <= self.group_count {
                         num = cand;
                         self.pos += 1;
+                    } else {
+                        break;
                     }
                 }
                 Ok(Node::BackRef(num))
@@ -2589,11 +2606,61 @@ const CAT_M: &[(u32, u32)] = &[
     (0x1E4EC, 0x1E4EF), (0x1E8D0, 0x1E8D6), (0x1E944, 0x1E94A), (0xE0100, 0xE01EF),
 ];
 const EMOJI_RANGES: &[(u32, u32)] = &[
-    (0x203C, 0x203C), (0x2049, 0x2049), (0x2122, 0x2122), (0x2139, 0x2139), (0x2194, 0x2199), (0x21A9, 0x21AA),
-    (0x231A, 0x231B), (0x2328, 0x2328), (0x23CF, 0x23CF), (0x23E9, 0x23F3), (0x23F8, 0x23FA), (0x24C2, 0x24C2),
-    (0x25AA, 0x25AB), (0x25B6, 0x25B6), (0x25C0, 0x25C0), (0x25FB, 0x25FE), (0x2600, 0x27BF), (0x2934, 0x2935),
-    (0x2B05, 0x2B07), (0x2B1B, 0x2B1C), (0x2B50, 0x2B50), (0x2B55, 0x2B55), (0x3030, 0x3030), (0x303D, 0x303D),
-    (0x3297, 0x3297), (0x3299, 0x3299), (0x1F000, 0x1FAFF),
+    (0x0023, 0x0023), (0x002A, 0x002A), (0x0030, 0x0039), (0x00A9, 0x00A9), (0x00AE, 0x00AE), (0x203C, 0x203C),
+    (0x2049, 0x2049), (0x2122, 0x2122), (0x2139, 0x2139), (0x2194, 0x2199), (0x21A9, 0x21AA), (0x231A, 0x231B),
+    (0x2328, 0x2328), (0x23CF, 0x23CF), (0x23E9, 0x23F3), (0x23F8, 0x23FA), (0x24C2, 0x24C2), (0x25AA, 0x25AB),
+    (0x25B6, 0x25B6), (0x25C0, 0x25C0), (0x25FB, 0x25FE), (0x2600, 0x2604), (0x260E, 0x260E), (0x2611, 0x2611),
+    (0x2614, 0x2615), (0x2618, 0x2618), (0x261D, 0x261D), (0x2620, 0x2620), (0x2622, 0x2623), (0x2626, 0x2626),
+    (0x262A, 0x262A), (0x262E, 0x262F), (0x2638, 0x263A), (0x2640, 0x2640), (0x2642, 0x2642), (0x2648, 0x2653),
+    (0x265F, 0x2660), (0x2663, 0x2663), (0x2665, 0x2666), (0x2668, 0x2668), (0x267B, 0x267B), (0x267E, 0x267F),
+    (0x2692, 0x2697), (0x2699, 0x2699), (0x269B, 0x269C), (0x26A0, 0x26A1), (0x26A7, 0x26A7), (0x26AA, 0x26AB),
+    (0x26B0, 0x26B1), (0x26BD, 0x26BE), (0x26C4, 0x26C5), (0x26C8, 0x26C8), (0x26CE, 0x26CF), (0x26D1, 0x26D1),
+    (0x26D3, 0x26D4), (0x26E9, 0x26EA), (0x26F0, 0x26F5), (0x26F7, 0x26FA), (0x26FD, 0x26FD), (0x2702, 0x2702),
+    (0x2705, 0x2705), (0x2708, 0x270D), (0x270F, 0x270F), (0x2712, 0x2712), (0x2714, 0x2714), (0x2716, 0x2716),
+    (0x271D, 0x271D), (0x2721, 0x2721), (0x2728, 0x2728), (0x2733, 0x2734), (0x2744, 0x2744), (0x2747, 0x2747),
+    (0x274C, 0x274C), (0x274E, 0x274E), (0x2753, 0x2755), (0x2757, 0x2757), (0x2763, 0x2764), (0x2795, 0x2797),
+    (0x27A1, 0x27A1), (0x27B0, 0x27B0), (0x27BF, 0x27BF), (0x2934, 0x2935), (0x2B05, 0x2B07), (0x2B1B, 0x2B1C),
+    (0x2B50, 0x2B50), (0x2B55, 0x2B55), (0x3030, 0x3030), (0x303D, 0x303D), (0x3297, 0x3297), (0x3299, 0x3299),
+    (0x1F004, 0x1F004), (0x1F0CF, 0x1F0CF), (0x1F170, 0x1F171), (0x1F17E, 0x1F17F), (0x1F18E, 0x1F18E), (0x1F191, 0x1F19A),
+    (0x1F1E6, 0x1F1FF), (0x1F201, 0x1F202), (0x1F21A, 0x1F21A), (0x1F22F, 0x1F22F), (0x1F232, 0x1F23A), (0x1F250, 0x1F251),
+    (0x1F300, 0x1F321), (0x1F324, 0x1F393), (0x1F396, 0x1F397), (0x1F399, 0x1F39B), (0x1F39E, 0x1F3F0), (0x1F3F3, 0x1F3F5),
+    (0x1F3F7, 0x1F4FD), (0x1F4FF, 0x1F53D), (0x1F549, 0x1F54E), (0x1F550, 0x1F567), (0x1F56F, 0x1F570), (0x1F573, 0x1F57A),
+    (0x1F587, 0x1F587), (0x1F58A, 0x1F58D), (0x1F590, 0x1F590), (0x1F595, 0x1F596), (0x1F5A4, 0x1F5A5), (0x1F5A8, 0x1F5A8),
+    (0x1F5B1, 0x1F5B2), (0x1F5BC, 0x1F5BC), (0x1F5C2, 0x1F5C4), (0x1F5D1, 0x1F5D3), (0x1F5DC, 0x1F5DE), (0x1F5E1, 0x1F5E1),
+    (0x1F5E3, 0x1F5E3), (0x1F5E8, 0x1F5E8), (0x1F5EF, 0x1F5EF), (0x1F5F3, 0x1F5F3), (0x1F5FA, 0x1F64F), (0x1F680, 0x1F6C5),
+    (0x1F6CB, 0x1F6D2), (0x1F6D5, 0x1F6D8), (0x1F6DC, 0x1F6E5), (0x1F6E9, 0x1F6E9), (0x1F6EB, 0x1F6EC), (0x1F6F0, 0x1F6F0),
+    (0x1F6F3, 0x1F6FC), (0x1F7E0, 0x1F7EB), (0x1F7F0, 0x1F7F0), (0x1F90C, 0x1F93A), (0x1F93C, 0x1F945), (0x1F947, 0x1F9FF),
+    (0x1FA70, 0x1FA7C), (0x1FA80, 0x1FA8A), (0x1FA8E, 0x1FAC6), (0x1FAC8, 0x1FAC8), (0x1FACD, 0x1FADC), (0x1FADF, 0x1FAEA),
+    (0x1FAEF, 0x1FAF8),
+];
+const EMOJI_COMPONENT: &[(u32, u32)] = &[
+    (0x0023, 0x0023), (0x002A, 0x002A), (0x0030, 0x0039), (0x200D, 0x200D), (0x20E3, 0x20E3), (0xFE0F, 0xFE0F),
+    (0x1F1E6, 0x1F1FF), (0x1F3FB, 0x1F3FF), (0x1F9B0, 0x1F9B3), (0xE0020, 0xE007F),
+];
+const EMOJI_PRESENTATION: &[(u32, u32)] = &[
+    (0x231A, 0x231B), (0x23E9, 0x23EC), (0x23F0, 0x23F0), (0x23F3, 0x23F3), (0x25FD, 0x25FE), (0x2614, 0x2615),
+    (0x2648, 0x2653), (0x267F, 0x267F), (0x2693, 0x2693), (0x26A1, 0x26A1), (0x26AA, 0x26AB), (0x26BD, 0x26BE),
+    (0x26C4, 0x26C5), (0x26CE, 0x26CE), (0x26D4, 0x26D4), (0x26EA, 0x26EA), (0x26F2, 0x26F3), (0x26F5, 0x26F5),
+    (0x26FA, 0x26FA), (0x26FD, 0x26FD), (0x2705, 0x2705), (0x270A, 0x270B), (0x2728, 0x2728), (0x274C, 0x274C),
+    (0x274E, 0x274E), (0x2753, 0x2755), (0x2757, 0x2757), (0x2795, 0x2797), (0x27B0, 0x27B0), (0x27BF, 0x27BF),
+    (0x2B1B, 0x2B1C), (0x2B50, 0x2B50), (0x2B55, 0x2B55), (0x1F004, 0x1F004), (0x1F0CF, 0x1F0CF), (0x1F18E, 0x1F18E),
+    (0x1F191, 0x1F19A), (0x1F1E6, 0x1F1FF), (0x1F201, 0x1F201), (0x1F21A, 0x1F21A), (0x1F22F, 0x1F22F), (0x1F232, 0x1F236),
+    (0x1F238, 0x1F23A), (0x1F250, 0x1F251), (0x1F300, 0x1F320), (0x1F32D, 0x1F335), (0x1F337, 0x1F37C), (0x1F37E, 0x1F393),
+    (0x1F3A0, 0x1F3CA), (0x1F3CF, 0x1F3D3), (0x1F3E0, 0x1F3F0), (0x1F3F4, 0x1F3F4), (0x1F3F8, 0x1F43E), (0x1F440, 0x1F440),
+    (0x1F442, 0x1F4FC), (0x1F4FF, 0x1F53D), (0x1F54B, 0x1F54E), (0x1F550, 0x1F567), (0x1F57A, 0x1F57A), (0x1F595, 0x1F596),
+    (0x1F5A4, 0x1F5A4), (0x1F5FB, 0x1F64F), (0x1F680, 0x1F6C5), (0x1F6CC, 0x1F6CC), (0x1F6D0, 0x1F6D2), (0x1F6D5, 0x1F6D8),
+    (0x1F6DC, 0x1F6DF), (0x1F6EB, 0x1F6EC), (0x1F6F4, 0x1F6FC), (0x1F7E0, 0x1F7EB), (0x1F7F0, 0x1F7F0), (0x1F90C, 0x1F93A),
+    (0x1F93C, 0x1F945), (0x1F947, 0x1F9FF), (0x1FA70, 0x1FA7C), (0x1FA80, 0x1FA8A), (0x1FA8E, 0x1FAC6), (0x1FAC8, 0x1FAC8),
+    (0x1FACD, 0x1FADC), (0x1FADF, 0x1FAEA), (0x1FAEF, 0x1FAF8),
+];
+const EMOJI_MODIFIER_BASE: &[(u32, u32)] = &[
+    (0x261D, 0x261D), (0x26F9, 0x26F9), (0x270A, 0x270D), (0x1F385, 0x1F385), (0x1F3C2, 0x1F3C4), (0x1F3C7, 0x1F3C7),
+    (0x1F3CA, 0x1F3CC), (0x1F442, 0x1F443), (0x1F446, 0x1F450), (0x1F466, 0x1F478), (0x1F47C, 0x1F47C), (0x1F481, 0x1F483),
+    (0x1F485, 0x1F487), (0x1F48F, 0x1F48F), (0x1F491, 0x1F491), (0x1F4AA, 0x1F4AA), (0x1F574, 0x1F575), (0x1F57A, 0x1F57A),
+    (0x1F590, 0x1F590), (0x1F595, 0x1F596), (0x1F645, 0x1F647), (0x1F64B, 0x1F64F), (0x1F6A3, 0x1F6A3), (0x1F6B4, 0x1F6B6),
+    (0x1F6C0, 0x1F6C0), (0x1F6CC, 0x1F6CC), (0x1F90C, 0x1F90C), (0x1F90F, 0x1F90F), (0x1F918, 0x1F91F), (0x1F926, 0x1F926),
+    (0x1F930, 0x1F939), (0x1F93C, 0x1F93E), (0x1F977, 0x1F977), (0x1F9B5, 0x1F9B6), (0x1F9B8, 0x1F9B9), (0x1F9BB, 0x1F9BB),
+    (0x1F9CD, 0x1F9CF), (0x1F9D1, 0x1F9DD), (0x1FAC3, 0x1FAC5), (0x1FAF0, 0x1FAF8),
 ];
 const SCRIPT_LATIN: &[(u32, u32)] = &[
     (0x0041, 0x005A), (0x0061, 0x007A), (0x00AA, 0x00AA), (0x00BA, 0x00BA), (0x00C0, 0x00D6), (0x00D8, 0x00F6),
@@ -2851,7 +2918,8 @@ mod tests {
 
         let emoji = JsRegex::compile(r"\p{Emoji}+", RegexFlags::default()).unwrap();
         assert_eq!(emoji.exec_at("hi 😀☀!", 0).unwrap().unwrap().groups[0].as_deref(), Some("😀☀"));
-        assert!(!emoji.is_match("abc123"));
+        assert!(!emoji.is_match("abcdef"));
+        assert!(emoji.is_match("1#0*"));
 
         let neg_cls = JsRegex::compile(r"[^\p{ASCII}]+", RegexFlags::default()).unwrap();
         assert_eq!(neg_cls.exec_at("aβγb", 0).unwrap().unwrap().groups[0].as_deref(), Some("βγ"));
@@ -2885,7 +2953,7 @@ mod tests {
         assert!(JsRegex::compile(r"\p{Unknown_Prop}", RegexFlags::default()).is_err());
         assert!(JsRegex::compile(r"\p{Script=Martian}", RegexFlags::default()).is_err());
 
-        for table in [ID_START_ADD, ID_START_SUB, ID_CONT_ADD, CAT_ME, CAT_PC, CAT_PD, CAT_PO, CAT_SC, CAT_MC_ME, EXT_PICTOGRAPHIC] {
+        for table in [ID_START_ADD, ID_START_SUB, ID_CONT_ADD, CAT_ME, CAT_PC, CAT_PD, CAT_PO, CAT_SC, CAT_MC_ME, EXT_PICTOGRAPHIC, EMOJI_COMPONENT, EMOJI_PRESENTATION, EMOJI_MODIFIER_BASE] {
             for w in table.windows(2) {
                 assert!(w[0].0 <= w[0].1 && w[0].1 < w[1].0, "unsorted range: {:?}", w);
             }
@@ -3139,5 +3207,134 @@ mod tests {
 
         let split_err = re.split(&input, None).unwrap_err();
         assert!(split_err.contains("step limit"), "unexpected split error: {split_err}");
+    }
+
+    #[test]
+    fn phase6b_unicode_emoji_and_regional_indicator_properties() {
+        let gsap = JsRegex::compile(
+            r"\p{RI}\p{RI}|\p{Emoji}(\p{EMod}|\uFE0F\u20E3?|[\u{E0020}-\u{E007E}]+\u{E007F})?(\u200D\p{Emoji}(\p{EMod}|\uFE0F\u20E3?|[\u{E0020}-\u{E007E}]+\u{E007F})?)*",
+            RegexFlags::parse("gu").unwrap(),
+        )
+        .unwrap();
+
+        let matched = |input: &str| -> Vec<String> {
+            gsap.find_all(input)
+                .unwrap()
+                .into_iter()
+                .filter_map(|m| m.groups.into_iter().next().flatten())
+                .collect()
+        };
+
+        assert_eq!(matched("Hello 🇺🇸 world"), vec!["🇺🇸"]);
+        assert_eq!(matched("Wave 👋🏽 now"), vec!["👋🏽"]);
+        assert_eq!(matched("Family 👨‍👩‍👧‍👦 ok"), vec!["👨‍👩‍👧‍👦"]);
+        assert_eq!(matched("Tech 👩🏽‍💻!"), vec!["👩🏽‍💻"]);
+        assert_eq!(matched("Keycaps 1️⃣ #️⃣ *️⃣"), vec!["1️⃣", "#️⃣", "*️⃣"]);
+        assert_eq!(matched("Scotland 🏴󠁧󠁢󠁳󠁣󠁴󠁿 flag"), vec!["🏴󠁧󠁢󠁳󠁣󠁴󠁿"]);
+        assert_eq!(matched("Sun ☀️ heart ❤️"), vec!["☀️", "❤️"]);
+        assert_eq!(matched("plain text"), Vec::<String>::new());
+
+        let ri = JsRegex::compile(r"\p{Regional_Indicator}", RegexFlags::parse("u").unwrap()).unwrap();
+        assert!(ri.is_match("🇺"));
+        assert!(ri.is_match("🇸"));
+        assert!(!ri.is_match("A"));
+        assert!(!ri.is_match("😀"));
+
+        let emod = JsRegex::compile(r"\p{Emoji_Modifier}", RegexFlags::parse("u").unwrap()).unwrap();
+        assert!(emod.is_match("\u{1F3FB}"));
+        assert!(emod.is_match("\u{1F3FD}"));
+        assert!(emod.is_match("\u{1F3FF}"));
+        assert!(!emod.is_match("👋"));
+
+        let ecomp = JsRegex::compile(r"\p{Emoji_Component}", RegexFlags::parse("u").unwrap()).unwrap();
+        for ch in ["#", "*", "0", "9", "\u{200D}", "\u{20E3}", "\u{FE0F}", "🇺", "\u{1F3FD}", "\u{1F9B0}", "\u{1F9B3}", "\u{E0067}", "\u{E007F}"] {
+            assert!(ecomp.is_match(ch), "expected Emoji_Component match for {ch:?}");
+        }
+        assert!(!ecomp.is_match("a"));
+        assert!(!ecomp.is_match("😀"));
+        assert!(JsRegex::compile(r"\p{EComp}", RegexFlags::parse("u").unwrap()).unwrap().is_match("\u{1F9B1}"));
+
+        let epres = JsRegex::compile(r"\p{Emoji_Presentation}", RegexFlags::parse("u").unwrap()).unwrap();
+        assert!(epres.is_match("😀"));
+        assert!(epres.is_match("🚀"));
+        assert!(epres.is_match("🇺"));
+        assert!(epres.is_match("⭐"));
+        assert!(!epres.is_match("1"));
+        assert!(!epres.is_match("#"));
+        assert!(!epres.is_match("☀"));
+        assert!(!epres.is_match("©"));
+        assert!(!epres.is_match("abc"));
+        assert!(JsRegex::compile(r"\p{EPres}", RegexFlags::parse("u").unwrap()).unwrap().is_match("🔥"));
+
+        let extpict = JsRegex::compile(r"\p{Extended_Pictographic}", RegexFlags::parse("u").unwrap()).unwrap();
+        assert!(extpict.is_match("😀"));
+        assert!(extpict.is_match("☀"));
+        assert!(extpict.is_match("©"));
+        assert!(!extpict.is_match("1"));
+        assert!(!extpict.is_match("🇺"));
+        assert!(!extpict.is_match("\u{1F3FD}"));
+        assert!(JsRegex::compile(r"\p{ExtPict}", RegexFlags::parse("u").unwrap()).unwrap().is_match("🚀"));
+
+        let ebase = JsRegex::compile(r"\p{Emoji_Modifier_Base}", RegexFlags::parse("u").unwrap()).unwrap();
+        assert!(ebase.is_match("👋"));
+        assert!(ebase.is_match("👩"));
+        assert!(ebase.is_match("☝"));
+        assert!(ebase.is_match("✊"));
+        assert!(ebase.is_match("🫶"));
+        assert!(!ebase.is_match("😀"));
+        assert!(!ebase.is_match("🚀"));
+        assert!(!ebase.is_match("\u{1F3FD}"));
+        assert!(!ebase.is_match("1"));
+        assert!(JsRegex::compile(r"\p{EBase}", RegexFlags::parse("u").unwrap()).unwrap().is_match("👍"));
+
+        let emoji = JsRegex::compile(r"\p{Emoji}", RegexFlags::parse("u").unwrap()).unwrap();
+        for ch in ["#", "*", "0", "9", "©", "®", "🇺", "\u{1F3FD}", "😀", "☀"] {
+            assert!(emoji.is_match(ch), "expected Emoji match for {ch:?}");
+        }
+        assert!(!emoji.is_match("a"));
+        assert!(!emoji.is_match("!"));
+        assert!(JsRegex::compile(r"\P{RI}", RegexFlags::parse("u").unwrap()).unwrap().is_match("A"));
+        assert!(!JsRegex::compile(r"\P{RI}", RegexFlags::parse("u").unwrap()).unwrap().is_match("🇺"));
+    }
+
+    #[test]
+    fn phase6c_capture_group_limit_supports_125_and_caps_at_256() {
+        let alt_125 = (1..=125)
+            .map(|i| format!("(chunk-{i})"))
+            .collect::<Vec<_>>()
+            .join("|");
+        let alt_re = JsRegex::compile(&format!("^(?:{alt_125})$"), RegexFlags::default()).unwrap();
+        let m_alt = alt_re.exec_at("chunk-125", 0).unwrap().unwrap();
+        assert_eq!(m_alt.groups.len(), 126);
+        assert_eq!(m_alt.groups[0].as_deref(), Some("chunk-125"));
+        assert_eq!(m_alt.groups[125].as_deref(), Some("chunk-125"));
+        assert!(m_alt.groups[1..125].iter().all(Option::is_none));
+
+        let seq_125 = format!("{}(z)\\125", "(a)".repeat(124));
+        let seq_re = JsRegex::compile(&seq_125, RegexFlags::default()).unwrap();
+        let seq_in = format!("{}zz", "a".repeat(124));
+        let m_seq = seq_re.exec_at(&seq_in, 0).unwrap().unwrap();
+        assert_eq!(m_seq.groups.len(), 126);
+        assert_eq!(m_seq.groups[1].as_deref(), Some("a"));
+        assert_eq!(m_seq.groups[125].as_deref(), Some("z"));
+        assert!(!seq_re.is_match(&format!("{}zx", "a".repeat(124))));
+
+        let at_256 = "(a)".repeat(MAX_GROUPS);
+        let re_256 = JsRegex::compile(&at_256, RegexFlags::default()).unwrap();
+        let in_256 = "a".repeat(MAX_GROUPS);
+        let m_256 = re_256.exec_at(&in_256, 0).unwrap().unwrap();
+        assert_eq!(m_256.groups.len(), MAX_GROUPS + 1);
+        assert_eq!(m_256.groups[MAX_GROUPS].as_deref(), Some("a"));
+
+        let over_seq = "(a)".repeat(MAX_GROUPS + 1);
+        let err_seq = JsRegex::compile(&over_seq, RegexFlags::default()).unwrap_err();
+        assert!(err_seq.contains("too many capture groups"), "unexpected error: {err_seq}");
+
+        let over_named: String = (0..=MAX_GROUPS).map(|i| format!("(?<g{i}>a)")).collect();
+        let err_named = JsRegex::compile(&over_named, RegexFlags::default()).unwrap_err();
+        assert!(err_named.contains("too many capture groups"), "unexpected error: {err_named}");
+
+        let over_nested = format!("{}a{}", "(".repeat(MAX_GROUPS + 1), ")".repeat(MAX_GROUPS + 1));
+        assert!(JsRegex::compile(&over_nested, RegexFlags::default()).is_err());
     }
 }

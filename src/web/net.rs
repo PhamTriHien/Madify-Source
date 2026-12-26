@@ -19,13 +19,13 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WinHttpWebSocketCompleteUpgrade,
     WinHttpWebSocketQueryCloseStatus, WinHttpWebSocketReceive, WinHttpWebSocketSend,
-    WinHttpWebSocketShutdown, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
+    WinHttpWebSocketShutdown, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
     WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_DECOMPRESSION_FLAG_DEFLATE,
     WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
     WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
     WINHTTP_OPTION_MAX_CONNS_PER_SERVER, WINHTTP_OPTION_REDIRECT_POLICY,
     WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,
-    WINHTTP_PROTOCOL_FLAG_HTTP2, WINHTTP_PROTOCOL_FLAG_HTTP3, WINHTTP_QUERY_CONTENT_DISPOSITION,
+    WINHTTP_PROTOCOL_FLAG_HTTP2, WINHTTP_QUERY_CONTENT_DISPOSITION,
     WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_QUERY_CONTENT_TYPE,
     WINHTTP_QUERY_CUSTOM, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_RAW_HEADERS_CRLF,
     WINHTTP_QUERY_SET_COOKIE, WINHTTP_QUERY_STATUS_CODE,
@@ -91,9 +91,10 @@ impl Drop for WsHandle {
 fn shared_session() -> Result<*mut core::ffi::c_void, NetErr> {
     static SESSION: OnceLock<Result<SessionHandle, String>> = OnceLock::new();
     match SESSION.get_or_init(|| unsafe {
+        // DEFAULT_PROXY honors system proxy config without WPAD auto-discovery stalls.
         let session = WinHttpOpen(
             &HSTRING::from(DEFAULT_UA),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
             0,
@@ -102,11 +103,9 @@ fn shared_session() -> Result<*mut core::ffi::c_void, NetErr> {
             let code = windows::Win32::Foundation::GetLastError().0;
             return Err(format!("WinHttpOpen failed: {code}"));
         }
-        let h2_h3 = (WINHTTP_PROTOCOL_FLAG_HTTP2 | WINHTTP_PROTOCOL_FLAG_HTTP3).to_le_bytes();
-        if WinHttpSetOption(Some(session as _), WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, Some(&h2_h3)).is_err() {
-            let h2 = WINHTTP_PROTOCOL_FLAG_HTTP2.to_le_bytes();
-            let _ = WinHttpSetOption(Some(session as _), WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, Some(&h2));
-        }
+        // HTTP/2 only: enabling HTTP/3 globally triggers ~20s blind QUIC stalls on non-H3 servers.
+        let h2 = WINHTTP_PROTOCOL_FLAG_HTTP2.to_le_bytes();
+        let _ = WinHttpSetOption(Some(session as _), WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, Some(&h2));
         let max_conns = 12u32.to_le_bytes();
         let _ = WinHttpSetOption(Some(session as _), WINHTTP_OPTION_MAX_CONNS_PER_SERVER, Some(&max_conns));
         Ok(SessionHandle(session))

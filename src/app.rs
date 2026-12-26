@@ -895,15 +895,20 @@ impl App {
             self.groups = s.groups;
             self.active = s.active.min(self.tabs.len().saturating_sub(1));
         }
-        if let Some(u) = url {
-            self.add_tab(&store::resolve(&u, self.set.engine), "");
-            self.active = self.tabs.len() - 1;
+        let cli_url = url.and_then(|u| {
+            let t = u.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        });
+        let has_cli_url = cli_url.is_some();
+        if let Some(u) = cli_url {
+            let idx = self.add_tab(&store::resolve(&u, self.set.engine), "");
+            self.active = idx;
         }
         if self.tabs.is_empty() {
             self.add_tab("madify://home", "");
         }
         self.activate(self.active);
-        if !self.private && !self.set.welcomed {
+        if !self.private && !self.set.welcomed && !has_cli_url {
             self.intro_start();
         }
         self.sync();
@@ -1975,8 +1980,12 @@ impl App {
             }
             Ev::Cmd(c) => self.command(c),
             Ev::Go(t) => {
-                let u = store::resolve(&t, self.set.engine);
-                self.open_new(&u);
+                let trimmed = t.trim();
+                if !trimmed.is_empty() {
+                    self.intro = None;
+                    let u = store::resolve(trimmed, self.set.engine);
+                    self.open_new(&u);
+                }
             }
             Ev::Size(min) => {
                 self.minimized = min;

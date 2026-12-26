@@ -2543,9 +2543,16 @@ impl Document {
             true
         } else {
             let next_depth = depth + 1;
+            let prev_is_host = chain[len - 2].1.pseudos.iter().any(|p| {
+                p == "host" || p.starts_with("host(") || p.starts_with("host-context(")
+            });
             match comb.unwrap_or(' ') {
                 '>' => self.nodes[id.0].parent.is_some_and(|p| {
-                    self.matches_chain_at(p, chain, len - 1, state, scope, next_depth)
+                    let target = match self.nodes[p.0].kind {
+                        NodeKind::ShadowRoot { host, .. } if prev_is_host => host,
+                        _ => p,
+                    };
+                    self.matches_chain_at(target, chain, len - 1, state, scope, next_depth)
                 }),
                 '+' => self.prev_element_sibling(id).is_some_and(|prev| {
                     self.matches_chain_at(prev, chain, len - 1, state, scope, next_depth)
@@ -2557,6 +2564,21 @@ impl Document {
                     let mut cur = self.nodes[id.0].parent;
                     let mut found = false;
                     while let Some(anc) = cur {
+                        if let NodeKind::ShadowRoot { host, .. } = self.nodes[anc.0].kind {
+                            if prev_is_host
+                                && self.matches_chain_at(
+                                    host,
+                                    chain,
+                                    len - 1,
+                                    state,
+                                    scope,
+                                    next_depth,
+                                )
+                            {
+                                found = true;
+                            }
+                            break;
+                        }
                         if self.matches_chain_at(anc, chain, len - 1, state, scope, next_depth) {
                             found = true;
                             break;

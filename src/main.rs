@@ -89,21 +89,28 @@ fn fatal(t: &str) {
 
 /// Serahkan alamat ke jendela yang sudah terbuka.
 unsafe fn hand_over(tag: &HSTRING, url: Option<String>) {
-    let mut after = None;
-    while let Ok(hwnd) = FindWindowExW(None, after, CLASS, PCWSTR::null()) {
-        after = Some(hwnd);
-        if GetPropW(hwnd, tag).is_invalid() {
-            continue;
+    // Tunggu sebentar bila instans pertama baru membuat mutex tetapi jendela belum siap.
+    const MAX_ATTEMPTS: usize = 50;
+    for attempt in 0..MAX_ATTEMPTS {
+        let mut after = None;
+        while let Ok(hwnd) = FindWindowExW(None, after, CLASS, PCWSTR::null()) {
+            after = Some(hwnd);
+            if GetPropW(hwnd, tag).is_invalid() {
+                continue;
+            }
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+            if let Some(u) = &url {
+                let c = COPYDATASTRUCT { dwData: COPY_ID, cbData: u.len() as u32, lpData: u.as_ptr() as *mut _ };
+                SendMessageW(hwnd, WM_COPYDATA, None, Some(LPARAM(&c as *const _ as isize)));
+            }
+            return;
         }
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+        if attempt + 1 < MAX_ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let _ = SetForegroundWindow(hwnd);
-        if let Some(u) = &url {
-            let c = COPYDATASTRUCT { dwData: COPY_ID, cbData: u.len() as u32, lpData: u.as_ptr() as *mut _ };
-            SendMessageW(hwnd, WM_COPYDATA, None, Some(LPARAM(&c as *const _ as isize)));
-        }
-        return;
     }
 }
 
@@ -176,9 +183,6 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
     )?;
     MAIN.set(hwnd);
     app::set_main_hwnd(hwnd);
-    if !private {
-        let _ = SetPropW(hwnd, tag, Some(HANDLE(1 as _)));
-    }
     let edit = CreateWindowExW(
         WINDOW_EX_STYLE(0), w!("EDIT"), None, WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         0, 0, 10, 10, Some(hwnd), Some(HMENU(1 as _)), Some(inst), None,
@@ -211,6 +215,9 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
     // Terapkan WM_NCCALCSIZE: bar judul bawaan hilang, bar tab naik ke atas.
     let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     let _ = ShowWindow(hwnd, if big { SW_SHOWMAXIMIZED } else { SW_SHOWDEFAULT });
+    if !private {
+        let _ = SetPropW(hwnd, tag, Some(HANDLE(1 as _)));
+    }
     drain();
     SetTimer(Some(hwnd), 1, 5000, None);
 
@@ -465,7 +472,14 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let c = &*(lp.0 as *const COPYDATASTRUCT);
             if c.dwData == COPY_ID && !c.lpData.is_null() && c.cbData < 8192 {
                 let b = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize);
-                app::post(Ev::Go(String::from_utf8_lossy(b).into_owned()));
+                let ev = Ev::Go(String::from_utf8_lossy(b).into_owned());
+                // Proses sinkron agar tab baru aktif dan judul jendela diperbarui sebelum SendMessageW kembali.
+                let ready = APP.with(|a| a.try_borrow_mut().ok().is_some_and(|a| a.is_some()));
+                if ready {
+                    dispatch(ev);
+                } else {
+                    app::post(ev);
+                }
             }
             return LRESULT(1);
         }

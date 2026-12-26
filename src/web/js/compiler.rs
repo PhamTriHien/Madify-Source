@@ -2533,6 +2533,8 @@ fn expr_assigns_ident(expr: &Expr, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::rc::Rc;
+    use super::super::FnSource;
 
     fn ident_param(name: &str) -> Param {
         Param {
@@ -2609,8 +2611,8 @@ mod tests {
             )),
             Stmt::Return(Some(Expr::Fn {
                 name: None,
-                params: Vec::new(),
-                body: vec![Stmt::Return(Some(Expr::Binary(
+                params: Rc::from(Vec::new()),
+                body: Rc::from(vec![Stmt::Return(Some(Expr::Binary(
                     "+".to_string(),
                     Box::new(Expr::Member(
                         Box::new(Expr::Ident("box".to_string())),
@@ -2618,11 +2620,11 @@ mod tests {
                         false,
                     )),
                     Box::new(Expr::Ident("total".to_string())),
-                )))],
+                )))]),
                 is_async: false,
                 is_arrow: true,
                 is_gen: false,
-                source: String::new(),
+                source: FnSource::Empty,
             })),
         ];
 
@@ -2689,11 +2691,11 @@ mod tests {
         let eval_rollback_stmts = vec![
             Stmt::FnDecl {
                 name: "helper".to_string(),
-                params: Vec::new(),
-                body: vec![Stmt::Return(Some(Expr::Num(1.0)))],
+                params: Rc::from(Vec::new()),
+                body: Rc::from(vec![Stmt::Return(Some(Expr::Num(1.0)))]),
                 is_async: false,
                 is_gen: false,
-                source: String::new(),
+                source: FnSource::Empty,
             },
             Stmt::Expr(Expr::Call(
                 Box::new(Expr::Ident("eval".to_string())),
@@ -2727,12 +2729,12 @@ mod tests {
         // Bailout on nested `async` function expression.
         let async_body = vec![Stmt::Return(Some(Expr::Fn {
             name: None,
-            params: Vec::new(),
-            body: vec![Stmt::Return(Some(Expr::Num(7.0)))],
+            params: Rc::from(Vec::new()),
+            body: Rc::from(vec![Stmt::Return(Some(Expr::Num(7.0)))]),
             is_async: true,
             is_arrow: true,
             is_gen: false,
-            source: String::new(),
+            source: FnSource::Empty,
         }))];
         assert_eq!(
             try_compile_function(&mut heap, &mut pool, "badAsync", &[], &async_body, false),

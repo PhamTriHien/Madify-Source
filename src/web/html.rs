@@ -1924,7 +1924,7 @@ fn create_elem(
 fn finalize_declarative_shadow_template(doc: &mut Document, tmpl: NodeId) {
     let mode = doc
         .elem(tmpl)
-        .and_then(|e| e.get_attr("shadowrootmode"))
+        .and_then(|e| e.get_attr("shadowrootmode").or_else(|| e.get_attr("shadowroot")))
         .map(|v| v.trim().to_ascii_lowercase());
     let open = match mode.as_deref() {
         Some("open") => true,
@@ -1934,7 +1934,7 @@ fn finalize_declarative_shadow_template(doc: &mut Document, tmpl: NodeId) {
     let Some(host) = doc.parent_of(tmpl) else {
         return;
     };
-    if doc.elem(host).is_none() {
+    if !doc.elem(host).is_some_and(|e| e.tag != "template") {
         return;
     }
     let Some(sr) = doc.attach_shadow(host, open) else {
@@ -2994,5 +2994,43 @@ mod tests {
         assert!(open);
         assert_eq!(dsd.text_content(sr), "shadow");
         assert_eq!(dsd.text_content(host), "light");
+    }
+
+    #[test]
+    fn phase6c_nested_declarative_shadow_dom() {
+        let html = concat!(
+            "<mdn-color-theme id=\"ct\">",
+            "<template shadowrootmode=\"open\">",
+            "<div class=\"color-theme\">",
+            "<mdn-dropdown id=\"dd\">",
+            "<template shadowrootmode=\"open\">",
+            "<style>:host { display: inline-block; }</style>",
+            "<slot name=\"button\"></slot>",
+            "<slot name=\"dropdown\" hidden=\"\"></slot>",
+            "</template>",
+            "<button slot=\"button\">Theme</button>",
+            "<div slot=\"dropdown\">OS default</div>",
+            "</mdn-dropdown>",
+            "</div>",
+            "</template>",
+            "</mdn-color-theme>"
+        );
+        let doc = parse_html(html);
+        let ct = doc.get_element_by_id("ct").expect("outer host");
+        let (outer_sr, outer_open) = doc.shadow_root_of(ct).expect("outer shadow root attached");
+        assert!(outer_open);
+        assert!(doc.query_selector(ct, "template").is_none());
+
+        let dd = doc.query_selector(outer_sr, "mdn-dropdown").expect("nested host in outer shadow");
+        let (inner_sr, inner_open) = doc.shadow_root_of(dd).expect("inner shadow root attached");
+        assert!(inner_open);
+        assert!(doc.query_selector(dd, "template").is_none());
+
+        let hidden_slot = doc
+            .query_selector(inner_sr, "slot[name=\"dropdown\"]")
+            .expect("dropdown slot in inner shadow");
+        assert_eq!(doc.get_attr(hidden_slot, "hidden"), Some(""));
+        assert!(doc.query_selector(inner_sr, "style").is_some());
+        assert_eq!(doc.element_children_of(dd).len(), 2);
     }
 }

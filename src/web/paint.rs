@@ -1376,15 +1376,23 @@ fn paint_box_contents(
     if self_visible {
         if is_bg_box {
             paint_box_shadows(rec, b, sr, rad, false);
-            if b.style.background.is_visible() {
-                let argb = b.style.background.argb();
-                if rad > 0.0 {
-                    rec.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, rad, argb);
-                } else {
-                    rec.fill_rect(sr.x, sr.y, sr.w, sr.h, argb);
+            if b.style.has_mask_image {
+                if let Some(url) = b.style.mask_image.as_deref() {
+                    if let Some(img) = env.images.get(url) {
+                        draw_image_fitted(rec, img, sr, rad, ObjectFit::Contain);
+                    }
                 }
+            } else {
+                if b.style.background.is_visible() {
+                    let argb = b.style.background.argb();
+                    if rad > 0.0 {
+                        rec.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, rad, argb);
+                    } else {
+                        rec.fill_rect(sr.x, sr.y, sr.w, sr.h, argb);
+                    }
+                }
+                paint_background_image(rec, env, b, sr, rad);
             }
-            paint_background_image(rec, env, b, sr, rad);
             paint_box_shadows(rec, b, sr, rad, true);
         }
 
@@ -1443,7 +1451,7 @@ fn paint_box_contents(
                 rec.fill_rect(sr.x, sr.y, sr.w, 1.0, col);
             }
             BoxKind::TextRun { text, .. } => {
-                if b.style.background.is_visible() {
+                if !b.style.has_mask_image && b.style.background.is_visible() {
                     rec.fill_rect(sr.x, sr.y, sr.w, sr.h, b.style.background.argb());
                 }
                 if let Some(sel_doc) = env.selection_2d {
@@ -1620,14 +1628,16 @@ fn paint_box_contents(
                 );
             }
             BoxKind::Button { label } => {
-                let bg = if b.style.background.is_visible() {
-                    b.style.background.argb()
-                } else {
-                    0xffef_eff2
-                };
-                let br = rad.max(4.0);
-                rec.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, br, bg);
-                rec.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, br, 1.0, 0xff9a_9aa4);
+                if !b.style.has_mask_image {
+                    let bg = if b.style.background.is_visible() {
+                        b.style.background.argb()
+                    } else {
+                        0xffef_eff2
+                    };
+                    let br = rad.max(4.0);
+                    rec.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, br, bg);
+                    rec.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, br, 1.0, 0xff9a_9aa4);
+                }
                 let spec = build_font_spec(
                     &fonts.webfonts,
                     &b.style.font_family,
@@ -3708,5 +3718,69 @@ mod tests {
             .filter(|&p| p != [0xfc, 0xfa, 0xf8, 0xff])
             .count();
         assert!(non_clear > 1000, "expected substantial painted pixels, got {non_clear}");
+    }
+
+    #[test]
+    fn phase6c_mask_image_suppresses_unmasked_solid_background() {
+        let html = r##"<!doctype html>
+        <html>
+        <body style="margin:0;padding:0;background:#ffffff;">
+            <div style="width:24px;height:24px;background-color:#123456;mask-image:url(/static/ssr/icon.svg);"></div>
+            <div style="width:24px;height:24px;background-color:#654321;"></div>
+        </body>
+        </html>"##;
+        let doc = crate::web::html::parse_html(html);
+        let vw = 100i32;
+        let vh = 100i32;
+        let styles = crate::web::css::compute_styles(&doc, &[], false, vw as f32, vh as f32, None, None);
+        let mut fonts = FontCache::default();
+        let img_sizes = HashMap::new();
+        let (root, total_h) = {
+            let metrics = fonts.metrics();
+            crate::web::layout::build_layout(&doc, &styles, vw as f32, vh as f32, 1.0, None, &metrics, &img_sizes)
+        };
+        let iframes = HashMap::new();
+        let images = HashMap::new();
+        let overlay = PaintOverlay {
+            selection_2d: None,
+            find_matches: &[],
+            find_cur: 0,
+            caret: None,
+            ime_preedit: None,
+            iframes: &iframes,
+        };
+        let dl = record_page_v2(
+            &root,
+            &images,
+            vw,
+            vh,
+            0.0,
+            0.0,
+            vw as f32,
+            total_h,
+            &overlay,
+            None,
+            None,
+            0x00ff_ffff,
+            &mut fonts,
+            None,
+            None,
+        );
+        let painted_masked = dl.cmds.iter().any(|cmd| {
+            matches!(
+                cmd,
+                DisplayCmd::FillRect { color: 0xFF12_3456, .. }
+                    | DisplayCmd::FillRoundedRect { color: 0xFF12_3456, .. }
+            )
+        });
+        let painted_plain = dl.cmds.iter().any(|cmd| {
+            matches!(
+                cmd,
+                DisplayCmd::FillRect { color: 0xFF65_4321, .. }
+                    | DisplayCmd::FillRoundedRect { color: 0xFF65_4321, .. }
+            )
+        });
+        assert!(!painted_masked, "masked box must not emit solid unmasked background fill");
+        assert!(painted_plain, "unmasked box must still emit solid background fill");
     }
 }

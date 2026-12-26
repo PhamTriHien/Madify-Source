@@ -88,10 +88,12 @@ pub use crate::web::net::DlOp;
 
 pub const TIMER_LOOP_ID: usize = 6;
 const TICK_ENGINE_BUDGET_MS: u64 = 24;
-const PAGE_JS_EXEC_BUDGET_MS: u64 = 1000;
+const PAGE_JS_EXEC_BUDGET_MS: u64 = 4000;
 const MAX_PAGE_STYLESHEETS: usize = 64;
 const MAX_SUBFRAME_STYLESHEETS: usize = 24;
 const MAX_PAGE_MODULES: usize = 96;
+// 16 MB stack prevents Windows 1-2 MB default stack overflow during deep JS recursion (MAX_DEPTH = 256).
+const ENGINE_WORKER_STACK_SIZE: usize = 16 * 1024 * 1024;
 
 thread_local! {
     pub static ADBLOCK: Cell<bool> = const { Cell::new(true) };
@@ -623,15 +625,20 @@ impl ModuleGraph {
         self.in_flight.remove(&url);
         self.loaded.insert(url.clone());
         let mut to_fetch = Vec::new();
-        for spec in &imports {
-            if let Some(resolved) = self.resolve_specifier(spec, &url) {
+        let mut deps = Vec::with_capacity(imports.len());
+        for spec in imports {
+            if let Some(resolved) = self.resolve_specifier(&spec, &url) {
+                if resolved == url {
+                    continue;
+                }
                 if !self.has_url(&resolved) && !self.failed.contains(&resolved) && self.requested.insert(resolved.clone()) {
                     to_fetch.push(resolved);
                 }
             }
+            deps.push(spec);
         }
         if !self.namespaces.contains_key(&url) && !self.failed.contains(&url) {
-            self.imports.insert(url.clone(), imports);
+            self.imports.insert(url.clone(), deps);
             self.sources.insert(url, code);
         }
         to_fetch
@@ -643,6 +650,9 @@ impl ModuleGraph {
         if let Some(imports) = self.imports.get(url) {
             for spec in imports {
                 if let Some(mapped) = self.resolve_specifier(spec, url) {
+                    if mapped == url {
+                        continue;
+                    }
                     if let Some(ns) = self.namespaces.get(&mapped) {
                         deps.insert(mapped, ns.clone());
                         deps.insert(spec.clone(), ns.clone());
@@ -727,6 +737,9 @@ impl ModuleGraph {
                     perm_failed = true;
                     continue;
                 };
+                if resolved == url {
+                    continue;
+                }
                 if !self.eval_one_budgeted(&resolved, js, visiting, budget) {
                     all_ok = false;
                     if self.failed.contains(&resolved) {
@@ -1795,6 +1808,7 @@ pub fn create_env(dir: &Path, dns: &str, _grab: &str, _lean: bool, private: bool
     let w_tx = cmd_tx.clone();
     let handle = std::thread::Builder::new()
         .name("madify-engine-worker".into())
+        .stack_size(ENGINE_WORKER_STACK_SIZE)
         .spawn(move || {
             run_engine_worker_loop(
                 w_ext,
@@ -5454,9 +5468,13 @@ impl PageState {
                     }
                 }
             }
-            for (spec, prom) in out.dyn_imps {
-                let base_str = self.base_url_override.as_deref().unwrap_or(&self.url);
-                if let Some(resolved) = self.modules.resolve_specifier(&spec, base_str) {
+            for (spec, referrer_url, prom) in out.dyn_imps {
+                let base_doc_url = self.base_url_override.as_deref().unwrap_or(&self.url);
+                let resolve_base = referrer_url
+                    .as_deref()
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or(base_doc_url);
+                if let Some(resolved) = self.modules.resolve_specifier(&spec, resolve_base) {
                     self.modules.dyn_waiters.entry(resolved.clone()).or_default().push(prom);
                     if !self.modules.has_url(&resolved)
                         && !self.modules.failed.contains(&resolved)
@@ -5497,10 +5515,17 @@ impl PageState {
                     for req in wo.fetches { spawn_js_fetch(&env, &jar, true, JsTarget::ContentScript(tab_id, wk.clone()), seq, &initiator, req); }
                     dispatch_ws_cmds(&env, &jar, Some(env.ext.clone()), Some(tab_id), &mut self.ws_txs, JsTarget::ContentScript(tab_id, wk.clone()), seq, wo.ws_cmds);
                     if !wo.dyn_imps.is_empty() {
-                        let ext_base = ParsedUrl::parse(&format!("chrome-extension://{}/", wk.0));
+                        let ext_base_url = format!("chrome-extension://{}/", wk.0);
                         let mut mg = ModuleGraph::default();
-                        for (spec, prom) in wo.dyn_imps {
-                            let resolved = ext_base.as_ref().and_then(|b| b.resolve(&spec)).map(|u| u.raw).unwrap_or(spec);
+                        for (spec, referrer_url, prom) in wo.dyn_imps {
+                            let base_str = referrer_url
+                                .as_deref()
+                                .filter(|u| !u.is_empty())
+                                .unwrap_or(&ext_base_url);
+                            let resolved = mg
+                                .resolve_specifier(&spec, base_str)
+                                .or_else(|| ParsedUrl::parse(base_str).and_then(|b| b.resolve(&spec)).map(|u| u.raw))
+                                .unwrap_or(spec);
                             mg.dyn_waiters.entry(resolved.clone()).or_default().push(prom);
                             if !mg.has_url(&resolved) && !mg.failed.contains(&resolved) && mg.requested.insert(resolved.clone()) {
                                 let mut q = vec![resolved];
@@ -5574,7 +5599,7 @@ impl PageState {
             for sf_nid in touched_sfs {
                 self.flush_subframe_messages(sf_nid);
             }
-            if !routed_any && !deferred {
+            if !routed_any && !deferred && self.js.ctx.pending_mod_imports.is_empty() {
                 break;
             }
         }
@@ -7319,7 +7344,7 @@ struct EngineOutputs {
     cmds: Vec<HostCmd>,
     fetches: Vec<crate::web::js::PendingFetch>,
     msgs: Vec<OutExtMsg>,
-    dyn_imps: Vec<(String, PromiseHandle)>,
+    dyn_imps: Vec<(String, Option<String>, PromiseHandle)>,
     nav: Option<String>,
     actions: Vec<OutAction>,
     ws_cmds: Vec<OutWsCmd>,
@@ -7758,13 +7783,19 @@ fn flush_bg_outputs(env: &EnvCore, eid: &str, out: EngineOutputs) {
     }
     dispatch_bg_ws_cmds(env, eid, out.ws_cmds);
     if !out.dyn_imps.is_empty() {
-        let base = ParsedUrl::parse(&bg_url);
         let mut follow_out = None;
         if let (Ok(mut bm), Ok(mut mm)) = (env.bg_engines.try_borrow_mut(), env.bg_modules.try_borrow_mut()) {
             if let Some(bg) = bm.get_mut(eid) {
                 let mg = mm.entry(eid.to_string()).or_default();
-                for (spec, prom) in out.dyn_imps {
-                    let resolved = base.as_ref().and_then(|b| b.resolve(&spec)).map(|u| u.raw).unwrap_or(spec);
+                for (spec, referrer_url, prom) in out.dyn_imps {
+                    let base_str = referrer_url
+                        .as_deref()
+                        .filter(|u| !u.is_empty())
+                        .unwrap_or(&bg_url);
+                    let resolved = mg
+                        .resolve_specifier(&spec, base_str)
+                        .or_else(|| ParsedUrl::parse(base_str).and_then(|b| b.resolve(&spec)).map(|u| u.raw))
+                        .unwrap_or(spec);
                     mg.dyn_waiters.entry(resolved.clone()).or_default().push(prom);
                     if !mg.has_url(&resolved) && !mg.failed.contains(&resolved) && mg.requested.insert(resolved.clone()) {
                         let mut queue = vec![resolved];
@@ -8073,13 +8104,19 @@ fn flush_offscreen_outputs(env: &EnvCore, eid: &str, out: EngineOutputs) {
     }
     dispatch_offscreen_ws_cmds(env, eid, out.ws_cmds);
     if !out.dyn_imps.is_empty() {
-        let base = ParsedUrl::parse(&off_url);
         let mut follow_out = None;
         if let (Ok(mut om), Ok(mut mm)) = (env.offscreen_engines.try_borrow_mut(), env.offscreen_modules.try_borrow_mut()) {
             if let Some(eng) = om.get_mut(eid) {
                 let mg = mm.entry(eid.to_string()).or_default();
-                for (spec, prom) in out.dyn_imps {
-                    let resolved = base.as_ref().and_then(|b| b.resolve(&spec)).map(|u| u.raw).unwrap_or(spec);
+                for (spec, referrer_url, prom) in out.dyn_imps {
+                    let base_str = referrer_url
+                        .as_deref()
+                        .filter(|u| !u.is_empty())
+                        .unwrap_or(&off_url);
+                    let resolved = mg
+                        .resolve_specifier(&spec, base_str)
+                        .or_else(|| ParsedUrl::parse(base_str).and_then(|b| b.resolve(&spec)).map(|u| u.raw))
+                        .unwrap_or(spec);
                     mg.dyn_waiters.entry(resolved.clone()).or_default().push(prom);
                     if !mg.has_url(&resolved) && !mg.failed.contains(&resolved) && mg.requested.insert(resolved.clone()) {
                         let mut queue = vec![resolved];
@@ -12133,7 +12170,7 @@ fn tick_engine_local() {
                 if more {
                     has_more_work = true;
                 }
-                if st.modules.namespaces.len() != prev_ns || st.modules.failed.len() != prev_fail {
+                if st.modules.namespaces.len() != prev_ns || st.modules.failed.len() != prev_fail || !more {
                     st.maybe_finish_document_ready();
                     st.flush_js_all();
                     if st.doc.borrow().mutation_ver != st.last_dom_ver {
@@ -20374,6 +20411,7 @@ mod tests {
         let worker_tx = cmd_tx.clone();
         let join = std::thread::Builder::new()
             .name("madify-engine-worker-test".into())
+            .stack_size(ENGINE_WORKER_STACK_SIZE)
             .spawn(move || {
                 run_engine_worker_loop(
                     ext,
@@ -20993,6 +21031,134 @@ mod tests {
         assert!(!env.sw_hibernation.borrow().is_hibernated("ext_mv3"));
 
         clear_local_engine_state();
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn phase6b_dynamic_import_referrer_and_self_import_module_graph() {
+        crate::gfx::startup();
+        assert_eq!(PAGE_JS_EXEC_BUDGET_MS, 4000);
+
+        let mut js = JsEngine::new(None, "https://cdn.example/index.html", None, None);
+        let mut mg = ModuleGraph::default();
+
+        let core_url = "https://cdn.example/assets/core.js".to_string();
+        mg.entries.push(core_url.clone());
+        let self_deps = mg.register_source(
+            core_url.clone(),
+            "import * as selfNs from './core.js'; export const coreReady = 7; globalThis.coreSelfVal = coreReady;".into(),
+        );
+        assert!(self_deps.is_empty());
+        assert!(mg.imports.get(&core_url).is_some_and(|v| v.is_empty()));
+        let yielded_self = mg.eval_ready_sliced(&mut js, Duration::from_millis(TICK_ENGINE_BUDGET_MS), 2);
+        assert!(!yielded_self);
+        assert!(mg.namespaces.contains_key(&core_url));
+        assert!(!mg.failed.contains(&core_url));
+        assert!(mg.sources.is_empty());
+        assert!(mg.all_settled());
+        assert_eq!(js.eval("globalThis.coreSelfVal").unwrap().to_str_val(), "7");
+
+        let a_url = "https://cdn.example/assets/a.js".to_string();
+        let b_url = "https://cdn.example/assets/b.js".to_string();
+        mg.entries.push(a_url.clone());
+        let a_deps = mg.register_source(
+            a_url.clone(),
+            "import { bVal } from './b.js'; export const aVal = 10; globalThis.cycleSum = aVal + bVal;".into(),
+        );
+        assert_eq!(a_deps, vec![b_url.clone()]);
+        let b_deps = mg.register_source(
+            b_url.clone(),
+            "import { aVal } from './a.js'; export const bVal = 32; globalThis.bOnly = bVal;".into(),
+        );
+        assert!(b_deps.is_empty());
+        let mut steps = 0usize;
+        loop {
+            let more = mg.eval_ready_sliced(&mut js, Duration::from_millis(TICK_ENGINE_BUDGET_MS), 1);
+            steps += 1;
+            if !more || steps >= 10 {
+                break;
+            }
+        }
+        assert!(!mg.has_deferred_evals);
+        assert!(mg.namespaces.contains_key(&a_url));
+        assert!(mg.namespaces.contains_key(&b_url));
+        assert!(!mg.failed.contains(&a_url));
+        assert!(!mg.failed.contains(&b_url));
+        assert!(mg.all_settled());
+        assert_eq!(js.eval("globalThis.bOnly").unwrap().to_str_val(), "32");
+        assert_eq!(js.eval("globalThis.cycleSum").unwrap().to_str_val(), "42");
+
+        let tmp_root = std::env::temp_dir().join(format!("madify_phase6b_mod_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+        let env = make_test_env(&tmp_root);
+        let page = make_test_page(
+            &env,
+            968,
+            968,
+            "https://app.example/index.html",
+            "<!doctype html><html><body></body></html>",
+        );
+        {
+            let mut st = page.borrow_mut();
+            assert_eq!(st.js.ctx.exec_budget_ms, PAGE_JS_EXEC_BUDGET_MS);
+
+            let runtime_url = "https://cdn.example/assets/runtime.js".to_string();
+            let chunk_url = "https://cdn.example/assets/chunk.js".to_string();
+            let mapped_url = "https://app.example/mapped.js".to_string();
+            let doc_chunk_url = "https://app.example/doc-chunk.js".to_string();
+            let wrong_doc_chunk_url = "https://app.example/chunk.js";
+
+            st.modules.add_import_map_json(
+                r#"{"imports":{"mapped-mod":"/mapped.js"}}"#,
+                Some("https://app.example/index.html"),
+            );
+            assert!(st.modules.register_source(chunk_url.clone(), "export const answer = 42;".into()).is_empty());
+            assert!(st.modules.register_source(mapped_url.clone(), "export const mappedVal = 8;".into()).is_empty());
+            assert!(st.modules.register_source(doc_chunk_url.clone(), "export const docVal = 9;".into()).is_empty());
+            st.modules.entries.push(runtime_url.clone());
+            assert!(st
+                .modules
+                .register_source(
+                    runtime_url.clone(),
+                    concat!(
+                        "globalThis.dynChunkAnswer = 0; globalThis.dynMappedVal = 0;",
+                        "import('./chunk.js').then(m => { globalThis.dynChunkAnswer = m.answer; });",
+                        "import('mapped-mod').then(m => { globalThis.dynMappedVal = m.mappedVal; });"
+                    )
+                    .into(),
+                )
+                .is_empty());
+
+            {
+                let s = &mut *st;
+                s.modules.eval_ready(&mut s.js);
+            }
+            assert_eq!(st.js.ctx.pending_mod_imports.len(), 2);
+            assert_eq!(st.js.ctx.pending_mod_imports[0].0, "./chunk.js");
+            assert_eq!(st.js.ctx.pending_mod_imports[0].1.as_deref(), Some(runtime_url.as_str()));
+            assert_eq!(st.js.ctx.pending_mod_imports[1].0, "mapped-mod");
+            assert_eq!(st.js.ctx.pending_mod_imports[1].1.as_deref(), Some(runtime_url.as_str()));
+
+            st.flush_js_all();
+            while st.modules.has_deferred_evals {
+                let s = &mut *st;
+                let _ = s.modules.eval_ready_sliced(&mut s.js, Duration::from_millis(TICK_ENGINE_BUDGET_MS), 2);
+            }
+            assert!(st.modules.namespaces.contains_key(&chunk_url));
+            assert!(st.modules.namespaces.contains_key(&mapped_url));
+            assert!(!st.modules.requested.contains(wrong_doc_chunk_url));
+            assert!(!st.modules.failed.contains(wrong_doc_chunk_url));
+            assert_eq!(st.js.eval("globalThis.dynChunkAnswer").unwrap().to_str_val(), "42");
+            assert_eq!(st.js.eval("globalThis.dynMappedVal").unwrap().to_str_val(), "8");
+
+            st.js
+                .eval("globalThis.docChunkVal = 0; import('./doc-chunk.js').then(m => { globalThis.docChunkVal = m.docVal; });")
+                .unwrap();
+            st.flush_js_all();
+            assert!(st.modules.namespaces.contains_key(&doc_chunk_url));
+            assert_eq!(st.js.eval("globalThis.docChunkVal").unwrap().to_str_val(), "9");
+        }
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }
