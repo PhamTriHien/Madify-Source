@@ -1,5 +1,5 @@
 use crate::web::css::{self, ComputedStyle};
-use crate::web::dom::{CanvasBuffer, Document, DomMutation, FormFieldValue, NodeId, NodeKind};
+use crate::web::dom::{CanvasBuffer, Document, DomMutation, FormFieldValue, NodeId, NodeKind, StyleInval};
 use crate::web::ext_runtime::{ExtRuntime, HostCmd};
 use crate::web::html;
 use crate::web::net::{self, CookieJar, CredentialsMode, HttpRequest, HttpResponse, NetErr, RedirectMode, WsEvent};
@@ -11738,6 +11738,9 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             db.set_text_content(id, &text);
             if selected { db.set_attr(id, "selected", ""); }
             if let Some(el) = db.elem_mut(id) { el.value = val; el.checked = selected; }
+            db.record_style_inval(StyleInval::SelfOnly(id));
+            db.mark_style_dirty(id);
+            db.mark_layout_dirty(id);
             return Ok(JsVal::Node(id));
         }
         let o = JsObject::with_proto(c.protos.html_element_proto.clone());
@@ -14472,12 +14475,21 @@ fn make_range_obj(ctx: &JsCtx, init: Option<RangeState>) -> JsVal {
             }
             Ok(JsVal::Undef)
         }));
-        g.props.insert("createContextualFragment".into(), nf(|c, _, a| {
+        let s = state.clone();
+        g.props.insert("createContextualFragment".into(), nf(move |c, _, a| {
             let html_s = a.first().map(JsVal::to_str_val).unwrap_or_default();
             let Some(d) = &c.doc else { return Ok(JsVal::Null) };
+            let start_node = s.borrow().start_node;
             let mut db = d.borrow_mut();
+            let (ctx_tag, ctx_ns) = fragment_context_for_node(&db, start_node);
             let frag = db.create_document_fragment();
-            db.set_inner_html(frag, &html_s);
+            let roots = import_parsed_fragment(&mut db, &html_s, &ctx_tag, ctx_ns.as_deref());
+            let prev_log = db.mutation_logging;
+            db.mutation_logging = false;
+            for node in roots {
+                db.append_child(frag, node);
+            }
+            db.mutation_logging = prev_log;
             Ok(JsVal::Node(frag))
         }));
         let s = state.clone();
@@ -25797,12 +25809,147 @@ fn media_can_play_type(mime: &str) -> &'static str {
     }
 }
 
+fn fragment_context_for_node(db: &Document, node: NodeId) -> (String, Option<String>) {
+    let mut cur = Some(node);
+    let mut guard = 0usize;
+    while let Some(nid) = cur {
+        guard += 1;
+        if guard > 64 {
+            break;
+        }
+        match db.nodes.get(nid.0).map(|n| &n.kind) {
+            Some(NodeKind::Element(e)) => {
+                if e.ns.is_none() && e.tag == "html" {
+                    return ("body".to_string(), None);
+                }
+                return (e.tag.clone(), e.ns.clone());
+            }
+            Some(NodeKind::Text(_) | NodeKind::Comment(_)) => {
+                cur = db.parent_of(nid);
+            }
+            _ => break,
+        }
+    }
+    ("body".to_string(), None)
+}
+
+fn import_parsed_subtree(dst: &mut Document, src: &Document, src_id: NodeId) -> NodeId {
+    let new_id = match &src.nodes[src_id.0].kind {
+        NodeKind::Document | NodeKind::Fragment | NodeKind::ShadowRoot { .. } => {
+            dst.create_document_fragment()
+        }
+        NodeKind::Element(e) => {
+            let nid = if let Some(ns) = e.ns.as_deref() {
+                let id = dst.create_element_ns(Some(ns), &e.tag);
+                if let Some(d_el) = dst.elem_mut(id) {
+                    d_el.attrs = e.attrs.clone();
+                    d_el.value = e.value.clone();
+                    d_el.checked = e.checked;
+                }
+                id
+            } else {
+                let id = dst.create_element(&e.tag, e.attrs.clone());
+                if let Some(d_el) = dst.elem_mut(id) {
+                    d_el.value = e.value.clone();
+                    d_el.checked = e.checked;
+                }
+                id
+            };
+            dst.sync_elem_atoms(nid);
+            nid
+        }
+        NodeKind::Text(t) => dst.create_text(t),
+        NodeKind::Comment(c) => dst.create_comment(c),
+    };
+    let prev_log = dst.mutation_logging;
+    dst.mutation_logging = false;
+    for &ch in &src.nodes[src_id.0].children {
+        let imported = import_parsed_subtree(dst, src, ch);
+        dst.append_child(new_id, imported);
+    }
+    if let Some(&src_tpl) = src.template_contents.get(&src_id) {
+        let dst_tpl = dst.template_content_id(new_id);
+        for &ch in &src.nodes[src_tpl.0].children {
+            let imported = import_parsed_subtree(dst, src, ch);
+            dst.append_child(dst_tpl, imported);
+        }
+    }
+    if let Some((src_sr, open)) = src.shadow_root_of(src_id) {
+        if let Some(dst_sr) = dst.attach_shadow(new_id, open) {
+            for &ch in &src.nodes[src_sr.0].children {
+                let imported = import_parsed_subtree(dst, src, ch);
+                dst.append_child(dst_sr, imported);
+            }
+        }
+    }
+    dst.mutation_logging = prev_log;
+    new_id
+}
+
+fn import_parsed_fragment(
+    dst: &mut Document,
+    markup: &str,
+    ctx_tag: &str,
+    ctx_ns: Option<&str>,
+) -> Vec<NodeId> {
+    let frag_doc = html::parse_fragment_with_context(markup, ctx_tag, ctx_ns);
+    let roots = frag_doc.children_of(frag_doc.root);
+    let prev_log = dst.mutation_logging;
+    dst.mutation_logging = false;
+    let imported = roots
+        .into_iter()
+        .map(|c| import_parsed_subtree(dst, &frag_doc, c))
+        .collect();
+    dst.mutation_logging = prev_log;
+    imported
+}
+
+fn is_in_open_shadow_root(db: &Document, mut id: NodeId) -> bool {
+    let mut steps = 0usize;
+    while steps < db.nodes.len() {
+        steps += 1;
+        let Some(n) = db.nodes.get(id.0) else { return false };
+        if let NodeKind::ShadowRoot { open, .. } = n.kind {
+            return open;
+        }
+        let Some(p) = n.parent else { return false };
+        id = p;
+    }
+    false
+}
+
+fn parse_slot_flatten_opt(ctx: &mut JsCtx, arg: Option<&JsVal>) -> Result<bool, JsErr> {
+    match arg {
+        Some(v @ (JsVal::Obj(_) | JsVal::Proxy(_))) => Ok(get_prop(ctx, v, "flatten")?.is_truthy()),
+        _ => Ok(false),
+    }
+}
+
 fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
     let doc = ctx.doc.as_ref().ok_or("no document")?;
     let tag_lower = doc.borrow().elem(id).map(|e| e.tag.clone());
     if tag_lower.as_deref() == Some("template") && prop == "content" {
         let frag_id = doc.borrow_mut().template_content_id(id);
         return Ok(JsVal::Node(frag_id));
+    }
+    if tag_lower.as_deref() == Some("slot") {
+        match prop {
+            "assignedNodes" => return Ok(nf(move |c, _, a| {
+                let flatten = parse_slot_flatten_opt(c, a.first())?;
+                let nodes = c.doc.as_ref()
+                    .map(|d| d.borrow().assigned_nodes(id, flatten).into_iter().map(JsVal::Node).collect())
+                    .unwrap_or_default();
+                Ok(js_arr(nodes))
+            })),
+            "assignedElements" => return Ok(nf(move |c, _, a| {
+                let flatten = parse_slot_flatten_opt(c, a.first())?;
+                let elems = c.doc.as_ref()
+                    .map(|d| d.borrow().assigned_elements(id, flatten).into_iter().map(JsVal::Node).collect())
+                    .unwrap_or_default();
+                Ok(js_arr(elems))
+            })),
+            _ => {}
+        }
     }
     if tag_lower.as_deref() == Some("canvas") {
         match prop {
@@ -25894,9 +26041,17 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
                     }
                     if !resets.is_empty() {
                         for (eid, val, chk) in resets {
-                            if let Some(e) = db.elem_mut(eid) {
+                            let mutated = if let Some(e) = db.elem_mut(eid) {
                                 e.value = val;
                                 if let Some(b) = chk { e.checked = b; }
+                                true
+                            } else {
+                                false
+                            };
+                            if mutated {
+                                db.record_style_inval(StyleInval::SelfOnly(eid));
+                                db.mark_style_dirty(eid);
+                                db.mark_layout_dirty(eid);
                             }
                         }
                         db.mutation_ver = db.mutation_ver.wrapping_add(1);
@@ -26135,6 +26290,13 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
         "shadowRoot" => {
             match doc.borrow().shadow_root_of(id) {
                 Some((sr_id, true)) => JsVal::Node(sr_id),
+                _ => JsVal::Null,
+            }
+        }
+        "assignedSlot" => {
+            let db = doc.borrow();
+            match db.assigned_slot(id) {
+                Some(slot_id) if is_in_open_shadow_root(&db, slot_id) => JsVal::Node(slot_id),
                 _ => JsVal::Null,
             }
         }
@@ -26496,13 +26658,25 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
             let pos = a.first().map(JsVal::to_str_val).unwrap_or_default().to_ascii_lowercase();
             let markup = a.get(1).map(JsVal::to_str_val).unwrap_or_default();
             let Some(d) = c.doc.clone() else { return Ok(JsVal::Undef) };
-            let temp = {
-                let mut db = d.borrow_mut();
-                let t = db.create_element("div", Vec::new());
-                db.set_inner_html(t, &markup);
-                t
+            let ctx_node = match pos.as_str() {
+                "beforebegin" | "afterend" => match d.borrow().parent_of(id) {
+                    Some(p) => p,
+                    None => return Ok(JsVal::Undef),
+                },
+                "afterbegin" | "beforeend" => id,
+                _ => {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "SyntaxError",
+                        "Invalid position in insertAdjacentHTML",
+                    )));
+                }
             };
-            let nodes = d.borrow().children_of(temp);
+            let (ctx_tag, ctx_ns) = fragment_context_for_node(&d.borrow(), ctx_node);
+            let nodes = {
+                let mut db = d.borrow_mut();
+                import_parsed_fragment(&mut db, &markup, &ctx_tag, ctx_ns.as_deref())
+            };
             match pos.as_str() {
                 "beforebegin" => {
                     let parent = d.borrow().parent_of(id);
@@ -26528,7 +26702,6 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
                 }
                 _ => {}
             }
-            d.borrow_mut().remove_node(temp);
             Ok(JsVal::Undef)
         }),
         "focus" => nf(move |c, _, _| {
@@ -26913,6 +27086,7 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                     let (nw, nh) = if prop == "width" { (dim, cur_h) } else { (cur_w, dim) };
                     db.canvases.insert(*id, CanvasBuffer::new(nw, nh));
                     db.set_attr(*id, prop, &dim.to_string());
+                    db.mark_layout_dirty(*id);
                     db.mutation_ver = db.mutation_ver.wrapping_add(1);
                 }
                 return Ok(());
@@ -27003,17 +27177,29 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                 if let Some(d) = &ctx.doc {
                     let idx = val.to_num();
                     let mut db = d.borrow_mut();
-                    if idx.is_finite() && idx >= 0.0 {
+                    let cleared = if idx.is_finite() && idx >= 0.0 {
                         if !db.set_select_index(*id, idx as usize) {
                             if let Some(e) = db.elem_mut(*id) {
                                 e.value.clear();
                                 e.selected_option = None;
-                                db.mutation_ver = db.mutation_ver.wrapping_add(1);
+                                true
+                            } else {
+                                false
                             }
+                        } else {
+                            false
                         }
                     } else if let Some(e) = db.elem_mut(*id) {
                         e.value.clear();
                         e.selected_option = None;
+                        true
+                    } else {
+                        false
+                    };
+                    if cleared {
+                        db.record_style_inval(StyleInval::SelfOnly(*id));
+                        db.mark_style_dirty(*id);
+                        db.mark_layout_dirty(*id);
                         db.mutation_ver = db.mutation_ver.wrapping_add(1);
                     }
                 }
@@ -27024,9 +27210,17 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                     let new_val = val.to_str_val();
                     let mut db = d.borrow_mut();
                     if !db.set_select_value(*id, &new_val) {
-                        if let Some(e) = db.elem_mut(*id) {
+                        let cleared = if let Some(e) = db.elem_mut(*id) {
                             e.value.clear();
                             e.selected_option = None;
+                            true
+                        } else {
+                            false
+                        };
+                        if cleared {
+                            db.record_style_inval(StyleInval::SelfOnly(*id));
+                            db.mark_style_dirty(*id);
+                            db.mark_layout_dirty(*id);
                             db.mutation_ver = db.mutation_ver.wrapping_add(1);
                         }
                     }
@@ -27099,8 +27293,16 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                     let char_len = new_val.chars().count();
                     if let Some(d) = &ctx.doc {
                         let mut db = d.borrow_mut();
-                        if let Some(e) = db.elem_mut(*id) {
+                        let mutated = if let Some(e) = db.elem_mut(*id) {
                             e.value = new_val;
+                            true
+                        } else {
+                            false
+                        };
+                        if mutated {
+                            db.record_style_inval(StyleInval::SelfOnly(*id));
+                            db.mark_style_dirty(*id);
+                            db.mark_layout_dirty(*id);
                             db.mutation_ver = db.mutation_ver.wrapping_add(1);
                         }
                     }
@@ -31802,5 +32004,125 @@ mod tests {
         let loop_err = js.eval("while (true) {}").unwrap_err();
         assert_eq!(loop_err, "script time limit exceeded");
         assert!(t0.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn phase2b_shadow_slot_js_apis_and_contextual_insert_adjacent_html() {
+        let doc = Rc::new(RefCell::new(html::parse_html(
+            r##"<!doctype html><html><body>
+                <div id="open-host"><h1 id="h1" slot="header">Hi</h1>plain<p id="p1">Body</p></div>
+                <div id="closed-host"><span id="cspan">Hidden</span></div>
+                <table><tbody id="tb"></tbody></table>
+                <svg id="sv"></svg>
+                <form id="frm"><input id="inp" value="init"><select id="sel"><option value="a">A</option></select></form>
+            </body></html>"##,
+        )));
+        let mut js = JsEngine::new(Some(doc.clone()), "https://phase2b.example/", None, None);
+
+        let res = js.eval(
+            r##"
+            const openHost = document.getElementById('open-host');
+            const sr = openHost.attachShadow({ mode: 'open' });
+            sr.innerHTML = '<slot name="header"></slot><slot></slot><slot name="empty"><em>Fallback</em></slot>';
+            const slots = sr.querySelectorAll('slot');
+            const headerSlot = slots[0];
+            const defaultSlot = slots[1];
+            const emptySlot = slots[2];
+            const h1 = document.getElementById('h1');
+            const p1 = document.getElementById('p1');
+
+            const closedHost = document.getElementById('closed-host');
+            const csr = closedHost.attachShadow({ mode: 'closed' });
+            csr.innerHTML = '<slot></slot>';
+            const cspan = document.getElementById('cspan');
+            const closedSlot = csr.querySelector('slot');
+
+            const tb = document.getElementById('tb');
+            tb.insertAdjacentHTML('beforeend', '<tr><td>Cell</td></tr>');
+            const firstRow = tb.children[0];
+            firstRow.insertAdjacentHTML('beforebegin', '<tr><td>Before</td></tr>');
+
+            const sv = document.getElementById('sv');
+            sv.insertAdjacentHTML('beforeend', '<linearGradient id="g1"></linearGradient>');
+            const g1 = document.getElementById('g1');
+
+            const rTb = document.createRange();
+            rTb.setStart(tb, 0);
+            const tbFrag = rTb.createContextualFragment('<tr><td>RangeCell</td></tr>');
+            const rSv = document.createRange();
+            rSv.setStart(sv, 0);
+            const svFrag = rSv.createContextualFragment('<linearGradient id="g2"></linearGradient>');
+
+            [
+                h1.assignedSlot === headerSlot,
+                p1.assignedSlot === defaultSlot,
+                openHost.childNodes[1].assignedSlot === defaultSlot,
+                headerSlot.assignedNodes().length,
+                headerSlot.assignedNodes()[0] === h1,
+                defaultSlot.assignedNodes().length,
+                defaultSlot.assignedElements().length,
+                defaultSlot.assignedElements()[0] === p1,
+                emptySlot.assignedNodes().length,
+                emptySlot.assignedNodes({ flatten: true }).length,
+                emptySlot.assignedElements({ flatten: true }).length,
+                cspan.assignedSlot === null,
+                closedSlot.assignedElements().length,
+                tb.children.length,
+                tb.children[0].localName,
+                tb.children[0].children[0].localName,
+                tb.children[0].children[0].textContent,
+                tb.children[1].children[0].textContent,
+                g1.namespaceURI,
+                g1.localName,
+                tbFrag.firstChild.localName,
+                tbFrag.firstChild.firstChild.localName,
+                svFrag.firstChild.namespaceURI,
+                svFrag.firstChild.localName
+            ].join('|');
+            "##,
+        ).unwrap();
+
+        assert_eq!(
+            res.to_str_val(),
+            "true|true|true|1|true|2|1|true|0|1|1|true|1|2|tr|td|Before|Cell|http://www.w3.org/2000/svg|linearGradient|tr|td|http://www.w3.org/2000/svg|linearGradient"
+        );
+
+        let g1_id = doc.borrow().get_element_by_id("g1").unwrap();
+        assert_eq!(doc.borrow().elem(g1_id).unwrap().tag, "linearGradient");
+        assert_eq!(
+            doc.borrow().elem(g1_id).unwrap().ns.as_deref(),
+            Some("http://www.w3.org/2000/svg")
+        );
+
+        let inp_id = doc.borrow().get_element_by_id("inp").unwrap();
+        let sel_id = doc.borrow().get_element_by_id("sel").unwrap();
+
+        doc.borrow_mut().clear_style_dirty_all();
+        doc.borrow_mut().clear_layout_dirty_all();
+        js.eval("document.getElementById('inp').value = 'updated';").unwrap();
+        {
+            let db = doc.borrow();
+            assert_ne!(db.nodes[inp_id.0].dirty & crate::web::dom::DIRTY_STYLE, 0);
+            assert_ne!(db.nodes[inp_id.0].dirty & crate::web::dom::DIRTY_LAYOUT, 0);
+            assert!(db.pending_style_invals.contains(&StyleInval::SelfOnly(inp_id)));
+        }
+
+        doc.borrow_mut().clear_style_dirty_all();
+        doc.borrow_mut().clear_layout_dirty_all();
+        js.eval("document.getElementById('frm').reset();").unwrap();
+        {
+            let db = doc.borrow();
+            assert_ne!(db.nodes[inp_id.0].dirty & crate::web::dom::DIRTY_STYLE, 0);
+            assert_ne!(db.nodes[inp_id.0].dirty & crate::web::dom::DIRTY_LAYOUT, 0);
+        }
+
+        doc.borrow_mut().clear_style_dirty_all();
+        doc.borrow_mut().clear_layout_dirty_all();
+        js.eval("document.getElementById('sel').selectedIndex = -1;").unwrap();
+        {
+            let db = doc.borrow();
+            assert_ne!(db.nodes[sel_id.0].dirty & crate::web::dom::DIRTY_STYLE, 0);
+            assert_ne!(db.nodes[sel_id.0].dirty & crate::web::dom::DIRTY_LAYOUT, 0);
+        }
     }
 }

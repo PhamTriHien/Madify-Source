@@ -1,12 +1,14 @@
 use crate::web::dom::{
-    compile_selector_list, CompiledSelector, Document, MatchState, NodeId, NodeKind, SelectorKey,
+    compile_selector_list, CompiledSelector, Document, ElemData, MatchState, NodeId, NodeKind,
+    SelectorKey, SimpleCompound, StyleInval, DIRTY_CHILD_STYLE, DIRTY_STYLE, DIRTY_SUBTREE_STYLE,
+    SEL_FLAG_EMPTY, SEL_FLAG_HAS, SEL_FLAG_HOST, SEL_FLAG_POSITIONAL, SEL_FLAG_SIBLING,
 };
 use crate::web::url::ParsedUrl;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 const MAX_CSS_DEPTH: usize = 64;
 const MAX_GRID_TRACKS: usize = 512;
@@ -171,6 +173,14 @@ pub enum BgRepeat {
     NoRepeat,
     RepeatX,
     RepeatY,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ContainerType {
+    #[default]
+    Normal,
+    InlineSize,
+    Size,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -676,6 +686,8 @@ pub struct ComputedStyle {
     pub opacity: f32,
     pub transform: Vec<TransformOp>,
     pub transform_origin: (SizeVal, SizeVal),
+    pub container_type: ContainerType,
+    pub container_name: Option<String>,
 }
 
 impl Default for ComputedStyle {
@@ -769,6 +781,8 @@ impl Default for ComputedStyle {
             opacity: 1.0,
             transform: Vec::new(),
             transform_origin: (SizeVal::Pct(50.0), SizeVal::Pct(50.0)),
+            container_type: ContainerType::Normal,
+            container_name: None,
         }
     }
 }
@@ -817,10 +831,172 @@ pub struct FontFaceRule {
     pub unicode_range: Option<String>,
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CssLen {
+    Px(f32),
+    Em(f32),
+    Rem(f32),
+    Ch(f32),
+    Vw(f32),
+    Vh(f32),
+    Vmin(f32),
+    Vmax(f32),
+    Cqw(f32),
+    Cqh(f32),
+}
+
+impl CssLen {
+    #[inline]
+    pub fn resolve(self, em: f32, rem: f32, vw: f32, vh: f32, cw: f32, ch: f32) -> f32 {
+        let v = match self {
+            Self::Px(n) => n,
+            Self::Em(n) => n * em,
+            Self::Rem(n) => n * rem,
+            Self::Ch(n) => n * 0.5 * em,
+            Self::Vw(n) => n * vw / 100.0,
+            Self::Vh(n) => n * vh / 100.0,
+            Self::Vmin(n) => n * vw.min(vh) / 100.0,
+            Self::Vmax(n) => n * vw.max(vh) / 100.0,
+            Self::Cqw(n) => n * cw / 100.0,
+            Self::Cqh(n) => n * ch / 100.0,
+        };
+        if v.is_finite() { v } else { 0.0 }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CssSize {
+    Auto,
+    Pct(f32),
+    Len(CssLen),
+}
+
+impl CssSize {
+    #[inline]
+    pub fn resolve(self, em: f32, rem: f32, vw: f32, vh: f32, cw: f32, ch: f32) -> SizeVal {
+        match self {
+            Self::Auto => SizeVal::Auto,
+            Self::Pct(p) => SizeVal::Pct(p),
+            Self::Len(l) => SizeVal::Px(l.resolve(em, rem, vw, vh, cw, ch)),
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParsedColor {
+    Static(Color),
+    CurrentColor,
+    LightDark(Color, Color),
+}
+
+impl ParsedColor {
+    #[inline]
+    pub fn resolve(self, current: Color, dark: bool) -> Color {
+        match self {
+            Self::Static(c) => c,
+            Self::CurrentColor => current,
+            Self::LightDark(light, dark_c) => if dark { dark_c } else { light },
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CssWideKw {
+    Inherit,
+    Initial,
+    Unset,
+    Revert,
+    RevertLayer,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum ParsedDecl {
+    Raw,
+    CssWide(CssWideKw),
+    Display(Display),
+    Position(Position),
+    Float(Float),
+    Clear(Clear),
+    Overflow(Overflow, Overflow),
+    OverflowX(Overflow),
+    OverflowY(Overflow),
+    Visibility(Visibility),
+    ObjectFit(ObjectFit),
+    TextOverflowEllipsis(bool),
+    BoxSizingBorder(bool),
+    FlexDirection(FlexDirection),
+    FlexWrap(bool),
+    JustifyContent(JustifyContent),
+    AlignItems(AlignItems),
+    AlignSelf(Option<AlignItems>),
+    TextAlign(TextAlign),
+    TextDeco(TextDeco),
+    WhiteSpace(WhiteSpace),
+    ListStyleNone(bool),
+    FontItalic(bool),
+    FontWeight(u16),
+    Cursor(CursorKind),
+    BgRepeat(BgRepeat),
+    ZIndex(Option<i32>),
+    Opacity(f32),
+    FlexGrow(f32),
+    FlexShrink(f32),
+    Order(i32),
+    AspectRatio(Option<f32>),
+    LineHeightNum(f32),
+    LineHeightLen(CssLen),
+    Color(ParsedColor),
+    BgColor(ParsedColor),
+    BorderColor(ParsedColor),
+    Fill(ParsedColor),
+    Stroke(ParsedColor),
+    FontSize(CssLen),
+    FontFamily(Arc<[String]>, bool),
+    Width(CssSize),
+    Height(CssSize),
+    MinWidth(CssSize),
+    MaxWidth(CssSize),
+    MinHeight(CssSize),
+    MaxHeight(CssSize),
+    FlexBasis(CssSize),
+    Top(CssSize),
+    Right(CssSize),
+    Bottom(CssSize),
+    Left(CssSize),
+    MarginTop(CssSize),
+    MarginRight(CssSize),
+    MarginBottom(CssSize),
+    MarginLeft(CssSize),
+    MarginQuad([CssSize; 4]),
+    PaddingTop(CssLen),
+    PaddingRight(CssLen),
+    PaddingBottom(CssLen),
+    PaddingLeft(CssLen),
+    PaddingQuad([CssLen; 4]),
+    Gap(CssLen, CssLen),
+    RowGap(CssLen),
+    ColGap(CssLen),
+    BorderWidth(CssLen),
+    BorderTopWidth(CssLen),
+    BorderRightWidth(CssLen),
+    BorderBottomWidth(CssLen),
+    BorderLeftWidth(CssLen),
+    BorderRadius(CssSize),
+    ContainerType(ContainerType),
+    ContainerName(Option<String>),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PseudoEl {
     Before,
     After,
+    Slotted,
+    Part,
     Other,
 }
 
@@ -829,12 +1005,14 @@ pub(crate) struct CompiledRuleSel {
     pub(crate) sel: CompiledSelector,
     pub(crate) spec: (u32, u32, u32),
     pub(crate) pseudo: Option<PseudoEl>,
+    pub(crate) slotted_arg: Vec<CompiledSelector>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Rule {
     pub decls: Vec<Decl>,
     pub layer: Option<String>,
+    pub container_query: Option<(Option<String>, String)>,
     pub(crate) compiled: Vec<CompiledRuleSel>,
 }
 
@@ -843,6 +1021,7 @@ pub struct Decl {
     pub prop: String,
     pub val: String,
     pub important: bool,
+    pub parsed: ParsedDecl,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -889,7 +1068,7 @@ pub fn parse_css_with_base(input: &str, base_url: Option<String>) -> CssSheet {
         base_url,
         ..CssSheet::default()
     };
-    parse_block(&cleaned, None, None, parsed_base.as_ref(), &mut sheet, 0);
+    parse_block(&cleaned, None, None, None, parsed_base.as_ref(), &mut sheet, 0);
     sheet
 }
 
@@ -1337,6 +1516,9 @@ fn is_supported_css_prop(prop: &str, val: &str) -> bool {
         | "opacity"
         | "transform"
         | "transform-origin"
+        | "container-type"
+        | "container-name"
+        | "container"
         | "all" => true,
         _ => false,
     }
@@ -1365,7 +1547,10 @@ fn supports_condition_matches(cond: &str, depth: usize) -> bool {
         let compiled = compile_selector_list(inner.trim());
         return !compiled.is_empty()
             && compiled.iter().all(|c| {
-                matches!(c.pseudo_el.as_deref(), None | Some("before") | Some("after"))
+                matches!(
+                    c.pseudo_el.as_deref(),
+                    None | Some("before") | Some("after") | Some("slotted") | Some("part")
+                )
             });
     }
     if let Some(inner) = strip_outer_parens(s) {
@@ -1394,22 +1579,22 @@ fn supports_condition_matches(cond: &str, depth: usize) -> bool {
     false
 }
 
-fn extract_container_media_cond(cond: &str) -> String {
+fn extract_container_query(cond: &str) -> (Option<String>, String) {
     let trimmed = cond.trim();
-    let without_name = if trimmed.starts_with('(') || strip_leading_not(trimmed).is_some() {
-        trimmed
+    let (name, without_name) = if trimmed.starts_with('(') || strip_leading_not(trimmed).is_some() {
+        (None, trimmed)
     } else if let Some((first, rest)) = trimmed.split_once(char::is_whitespace) {
         let rest_t = rest.trim();
         if !first.eq_ignore_ascii_case("and")
             && !first.eq_ignore_ascii_case("or")
             && (rest_t.starts_with('(') || strip_leading_not(rest_t).is_some())
         {
-            rest_t
+            (Some(first.to_string()), rest_t)
         } else {
-            trimmed
+            (None, trimmed)
         }
     } else {
-        trimmed
+        (None, trimmed)
     };
     let mut normalized = without_name.to_ascii_lowercase();
     for (from, to) in [
@@ -1424,7 +1609,21 @@ fn extract_container_media_cond(cond: &str) -> String {
             normalized = normalized.replace(from, to);
         }
     }
-    normalized
+    (name, normalized)
+}
+
+fn combine_container_queries(
+    outer: Option<&(Option<String>, String)>,
+    inner: (Option<String>, String),
+) -> (Option<String>, String) {
+    match outer {
+        None => inner,
+        Some((outer_name, outer_cond)) => {
+            let cond = combine_media_queries(Some(outer_cond.as_str()), &inner.1);
+            let name = inner.0.or_else(|| outer_name.clone());
+            (name, cond)
+        }
+    }
 }
 
 fn parse_property_initial_value(body: &str) -> Option<String> {
@@ -1450,13 +1649,24 @@ fn compile_rule_selectors(selectors: &[String]) -> Vec<CompiledRuleSel> {
                 None => None,
                 Some("before") => Some(PseudoEl::Before),
                 Some("after") => Some(PseudoEl::After),
+                Some("slotted") => Some(PseudoEl::Slotted),
+                Some("part") => Some(PseudoEl::Part),
                 Some(_) => Some(PseudoEl::Other),
+            };
+            let slotted_arg = if pseudo == Some(PseudoEl::Slotted) {
+                sel.pseudo_arg
+                    .as_deref()
+                    .map(compile_selector_list)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
             };
             let sp = specificity(&sel.raw);
             out.push(CompiledRuleSel {
                 sel,
                 spec: (sp.0 as u32, sp.1 as u32, sp.2 as u32),
                 pseudo,
+                slotted_arg,
             });
         }
     }
@@ -1468,6 +1678,7 @@ fn push_style_rule(
     mut decls: Vec<Decl>,
     media: Option<&str>,
     current_layer: Option<&str>,
+    container_query: Option<&(Option<String>, String)>,
     base_url: Option<&ParsedUrl>,
     sheet: &mut CssSheet,
 ) {
@@ -1477,7 +1688,11 @@ fn push_style_rule(
     if let Some(base) = base_url {
         for d in &mut decls {
             if matches!(d.prop.as_str(), "background-image" | "background") {
-                d.val = resolve_css_urls(&d.val, base);
+                let resolved = resolve_css_urls(&d.val, base);
+                if resolved != d.val {
+                    d.val = resolved;
+                    d.parsed = pre_parse_decl(&d.prop, &d.val);
+                }
             }
         }
     }
@@ -1487,6 +1702,7 @@ fn push_style_rule(
         Rule {
             decls,
             layer: current_layer.map(String::from),
+            container_query: container_query.cloned(),
             compiled,
         },
     ));
@@ -1600,6 +1816,690 @@ fn resolve_nested_selectors(parents: &[String], child_header: &str) -> Vec<Strin
     out
 }
 
+fn parse_css_len(s: &str) -> Option<CssLen> {
+    let t = s.trim();
+    if t.is_empty() || t.as_bytes().contains(&b'(') {
+        return None;
+    }
+    if t == "0" || t == "+0" || t == "-0" {
+        return Some(CssLen::Px(0.0));
+    }
+    let len = if let Some(n) = strip_suffix_ascii_ci(t, "px") {
+        n.trim().parse::<f32>().ok().map(CssLen::Px)
+    } else if let Some(n) = strip_suffix_ascii_ci(t, "rem") {
+        n.trim().parse::<f32>().ok().map(CssLen::Rem)
+    } else if let Some(n) = strip_suffix_ascii_ci(t, "em") {
+        n.trim().parse::<f32>().ok().map(CssLen::Em)
+    } else if let Some(n) = strip_suffix_ascii_ci(t, "ch") {
+        n.trim().parse::<f32>().ok().map(CssLen::Ch)
+    } else if let Some(n) = strip_suffix_ascii_ci(t, "pt") {
+        n.trim().parse::<f32>().ok().map(|v| CssLen::Px(v * 96.0 / 72.0))
+    } else if let Some(n) = strip_suffix_ascii_ci(t, "dvw")
+        .or_else(|| strip_suffix_ascii_ci(t, "svw"))
+        .or_else(|| strip_suffix_ascii_ci(t, "lvw"))
+    {
+        n.trim().parse::<f32>().ok().map(CssLen::Vw)
+    } else if let Some(n) = strip_suffix_ascii_ci(t, "dvh")
+        .or_else(|| strip_suffix_ascii_ci(t, "svh"))
+        .or_else(|| strip_suffix_ascii_ci(t, "lvh"))
+    {
+        n.trim().parse::<f32>().ok().map(CssLen::Vh)
+    } else if let Some(n) = strip_suffix_ascii_ci(t, "cqw")
+        .or_else(|| strip_suffix_ascii_ci(t, "cqi"))
+    {
+        n.trim().parse::<f32>().ok().map(CssLen::Cqw)
+    } else if let Some(n) = strip_suffix_ascii_ci(t, "cqh")
+        .or_else(|| strip_suffix_ascii_ci(t, "cqb"))
+    {
+        n.trim().parse::<f32>().ok().map(CssLen::Cqh)
+    } else if let Some(n) = strip_suffix_ascii_ci(t, "vmin") {
+        n.trim().parse::<f32>().ok().map(CssLen::Vmin)
+    } else if let Some(n) = strip_suffix_ascii_ci(t, "vmax") {
+        n.trim().parse::<f32>().ok().map(CssLen::Vmax)
+    } else if let Some(n) = strip_suffix_ascii_ci(t, "vw") {
+        n.trim().parse::<f32>().ok().map(CssLen::Vw)
+    } else if let Some(n) = strip_suffix_ascii_ci(t, "vh") {
+        n.trim().parse::<f32>().ok().map(CssLen::Vh)
+    } else {
+        None
+    }?;
+    let finite = match len {
+        CssLen::Px(v)
+        | CssLen::Em(v)
+        | CssLen::Rem(v)
+        | CssLen::Ch(v)
+        | CssLen::Vw(v)
+        | CssLen::Vh(v)
+        | CssLen::Vmin(v)
+        | CssLen::Vmax(v)
+        | CssLen::Cqw(v)
+        | CssLen::Cqh(v) => v.is_finite(),
+    };
+    finite.then_some(len)
+}
+
+fn parse_css_size(s: &str) -> Option<CssSize> {
+    let t = s.trim();
+    if t.is_empty() || t.as_bytes().contains(&b'(') {
+        return None;
+    }
+    if t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("none") {
+        return Some(CssSize::Auto);
+    }
+    if let Some(p) = t.strip_suffix('%') {
+        let n = p.trim().parse::<f32>().ok()?;
+        return n.is_finite().then_some(CssSize::Pct(n));
+    }
+    parse_css_len(t).map(CssSize::Len)
+}
+
+fn parse_css_margin_item(s: &str) -> Option<CssSize> {
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("auto") {
+        Some(CssSize::Auto)
+    } else {
+        parse_css_len(t).map(CssSize::Len)
+    }
+}
+
+fn parse_css_border_width(s: &str) -> Option<CssLen> {
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("thin") {
+        Some(CssLen::Px(1.0))
+    } else if t.eq_ignore_ascii_case("medium") {
+        Some(CssLen::Px(3.0))
+    } else if t.eq_ignore_ascii_case("thick") {
+        Some(CssLen::Px(5.0))
+    } else {
+        parse_css_len(t)
+    }
+}
+
+fn pre_parse_color(s: &str) -> Option<ParsedColor> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.eq_ignore_ascii_case("currentcolor") {
+        return Some(ParsedColor::CurrentColor);
+    }
+    if let Some(inner) = strip_css_fn(t, "light-dark(") {
+        let parts = split_top_level(inner, ',');
+        if parts.len() != 2 {
+            return None;
+        }
+        if contains_ascii_ci(parts[0].as_bytes(), b"currentcolor")
+            || contains_ascii_ci(parts[1].as_bytes(), b"currentcolor")
+            || contains_ascii_ci(parts[0].as_bytes(), b"light-dark(")
+            || contains_ascii_ci(parts[1].as_bytes(), b"light-dark(")
+        {
+            return None;
+        }
+        let light = parse_color_ctx(parts[0], None, false, 0)?;
+        let dark = parse_color_ctx(parts[1], None, true, 0)?;
+        return Some(ParsedColor::LightDark(light, dark));
+    }
+    if contains_ascii_ci(t.as_bytes(), b"currentcolor")
+        || contains_ascii_ci(t.as_bytes(), b"light-dark(")
+    {
+        return None;
+    }
+    parse_color_ctx(t, None, false, 0).map(ParsedColor::Static)
+}
+
+fn parse_container_type(vl: &str) -> Option<ContainerType> {
+    match vl {
+        "normal" => Some(ContainerType::Normal),
+        "inline-size" => Some(ContainerType::InlineSize),
+        "size" => Some(ContainerType::Size),
+        _ => None,
+    }
+}
+
+fn parse_container_name(v: &str) -> Option<Option<String>> {
+    let t = v.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.eq_ignore_ascii_case("none") {
+        return Some(None);
+    }
+    let mut valid = false;
+    for tok in t.split_ascii_whitespace() {
+        if tok.eq_ignore_ascii_case("and")
+            || tok.eq_ignore_ascii_case("or")
+            || tok.eq_ignore_ascii_case("not")
+            || tok.eq_ignore_ascii_case("none")
+        {
+            return None;
+        }
+        valid = true;
+    }
+    valid.then(|| Some(t.to_string()))
+}
+
+fn parse_overflow_strict(tok: &str) -> Option<Overflow> {
+    if tok.eq_ignore_ascii_case("visible") {
+        Some(Overflow::Visible)
+    } else if tok.eq_ignore_ascii_case("hidden") || tok.eq_ignore_ascii_case("clip") {
+        Some(Overflow::Hidden)
+    } else if tok.eq_ignore_ascii_case("scroll") {
+        Some(Overflow::Scroll)
+    } else if tok.eq_ignore_ascii_case("auto") {
+        Some(Overflow::Auto)
+    } else {
+        None
+    }
+}
+
+fn parse_align_strict(vl: &str) -> Option<AlignItems> {
+    match vl {
+        "stretch" | "normal" => Some(AlignItems::Stretch),
+        "flex-start" | "start" => Some(AlignItems::Start),
+        "center" => Some(AlignItems::Center),
+        "flex-end" | "end" => Some(AlignItems::End),
+        _ => None,
+    }
+}
+
+fn parse_justify_strict(vl: &str) -> Option<JustifyContent> {
+    match vl {
+        "flex-start" | "start" | "left" | "normal" => Some(JustifyContent::Start),
+        "center" => Some(JustifyContent::Center),
+        "flex-end" | "end" | "right" => Some(JustifyContent::End),
+        "space-between" => Some(JustifyContent::SpaceBetween),
+        "space-around" | "space-evenly" => Some(JustifyContent::SpaceAround),
+        _ => None,
+    }
+}
+
+fn pre_parse_decl(prop: &str, val: &str) -> ParsedDecl {
+    if prop.starts_with("--") || prop == "all" {
+        return ParsedDecl::Raw;
+    }
+    let v = val.trim();
+    if v.is_empty() || contains_ascii_ci(v.as_bytes(), b"var(") {
+        return ParsedDecl::Raw;
+    }
+    if v.eq_ignore_ascii_case("inherit") {
+        return ParsedDecl::CssWide(CssWideKw::Inherit);
+    }
+    if v.eq_ignore_ascii_case("initial") {
+        return ParsedDecl::CssWide(CssWideKw::Initial);
+    }
+    if v.eq_ignore_ascii_case("unset") {
+        return ParsedDecl::CssWide(CssWideKw::Unset);
+    }
+    if v.eq_ignore_ascii_case("revert") {
+        return ParsedDecl::CssWide(CssWideKw::Revert);
+    }
+    if v.eq_ignore_ascii_case("revert-layer") {
+        return ParsedDecl::CssWide(CssWideKw::RevertLayer);
+    }
+    match prop {
+        "display" => {
+            let vl = v.to_ascii_lowercase();
+            match vl.as_str() {
+                "none" => ParsedDecl::Display(Display::None),
+                "block" | "flow-root" => ParsedDecl::Display(Display::Block),
+                "inline" => ParsedDecl::Display(Display::Inline),
+                "inline-block" => ParsedDecl::Display(Display::InlineBlock),
+                "flex" | "inline-flex" => ParsedDecl::Display(Display::Flex),
+                "grid" | "inline-grid" => ParsedDecl::Display(Display::Grid),
+                "table" => ParsedDecl::Display(Display::Table),
+                "table-row" => ParsedDecl::Display(Display::TableRow),
+                "table-cell" => ParsedDecl::Display(Display::TableCell),
+                "list-item" => ParsedDecl::Display(Display::ListItem),
+                "contents" => ParsedDecl::Display(Display::Contents),
+                _ => ParsedDecl::Raw,
+            }
+        }
+        "position" => {
+            let vl = v.to_ascii_lowercase();
+            match vl.as_str() {
+                "static" => ParsedDecl::Position(Position::Static),
+                "relative" => ParsedDecl::Position(Position::Relative),
+                "absolute" => ParsedDecl::Position(Position::Absolute),
+                "fixed" => ParsedDecl::Position(Position::Fixed),
+                "sticky" => ParsedDecl::Position(Position::Sticky),
+                _ => ParsedDecl::Raw,
+            }
+        }
+        "float" => {
+            let vl = v.to_ascii_lowercase();
+            match vl.as_str() {
+                "none" => ParsedDecl::Float(Float::None),
+                "left" => ParsedDecl::Float(Float::Left),
+                "right" => ParsedDecl::Float(Float::Right),
+                _ => ParsedDecl::Raw,
+            }
+        }
+        "clear" => {
+            let vl = v.to_ascii_lowercase();
+            match vl.as_str() {
+                "none" => ParsedDecl::Clear(Clear::None),
+                "left" => ParsedDecl::Clear(Clear::Left),
+                "right" => ParsedDecl::Clear(Clear::Right),
+                "both" => ParsedDecl::Clear(Clear::Both),
+                _ => ParsedDecl::Raw,
+            }
+        }
+        "overflow" => {
+            let mut it = v.split_ascii_whitespace();
+            match (it.next(), it.next(), it.next()) {
+                (Some(a), None, None) => parse_overflow_strict(a)
+                    .map_or(ParsedDecl::Raw, |o| ParsedDecl::Overflow(o, o)),
+                (Some(a), Some(b), None) => parse_overflow_strict(a)
+                    .zip(parse_overflow_strict(b))
+                    .map_or(ParsedDecl::Raw, |(ox, oy)| ParsedDecl::Overflow(ox, oy)),
+                _ => ParsedDecl::Raw,
+            }
+        }
+        "overflow-x" => parse_overflow_strict(v).map_or(ParsedDecl::Raw, ParsedDecl::OverflowX),
+        "overflow-y" => parse_overflow_strict(v).map_or(ParsedDecl::Raw, ParsedDecl::OverflowY),
+        "visibility" => {
+            let vl = v.to_ascii_lowercase();
+            match vl.as_str() {
+                "visible" => ParsedDecl::Visibility(Visibility::Visible),
+                "hidden" => ParsedDecl::Visibility(Visibility::Hidden),
+                "collapse" => ParsedDecl::Visibility(Visibility::Collapse),
+                _ => ParsedDecl::Raw,
+            }
+        }
+        "object-fit" => {
+            let vl = v.to_ascii_lowercase();
+            match vl.as_str() {
+                "fill" => ParsedDecl::ObjectFit(ObjectFit::Fill),
+                "contain" => ParsedDecl::ObjectFit(ObjectFit::Contain),
+                "cover" => ParsedDecl::ObjectFit(ObjectFit::Cover),
+                "none" => ParsedDecl::ObjectFit(ObjectFit::None),
+                "scale-down" => ParsedDecl::ObjectFit(ObjectFit::ScaleDown),
+                _ => ParsedDecl::Raw,
+            }
+        }
+        "text-overflow" => {
+            if v.eq_ignore_ascii_case("ellipsis") {
+                ParsedDecl::TextOverflowEllipsis(true)
+            } else if v.eq_ignore_ascii_case("clip") {
+                ParsedDecl::TextOverflowEllipsis(false)
+            } else {
+                ParsedDecl::Raw
+            }
+        }
+        "box-sizing" => {
+            if v.eq_ignore_ascii_case("border-box") {
+                ParsedDecl::BoxSizingBorder(true)
+            } else if v.eq_ignore_ascii_case("content-box") {
+                ParsedDecl::BoxSizingBorder(false)
+            } else {
+                ParsedDecl::Raw
+            }
+        }
+        "flex-direction" => {
+            let vl = v.to_ascii_lowercase();
+            match vl.as_str() {
+                "row" | "row-reverse" => ParsedDecl::FlexDirection(FlexDirection::Row),
+                "column" | "column-reverse" => ParsedDecl::FlexDirection(FlexDirection::Column),
+                _ => ParsedDecl::Raw,
+            }
+        }
+        "flex-wrap" => {
+            let vl = v.to_ascii_lowercase();
+            match vl.as_str() {
+                "wrap" | "wrap-reverse" => ParsedDecl::FlexWrap(true),
+                "nowrap" => ParsedDecl::FlexWrap(false),
+                _ => ParsedDecl::Raw,
+            }
+        }
+        "justify-content" => parse_justify_strict(&v.to_ascii_lowercase())
+            .map_or(ParsedDecl::Raw, ParsedDecl::JustifyContent),
+        "align-items" => parse_align_strict(&v.to_ascii_lowercase())
+            .map_or(ParsedDecl::Raw, ParsedDecl::AlignItems),
+        "align-self" => {
+            let vl = v.to_ascii_lowercase();
+            if vl == "auto" {
+                ParsedDecl::AlignSelf(None)
+            } else {
+                parse_align_strict(&vl).map_or(ParsedDecl::Raw, |a| ParsedDecl::AlignSelf(Some(a)))
+            }
+        }
+        "text-align" => {
+            let vl = v.to_ascii_lowercase();
+            match vl.as_str() {
+                "left" | "start" => ParsedDecl::TextAlign(TextAlign::Left),
+                "center" => ParsedDecl::TextAlign(TextAlign::Center),
+                "right" | "end" => ParsedDecl::TextAlign(TextAlign::Right),
+                _ => ParsedDecl::Raw,
+            }
+        }
+        "text-decoration" | "text-decoration-line" => {
+            let vl = v.to_ascii_lowercase();
+            if vl.contains("underline") {
+                ParsedDecl::TextDeco(TextDeco::Underline)
+            } else if vl.contains("line-through") {
+                ParsedDecl::TextDeco(TextDeco::LineThrough)
+            } else {
+                ParsedDecl::TextDeco(TextDeco::None)
+            }
+        }
+        "white-space" => {
+            let vl = v.to_ascii_lowercase();
+            match vl.as_str() {
+                "normal" => ParsedDecl::WhiteSpace(WhiteSpace::Normal),
+                "pre" | "pre-wrap" => ParsedDecl::WhiteSpace(WhiteSpace::Pre),
+                "nowrap" => ParsedDecl::WhiteSpace(WhiteSpace::NoWrap),
+                _ => ParsedDecl::Raw,
+            }
+        }
+        "list-style" | "list-style-type" => {
+            let vl = v.to_ascii_lowercase();
+            parse_list_style_none(prop, v, &vl).map_or(ParsedDecl::Raw, ParsedDecl::ListStyleNone)
+        }
+        "font-style" => {
+            let vl = v.to_ascii_lowercase();
+            match vl.as_str() {
+                "italic" | "oblique" => ParsedDecl::FontItalic(true),
+                "normal" => ParsedDecl::FontItalic(false),
+                _ => ParsedDecl::Raw,
+            }
+        }
+        "font-weight" => parse_font_weight(v).map_or(ParsedDecl::Raw, ParsedDecl::FontWeight),
+        "cursor" => {
+            let vl = v.to_ascii_lowercase();
+            match vl.as_str() {
+                "default" | "auto" => ParsedDecl::Cursor(CursorKind::Default),
+                "pointer" => ParsedDecl::Cursor(CursorKind::Pointer),
+                "text" => ParsedDecl::Cursor(CursorKind::Text),
+                "not-allowed" => ParsedDecl::Cursor(CursorKind::NotAllowed),
+                _ => ParsedDecl::Raw,
+            }
+        }
+        "background-repeat" => parse_bg_repeat(&v.to_ascii_lowercase())
+            .map_or(ParsedDecl::Raw, ParsedDecl::BgRepeat),
+        "z-index" => {
+            if v.eq_ignore_ascii_case("auto") {
+                ParsedDecl::ZIndex(None)
+            } else if let Ok(z) = v.parse::<i32>() {
+                ParsedDecl::ZIndex(Some(z))
+            } else {
+                ParsedDecl::Raw
+            }
+        }
+        "opacity" => v
+            .parse::<f32>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map_or(ParsedDecl::Raw, |n| ParsedDecl::Opacity(n.clamp(0.0, 1.0))),
+        "flex-grow" => v
+            .parse::<f32>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map_or(ParsedDecl::Raw, |n| ParsedDecl::FlexGrow(n.max(0.0))),
+        "flex-shrink" => v
+            .parse::<f32>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map_or(ParsedDecl::Raw, |n| ParsedDecl::FlexShrink(n.max(0.0))),
+        "order" => v.parse::<i32>().ok().map_or(ParsedDecl::Raw, ParsedDecl::Order),
+        "aspect-ratio" => {
+            let vl = v.to_ascii_lowercase();
+            if vl == "auto" {
+                ParsedDecl::AspectRatio(None)
+            } else {
+                parse_aspect_ratio(&vl)
+                    .map_or(ParsedDecl::Raw, |r| ParsedDecl::AspectRatio(Some(r)))
+            }
+        }
+        "line-height" => {
+            if let Some(mult) = v.parse::<f32>().ok().filter(|n| n.is_finite()) {
+                ParsedDecl::LineHeightNum(mult.clamp(0.8, 3.0))
+            } else if let Some(len) = parse_css_len(v) {
+                ParsedDecl::LineHeightLen(len)
+            } else {
+                ParsedDecl::Raw
+            }
+        }
+        "color" => pre_parse_color(v).map_or(ParsedDecl::Raw, ParsedDecl::Color),
+        "background-color" => pre_parse_color(v).map_or(ParsedDecl::Raw, ParsedDecl::BgColor),
+        "border-color" => {
+            if split_ws_top_level(v).len() == 1 {
+                pre_parse_color(v).map_or(ParsedDecl::Raw, ParsedDecl::BorderColor)
+            } else {
+                ParsedDecl::Raw
+            }
+        }
+        "fill" => pre_parse_color(v).map_or(ParsedDecl::Raw, ParsedDecl::Fill),
+        "stroke" => pre_parse_color(v).map_or(ParsedDecl::Raw, ParsedDecl::Stroke),
+        "font-size" => {
+            if let Some(len) = parse_css_len(v) {
+                ParsedDecl::FontSize(len)
+            } else if let Some(p) = v
+                .strip_suffix('%')
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|n| n.is_finite())
+            {
+                ParsedDecl::FontSize(CssLen::Em(p / 100.0))
+            } else {
+                let vl = v.to_ascii_lowercase();
+                match vl.as_str() {
+                    "xx-small" => ParsedDecl::FontSize(CssLen::Px(9.0)),
+                    "x-small" => ParsedDecl::FontSize(CssLen::Px(10.0)),
+                    "small" => ParsedDecl::FontSize(CssLen::Px(13.0)),
+                    "medium" => ParsedDecl::FontSize(CssLen::Px(16.0)),
+                    "large" => ParsedDecl::FontSize(CssLen::Px(18.0)),
+                    "x-large" => ParsedDecl::FontSize(CssLen::Px(24.0)),
+                    "xx-large" => ParsedDecl::FontSize(CssLen::Px(32.0)),
+                    "smaller" => ParsedDecl::FontSize(CssLen::Em(0.833)),
+                    "larger" => ParsedDecl::FontSize(CssLen::Em(1.2)),
+                    _ => ParsedDecl::Raw,
+                }
+            }
+        }
+        "font-family" => {
+            let fams: Vec<String> = split_top_level(v, ',')
+                .into_iter()
+                .map(|s| unquote(s.trim()).to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mono = fams.iter().any(|f| {
+                let fl = f.to_ascii_lowercase();
+                fl.contains("mono") || fl.contains("consolas") || fl.contains("courier")
+            });
+            ParsedDecl::FontFamily(Arc::from(fams), mono)
+        }
+        "width" | "inline-size" => parse_css_size(v).map_or(ParsedDecl::Raw, ParsedDecl::Width),
+        "height" | "block-size" => parse_css_size(v).map_or(ParsedDecl::Raw, ParsedDecl::Height),
+        "min-width" | "min-inline-size" => {
+            parse_css_size(v).map_or(ParsedDecl::Raw, ParsedDecl::MinWidth)
+        }
+        "max-width" | "max-inline-size" => {
+            parse_css_size(v).map_or(ParsedDecl::Raw, ParsedDecl::MaxWidth)
+        }
+        "min-height" | "min-block-size" => {
+            parse_css_size(v).map_or(ParsedDecl::Raw, ParsedDecl::MinHeight)
+        }
+        "max-height" | "max-block-size" => {
+            parse_css_size(v).map_or(ParsedDecl::Raw, ParsedDecl::MaxHeight)
+        }
+        "flex-basis" => parse_css_size(v).map_or(ParsedDecl::Raw, ParsedDecl::FlexBasis),
+        "top" | "inset-block-start" => parse_css_size(v).map_or(ParsedDecl::Raw, ParsedDecl::Top),
+        "right" | "inset-inline-end" => {
+            parse_css_size(v).map_or(ParsedDecl::Raw, ParsedDecl::Right)
+        }
+        "bottom" | "inset-block-end" => {
+            parse_css_size(v).map_or(ParsedDecl::Raw, ParsedDecl::Bottom)
+        }
+        "left" | "inset-inline-start" => {
+            parse_css_size(v).map_or(ParsedDecl::Raw, ParsedDecl::Left)
+        }
+        "margin-top" | "margin-block-start" => {
+            parse_css_margin_item(v).map_or(ParsedDecl::Raw, ParsedDecl::MarginTop)
+        }
+        "margin-right" | "margin-inline-end" => {
+            parse_css_margin_item(v).map_or(ParsedDecl::Raw, ParsedDecl::MarginRight)
+        }
+        "margin-bottom" | "margin-block-end" => {
+            parse_css_margin_item(v).map_or(ParsedDecl::Raw, ParsedDecl::MarginBottom)
+        }
+        "margin-left" | "margin-inline-start" => {
+            parse_css_margin_item(v).map_or(ParsedDecl::Raw, ParsedDecl::MarginLeft)
+        }
+        "margin" => {
+            if v.as_bytes().contains(&b'(') {
+                ParsedDecl::Raw
+            } else {
+                let mut toks = [CssSize::Auto; 4];
+                let mut n = 0usize;
+                let mut ok = true;
+                for tok in v.split_ascii_whitespace() {
+                    if n >= 4 {
+                        ok = false;
+                        break;
+                    }
+                    if let Some(sz) = parse_css_margin_item(tok) {
+                        toks[n] = sz;
+                        n += 1;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    ParsedDecl::Raw
+                } else {
+                    match n {
+                        1 => ParsedDecl::MarginQuad([toks[0], toks[0], toks[0], toks[0]]),
+                        2 => ParsedDecl::MarginQuad([toks[0], toks[1], toks[0], toks[1]]),
+                        3 => ParsedDecl::MarginQuad([toks[0], toks[1], toks[2], toks[1]]),
+                        4 => ParsedDecl::MarginQuad(toks),
+                        _ => ParsedDecl::Raw,
+                    }
+                }
+            }
+        }
+        "padding-top" | "padding-block-start" => {
+            parse_css_len(v).map_or(ParsedDecl::Raw, ParsedDecl::PaddingTop)
+        }
+        "padding-right" | "padding-inline-end" => {
+            parse_css_len(v).map_or(ParsedDecl::Raw, ParsedDecl::PaddingRight)
+        }
+        "padding-bottom" | "padding-block-end" => {
+            parse_css_len(v).map_or(ParsedDecl::Raw, ParsedDecl::PaddingBottom)
+        }
+        "padding-left" | "padding-inline-start" => {
+            parse_css_len(v).map_or(ParsedDecl::Raw, ParsedDecl::PaddingLeft)
+        }
+        "padding" => {
+            if v.as_bytes().contains(&b'(') {
+                ParsedDecl::Raw
+            } else {
+                let mut toks = [CssLen::Px(0.0); 4];
+                let mut n = 0usize;
+                let mut ok = true;
+                for tok in v.split_ascii_whitespace() {
+                    if n >= 4 {
+                        ok = false;
+                        break;
+                    }
+                    if let Some(l) = parse_css_len(tok) {
+                        toks[n] = l;
+                        n += 1;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    ParsedDecl::Raw
+                } else {
+                    match n {
+                        1 => ParsedDecl::PaddingQuad([toks[0], toks[0], toks[0], toks[0]]),
+                        2 => ParsedDecl::PaddingQuad([toks[0], toks[1], toks[0], toks[1]]),
+                        3 => ParsedDecl::PaddingQuad([toks[0], toks[1], toks[2], toks[1]]),
+                        4 => ParsedDecl::PaddingQuad(toks),
+                        _ => ParsedDecl::Raw,
+                    }
+                }
+            }
+        }
+        "gap" => {
+            if v.as_bytes().contains(&b'(') {
+                ParsedDecl::Raw
+            } else {
+                let mut it = v.split_ascii_whitespace();
+                match (it.next(), it.next(), it.next()) {
+                    (Some(a), None, None) => {
+                        parse_css_len(a).map_or(ParsedDecl::Raw, |l| ParsedDecl::Gap(l, l))
+                    }
+                    (Some(a), Some(b), None) => parse_css_len(a)
+                        .zip(parse_css_len(b))
+                        .map_or(ParsedDecl::Raw, |(r, c)| ParsedDecl::Gap(r, c)),
+                    _ => ParsedDecl::Raw,
+                }
+            }
+        }
+        "row-gap" => parse_css_len(v).map_or(ParsedDecl::Raw, ParsedDecl::RowGap),
+        "column-gap" => parse_css_len(v).map_or(ParsedDecl::Raw, ParsedDecl::ColGap),
+        "border-width" => {
+            let mut it = v.split_ascii_whitespace();
+            match (it.next(), it.next()) {
+                (Some(a), None) => {
+                    parse_css_border_width(a).map_or(ParsedDecl::Raw, ParsedDecl::BorderWidth)
+                }
+                _ => ParsedDecl::Raw,
+            }
+        }
+        "border-top-width" | "border-block-start-width" => {
+            parse_css_border_width(v).map_or(ParsedDecl::Raw, ParsedDecl::BorderTopWidth)
+        }
+        "border-right-width" | "border-inline-end-width" => {
+            parse_css_border_width(v).map_or(ParsedDecl::Raw, ParsedDecl::BorderRightWidth)
+        }
+        "border-bottom-width" | "border-block-end-width" => {
+            parse_css_border_width(v).map_or(ParsedDecl::Raw, ParsedDecl::BorderBottomWidth)
+        }
+        "border-left-width" | "border-inline-start-width" => {
+            parse_css_border_width(v).map_or(ParsedDecl::Raw, ParsedDecl::BorderLeftWidth)
+        }
+        "border-radius"
+        | "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-left-radius"
+        | "border-bottom-right-radius"
+        | "border-start-start-radius"
+        | "border-start-end-radius"
+        | "border-end-start-radius"
+        | "border-end-end-radius" => {
+            if v.as_bytes().contains(&b'/') || v.as_bytes().contains(&b'(') {
+                ParsedDecl::Raw
+            } else {
+                let mut it = v.split_ascii_whitespace();
+                match (it.next(), it.next()) {
+                    (Some(a), None) => {
+                        if let Some(p) = a
+                            .strip_suffix('%')
+                            .and_then(|s| s.trim().parse::<f32>().ok())
+                            .filter(|n| n.is_finite())
+                        {
+                            ParsedDecl::BorderRadius(CssSize::Pct(p.max(0.0)))
+                        } else if let Some(l) = parse_css_len(a) {
+                            ParsedDecl::BorderRadius(CssSize::Len(l))
+                        } else {
+                            ParsedDecl::Raw
+                        }
+                    }
+                    _ => ParsedDecl::Raw,
+                }
+            }
+        }
+        "container-type" => parse_container_type(&v.to_ascii_lowercase())
+            .map_or(ParsedDecl::Raw, ParsedDecl::ContainerType),
+        "container-name" => parse_container_name(v)
+            .map_or(ParsedDecl::Raw, ParsedDecl::ContainerName),
+        _ => ParsedDecl::Raw,
+    }
+}
+
 fn parse_single_decl(part: &str) -> Option<Decl> {
     let (prop, raw_val) = part.split_once(':')?;
     let prop_raw = prop.trim();
@@ -1622,28 +2522,44 @@ fn parse_single_decl(part: &str) -> Option<Decl> {
         val = stripped.trim();
     }
     if is_custom || !val.is_empty() {
+        let parsed = if is_custom {
+            ParsedDecl::Raw
+        } else {
+            pre_parse_decl(&prop, val)
+        };
         Some(Decl {
             prop,
             val: val.to_string(),
             important,
+            parsed,
         })
     } else {
         None
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_style_body(
     body: &str,
     parent_selectors: &[String],
     media: Option<&str>,
     current_layer: Option<&str>,
+    container_query: Option<&(Option<String>, String)>,
     base_url: Option<&ParsedUrl>,
     sheet: &mut CssSheet,
     rec_depth: usize,
 ) {
     if !body.as_bytes().contains(&b'{') || rec_depth >= MAX_CSS_DEPTH {
         let decls = parse_decls(body);
-        push_style_rule(parent_selectors, decls, media, current_layer, base_url, sheet);
+        push_style_rule(
+            parent_selectors,
+            decls,
+            media,
+            current_layer,
+            container_query,
+            base_url,
+            sheet,
+        );
         return;
     }
     let b = body.as_bytes();
@@ -1695,7 +2611,15 @@ fn parse_style_body(
         }
         if !pending_decls.is_empty() {
             let flushed = std::mem::take(&mut pending_decls);
-            push_style_rule(parent_selectors, flushed, media, current_layer, base_url, sheet);
+            push_style_rule(
+                parent_selectors,
+                flushed,
+                media,
+                current_layer,
+                container_query,
+                base_url,
+                sheet,
+            );
         }
         let nested_header = body[stmt_start..i].trim();
         let nested_body_start = i + 1;
@@ -1737,6 +2661,7 @@ fn parse_style_body(
                 parent_selectors,
                 Some(&combined),
                 current_layer,
+                container_query,
                 base_url,
                 sheet,
                 rec_depth + 1,
@@ -1748,19 +2673,20 @@ fn parse_style_body(
                     parent_selectors,
                     media,
                     current_layer,
+                    container_query,
                     base_url,
                     sheet,
                     rec_depth + 1,
                 );
             }
         } else if let Some(cond) = parse_at_rule_rest(nested_header, "@container") {
-            let norm = extract_container_media_cond(cond);
-            let combined = combine_media_queries(media, &norm);
+            let combined_cq = combine_container_queries(container_query, extract_container_query(cond));
             parse_style_body(
                 nested_body,
                 parent_selectors,
-                Some(&combined),
+                media,
                 current_layer,
+                Some(&combined_cq),
                 base_url,
                 sheet,
                 rec_depth + 1,
@@ -1777,6 +2703,7 @@ fn parse_style_body(
                 parent_selectors,
                 media,
                 Some(&full),
+                container_query,
                 base_url,
                 sheet,
                 rec_depth + 1,
@@ -1791,6 +2718,7 @@ fn parse_style_body(
                     &nested_selectors,
                     media,
                     current_layer,
+                    container_query,
                     base_url,
                     sheet,
                     rec_depth + 1,
@@ -1799,7 +2727,15 @@ fn parse_style_body(
         }
     }
     if !pending_decls.is_empty() {
-        push_style_rule(parent_selectors, pending_decls, media, current_layer, base_url, sheet);
+        push_style_rule(
+            parent_selectors,
+            pending_decls,
+            media,
+            current_layer,
+            container_query,
+            base_url,
+            sheet,
+        );
     }
 }
 
@@ -1807,6 +2743,7 @@ fn parse_block(
     src: &str,
     media: Option<&str>,
     current_layer: Option<&str>,
+    container_query: Option<&(Option<String>, String)>,
     base_url: Option<&ParsedUrl>,
     sheet: &mut CssSheet,
     rec_depth: usize,
@@ -1903,7 +2840,15 @@ fn parse_block(
         let body = &src[body_start..body_end];
         if let Some(cond) = parse_at_rule_rest(header, "@media") {
             let combined = combine_media_queries(media, cond);
-            parse_block(body, Some(&combined), current_layer, base_url, sheet, rec_depth + 1);
+            parse_block(
+                body,
+                Some(&combined),
+                current_layer,
+                container_query,
+                base_url,
+                sheet,
+                rec_depth + 1,
+            );
         } else if header.eq_ignore_ascii_case("@font-face") {
             if let Some(ff) = parse_font_face(body) {
                 sheet.font_faces.push(ff);
@@ -1915,15 +2860,38 @@ fn parse_block(
                 qualify_layer(current_layer, layer_name)
             };
             register_layer(&mut sheet.layer_order, &full);
-            parse_block(body, media, Some(&full), base_url, sheet, rec_depth + 1);
+            parse_block(
+                body,
+                media,
+                Some(&full),
+                container_query,
+                base_url,
+                sheet,
+                rec_depth + 1,
+            );
         } else if let Some(cond) = parse_at_rule_rest(header, "@supports") {
             if supports_condition_matches(cond, 0) {
-                parse_block(body, media, current_layer, base_url, sheet, rec_depth + 1);
+                parse_block(
+                    body,
+                    media,
+                    current_layer,
+                    container_query,
+                    base_url,
+                    sheet,
+                    rec_depth + 1,
+                );
             }
         } else if let Some(cond) = parse_at_rule_rest(header, "@container") {
-            let norm = extract_container_media_cond(cond);
-            let combined = combine_media_queries(media, &norm);
-            parse_block(body, Some(&combined), current_layer, base_url, sheet, rec_depth + 1);
+            let combined_cq = combine_container_queries(container_query, extract_container_query(cond));
+            parse_block(
+                body,
+                media,
+                current_layer,
+                Some(&combined_cq),
+                base_url,
+                sheet,
+                rec_depth + 1,
+            );
         } else if let Some(prop_name) = parse_at_rule_rest(header, "@property") {
             if prop_name.starts_with("--") && !prop_name.contains(char::is_whitespace) {
                 if let Some(init_val) = parse_property_initial_value(body) {
@@ -1941,7 +2909,16 @@ fn parse_block(
                 .filter(|s| !s.is_empty())
                 .collect();
             if !selectors.is_empty() {
-                parse_style_body(body, &selectors, media, current_layer, base_url, sheet, rec_depth + 1);
+                parse_style_body(
+                    body,
+                    &selectors,
+                    media,
+                    current_layer,
+                    container_query,
+                    base_url,
+                    sheet,
+                    rec_depth + 1,
+                );
             }
         }
     }
@@ -2352,6 +3329,44 @@ fn cached_ua_stylesheet() -> &'static CssSheet {
     UA.get_or_init(ua_stylesheet)
 }
 
+fn cached_ua_stylesheet_rc() -> Rc<CssSheet> {
+    thread_local! {
+        static UA_RC: Rc<CssSheet> = Rc::new(cached_ua_stylesheet().clone());
+    }
+    UA_RC.with(Rc::clone)
+}
+
+thread_local! {
+    static ACTIVE_CQ_DIMS: std::cell::Cell<Option<(f32, f32)>> = std::cell::Cell::new(None);
+}
+
+#[allow(dead_code)]
+struct ActiveCqGuard(Option<(f32, f32)>);
+
+#[allow(dead_code)]
+impl ActiveCqGuard {
+    fn enter(cw: f32, ch: f32) -> Self {
+        let prev = ACTIVE_CQ_DIMS.with(|c| c.replace(Some((cw, ch))));
+        Self(prev)
+    }
+}
+
+impl Drop for ActiveCqGuard {
+    fn drop(&mut self) {
+        ACTIVE_CQ_DIMS.with(|c| c.set(self.0));
+    }
+}
+
+#[inline]
+fn active_cq_width(vw: f32) -> f32 {
+    ACTIVE_CQ_DIMS.with(|c| c.get().map_or(vw, |(cw, _)| cw))
+}
+
+#[inline]
+fn active_cq_height(vh: f32) -> f32 {
+    ACTIVE_CQ_DIMS.with(|c| c.get().map_or(vh, |(_, ch)| ch))
+}
+
 fn build_layer_map(sheets: &[&CssSheet]) -> HashMap<String, usize> {
     let mut merged_order: Vec<String> = Vec::new();
     for sheet in sheets {
@@ -2399,6 +3414,269 @@ fn resolve_decl_val<'a>(val: &'a str, vars: &CssVars) -> Option<Cow<'a, str>> {
     }
 }
 
+fn parsed_color_to_svg_paint(pc: ParsedColor, dark: bool) -> String {
+    match pc {
+        ParsedColor::CurrentColor => "currentColor".to_string(),
+        ParsedColor::Static(_) | ParsedColor::LightDark(_, _) => {
+            let c = pc.resolve(Color::BLACK, dark);
+            if c.a == 0 {
+                "none".to_string()
+            } else if c.a == 255 {
+                c.to_hex()
+            } else {
+                format!("rgba({},{},{},{:.3})", c.r, c.g, c.b, c.a as f32 / 255.0)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_parsed_decl(
+    st: &mut ComputedStyle,
+    d: &Decl,
+    parent_style: &ComputedStyle,
+    dark: bool,
+    elem_em: f32,
+    root_fs: f32,
+    vw: f32,
+    vh: f32,
+    cw: f32,
+    ch: f32,
+) -> bool {
+    match &d.parsed {
+        ParsedDecl::Raw => return false,
+        ParsedDecl::CssWide(kw) => match kw {
+            CssWideKw::Inherit => copy_prop(st, &d.prop, parent_style),
+            CssWideKw::Initial => {
+                let def = ComputedStyle::default();
+                copy_prop(st, &d.prop, &def);
+            }
+            CssWideKw::Unset | CssWideKw::Revert | CssWideKw::RevertLayer => {
+                if is_inherited_prop(&d.prop) {
+                    copy_prop(st, &d.prop, parent_style);
+                } else {
+                    let def = ComputedStyle::default();
+                    copy_prop(st, &d.prop, &def);
+                }
+            }
+        },
+        ParsedDecl::Display(v) => st.display = *v,
+        ParsedDecl::Position(v) => st.position = *v,
+        ParsedDecl::Float(v) => st.float = *v,
+        ParsedDecl::Clear(v) => st.clear = *v,
+        ParsedDecl::Overflow(ox, oy) => {
+            st.overflow_x = *ox;
+            st.overflow_y = *oy;
+        }
+        ParsedDecl::OverflowX(ox) => st.overflow_x = *ox,
+        ParsedDecl::OverflowY(oy) => st.overflow_y = *oy,
+        ParsedDecl::Visibility(v) => st.visibility = *v,
+        ParsedDecl::ObjectFit(v) => st.object_fit = *v,
+        ParsedDecl::TextOverflowEllipsis(b) => st.text_overflow_ellipsis = *b,
+        ParsedDecl::BoxSizingBorder(b) => st.box_sizing_border = *b,
+        ParsedDecl::FlexDirection(v) => st.flex_dir = *v,
+        ParsedDecl::FlexWrap(b) => st.flex_wrap = *b,
+        ParsedDecl::JustifyContent(v) => st.justify = *v,
+        ParsedDecl::AlignItems(v) => st.align = *v,
+        ParsedDecl::AlignSelf(v) => st.align_self = *v,
+        ParsedDecl::TextAlign(v) => st.text_align = *v,
+        ParsedDecl::TextDeco(v) => st.text_deco = *v,
+        ParsedDecl::WhiteSpace(v) => st.white_space = *v,
+        ParsedDecl::ListStyleNone(b) => st.list_style_none = *b,
+        ParsedDecl::FontItalic(b) => st.font_italic = *b,
+        ParsedDecl::FontWeight(w) => {
+            st.font_weight = *w;
+            st.font_bold = *w >= 600;
+        }
+        ParsedDecl::Cursor(v) => st.cursor = *v,
+        ParsedDecl::BgRepeat(v) => st.background_repeat = *v,
+        ParsedDecl::ZIndex(z) => st.z_index = *z,
+        ParsedDecl::Opacity(o) => st.opacity = *o,
+        ParsedDecl::FlexGrow(g) => st.flex_grow = *g,
+        ParsedDecl::FlexShrink(s) => st.flex_shrink = *s,
+        ParsedDecl::Order(o) => st.order = *o,
+        ParsedDecl::AspectRatio(r) => st.aspect_ratio = *r,
+        ParsedDecl::LineHeightNum(m) => st.line_height = *m,
+        ParsedDecl::LineHeightLen(l) => {
+            let px = l.resolve(elem_em, root_fs, vw, vh, cw, ch);
+            st.line_height = (px / st.font_size.max(1.0)).clamp(0.8, 3.0);
+        }
+        ParsedDecl::Color(pc) => st.color = pc.resolve(parent_style.color, dark),
+        ParsedDecl::BgColor(pc) => st.background = pc.resolve(st.color, dark),
+        ParsedDecl::BorderColor(pc) => {
+            let c = pc.resolve(st.color, dark);
+            st.border_colors = [c; 4];
+            st.border_color = c;
+        }
+        ParsedDecl::Fill(pc) => st.svg_fill = Some(parsed_color_to_svg_paint(*pc, dark)),
+        ParsedDecl::Stroke(pc) => st.svg_stroke = Some(parsed_color_to_svg_paint(*pc, dark)),
+        ParsedDecl::FontSize(l) => {
+            st.font_size = l.resolve(elem_em, root_fs, vw, vh, cw, ch).clamp(8.0, 96.0);
+        }
+        ParsedDecl::FontFamily(fams, mono) => {
+            st.font_mono = *mono;
+            st.font_family = fams.to_vec();
+        }
+        ParsedDecl::Width(sz) => {
+            st.width = sz.resolve(elem_em, root_fs, vw, vh, cw, ch);
+            st.width_calc = None;
+        }
+        ParsedDecl::Height(sz) => {
+            st.height = sz.resolve(elem_em, root_fs, vw, vh, cw, ch);
+            st.height_calc = None;
+        }
+        ParsedDecl::MinWidth(sz) => {
+            st.min_width = sz.resolve(elem_em, root_fs, vw, vh, cw, ch);
+            st.min_width_calc = None;
+        }
+        ParsedDecl::MaxWidth(sz) => {
+            st.max_width = sz.resolve(elem_em, root_fs, vw, vh, cw, ch);
+            st.max_width_calc = None;
+        }
+        ParsedDecl::MinHeight(sz) => {
+            st.min_height = sz.resolve(elem_em, root_fs, vw, vh, cw, ch);
+            st.min_height_calc = None;
+        }
+        ParsedDecl::MaxHeight(sz) => {
+            st.max_height = sz.resolve(elem_em, root_fs, vw, vh, cw, ch);
+            st.max_height_calc = None;
+        }
+        ParsedDecl::FlexBasis(sz) => {
+            st.flex_basis = sz.resolve(elem_em, root_fs, vw, vh, cw, ch);
+            st.flex_basis_calc = None;
+        }
+        ParsedDecl::Top(sz) => {
+            st.top = sz.resolve(elem_em, root_fs, vw, vh, cw, ch);
+            st.top_calc = None;
+        }
+        ParsedDecl::Right(sz) => {
+            st.right = sz.resolve(elem_em, root_fs, vw, vh, cw, ch);
+            st.right_calc = None;
+        }
+        ParsedDecl::Bottom(sz) => {
+            st.bottom = sz.resolve(elem_em, root_fs, vw, vh, cw, ch);
+            st.bottom_calc = None;
+        }
+        ParsedDecl::Left(sz) => {
+            st.left = sz.resolve(elem_em, root_fs, vw, vh, cw, ch);
+            st.left_calc = None;
+        }
+        ParsedDecl::MarginTop(sz) => {
+            st.margin.top = match sz {
+                CssSize::Len(l) => l.resolve(elem_em, root_fs, vw, vh, cw, ch),
+                _ => 0.0,
+            };
+        }
+        ParsedDecl::MarginRight(sz) => match sz {
+            CssSize::Auto => {
+                st.margin_auto_right = true;
+                st.margin_auto_x = st.margin_auto_left && st.margin_auto_right;
+            }
+            CssSize::Len(l) => {
+                st.margin.right = l.resolve(elem_em, root_fs, vw, vh, cw, ch);
+                st.margin_auto_right = false;
+                st.margin_auto_x = false;
+            }
+            CssSize::Pct(_) => {}
+        },
+        ParsedDecl::MarginBottom(sz) => {
+            st.margin.bottom = match sz {
+                CssSize::Len(l) => l.resolve(elem_em, root_fs, vw, vh, cw, ch),
+                _ => 0.0,
+            };
+        }
+        ParsedDecl::MarginLeft(sz) => match sz {
+            CssSize::Auto => {
+                st.margin_auto_left = true;
+                st.margin_auto_x = st.margin_auto_left && st.margin_auto_right;
+            }
+            CssSize::Len(l) => {
+                st.margin.left = l.resolve(elem_em, root_fs, vw, vh, cw, ch);
+                st.margin_auto_left = false;
+                st.margin_auto_x = false;
+            }
+            CssSize::Pct(_) => {}
+        },
+        ParsedDecl::MarginQuad([t, r, b, l]) => {
+            let res = |sz: CssSize| match sz {
+                CssSize::Len(len) => len.resolve(elem_em, root_fs, vw, vh, cw, ch),
+                _ => 0.0,
+            };
+            let auto_l = matches!(l, CssSize::Auto);
+            let auto_r = matches!(r, CssSize::Auto);
+            st.margin = Edges {
+                top: res(*t),
+                right: res(*r),
+                bottom: res(*b),
+                left: res(*l),
+            };
+            st.margin_auto_left = auto_l;
+            st.margin_auto_right = auto_r;
+            st.margin_auto_x = auto_l && auto_r;
+        }
+        ParsedDecl::PaddingTop(l) => {
+            st.padding.top = l.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0);
+        }
+        ParsedDecl::PaddingRight(l) => {
+            st.padding.right = l.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0);
+        }
+        ParsedDecl::PaddingBottom(l) => {
+            st.padding.bottom = l.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0);
+        }
+        ParsedDecl::PaddingLeft(l) => {
+            st.padding.left = l.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0);
+        }
+        ParsedDecl::PaddingQuad([t, r, b, l]) => {
+            st.padding = Edges {
+                top: t.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0),
+                right: r.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0),
+                bottom: b.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0),
+                left: l.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0),
+            };
+        }
+        ParsedDecl::Gap(r, c) => {
+            st.row_gap = r.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0);
+            st.col_gap = c.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0);
+        }
+        ParsedDecl::RowGap(l) => {
+            st.row_gap = l.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0);
+        }
+        ParsedDecl::ColGap(l) => {
+            st.col_gap = l.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0);
+        }
+        ParsedDecl::BorderWidth(l) => {
+            let w = l.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0);
+            st.border_width = Edges { top: w, right: w, bottom: w, left: w };
+        }
+        ParsedDecl::BorderTopWidth(l) => {
+            st.border_width.top = l.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0);
+        }
+        ParsedDecl::BorderRightWidth(l) => {
+            st.border_width.right = l.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0);
+        }
+        ParsedDecl::BorderBottomWidth(l) => {
+            st.border_width.bottom = l.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0);
+        }
+        ParsedDecl::BorderLeftWidth(l) => {
+            st.border_width.left = l.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0);
+        }
+        ParsedDecl::BorderRadius(sz) => match sz {
+            CssSize::Pct(p) => {
+                st.border_radius_pct = Some(*p);
+                st.border_radius = 0.0;
+            }
+            CssSize::Len(l) => {
+                st.border_radius = l.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0);
+                st.border_radius_pct = None;
+            }
+            CssSize::Auto => {}
+        },
+        ParsedDecl::ContainerType(ct) => st.container_type = *ct,
+        ParsedDecl::ContainerName(cn) => st.container_name = cn.clone(),
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_decl_batch(
     st: &mut ComputedStyle,
@@ -2408,81 +3686,242 @@ fn apply_decl_batch(
     root_fs: f32,
     vw: f32,
     vh: f32,
+    cw: f32,
+    ch: f32,
 ) {
     let mut probe_fs = st.font_size;
     let mut font_resolved: Vec<(usize, Option<Cow<'_, str>>)> = Vec::new();
     for (idx, d) in batch.iter().enumerate() {
-        if d.prop == "font-size" || d.prop == "font" {
-            let resolved = resolve_decl_val(&d.val, &st.vars);
-            if let Some(ref res) = resolved {
-                let vl = res.trim().to_ascii_lowercase();
-                if vl == "inherit" || vl == "unset" {
-                    probe_fs = parent_style.font_size;
-                } else if vl == "initial" {
-                    probe_fs = 16.0;
-                } else if d.prop == "font-size" {
-                    if let Some(sz) = parse_font_size_val(res, parent_style.font_size, root_fs, vw, vh) {
-                        probe_fs = sz;
+        if d.prop == "font-size" {
+            match d.parsed {
+                ParsedDecl::FontSize(len) => {
+                    probe_fs = len
+                        .resolve(parent_style.font_size, root_fs, vw, vh, cw, ch)
+                        .clamp(8.0, 96.0);
+                    continue;
+                }
+                ParsedDecl::CssWide(kw) => {
+                    probe_fs = match kw {
+                        CssWideKw::Initial => 16.0,
+                        CssWideKw::Inherit
+                        | CssWideKw::Unset
+                        | CssWideKw::Revert
+                        | CssWideKw::RevertLayer => parent_style.font_size,
+                    };
+                    continue;
+                }
+                _ => {
+                    let resolved = resolve_decl_val(&d.val, &st.vars);
+                    if let Some(ref res) = resolved {
+                        let vl = res.trim().to_ascii_lowercase();
+                        if vl == "inherit"
+                            || vl == "unset"
+                            || vl == "revert"
+                            || vl == "revert-layer"
+                        {
+                            probe_fs = parent_style.font_size;
+                        } else if vl == "initial" {
+                            probe_fs = 16.0;
+                        } else if let Some(sz) =
+                            parse_font_size_val(res, parent_style.font_size, root_fs, vw, vh)
+                        {
+                            probe_fs = sz;
+                        }
                     }
-                } else if let Some(pf) = parse_font_shorthand(res, parent_style.font_size, root_fs, vw, vh) {
-                    probe_fs = pf.size;
+                    font_resolved.push((idx, resolved));
                 }
             }
-            font_resolved.push((idx, resolved));
+        } else if d.prop == "font" {
+            match d.parsed {
+                ParsedDecl::CssWide(kw) => {
+                    probe_fs = match kw {
+                        CssWideKw::Initial => 16.0,
+                        CssWideKw::Inherit
+                        | CssWideKw::Unset
+                        | CssWideKw::Revert
+                        | CssWideKw::RevertLayer => parent_style.font_size,
+                    };
+                    continue;
+                }
+                _ => {
+                    let resolved = resolve_decl_val(&d.val, &st.vars);
+                    if let Some(ref res) = resolved {
+                        let vl = res.trim().to_ascii_lowercase();
+                        if vl == "inherit"
+                            || vl == "unset"
+                            || vl == "revert"
+                            || vl == "revert-layer"
+                        {
+                            probe_fs = parent_style.font_size;
+                        } else if vl == "initial" {
+                            probe_fs = 16.0;
+                        } else if let Some(pf) =
+                            parse_font_shorthand(res, parent_style.font_size, root_fs, vw, vh)
+                        {
+                            probe_fs = pf.size;
+                        }
+                    }
+                    font_resolved.push((idx, resolved));
+                }
+            }
         }
     }
     let elem_em = probe_fs;
     let mut font_cursor = 0usize;
     for (idx, d) in batch.iter().enumerate() {
-        if !d.prop.starts_with("--") {
-            let resolved = if d.prop == "font-size" || d.prop == "font" {
-                let cached = font_resolved.get(font_cursor).and_then(|(i, r)| {
-                    if *i == idx {
-                        font_cursor += 1;
-                        r.as_ref().map(|c| Cow::Borrowed(c.as_ref()))
-                    } else {
-                        None
-                    }
-                });
-                let Some(r) = cached else {
-                    continue;
-                };
-                r
-            } else {
-                let Some(r) = resolve_decl_val(&d.val, &st.vars) else {
-                    continue;
-                };
-                r
-            };
-            let em = if d.prop == "font-size" || d.prop == "font" {
-                parent_style.font_size
-            } else {
-                elem_em
-            };
-            apply_decl(st, &d.prop, &resolved, parent_style, dark, em, root_fs, vw, vh);
+        if d.prop.starts_with("--") {
+            continue;
         }
+        let em = if d.prop == "font-size" || d.prop == "font" {
+            parent_style.font_size
+        } else {
+            elem_em
+        };
+        if apply_parsed_decl(st, d, parent_style, dark, em, root_fs, vw, vh, cw, ch) {
+            continue;
+        }
+        let resolved = if d.prop == "font-size" || d.prop == "font" {
+            let cached = font_resolved.get(font_cursor).and_then(|(i, r)| {
+                if *i == idx {
+                    font_cursor += 1;
+                    r.as_ref().map(|c| Cow::Borrowed(c.as_ref()))
+                } else {
+                    None
+                }
+            });
+            let Some(r) = cached else {
+                continue;
+            };
+            r
+        } else {
+            let Some(r) = resolve_decl_val(&d.val, &st.vars) else {
+                continue;
+            };
+            r
+        };
+        apply_decl(st, &d.prop, &resolved, parent_style, dark, em, root_fs, vw, vh);
     }
 }
 
-struct IndexedRule<'a> {
-    sel: &'a CompiledSelector,
-    spec: (u32, u32, u32),
-    decls: &'a [Decl],
-    origin: u8,
-    layer_ord: usize,
-    source_order: u32,
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub struct InvalidationSet {
+    pub affects_self: bool,
+    pub whole_subtree: bool,
+    pub affects_siblings: bool,
+    pub sibling_descendants: bool,
+    pub affects_ancestors: bool,
+    pub descendant_classes: HashSet<String>,
+    pub descendant_ids: HashSet<String>,
+    pub descendant_tags: HashSet<String>,
 }
 
-#[derive(Default)]
-struct RuleIndex<'a> {
-    by_id: HashMap<&'a str, Vec<IndexedRule<'a>>>,
-    by_class: HashMap<&'a str, Vec<IndexedRule<'a>>>,
-    by_tag: HashMap<&'a str, Vec<IndexedRule<'a>>>,
-    universal: Vec<IndexedRule<'a>>,
-    unlayered: usize,
+#[allow(dead_code)]
+impl InvalidationSet {
+    fn is_noop(&self) -> bool {
+        !self.affects_self
+            && !self.whole_subtree
+            && !self.affects_siblings
+            && !self.sibling_descendants
+            && !self.affects_ancestors
+            && self.descendant_classes.is_empty()
+            && self.descendant_ids.is_empty()
+            && self.descendant_tags.is_empty()
+    }
 }
 
-impl<'a> RuleIndex<'a> {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OwnedIndexedRule {
+    pub(crate) sheet_idx: u16,
+    pub(crate) rule_idx: u32,
+    pub(crate) sel_idx: u16,
+    pub(crate) spec: (u32, u32, u32),
+    pub(crate) origin: u8,
+    pub(crate) layer_ord: u16,
+    pub(crate) source_order: u32,
+    pub(crate) ancestor_bloom: u64,
+    pub(crate) sel_flags: u16,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OwnedRuleBucket {
+    pub(crate) by_id: HashMap<String, Vec<OwnedIndexedRule>>,
+    pub(crate) by_class: HashMap<String, Vec<OwnedIndexedRule>>,
+    pub(crate) by_tag: HashMap<String, Vec<OwnedIndexedRule>>,
+    pub(crate) universal: Vec<OwnedIndexedRule>,
+    pub(crate) unlayered: u16,
+}
+
+#[derive(Clone, Copy)]
+enum DeclSource {
+    Main,
+    OwnShadow,
+    ParentShadow,
+    OuterPart,
+}
+
+#[derive(Clone, Copy)]
+struct MatchedDecl {
+    key: (u8, u16, u32, u32, u32),
+    order: (u32, u32),
+    src: DeclSource,
+    sheet_idx: u16,
+    rule_idx: u32,
+    decl_idx: u32,
+}
+
+#[inline]
+fn resolve_matched_decl<'a>(
+    m: MatchedDecl,
+    main: &'a CompiledStyleIndex,
+    own_shadow: Option<&'a CompiledStyleIndex>,
+    parent_shadow: Option<&'a CompiledStyleIndex>,
+    outer_part: Option<&'a CompiledStyleIndex>,
+) -> &'a Decl {
+    let idx_ref = match m.src {
+        DeclSource::Main => main,
+        DeclSource::OwnShadow => own_shadow.unwrap(),
+        DeclSource::ParentShadow => parent_shadow.unwrap(),
+        DeclSource::OuterPart => outer_part.unwrap(),
+    };
+    &idx_ref.sheets[m.sheet_idx as usize].rules[m.rule_idx as usize].1.decls[m.decl_idx as usize]
+}
+
+#[inline]
+fn push_matched_decls(
+    rule: &Rule,
+    ir: &OwnedIndexedRule,
+    eff_origin: u8,
+    unlayered: u16,
+    src: DeclSource,
+    out: &mut Vec<MatchedDecl>,
+) {
+    for (di, d) in rule.decls.iter().enumerate() {
+        let (weight, lkey) = if d.important {
+            match eff_origin {
+                0 => (5u8, 0u16),
+                2 => (4u8, unlayered.saturating_sub(ir.layer_ord)),
+                _ => (3u8, unlayered.saturating_sub(ir.layer_ord)),
+            }
+        } else {
+            match eff_origin {
+                0 => (0u8, 0u16),
+                2 => (1u8, ir.layer_ord),
+                _ => (2u8, ir.layer_ord),
+            }
+        };
+        out.push(MatchedDecl {
+            key: (weight, lkey, ir.spec.0, ir.spec.1, ir.spec.2),
+            order: (ir.source_order, di as u32),
+            src,
+            sheet_idx: ir.sheet_idx,
+            rule_idx: ir.rule_idx,
+            decl_idx: di as u32,
+        });
+    }
+}
+
+impl OwnedRuleBucket {
     fn is_empty(&self) -> bool {
         self.by_id.is_empty()
             && self.by_class.is_empty()
@@ -2490,136 +3929,57 @@ impl<'a> RuleIndex<'a> {
             && self.universal.is_empty()
     }
 
-    fn insert(&mut self, rule: IndexedRule<'a>) {
-        match &rule.sel.key {
-            SelectorKey::Id(id) => self.by_id.entry(id.as_str()).or_default().push(rule),
-            SelectorKey::Class(cls) => self.by_class.entry(cls.as_str()).or_default().push(rule),
-            SelectorKey::Tag(tag) => self.by_tag.entry(tag.as_str()).or_default().push(rule),
+    fn insert(&mut self, key: &SelectorKey, rule: OwnedIndexedRule) {
+        match key {
+            SelectorKey::Id(id) => self.by_id.entry(id.clone()).or_default().push(rule),
+            SelectorKey::Class(cls) => self.by_class.entry(cls.clone()).or_default().push(rule),
+            SelectorKey::Tag(tag) => {
+                let tag_key = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+                    tag.to_ascii_lowercase()
+                } else {
+                    tag.clone()
+                };
+                self.by_tag.entry(tag_key).or_default().push(rule);
+            }
             SelectorKey::Universal => self.universal.push(rule),
         }
     }
 
-    fn build_normal(
-        ua: &'a CssSheet,
-        sheets: &[&'a CssSheet],
-        layer_map: &HashMap<String, usize>,
-        dark: bool,
-        vw: f32,
-        vh: f32,
-    ) -> Self {
-        let unlayered = layer_map.len();
-        let mut idx = Self {
-            unlayered,
-            ..Self::default()
-        };
-        let mut order = 0u32;
-        for (origin, sheet) in std::iter::once((0u8, ua)).chain(sheets.iter().copied().map(|s| (1u8, s))) {
-            for (media, rule) in &sheet.rules {
-                if let Some(m) = media {
-                    if !media_matches(m, dark, vw, vh) {
-                        continue;
-                    }
-                }
-                let rank = if origin == 0 {
-                    0
-                } else {
-                    layer_rank(rule.layer.as_deref(), layer_map, unlayered)
-                };
-                for csel in &rule.compiled {
-                    if csel.pseudo.is_some() {
-                        continue;
-                    }
-                    idx.insert(IndexedRule {
-                        sel: &csel.sel,
-                        spec: csel.spec,
-                        decls: &rule.decls,
-                        origin,
-                        layer_ord: rank,
-                        source_order: order,
-                    });
-                    order = order.saturating_add(1);
-                }
-            }
-        }
-        idx
-    }
-
-    fn build_pseudo(
-        sheets: &[&'a CssSheet],
-        layer_map: &HashMap<String, usize>,
-        dark: bool,
-        vw: f32,
-        vh: f32,
-    ) -> (Self, Self) {
-        let unlayered = layer_map.len();
-        let mut before = Self {
-            unlayered,
-            ..Self::default()
-        };
-        let mut after = Self {
-            unlayered,
-            ..Self::default()
-        };
-        let mut order = 0u32;
-        for &sheet in sheets {
-            for (media, rule) in &sheet.rules {
-                if let Some(m) = media {
-                    if !media_matches(m, dark, vw, vh) {
-                        continue;
-                    }
-                }
-                let rank = layer_rank(rule.layer.as_deref(), layer_map, unlayered);
-                for csel in &rule.compiled {
-                    let target = match csel.pseudo {
-                        Some(PseudoEl::Before) => &mut before,
-                        Some(PseudoEl::After) => &mut after,
-                        _ => continue,
-                    };
-                    target.insert(IndexedRule {
-                        sel: &csel.sel,
-                        spec: csel.spec,
-                        decls: &rule.decls,
-                        origin: 1,
-                        layer_ord: rank,
-                        source_order: order,
-                    });
-                    order = order.saturating_add(1);
-                }
-            }
-        }
-        (before, after)
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn collect_matches<'d>(
+    #[allow(clippy::too_many_arguments)]
+    fn collect_matches_where<'d, F>(
         &self,
+        sheets: &[Rc<CssSheet>],
         doc: &Document,
         id: NodeId,
-        e: &'d crate::web::dom::ElemData,
+        e: &'d ElemData,
         state: &MatchState,
+        anc_bloom: u64,
+        author_origin_override: Option<u8>,
+        src: DeclSource,
         seen_classes: &mut Vec<&'d str>,
-        out: &mut Vec<((u8, usize, u32, u32, u32), (u32, u32), &'a Decl)>,
-    ) {
+        out: &mut Vec<MatchedDecl>,
+        mut rule_filter: F,
+    ) where
+        F: FnMut(&Rule) -> bool,
+    {
         let unlayered = self.unlayered;
-        let mut visit = |bucket: &[IndexedRule<'a>]| {
+        let mut visit = |bucket: &[OwnedIndexedRule]| {
             for ir in bucket {
-                if doc.matches_compiled(id, ir.sel, state) {
-                    for (di, d) in ir.decls.iter().enumerate() {
-                        let (weight, lkey) = if d.important {
-                            if ir.origin == 0 {
-                                (3u8, 0usize)
-                            } else {
-                                (2u8, unlayered.saturating_sub(ir.layer_ord))
-                            }
-                        } else {
-                            (ir.origin, ir.layer_ord)
-                        };
-                        out.push((
-                            (weight, lkey, ir.spec.0, ir.spec.1, ir.spec.2),
-                            (ir.source_order, di as u32),
-                            d,
-                        ));
-                    }
+                if (ir.ancestor_bloom & anc_bloom) != ir.ancestor_bloom {
+                    continue;
+                }
+                let rule = &sheets[ir.sheet_idx as usize].rules[ir.rule_idx as usize].1;
+                if !rule_filter(rule) {
+                    continue;
+                }
+                let csel = &rule.compiled[ir.sel_idx as usize];
+                if doc.matches_compiled(id, &csel.sel, state) {
+                    let eff_origin = if ir.origin == 0 {
+                        0
+                    } else {
+                        author_origin_override.unwrap_or(ir.origin)
+                    };
+                    push_matched_decls(rule, ir, eff_origin, unlayered, src, out);
                 }
             }
         };
@@ -2656,6 +4016,1246 @@ impl<'a> RuleIndex<'a> {
             visit(&self.universal);
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_matches<'d>(
+        &self,
+        sheets: &[Rc<CssSheet>],
+        doc: &Document,
+        id: NodeId,
+        e: &'d ElemData,
+        state: &MatchState,
+        anc_bloom: u64,
+        author_origin_override: Option<u8>,
+        src: DeclSource,
+        seen_classes: &mut Vec<&'d str>,
+        out: &mut Vec<MatchedDecl>,
+    ) {
+        self.collect_matches_where(
+            sheets,
+            doc,
+            id,
+            e,
+            state,
+            anc_bloom,
+            author_origin_override,
+            src,
+            seen_classes,
+            out,
+            |_| true,
+        );
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub struct CompiledStyleIndex {
+    pub(crate) sheets: Vec<Rc<CssSheet>>,
+    pub(crate) normal: OwnedRuleBucket,
+    pub(crate) before: OwnedRuleBucket,
+    pub(crate) after: OwnedRuleBucket,
+    pub(crate) host_rules: Vec<OwnedIndexedRule>,
+    pub(crate) slotted_rules: Vec<OwnedIndexedRule>,
+    pub(crate) part_rules: Vec<OwnedIndexedRule>,
+    pub(crate) container_rules: OwnedRuleBucket,
+    pub(crate) universal_flags: u16,
+    pub(crate) tag_flags: HashMap<String, u16>,
+    pub(crate) class_flags: HashMap<String, u16>,
+    pub(crate) has_has_selectors: bool,
+    pub(crate) has_focus_within: bool,
+    pub has_container_rules: bool,
+    pub property_initials: Vec<(String, String)>,
+    pub class_invalidations: HashMap<String, InvalidationSet>,
+    pub id_invalidations: HashMap<String, InvalidationSet>,
+    pub attr_invalidations: HashMap<String, InvalidationSet>,
+    pub state_invalidations: [InvalidationSet; 3],
+}
+
+fn compound_has_host_pseudo(comp: &SimpleCompound) -> bool {
+    comp.pseudos.iter().any(|p| {
+        let name = p.split('(').next().unwrap_or(p);
+        name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("host-context")
+    })
+}
+
+fn sel_targets_host(sel: &CompiledSelector) -> bool {
+    (sel.sel_flags & SEL_FLAG_HOST) != 0
+        && sel.parts.last().is_some_and(|(_, comp)| compound_has_host_pseudo(comp))
+}
+
+fn record_inval_effect(
+    inval: &mut InvalidationSet,
+    k: usize,
+    parts: &[(Option<char>, SimpleCompound)],
+    force_whole_subtree: bool,
+    force_ancestors: bool,
+    force_siblings: bool,
+) {
+    if force_ancestors {
+        inval.affects_ancestors = true;
+        if force_siblings {
+            inval.affects_siblings = true;
+        }
+        if k + 1 < parts.len() {
+            inval.whole_subtree = true;
+        }
+        return;
+    }
+    if force_whole_subtree {
+        inval.whole_subtree = true;
+        return;
+    }
+    let n = parts.len();
+    if k + 1 >= n {
+        inval.affects_self = true;
+        return;
+    }
+    let first_comb = parts[k + 1].0.unwrap_or(' ');
+    if matches!(first_comb, '+' | '~') {
+        inval.affects_siblings = true;
+        if (k + 2..n).any(|j| matches!(parts[j].0, Some(' ' | '>'))) {
+            inval.sibling_descendants = true;
+        }
+    } else {
+        let subject = &parts[n - 1].1;
+        if let Some(ref sid) = subject.id {
+            if !sid.is_empty() {
+                inval.descendant_ids.insert(sid.clone());
+                return;
+            }
+        }
+        if let Some(cls) = subject.classes.first() {
+            if !cls.is_empty() {
+                inval.descendant_classes.insert(cls.clone());
+                return;
+            }
+        }
+        if let Some(ref tag) = subject.tag {
+            if tag != "*" && !tag.is_empty() {
+                inval.descendant_tags.insert(tag.to_ascii_lowercase());
+                return;
+            }
+        }
+        inval.whole_subtree = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_compound_invalidations(
+    idx: &mut CompiledStyleIndex,
+    comp: &SimpleCompound,
+    k: usize,
+    outer_parts: &[(Option<char>, SimpleCompound)],
+    force_whole_subtree: bool,
+    force_ancestors: bool,
+    force_siblings: bool,
+    depth: usize,
+) {
+    if depth >= 6 {
+        return;
+    }
+    if let Some(ref id_val) = comp.id {
+        if !id_val.is_empty() {
+            let entry = idx.id_invalidations.entry(id_val.clone()).or_default();
+            record_inval_effect(
+                entry,
+                k,
+                outer_parts,
+                force_whole_subtree,
+                force_ancestors,
+                force_siblings,
+            );
+        }
+    }
+    for cls in &comp.classes {
+        if !cls.is_empty() {
+            let entry = idx.class_invalidations.entry(cls.clone()).or_default();
+            record_inval_effect(
+                entry,
+                k,
+                outer_parts,
+                force_whole_subtree,
+                force_ancestors,
+                force_siblings,
+            );
+        }
+    }
+    for (attr_name, _, _, _) in &comp.attrs {
+        if !attr_name.is_empty() {
+            let low = attr_name.to_ascii_lowercase();
+            let entry = idx.attr_invalidations.entry(low).or_default();
+            record_inval_effect(
+                entry,
+                k,
+                outer_parts,
+                force_whole_subtree,
+                force_ancestors,
+                force_siblings,
+            );
+        }
+    }
+    for pseudo in &comp.pseudos {
+        let (name_raw, arg) = match pseudo.find('(') {
+            Some(pos) => (&pseudo[..pos], pseudo.strip_suffix(')').map(|s| &s[pos + 1..])),
+            None => (pseudo.as_str(), None),
+        };
+        let pname = name_raw.to_ascii_lowercase();
+        match pname.as_str() {
+            "hover" => record_inval_effect(
+                &mut idx.state_invalidations[0],
+                k,
+                outer_parts,
+                force_whole_subtree,
+                force_ancestors,
+                force_siblings,
+            ),
+            "focus" | "focus-visible" => record_inval_effect(
+                &mut idx.state_invalidations[1],
+                k,
+                outer_parts,
+                force_whole_subtree,
+                force_ancestors,
+                force_siblings,
+            ),
+            "focus-within" => {
+                idx.has_focus_within = true;
+                record_inval_effect(
+                    &mut idx.state_invalidations[1],
+                    k,
+                    outer_parts,
+                    force_whole_subtree,
+                    force_ancestors,
+                    force_siblings,
+                );
+            }
+            "active" => record_inval_effect(
+                &mut idx.state_invalidations[2],
+                k,
+                outer_parts,
+                force_whole_subtree,
+                force_ancestors,
+                force_siblings,
+            ),
+            "has" => {
+                if let Some(inner) = arg.map(str::trim).filter(|s| !s.is_empty()) {
+                    for raw_rel in split_top_level(inner, ',') {
+                        let rel = raw_rel.trim();
+                        if rel.is_empty() {
+                            continue;
+                        }
+                        let has_sib = rel.starts_with('+') || rel.starts_with('~');
+                        let anchored = format!(":scope {rel}");
+                        for sub in compile_selector_list(&anchored) {
+                            for (_, sub_comp) in &sub.parts {
+                                record_compound_invalidations(
+                                    idx,
+                                    sub_comp,
+                                    k,
+                                    outer_parts,
+                                    force_whole_subtree,
+                                    true,
+                                    force_siblings || has_sib,
+                                    depth + 1,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            "host" => {
+                if let Some(inner) = arg.map(str::trim).filter(|s| !s.is_empty()) {
+                    for sub in compile_selector_list(inner) {
+                        for (_, sub_comp) in &sub.parts {
+                            record_compound_invalidations(
+                                idx,
+                                sub_comp,
+                                k,
+                                outer_parts,
+                                force_whole_subtree,
+                                force_ancestors,
+                                force_siblings,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+            "host-context" => {
+                if let Some(inner) = arg.map(str::trim).filter(|s| !s.is_empty()) {
+                    for sub in compile_selector_list(inner) {
+                        for (_, sub_comp) in &sub.parts {
+                            record_compound_invalidations(
+                                idx,
+                                sub_comp,
+                                k,
+                                outer_parts,
+                                true,
+                                force_ancestors,
+                                force_siblings,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+            "not" | "is" | "where" => {
+                if let Some(inner) = arg.map(str::trim).filter(|s| !s.is_empty()) {
+                    let is_subject =
+                        k + 1 >= outer_parts.len() && !force_ancestors && !force_whole_subtree;
+                    for sub in compile_selector_list(inner) {
+                        if is_subject && sub.parts.len() > 1 {
+                            record_selector_parts_invalidations(
+                                idx,
+                                &sub.parts,
+                                false,
+                                depth + 1,
+                            );
+                        } else {
+                            for (_, sub_comp) in &sub.parts {
+                                record_compound_invalidations(
+                                    idx,
+                                    sub_comp,
+                                    k,
+                                    outer_parts,
+                                    force_whole_subtree,
+                                    force_ancestors,
+                                    force_siblings,
+                                    depth + 1,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            "nth-child" | "nth-last-child" => {
+                if let Some(of_sel) = arg.and_then(split_nth_of_selector) {
+                    for sub in compile_selector_list(of_sel) {
+                        for (_, sub_comp) in &sub.parts {
+                            record_compound_invalidations(
+                                idx,
+                                sub_comp,
+                                k,
+                                outer_parts,
+                                force_whole_subtree,
+                                force_ancestors,
+                                true,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn record_selector_parts_invalidations(
+    idx: &mut CompiledStyleIndex,
+    parts: &[(Option<char>, SimpleCompound)],
+    force_whole_subtree: bool,
+    depth: usize,
+) {
+    if depth >= 6 {
+        return;
+    }
+    for (k, (_, comp)) in parts.iter().enumerate() {
+        record_compound_invalidations(idx, comp, k, parts, force_whole_subtree, false, false, depth);
+    }
+}
+
+#[allow(dead_code)]
+impl CompiledStyleIndex {
+    fn record_bucket_flags(&mut self, key: &SelectorKey, flags: u16) {
+        if flags == 0 {
+            return;
+        }
+        match key {
+            SelectorKey::Universal => self.universal_flags |= flags,
+            SelectorKey::Tag(tag) => {
+                let tag_key = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+                    tag.to_ascii_lowercase()
+                } else {
+                    tag.clone()
+                };
+                *self.tag_flags.entry(tag_key).or_insert(0) |= flags;
+            }
+            SelectorKey::Class(cls) => {
+                *self.class_flags.entry(cls.clone()).or_insert(0) |= flags;
+            }
+            SelectorKey::Id(_) => {}
+        }
+    }
+
+    fn bucket_flags_for(&self, tag_low: &str, e: &ElemData) -> u16 {
+        let mut flags = self.universal_flags;
+        if let Some(&tf) = self.tag_flags.get(tag_low) {
+            flags |= tf;
+        }
+        if !self.class_flags.is_empty() {
+            if let Some(cls_attr) = e.get_attr("class") {
+                for cls in cls_attr.split_whitespace() {
+                    if let Some(&cf) = self.class_flags.get(cls) {
+                        flags |= cf;
+                    }
+                }
+            }
+        }
+        flags
+    }
+
+    pub fn build(sheets: &[Rc<CssSheet>], dark: bool, vw: f32, vh: f32) -> Self {
+        Self::build_with_ua(cached_ua_stylesheet_rc(), sheets, dark, vw, vh)
+    }
+
+    fn build_with_ua(ua: Rc<CssSheet>, sheets: &[Rc<CssSheet>], dark: bool, vw: f32, vh: f32) -> Self {
+        let author_refs: Vec<&CssSheet> = sheets.iter().map(Rc::as_ref).collect();
+        let layer_map = build_layer_map(&author_refs);
+        let unlayered = layer_map.len().min(u16::MAX as usize) as u16;
+
+        let mut all_sheets = Vec::with_capacity(sheets.len() + 1);
+        all_sheets.push(ua);
+        for s in sheets {
+            if all_sheets.len() >= u16::MAX as usize {
+                break;
+            }
+            all_sheets.push(Rc::clone(s));
+        }
+
+        let mut property_initials = Vec::new();
+        for s in sheets {
+            property_initials.extend(s.property_initials.iter().cloned());
+        }
+
+        let mut idx = Self {
+            sheets: all_sheets,
+            normal: OwnedRuleBucket {
+                unlayered,
+                ..OwnedRuleBucket::default()
+            },
+            before: OwnedRuleBucket {
+                unlayered,
+                ..OwnedRuleBucket::default()
+            },
+            after: OwnedRuleBucket {
+                unlayered,
+                ..OwnedRuleBucket::default()
+            },
+            container_rules: OwnedRuleBucket {
+                unlayered,
+                ..OwnedRuleBucket::default()
+            },
+            property_initials,
+            ..Self::default()
+        };
+
+        let mut order = 0u32;
+        let sheet_count = idx.sheets.len();
+        for sheet_idx in 0..sheet_count {
+            let origin = if sheet_idx == 0 { 0u8 } else { 1u8 };
+            let sheet_rc = Rc::clone(&idx.sheets[sheet_idx]);
+            for (rule_idx, (media, rule)) in sheet_rc.rules.iter().enumerate() {
+                if let Some(m) = media {
+                    if !media_matches(m, dark, vw, vh) {
+                        continue;
+                    }
+                }
+                let rank = if origin == 0 {
+                    0u16
+                } else {
+                    layer_rank(rule.layer.as_deref(), &layer_map, unlayered as usize)
+                        .min(u16::MAX as usize) as u16
+                };
+                let is_container = rule.container_query.is_some();
+                if is_container {
+                    idx.has_container_rules = true;
+                }
+                for (sel_idx, csel) in rule.compiled.iter().enumerate() {
+                    if sel_idx > u16::MAX as usize {
+                        break;
+                    }
+                    let ir = OwnedIndexedRule {
+                        sheet_idx: sheet_idx as u16,
+                        rule_idx: rule_idx as u32,
+                        sel_idx: sel_idx as u16,
+                        spec: csel.spec,
+                        origin,
+                        layer_ord: rank,
+                        source_order: order,
+                        ancestor_bloom: csel.sel.ancestor_bloom,
+                        sel_flags: csel.sel.sel_flags,
+                    };
+                    order = order.saturating_add(1);
+                    if (ir.sel_flags & SEL_FLAG_HAS) != 0 {
+                        idx.has_has_selectors = true;
+                    }
+                    match csel.pseudo {
+                        Some(PseudoEl::Before) => {
+                            if origin != 0 && !is_container {
+                                idx.before.insert(&csel.sel.key, ir);
+                                record_selector_parts_invalidations(&mut idx, &csel.sel.parts, false, 0);
+                            }
+                        }
+                        Some(PseudoEl::After) => {
+                            if origin != 0 && !is_container {
+                                idx.after.insert(&csel.sel.key, ir);
+                                record_selector_parts_invalidations(&mut idx, &csel.sel.parts, false, 0);
+                            }
+                        }
+                        Some(PseudoEl::Slotted) => {
+                            idx.slotted_rules.push(ir);
+                            record_selector_parts_invalidations(&mut idx, &csel.sel.parts, true, 0);
+                            for arg_sel in &csel.slotted_arg {
+                                record_selector_parts_invalidations(&mut idx, &arg_sel.parts, false, 0);
+                            }
+                        }
+                        Some(PseudoEl::Part) => {
+                            idx.part_rules.push(ir);
+                            record_selector_parts_invalidations(&mut idx, &csel.sel.parts, true, 0);
+                        }
+                        Some(PseudoEl::Other) => {}
+                        None => {
+                            record_selector_parts_invalidations(&mut idx, &csel.sel.parts, false, 0);
+                            if sel_targets_host(&csel.sel) {
+                                idx.host_rules.push(ir);
+                            } else if is_container {
+                                idx.container_rules.insert(&csel.sel.key, ir);
+                                idx.record_bucket_flags(&csel.sel.key, ir.sel_flags);
+                            } else {
+                                idx.normal.insert(&csel.sel.key, ir);
+                                idx.record_bucket_flags(&csel.sel.key, ir.sel_flags);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        idx
+    }
+
+    fn build_from_refs(sheets: &[&CssSheet], dark: bool, vw: f32, vh: f32) -> Self {
+        let rcs: Vec<Rc<CssSheet>> = sheets.iter().map(|s| Rc::new((*s).clone())).collect();
+        Self::build(&rcs, dark, vw, vh)
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IncrementalRestyleStats {
+    pub restyled_nodes: usize,
+    pub shared_siblings: usize,
+    pub layout_dirty_nodes: usize,
+    pub full_restyle: bool,
+}
+
+fn parent_or_shadow_host(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let node = doc.nodes.get(id.0)?;
+    if let Some(p) = node.parent {
+        return Some(p);
+    }
+    match node.kind {
+        NodeKind::ShadowRoot { host, .. } => Some(host),
+        _ => None,
+    }
+}
+
+fn compute_state_affected(doc: &Document, state: &MatchState) -> HashSet<NodeId> {
+    let mut set = HashSet::new();
+    for start in [state.hovered, state.focused, state.active].into_iter().flatten() {
+        let mut cur = Some(start);
+        let mut steps = 0usize;
+        while let Some(nid) = cur {
+            if steps >= doc.nodes.len() || !set.insert(nid) {
+                break;
+            }
+            steps += 1;
+            cur = parent_or_shadow_host(doc, nid);
+        }
+    }
+    set
+}
+
+fn is_sibling_share_excluded_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "html"
+            | "input"
+            | "select"
+            | "textarea"
+            | "option"
+            | "optgroup"
+            | "fieldset"
+            | "form"
+            | "button"
+            | "progress"
+            | "details"
+            | "dialog"
+    )
+}
+
+fn is_dom_empty(doc: &Document, id: NodeId) -> bool {
+    doc.nodes[id.0].children.iter().all(|&c| match &doc.nodes[c.0].kind {
+        NodeKind::Comment(_) => true,
+        NodeKind::Text(t) => t.is_empty(),
+        _ => false,
+    })
+}
+
+fn hash_sibling_attrs(tag_low: &str, e: &ElemData) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(tag_low.as_bytes());
+    if let Some(ref ns) = e.ns {
+        mix(ns.as_bytes());
+    }
+    for (k, v) in &e.attrs {
+        mix(k.as_bytes());
+        mix(v.as_bytes());
+    }
+    h
+}
+
+fn css_vars_eq(a: &CssVars, b: &CssVars) -> bool {
+    if a.ptr_eq(b) {
+        return true;
+    }
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().all(|(k, v)| b.get(k).is_some_and(|bv| bv == v))
+}
+
+fn inherited_changed(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+    old.color != new.color
+        || (old.font_size - new.font_size).abs() > 1e-4
+        || old.font_weight != new.font_weight
+        || old.font_bold != new.font_bold
+        || old.font_italic != new.font_italic
+        || old.font_mono != new.font_mono
+        || old.font_family != new.font_family
+        || (old.line_height - new.line_height).abs() > 1e-4
+        || old.text_align != new.text_align
+        || old.text_deco != new.text_deco
+        || old.white_space != new.white_space
+        || old.visibility != new.visibility
+        || old.cursor != new.cursor
+        || old.svg_fill != new.svg_fill
+        || old.svg_stroke != new.svg_stroke
+        || old.list_style_none != new.list_style_none
+        || !css_vars_eq(&old.vars, &new.vars)
+}
+
+fn layout_affecting_changed(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+    old.display != new.display
+        || old.content != new.content
+        || (old.font_size - new.font_size).abs() > 1e-4
+        || old.font_weight != new.font_weight
+        || old.font_bold != new.font_bold
+        || old.font_italic != new.font_italic
+        || old.font_mono != new.font_mono
+        || old.font_family != new.font_family
+        || (old.line_height - new.line_height).abs() > 1e-4
+        || old.text_align != new.text_align
+        || old.white_space != new.white_space
+        || old.list_style_none != new.list_style_none
+        || old.margin != new.margin
+        || old.margin_auto_x != new.margin_auto_x
+        || old.margin_auto_left != new.margin_auto_left
+        || old.margin_auto_right != new.margin_auto_right
+        || old.padding != new.padding
+        || old.border_width != new.border_width
+        || (old.border_radius - new.border_radius).abs() > 1e-4
+        || old.border_radius_pct != new.border_radius_pct
+        || old.object_fit != new.object_fit
+        || old.text_overflow_ellipsis != new.text_overflow_ellipsis
+        || old.aspect_ratio != new.aspect_ratio
+        || old.width != new.width
+        || old.max_width != new.max_width
+        || old.min_width != new.min_width
+        || old.height != new.height
+        || old.max_height != new.max_height
+        || old.min_height != new.min_height
+        || old.width_calc != new.width_calc
+        || old.max_width_calc != new.max_width_calc
+        || old.min_width_calc != new.min_width_calc
+        || old.height_calc != new.height_calc
+        || old.max_height_calc != new.max_height_calc
+        || old.min_height_calc != new.min_height_calc
+        || old.box_sizing_border != new.box_sizing_border
+        || old.flex_dir != new.flex_dir
+        || old.flex_wrap != new.flex_wrap
+        || (old.flex_grow - new.flex_grow).abs() > 1e-4
+        || (old.flex_shrink - new.flex_shrink).abs() > 1e-4
+        || old.flex_basis != new.flex_basis
+        || old.flex_basis_calc != new.flex_basis_calc
+        || old.order != new.order
+        || old.justify != new.justify
+        || old.align != new.align
+        || old.justify_items != new.justify_items
+        || old.justify_self != new.justify_self
+        || old.align_self != new.align_self
+        || (old.row_gap - new.row_gap).abs() > 1e-4
+        || (old.col_gap - new.col_gap).abs() > 1e-4
+        || old.grid_template_cols != new.grid_template_cols
+        || old.grid_template_rows != new.grid_template_rows
+        || old.grid_auto_rows != new.grid_auto_rows
+        || old.grid_col != new.grid_col
+        || old.grid_row != new.grid_row
+        || old.position != new.position
+        || old.top != new.top
+        || old.right != new.right
+        || old.bottom != new.bottom
+        || old.left != new.left
+        || old.top_calc != new.top_calc
+        || old.right_calc != new.right_calc
+        || old.bottom_calc != new.bottom_calc
+        || old.left_calc != new.left_calc
+        || old.z_index != new.z_index
+        || old.float != new.float
+        || old.clear != new.clear
+        || old.overflow_x != new.overflow_x
+        || old.overflow_y != new.overflow_y
+        || old.transform != new.transform
+        || old.transform_origin != new.transform_origin
+        || old.container_type != new.container_type
+        || old.container_name != new.container_name
+}
+
+fn style_paint_changed(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+    old.color != new.color
+        || old.background != new.background
+        || old.background_image != new.background_image
+        || old.background_size != new.background_size
+        || old.background_repeat != new.background_repeat
+        || old.bg_pos_x != new.bg_pos_x
+        || old.bg_pos_y != new.bg_pos_y
+        || old.box_shadows != new.box_shadows
+        || old.border_color != new.border_color
+        || old.border_colors != new.border_colors
+        || old.visibility != new.visibility
+        || old.text_deco != new.text_deco
+        || old.cursor != new.cursor
+        || (old.opacity - new.opacity).abs() > 1e-4
+        || old.svg_fill != new.svg_fill
+        || old.svg_stroke != new.svg_stroke
+}
+
+#[allow(dead_code)]
+fn collect_matching_descendants(
+    doc: &Document,
+    root_id: NodeId,
+    inval: &InvalidationSet,
+    out: &mut Vec<NodeId>,
+) {
+    let mut stack = Vec::new();
+    if let Some(node) = doc.nodes.get(root_id.0) {
+        if let Some(sr) = node.shadow_root {
+            stack.push(sr);
+        }
+        for &c in node.children.iter().rev() {
+            stack.push(c);
+        }
+    }
+    while let Some(nid) = stack.pop() {
+        let Some(node) = doc.nodes.get(nid.0) else {
+            continue;
+        };
+        let is_inert = match &node.kind {
+            NodeKind::Element(e) => {
+                let id_hit = !inval.descendant_ids.is_empty()
+                    && e.id().is_some_and(|eid| inval.descendant_ids.contains(eid));
+                let cls_hit = !id_hit
+                    && !inval.descendant_classes.is_empty()
+                    && e.get_attr("class").is_some_and(|ca| {
+                        ca.split_whitespace()
+                            .any(|tok| inval.descendant_classes.contains(tok))
+                    });
+                let tag_hit = !id_hit
+                    && !cls_hit
+                    && !inval.descendant_tags.is_empty()
+                    && inval.descendant_tags.contains(&e.tag);
+                if id_hit || cls_hit || tag_hit {
+                    out.push(nid);
+                }
+                is_non_rendered_tag(&e.tag)
+            }
+            _ => false,
+        };
+        if !is_inert {
+            for &c in node.children.iter().rev() {
+                stack.push(c);
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn following_siblings(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    let Some(p) = doc.nodes.get(id.0).and_then(|n| n.parent) else {
+        return Vec::new();
+    };
+    let kids = &doc.nodes[p.0].children;
+    let Some(pos) = kids.iter().position(|&c| c == id) else {
+        return Vec::new();
+    };
+    kids[pos + 1..].to_vec()
+}
+
+#[allow(dead_code)]
+fn preceding_siblings(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    let Some(p) = doc.nodes.get(id.0).and_then(|n| n.parent) else {
+        return Vec::new();
+    };
+    let kids = &doc.nodes[p.0].children;
+    let Some(pos) = kids.iter().position(|&c| c == id) else {
+        return Vec::new();
+    };
+    kids[..pos].to_vec()
+}
+
+#[allow(dead_code)]
+fn expand_invalidation_set(doc: &mut Document, id: NodeId, inval: &InvalidationSet) {
+    if id.0 >= doc.nodes.len() || inval.is_noop() {
+        return;
+    }
+    if inval.affects_self {
+        doc.mark_style_dirty(id);
+    }
+    if inval.whole_subtree {
+        doc.mark_subtree_style_dirty(id);
+    } else if !inval.descendant_classes.is_empty()
+        || !inval.descendant_ids.is_empty()
+        || !inval.descendant_tags.is_empty()
+    {
+        let mut to_mark = Vec::new();
+        collect_matching_descendants(doc, id, inval, &mut to_mark);
+        for d in to_mark {
+            doc.mark_style_dirty(d);
+        }
+    }
+    if inval.affects_siblings {
+        for sib in following_siblings(doc, id) {
+            if inval.sibling_descendants {
+                doc.mark_subtree_style_dirty(sib);
+            } else {
+                doc.mark_style_dirty(sib);
+            }
+        }
+    }
+    if inval.affects_ancestors {
+        let mut ancestors = Vec::new();
+        let mut cur = parent_or_shadow_host(doc, id);
+        let mut steps = 0usize;
+        while let Some(anc) = cur {
+            if steps >= doc.nodes.len() {
+                break;
+            }
+            steps += 1;
+            ancestors.push(anc);
+            cur = parent_or_shadow_host(doc, anc);
+        }
+        for anc in ancestors {
+            if inval.whole_subtree {
+                doc.mark_subtree_style_dirty(anc);
+            } else {
+                doc.mark_style_dirty(anc);
+            }
+        }
+        if inval.affects_siblings {
+            for prev in preceding_siblings(doc, id) {
+                doc.mark_style_dirty(prev);
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn collect_ancestor_chain(doc: &Document, start: Option<NodeId>) -> Vec<NodeId> {
+    let mut chain = Vec::new();
+    let mut cur = start;
+    let mut steps = 0usize;
+    while let Some(nid) = cur {
+        if steps >= doc.nodes.len() {
+            break;
+        }
+        steps += 1;
+        chain.push(nid);
+        cur = parent_or_shadow_host(doc, nid);
+    }
+    chain
+}
+
+#[allow(dead_code)]
+fn expand_state_chain_diff(
+    doc: &mut Document,
+    prev: Option<NodeId>,
+    next: Option<NodeId>,
+    inval: &InvalidationSet,
+) {
+    if prev == next || inval.is_noop() {
+        return;
+    }
+    let prev_chain = collect_ancestor_chain(doc, prev);
+    let next_chain = collect_ancestor_chain(doc, next);
+    let prev_set: HashSet<NodeId> = prev_chain.iter().copied().collect();
+    let next_set: HashSet<NodeId> = next_chain.iter().copied().collect();
+    for nid in prev_chain {
+        if !next_set.contains(&nid) {
+            expand_invalidation_set(doc, nid, inval);
+        }
+    }
+    for nid in next_chain {
+        if !prev_set.contains(&nid) {
+            expand_invalidation_set(doc, nid, inval);
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn expand_pending_invals(
+    doc: &mut Document,
+    index: &CompiledStyleIndex,
+    prev_state: MatchState,
+    new_state: MatchState,
+) {
+    let invals = std::mem::take(&mut doc.pending_style_invals);
+    for inval in invals {
+        match inval {
+            StyleInval::Class(id, cls) => {
+                if let Some(iset) = index.class_invalidations.get(&cls) {
+                    expand_invalidation_set(doc, id, iset);
+                }
+                if let Some(aset) = index.attr_invalidations.get("class") {
+                    expand_invalidation_set(doc, id, aset);
+                }
+            }
+            StyleInval::Id(id, id_val) => {
+                if let Some(iset) = index.id_invalidations.get(&id_val) {
+                    expand_invalidation_set(doc, id, iset);
+                }
+                if let Some(aset) = index.attr_invalidations.get("id") {
+                    expand_invalidation_set(doc, id, aset);
+                }
+            }
+            StyleInval::Attr(id, attr) => {
+                if let Some(aset) = index.attr_invalidations.get(&attr) {
+                    expand_invalidation_set(doc, id, aset);
+                }
+            }
+            StyleInval::SelfOnly(id) => {
+                doc.mark_style_dirty(id);
+            }
+            StyleInval::Tree(parent) => {
+                doc.mark_subtree_style_dirty(parent);
+                if index.has_has_selectors {
+                    let mut ancestors = Vec::new();
+                    let mut cur = parent_or_shadow_host(doc, parent);
+                    let mut steps = 0usize;
+                    while let Some(anc) = cur {
+                        if steps >= doc.nodes.len() {
+                            break;
+                        }
+                        steps += 1;
+                        ancestors.push(anc);
+                        cur = parent_or_shadow_host(doc, anc);
+                    }
+                    for anc in ancestors {
+                        doc.mark_style_dirty(anc);
+                    }
+                }
+            }
+            StyleInval::FullRestyle => {
+                doc.mark_subtree_style_dirty(doc.root);
+            }
+        }
+    }
+
+    expand_state_chain_diff(doc, prev_state.hovered, new_state.hovered, &index.state_invalidations[0]);
+    if prev_state.focused != new_state.focused && !index.state_invalidations[1].is_noop() {
+        if let Some(pf) = prev_state.focused {
+            expand_invalidation_set(doc, pf, &index.state_invalidations[1]);
+        }
+        if let Some(nf) = new_state.focused {
+            expand_invalidation_set(doc, nf, &index.state_invalidations[1]);
+        }
+        if index.has_focus_within {
+            expand_state_chain_diff(
+                doc,
+                prev_state.focused,
+                new_state.focused,
+                &index.state_invalidations[1],
+            );
+        }
+    }
+    expand_state_chain_diff(doc, prev_state.active, new_state.active, &index.state_invalidations[2]);
+}
+
+#[allow(dead_code)]
+fn query_needs_block_size(cond: &str) -> bool {
+    cond.contains("height") || cond.contains("aspect-ratio") || cond.contains("orientation")
+}
+
+#[allow(dead_code)]
+fn container_name_matches(cname: Option<&str>, req: &str) -> bool {
+    cname.is_some_and(|names| names.split_ascii_whitespace().any(|n| n == req))
+}
+
+#[allow(dead_code)]
+fn match_container_query(
+    active_containers: &[(Option<&str>, ContainerType, f32, f32)],
+    req_name: Option<&str>,
+    cond: &str,
+    dark: bool,
+) -> Option<(f32, f32)> {
+    let needs_block = query_needs_block_size(cond);
+    for &(cname, ctype, cw, ch) in active_containers.iter().rev() {
+        if ctype == ContainerType::Normal {
+            continue;
+        }
+        if let Some(req) = req_name {
+            if !container_name_matches(cname, req) {
+                continue;
+            }
+            if needs_block && ctype != ContainerType::Size {
+                return None;
+            }
+            return media_matches(cond, dark, cw, ch).then_some((cw, ch));
+        }
+        if needs_block && ctype != ContainerType::Size {
+            continue;
+        }
+        return media_matches(cond, dark, cw, ch).then_some((cw, ch));
+    }
+    None
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_container_rules_for_node(
+    doc: &Document,
+    id: NodeId,
+    parent_style: &ComputedStyle,
+    index: &CompiledStyleIndex,
+    active_containers: &[(Option<&str>, ContainerType, f32, f32)],
+    dark: bool,
+    root_fs: f32,
+    vw: f32,
+    vh: f32,
+    state: &MatchState,
+    anc_bloom: u64,
+) -> Option<ComputedStyle> {
+    if !index.has_container_rules || active_containers.is_empty() {
+        return None;
+    }
+    let NodeKind::Element(ref e) = doc.nodes.get(id.0)?.kind else {
+        return None;
+    };
+    let mut seen_classes: Vec<&str> = Vec::new();
+    let mut matched: Vec<MatchedDecl> = Vec::new();
+    let mut matched_cq_dims: Option<(f32, f32)> = None;
+    index.container_rules.collect_matches_where(
+        &index.sheets,
+        doc,
+        id,
+        e,
+        state,
+        anc_bloom,
+        None,
+        DeclSource::Main,
+        &mut seen_classes,
+        &mut matched,
+        |rule| {
+            let Some((ref req_name, ref cq_cond)) = rule.container_query else {
+                return false;
+            };
+            if let Some(dims) =
+                match_container_query(active_containers, req_name.as_deref(), cq_cond, dark)
+            {
+                matched_cq_dims = Some(dims);
+                true
+            } else {
+                false
+            }
+        },
+    );
+    if matched.is_empty() {
+        return None;
+    }
+
+    let (eff_cw, eff_ch) = active_containers
+        .iter()
+        .rev()
+        .find(|&&(_, ct, _, _)| ct != ContainerType::Normal)
+        .map(|&(_, _, cw, ch)| (cw, ch))
+        .or(matched_cq_dims)
+        .unwrap_or((vw, vh));
+
+    index.normal.collect_matches(
+        &index.sheets,
+        doc,
+        id,
+        e,
+        state,
+        anc_bloom,
+        None,
+        DeclSource::Main,
+        &mut seen_classes,
+        &mut matched,
+    );
+    matched.sort_by_key(|m| (m.key, m.order));
+    let inline_decls = e.get_attr("style").map(parse_decls).unwrap_or_default();
+
+    let mut st = ComputedStyle::inherit_from(parent_style);
+
+    let mut ua_normal: Vec<&Decl> = Vec::new();
+    let mut after_pres: Vec<&Decl> = Vec::new();
+    for &m in &matched {
+        if m.key.0 == 0 {
+            ua_normal.push(resolve_matched_decl(m, index, None, None, None));
+        }
+    }
+    for &m in &matched {
+        if m.key.0 == 1 || m.key.0 == 2 {
+            after_pres.push(resolve_matched_decl(m, index, None, None, None));
+        }
+    }
+    for d in inline_decls.iter().filter(|d| !d.important) {
+        after_pres.push(d);
+    }
+    for &m in &matched {
+        if m.key.0 == 3 {
+            after_pres.push(resolve_matched_decl(m, index, None, None, None));
+        }
+    }
+    for d in inline_decls.iter().filter(|d| d.important) {
+        after_pres.push(d);
+    }
+    for &m in &matched {
+        if m.key.0 == 4 || m.key.0 == 5 {
+            after_pres.push(resolve_matched_decl(m, index, None, None, None));
+        }
+    }
+
+    for d in ua_normal.iter().chain(after_pres.iter()) {
+        if d.prop.starts_with("--") {
+            insert_custom_var(&mut st.vars, &parent_style.vars, &d.prop, &d.val);
+        }
+    }
+
+    let _cq_guard = ActiveCqGuard::enter(eff_cw, eff_ch);
+    apply_decl_batch(&mut st, &ua_normal, parent_style, dark, root_fs, vw, vh, eff_cw, eff_ch);
+    apply_presentational_attrs(doc, id, &mut st);
+    apply_decl_batch(&mut st, &after_pres, parent_style, dark, root_fs, vw, vh, eff_cw, eff_ch);
+    if is_non_rendered_tag(&e.tag) {
+        st.display = Display::None;
+    }
+    Some(st)
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_styles_incremental(
+    doc: &mut Document,
+    index: &CompiledStyleIndex,
+    dark: bool,
+    vw: f32,
+    vh: f32,
+    hovered: Option<NodeId>,
+    focused: Option<NodeId>,
+    active: Option<NodeId>,
+    prev_state: MatchState,
+    styles: &mut Vec<ComputedStyle>,
+) -> IncrementalRestyleStats {
+    let match_state = MatchState {
+        hovered,
+        focused,
+        active,
+    };
+    let state_affected = compute_state_affected(doc, &match_state);
+
+    if doc.full_restyle_needed || styles.len() != doc.nodes.len() {
+        styles.clear();
+        styles.resize(doc.nodes.len(), ComputedStyle::default());
+        let mut stats = IncrementalRestyleStats {
+            full_restyle: true,
+            ..IncrementalRestyleStats::default()
+        };
+        let mut layout_dirty = Vec::new();
+        let mut paint_dirty = Vec::new();
+        compute_subtree_with_index(
+            doc,
+            doc.root,
+            index,
+            dark,
+            vw,
+            vh,
+            match_state,
+            &state_affected,
+            16.0,
+            0,
+            0,
+            false,
+            None,
+            false,
+            false,
+            styles,
+            Some(&mut stats),
+            &mut layout_dirty,
+            &mut paint_dirty,
+        );
+        doc.mark_layout_dirty(doc.root);
+        stats.layout_dirty_nodes = 1;
+        doc.clear_style_dirty_all();
+        return stats;
+    }
+
+    expand_pending_invals(doc, index, prev_state, match_state);
+
+    let mut stats = IncrementalRestyleStats::default();
+    let root_dirty = doc.nodes.get(doc.root.0).map_or(0, |n| n.dirty);
+    if (root_dirty & (DIRTY_STYLE | DIRTY_SUBTREE_STYLE | DIRTY_CHILD_STYLE)) == 0 {
+        doc.clear_style_dirty_all();
+        return stats;
+    }
+
+    let mut layout_dirty = Vec::new();
+    let mut paint_dirty = Vec::new();
+    compute_subtree_with_index(
+        doc,
+        doc.root,
+        index,
+        dark,
+        vw,
+        vh,
+        match_state,
+        &state_affected,
+        16.0,
+        0,
+        0,
+        false,
+        None,
+        true,
+        false,
+        styles,
+        Some(&mut stats),
+        &mut layout_dirty,
+        &mut paint_dirty,
+    );
+    for id in layout_dirty {
+        doc.mark_layout_dirty(id);
+    }
+    for id in paint_dirty {
+        doc.mark_paint_dirty(id);
+    }
+    doc.clear_style_dirty_all();
+    stats
 }
 
 pub fn compute_styles(
@@ -2697,27 +5297,35 @@ pub fn compute_styles_refs(
     active: Option<NodeId>,
 ) -> Vec<ComputedStyle> {
     let mut styles = vec![ComputedStyle::default(); doc.nodes.len()];
-    let ua = cached_ua_stylesheet();
-    let layer_map = build_layer_map(sheets);
-    let index = RuleIndex::build_normal(ua, sheets, &layer_map, dark, vw, vh);
+    let index = CompiledStyleIndex::build_from_refs(sheets, dark, vw, vh);
     let match_state = MatchState {
         hovered,
         focused,
         active,
     };
-    compute_subtree(
+    let state_affected = compute_state_affected(doc, &match_state);
+    let mut layout_dirty = Vec::new();
+    let mut paint_dirty = Vec::new();
+    compute_subtree_with_index(
         doc,
         doc.root,
-        ua,
         &index,
-        sheets,
         dark,
         vw,
         vh,
         match_state,
+        &state_affected,
         16.0,
         0,
+        0,
+        false,
+        None,
+        false,
+        false,
         &mut styles,
+        None,
+        &mut layout_dirty,
+        &mut paint_dirty,
     );
     styles
 }
@@ -2765,10 +5373,35 @@ pub fn compute_pseudo_styles_refs(
     active: Option<NodeId>,
     base_styles: &[ComputedStyle],
 ) -> PseudoStyles {
+    let index = CompiledStyleIndex::build_from_refs(sheets, dark, vw, vh);
+    compute_pseudo_styles_with_index(
+        doc,
+        &index,
+        dark,
+        vw,
+        vh,
+        hovered,
+        focused,
+        active,
+        base_styles,
+    )
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_pseudo_styles_with_index(
+    doc: &Document,
+    index: &CompiledStyleIndex,
+    dark: bool,
+    vw: f32,
+    vh: f32,
+    hovered: Option<NodeId>,
+    focused: Option<NodeId>,
+    active: Option<NodeId>,
+    base_styles: &[ComputedStyle],
+) -> PseudoStyles {
     let mut out = PseudoStyles::default();
-    let layer_map = build_layer_map(sheets);
-    let (before_idx, after_idx) = RuleIndex::build_pseudo(sheets, &layer_map, dark, vw, vh);
-    if before_idx.is_empty() && after_idx.is_empty() {
+    if index.before.is_empty() && index.after.is_empty() {
         return out;
     }
     let root_fs = doc
@@ -2781,42 +5414,61 @@ pub fn compute_pseudo_styles_refs(
         active,
     };
     let mut seen_classes: Vec<&str> = Vec::new();
-    let mut matched: Vec<((u8, usize, u32, u32, u32), (u32, u32), &Decl)> = Vec::new();
+    let mut matched: Vec<MatchedDecl> = Vec::new();
     let mut ordered: Vec<&Decl> = Vec::new();
-    let mut work: Vec<NodeId> = vec![doc.root];
-    while let Some(id) = work.pop() {
+    let mut work: Vec<(NodeId, u64)> = vec![(doc.root, 0u64)];
+    while let Some((id, anc_bloom)) = work.pop() {
         let Some(node) = doc.nodes.get(id.0) else {
             continue;
         };
+        let mut next_bloom = anc_bloom;
         if let NodeKind::Element(e) = &node.kind {
             if is_non_rendered_tag(&e.tag) {
                 continue;
             }
+            next_bloom |= e.elem_bloom;
             let Some(parent_style) = base_styles.get(id.0) else {
                 continue;
             };
             if parent_style.display == Display::None {
                 continue;
             }
-            for (kind, ridx) in [(PseudoEl::Before, &before_idx), (PseudoEl::After, &after_idx)] {
+            for (kind, ridx) in [
+                (PseudoEl::Before, &index.before),
+                (PseudoEl::After, &index.after),
+            ] {
                 if ridx.is_empty() {
                     continue;
                 }
                 matched.clear();
-                ridx.collect_matches(doc, id, e, &match_state, &mut seen_classes, &mut matched);
+                ridx.collect_matches(
+                    &index.sheets,
+                    doc,
+                    id,
+                    e,
+                    &match_state,
+                    anc_bloom,
+                    None,
+                    DeclSource::Main,
+                    &mut seen_classes,
+                    &mut matched,
+                );
                 if matched.is_empty() {
                     continue;
                 }
-                matched.sort_by_key(|(k, o, _)| (*k, *o));
+                matched.sort_by_key(|m| (m.key, m.order));
                 let mut st = ComputedStyle::inherit_from(parent_style);
                 ordered.clear();
-                ordered.extend(matched.iter().map(|(_, _, d)| *d));
+                ordered.extend(matched.iter().map(|m| {
+                    &index.sheets[m.sheet_idx as usize].rules[m.rule_idx as usize].1.decls
+                        [m.decl_idx as usize]
+                }));
                 for d in &ordered {
                     if d.prop.starts_with("--") {
                         insert_custom_var(&mut st.vars, &parent_style.vars, &d.prop, &d.val);
                     }
                 }
-                apply_decl_batch(&mut st, &ordered, parent_style, dark, root_fs, vw, vh);
+                apply_decl_batch(&mut st, &ordered, parent_style, dark, root_fs, vw, vh, vw, vh);
                 if st.content.is_some() && st.display != Display::None {
                     match kind {
                         PseudoEl::Before => {
@@ -2825,16 +5477,16 @@ pub fn compute_pseudo_styles_refs(
                         PseudoEl::After => {
                             out.after.insert(id, st);
                         }
-                        PseudoEl::Other => {}
+                        PseudoEl::Slotted | PseudoEl::Part | PseudoEl::Other => {}
                     }
                 }
             }
         }
         if let Some(sr) = node.shadow_root {
-            work.push(sr);
+            work.push((sr, 0u64));
         }
         for &child in node.children.iter().rev() {
-            work.push(child);
+            work.push((child, next_bloom));
         }
     }
     out
@@ -2845,147 +5497,477 @@ fn is_non_rendered_tag(tag: &str) -> bool {
     matches!(tag, "head" | "script" | "style" | "template" | "noscript")
 }
 
+fn build_shadow_index(doc: &Document, sr: NodeId, dark: bool, vw: f32, vh: f32) -> Rc<CompiledStyleIndex> {
+    let shadow_sheets: Vec<Rc<CssSheet>> = doc
+        .shadow_styles(sr)
+        .into_iter()
+        .map(|s| Rc::new(parse_css(&s)))
+        .collect();
+    Rc::new(CompiledStyleIndex::build(&shadow_sheets, dark, vw, vh))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn compute_subtree(
+fn compute_subtree_with_index(
     doc: &Document,
     start_id: NodeId,
-    ua: &CssSheet,
-    index: &RuleIndex<'_>,
-    sheets: &[&CssSheet],
+    index: &CompiledStyleIndex,
     dark: bool,
     vw: f32,
     vh: f32,
     match_state: MatchState,
+    state_affected: &HashSet<NodeId>,
     init_root_fs: f32,
     shadow_depth: usize,
+    init_anc_bloom: u64,
+    init_has_container_anc: bool,
+    part_ctx: Option<(&CompiledStyleIndex, NodeId, u64)>,
+    incremental: bool,
+    init_force_subtree: bool,
     styles: &mut [ComputedStyle],
+    mut stats: Option<&mut IncrementalRestyleStats>,
+    layout_dirty: &mut Vec<NodeId>,
+    paint_dirty: &mut Vec<NodeId>,
 ) {
     let default_root_parent = ComputedStyle {
         display: Display::Block,
         background: Color::WHITE,
         ..ComputedStyle::default()
     };
-    let mut work: Vec<(NodeId, f32)> = vec![(start_id, init_root_fs)];
-    let mut matched: Vec<((u8, usize, u32, u32, u32), (u32, u32), &Decl)> = Vec::new();
+    let mut work: Vec<(NodeId, f32, u64, bool, bool)> = vec![(
+        start_id,
+        init_root_fs,
+        init_anc_bloom,
+        init_has_container_anc,
+        init_force_subtree,
+    )];
+    let mut matched: Vec<MatchedDecl> = Vec::new();
     let mut seen_classes: Vec<&str> = Vec::new();
+    let mut sibling_caches: HashMap<NodeId, Vec<(NodeId, u64)>> = HashMap::new();
+    let mut host_shadow_indices: HashMap<NodeId, Rc<CompiledStyleIndex>> = HashMap::new();
 
-    while let Some((id, root_fs)) = work.pop() {
-        let mut st = {
-            let parent_style: &ComputedStyle = doc.nodes[id.0]
-                .parent
-                .map(|p| &styles[p.0])
-                .unwrap_or(&default_root_parent);
-            let mut st = ComputedStyle::inherit_from(parent_style);
+    while let Some((id, root_fs, anc_bloom, has_container_anc, force_subtree)) = work.pop() {
+        let dirty = doc.nodes[id.0].dirty;
+        let need_self =
+            !incremental || force_subtree || (dirty & (DIRTY_STYLE | DIRTY_SUBTREE_STYLE)) != 0;
+        let mut next_force_subtree =
+            !incremental || force_subtree || (dirty & DIRTY_SUBTREE_STYLE) != 0;
+        let has_dirty_desc = (dirty & DIRTY_CHILD_STYLE) != 0;
 
-            if shadow_depth == 0 && id == doc.root {
-                for &sheet in sheets {
-                    for (prop, init_val) in &sheet.property_initials {
-                        if init_val.len() <= MAX_CSS_VAR_LEN {
-                            st.vars.insert(prop.clone(), init_val.clone());
-                        }
-                    }
-                }
-            }
-
-            if let NodeKind::Element(ref e) = doc.nodes[id.0].kind {
-                matched.clear();
-                index.collect_matches(doc, id, e, &match_state, &mut seen_classes, &mut matched);
-                matched.sort_by_key(|(k, o, _)| (*k, *o));
-                let inline_decls = e.get_attr("style").map(parse_decls).unwrap_or_default();
-
-                let mut ua_normal: Vec<&Decl> = Vec::new();
-                let mut after_pres: Vec<&Decl> = Vec::new();
-                for ((weight, _, _, _, _), _, d) in &matched {
-                    if !d.important && *weight == 0 {
-                        ua_normal.push(d);
-                    } else if !d.important {
-                        after_pres.push(d);
-                    }
-                }
-                for d in inline_decls.iter().filter(|d| !d.important) {
-                    after_pres.push(d);
-                }
-                for ((weight, _, _, _, _), _, d) in &matched {
-                    if d.important && *weight == 2 {
-                        after_pres.push(d);
-                    }
-                }
-                for d in inline_decls.iter().filter(|d| d.important) {
-                    after_pres.push(d);
-                }
-                for ((weight, _, _, _, _), _, d) in &matched {
-                    if d.important && *weight == 3 {
-                        after_pres.push(d);
-                    }
-                }
-
-                for d in ua_normal.iter().chain(after_pres.iter()) {
-                    if d.prop.starts_with("--") {
-                        insert_custom_var(&mut st.vars, &parent_style.vars, &d.prop, &d.val);
-                    }
-                }
-
-                apply_decl_batch(&mut st, &ua_normal, parent_style, dark, root_fs, vw, vh);
-                apply_presentational_attrs(doc, id, &mut st);
-                apply_decl_batch(&mut st, &after_pres, parent_style, dark, root_fs, vw, vh);
-            }
-            st
-        };
+        if !need_self && !next_force_subtree && !has_dirty_desc {
+            continue;
+        }
 
         let (is_html, prune_children) = match &doc.nodes[id.0].kind {
             NodeKind::Element(e) => (e.tag == "html", is_non_rendered_tag(&e.tag)),
             _ => (false, false),
         };
-        if prune_children {
-            st.display = Display::None;
+
+        let mut own_shadow_rc: Option<Rc<CompiledStyleIndex>> = None;
+
+        if need_self {
+            if shadow_depth < 16 {
+                if let Some(sr) = doc.nodes[id.0].shadow_root {
+                    own_shadow_rc = Some(build_shadow_index(doc, sr, dark, vw, vh));
+                }
+            }
+            let parent_id = doc.nodes[id.0].parent;
+            let parent_shadow_rc: Option<Rc<CompiledStyleIndex>> =
+                parent_id.and_then(|p| host_shadow_indices.get(&p).cloned());
+
+            let mut shared_hit: Option<ComputedStyle> = None;
+            let mut share_key: Option<(NodeId, u64)> = None;
+
+            if let NodeKind::Element(ref e) = doc.nodes[id.0].kind {
+                if let Some(p) = parent_id {
+                    if id != doc.root
+                        && doc.nodes[id.0].shadow_root.is_none()
+                        && parent_shadow_rc.is_none()
+                        && e.id().is_none()
+                        && e.get_attr("style").is_none()
+                        && !state_affected.contains(&id)
+                        && doc.nodes[p.0].children.len() > 1
+                    {
+                        let tag_low: Cow<'_, str> =
+                            if e.tag.bytes().any(|b| b.is_ascii_uppercase()) {
+                                Cow::Owned(e.tag.to_ascii_lowercase())
+                            } else {
+                                Cow::Borrowed(e.tag.as_str())
+                            };
+                        if !is_sibling_share_excluded_tag(tag_low.as_ref())
+                            && !is_non_rendered_tag(tag_low.as_ref())
+                        {
+                            let bflags = index.bucket_flags_for(tag_low.as_ref(), e);
+                            if (bflags
+                                & (SEL_FLAG_SIBLING
+                                    | SEL_FLAG_POSITIONAL
+                                    | SEL_FLAG_HAS
+                                    | SEL_FLAG_HOST))
+                                == 0
+                            {
+                                let h = hash_sibling_attrs(tag_low.as_ref(), e);
+                                let check_empty = (bflags & SEL_FLAG_EMPTY) != 0;
+                                if let Some(entries) = sibling_caches.get(&p) {
+                                    for &(cand_id, cand_h) in entries {
+                                        if cand_h == h && cand_id != id {
+                                            if let NodeKind::Element(ref cand_e) =
+                                                doc.nodes[cand_id.0].kind
+                                            {
+                                                if e.tag.eq_ignore_ascii_case(&cand_e.tag)
+                                                    && e.ns == cand_e.ns
+                                                    && e.attrs == cand_e.attrs
+                                                    && (!check_empty
+                                                        || is_dom_empty(doc, id)
+                                                            == is_dom_empty(doc, cand_id))
+                                                {
+                                                    shared_hit = Some(styles[cand_id.0].clone());
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if shared_hit.is_none() {
+                                    share_key = Some((p, h));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut st = if let Some(shared) = shared_hit {
+                if let Some(ref mut st_out) = stats {
+                    st_out.shared_siblings += 1;
+                }
+                shared
+            } else {
+                let parent_style: &ComputedStyle = parent_id
+                    .map(|p| &styles[p.0])
+                    .unwrap_or(&default_root_parent);
+                let mut st = ComputedStyle::inherit_from(parent_style);
+
+                if shadow_depth == 0 && id == doc.root {
+                    for (prop, init_val) in &index.property_initials {
+                        if init_val.len() <= MAX_CSS_VAR_LEN {
+                            st.vars.insert(prop.clone(), init_val.clone());
+                        }
+                    }
+                }
+
+                if let NodeKind::Element(ref e) = doc.nodes[id.0].kind {
+                    matched.clear();
+                    let main_author_origin = if part_ctx.is_some() { Some(2u8) } else { None };
+                    index.normal.collect_matches(
+                        &index.sheets,
+                        doc,
+                        id,
+                        e,
+                        &match_state,
+                        anc_bloom,
+                        main_author_origin,
+                        DeclSource::Main,
+                        &mut seen_classes,
+                        &mut matched,
+                    );
+
+                    if index.has_container_rules && !has_container_anc {
+                        index.container_rules.collect_matches_where(
+                            &index.sheets,
+                            doc,
+                            id,
+                            e,
+                            &match_state,
+                            anc_bloom,
+                            main_author_origin,
+                            DeclSource::Main,
+                            &mut seen_classes,
+                            &mut matched,
+                            |rule| {
+                                rule.container_query
+                                    .as_ref()
+                                    .is_some_and(|(_, cond)| media_matches(cond, dark, vw, vh))
+                            },
+                        );
+                    }
+
+                    if let Some(ref own_sh) = own_shadow_rc {
+                        if !own_sh.host_rules.is_empty() {
+                            let sh_unlayered = own_sh.normal.unlayered;
+                            for ir in &own_sh.host_rules {
+                                if (ir.ancestor_bloom & anc_bloom) != ir.ancestor_bloom {
+                                    continue;
+                                }
+                                let rule =
+                                    &own_sh.sheets[ir.sheet_idx as usize].rules[ir.rule_idx as usize].1;
+                                let csel = &rule.compiled[ir.sel_idx as usize];
+                                if doc.matches_compiled(id, &csel.sel, &match_state) {
+                                    push_matched_decls(
+                                        rule,
+                                        ir,
+                                        2,
+                                        sh_unlayered,
+                                        DeclSource::OwnShadow,
+                                        &mut matched,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(ref par_sh) = parent_shadow_rc {
+                        if !par_sh.slotted_rules.is_empty() {
+                            if let Some(slot_id) = doc.assigned_slot(id) {
+                                let sh_unlayered = par_sh.normal.unlayered;
+                                for ir in &par_sh.slotted_rules {
+                                    let rule = &par_sh.sheets[ir.sheet_idx as usize].rules
+                                        [ir.rule_idx as usize]
+                                        .1;
+                                    let csel = &rule.compiled[ir.sel_idx as usize];
+                                    if !csel.slotted_arg.is_empty()
+                                        && doc.matches_compiled(slot_id, &csel.sel, &match_state)
+                                        && csel.slotted_arg.iter().any(|arg_sel| {
+                                            doc.matches_compiled(id, arg_sel, &match_state)
+                                        })
+                                    {
+                                        push_matched_decls(
+                                            rule,
+                                            ir,
+                                            2,
+                                            sh_unlayered,
+                                            DeclSource::ParentShadow,
+                                            &mut matched,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some((outer_idx, host_id, host_anc_bloom)) = part_ctx {
+                        if !outer_idx.part_rules.is_empty() && e.get_attr("part").is_some() {
+                            let out_unlayered = outer_idx.normal.unlayered;
+                            for ir in &outer_idx.part_rules {
+                                if (ir.ancestor_bloom & host_anc_bloom) != ir.ancestor_bloom {
+                                    continue;
+                                }
+                                let rule = &outer_idx.sheets[ir.sheet_idx as usize].rules
+                                    [ir.rule_idx as usize]
+                                    .1;
+                                let csel = &rule.compiled[ir.sel_idx as usize];
+                                if let Some(ref part_arg) = csel.sel.pseudo_arg {
+                                    if doc.matches_part(id, part_arg)
+                                        && doc.matches_compiled(host_id, &csel.sel, &match_state)
+                                    {
+                                        push_matched_decls(
+                                            rule,
+                                            ir,
+                                            1,
+                                            out_unlayered,
+                                            DeclSource::OuterPart,
+                                            &mut matched,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    matched.sort_by_key(|m| (m.key, m.order));
+                    let inline_decls = e.get_attr("style").map(parse_decls).unwrap_or_default();
+                    let own_sh_ref = own_shadow_rc.as_deref();
+                    let par_sh_ref = parent_shadow_rc.as_deref();
+                    let out_part_ref = part_ctx.map(|(oi, _, _)| oi);
+
+                    let mut ua_normal: Vec<&Decl> = Vec::new();
+                    let mut after_pres: Vec<&Decl> = Vec::new();
+                    for &m in &matched {
+                        if m.key.0 == 0 {
+                            ua_normal.push(resolve_matched_decl(
+                                m,
+                                index,
+                                own_sh_ref,
+                                par_sh_ref,
+                                out_part_ref,
+                            ));
+                        }
+                    }
+                    for &m in &matched {
+                        if m.key.0 == 1 || m.key.0 == 2 {
+                            after_pres.push(resolve_matched_decl(
+                                m,
+                                index,
+                                own_sh_ref,
+                                par_sh_ref,
+                                out_part_ref,
+                            ));
+                        }
+                    }
+                    for d in inline_decls.iter().filter(|d| !d.important) {
+                        after_pres.push(d);
+                    }
+                    for &m in &matched {
+                        if m.key.0 == 3 {
+                            after_pres.push(resolve_matched_decl(
+                                m,
+                                index,
+                                own_sh_ref,
+                                par_sh_ref,
+                                out_part_ref,
+                            ));
+                        }
+                    }
+                    for d in inline_decls.iter().filter(|d| d.important) {
+                        after_pres.push(d);
+                    }
+                    for &m in &matched {
+                        if m.key.0 == 4 || m.key.0 == 5 {
+                            after_pres.push(resolve_matched_decl(
+                                m,
+                                index,
+                                own_sh_ref,
+                                par_sh_ref,
+                                out_part_ref,
+                            ));
+                        }
+                    }
+
+                    for d in ua_normal.iter().chain(after_pres.iter()) {
+                        if d.prop.starts_with("--") {
+                            insert_custom_var(&mut st.vars, &parent_style.vars, &d.prop, &d.val);
+                        }
+                    }
+
+                    apply_decl_batch(&mut st, &ua_normal, parent_style, dark, root_fs, vw, vh, vw, vh);
+                    apply_presentational_attrs(doc, id, &mut st);
+                    apply_decl_batch(&mut st, &after_pres, parent_style, dark, root_fs, vw, vh, vw, vh);
+                }
+                st
+            };
+
+            if prune_children {
+                st.display = Display::None;
+            }
+            if let Some(ref mut st_out) = stats {
+                st_out.restyled_nodes += 1;
+            }
+            if incremental {
+                let old = &styles[id.0];
+                if layout_affecting_changed(old, &st) {
+                    layout_dirty.push(id);
+                    if let Some(ref mut st_out) = stats {
+                        st_out.layout_dirty_nodes += 1;
+                    }
+                } else if style_paint_changed(old, &st) {
+                    paint_dirty.push(id);
+                }
+                if inherited_changed(old, &st) {
+                    next_force_subtree = true;
+                }
+            }
+            styles[id.0] = st;
+
+            if let Some((p, h)) = share_key {
+                let entries = sibling_caches.entry(p).or_default();
+                if entries.len() < 12 {
+                    entries.push((id, h));
+                }
+            }
         }
-        let next_root_fs = if is_html { st.font_size } else { root_fs };
-        styles[id.0] = st;
 
         if prune_children {
             continue;
         }
 
+        let next_root_fs = if is_html {
+            styles[id.0].font_size
+        } else {
+            root_fs
+        };
+        let next_anc_bloom = match &doc.nodes[id.0].kind {
+            NodeKind::Element(e) => anc_bloom | e.elem_bloom,
+            _ => anc_bloom,
+        };
+        let next_has_container =
+            has_container_anc || styles[id.0].container_type != ContainerType::Normal;
+
         if shadow_depth < 16 {
             if let Some(sr) = doc.nodes[id.0].shadow_root {
-                let shadow_sheets: Vec<CssSheet> = doc
-                    .shadow_styles(sr)
-                    .into_iter()
-                    .map(|s| parse_css(&s))
-                    .collect();
-                let shadow_refs: Vec<&CssSheet> = shadow_sheets.iter().collect();
-                let shadow_layers = build_layer_map(&shadow_refs);
-                let shadow_index =
-                    RuleIndex::build_normal(ua, &shadow_refs, &shadow_layers, dark, vw, vh);
-                styles[sr.0] = ComputedStyle::inherit_from(&styles[id.0]);
-                for sheet in &shadow_sheets {
-                    for (prop, init_val) in &sheet.property_initials {
-                        if init_val.len() <= MAX_CSS_VAR_LEN {
-                            styles[sr.0].vars.insert(prop.clone(), init_val.clone());
+                let sr_dirty = doc.nodes[sr.0].dirty;
+                let need_shadow = !incremental
+                    || next_force_subtree
+                    || (sr_dirty & (DIRTY_STYLE | DIRTY_SUBTREE_STYLE | DIRTY_CHILD_STYLE)) != 0;
+                let any_light_child_needs_work = !incremental
+                    || next_force_subtree
+                    || doc.nodes[id.0].children.iter().any(|&c| {
+                        (doc.nodes[c.0].dirty
+                            & (DIRTY_STYLE | DIRTY_SUBTREE_STYLE | DIRTY_CHILD_STYLE))
+                            != 0
+                    });
+                if need_shadow || any_light_child_needs_work {
+                    let sh_rc = own_shadow_rc
+                        .take()
+                        .unwrap_or_else(|| build_shadow_index(doc, sr, dark, vw, vh));
+                    if need_shadow {
+                        if !incremental
+                            || next_force_subtree
+                            || (sr_dirty & (DIRTY_STYLE | DIRTY_SUBTREE_STYLE)) != 0
+                        {
+                            let mut sr_st = ComputedStyle::inherit_from(&styles[id.0]);
+                            for (prop, init_val) in &sh_rc.property_initials {
+                                if init_val.len() <= MAX_CSS_VAR_LEN {
+                                    sr_st.vars.insert(prop.clone(), init_val.clone());
+                                }
+                            }
+                            styles[sr.0] = sr_st;
+                        }
+                        let shadow_force =
+                            next_force_subtree || (sr_dirty & DIRTY_SUBTREE_STYLE) != 0;
+                        for &child in &doc.nodes[sr.0].children {
+                            compute_subtree_with_index(
+                                doc,
+                                child,
+                                &sh_rc,
+                                dark,
+                                vw,
+                                vh,
+                                match_state,
+                                state_affected,
+                                next_root_fs,
+                                shadow_depth + 1,
+                                0,
+                                next_has_container,
+                                Some((index, id, anc_bloom)),
+                                incremental,
+                                shadow_force,
+                                styles,
+                                stats.as_deref_mut(),
+                                layout_dirty,
+                                paint_dirty,
+                            );
                         }
                     }
-                }
-                for &child in &doc.nodes[sr.0].children {
-                    compute_subtree(
-                        doc,
-                        child,
-                        ua,
-                        &shadow_index,
-                        &shadow_refs,
-                        dark,
-                        vw,
-                        vh,
-                        match_state,
-                        next_root_fs,
-                        shadow_depth + 1,
-                        styles,
-                    );
+                    if any_light_child_needs_work && !sh_rc.slotted_rules.is_empty() {
+                        host_shadow_indices.insert(id, sh_rc);
+                    }
                 }
             }
         }
 
         for &child in doc.nodes[id.0].children.iter().rev() {
-            work.push((child, next_root_fs));
+            if !incremental
+                || next_force_subtree
+                || (doc.nodes[child.0].dirty
+                    & (DIRTY_STYLE | DIRTY_SUBTREE_STYLE | DIRTY_CHILD_STYLE))
+                    != 0
+            {
+                work.push((
+                    child,
+                    next_root_fs,
+                    next_anc_bloom,
+                    next_has_container,
+                    next_force_subtree,
+                ));
+            }
         }
     }
 }
@@ -4228,6 +7210,12 @@ fn copy_prop(st: &mut ComputedStyle, prop: &str, src: &ComputedStyle) {
         "opacity" => st.opacity = src.opacity,
         "transform" => st.transform = src.transform.clone(),
         "transform-origin" => st.transform_origin = src.transform_origin,
+        "container-type" => st.container_type = src.container_type,
+        "container-name" => st.container_name = src.container_name.clone(),
+        "container" => {
+            st.container_type = src.container_type;
+            st.container_name = src.container_name.clone();
+        }
         _ => {}
     }
 }
@@ -4269,7 +7257,7 @@ fn apply_decl(
         copy_prop(st, prop, &def);
         return;
     }
-    if vl == "unset" {
+    if vl == "unset" || vl == "revert" || vl == "revert-layer" {
         if is_inherited_prop(prop) {
             copy_prop(st, prop, parent);
         } else {
@@ -5263,6 +8251,29 @@ fn apply_decl(
         }
         "transform" => st.transform = parse_transform(v, em, rem, vw, vh),
         "transform-origin" => st.transform_origin = parse_transform_origin(v, em, rem, vw, vh),
+        "container-type" => {
+            if let Some(ct) = parse_container_type(&vl) {
+                st.container_type = ct;
+            }
+        }
+        "container-name" => {
+            if let Some(cn) = parse_container_name(v) {
+                st.container_name = cn;
+            }
+        }
+        "container" => {
+            if let Some((name_part, type_part)) = v.split_once('/') {
+                if let Some(cn) = parse_container_name(name_part.trim()) {
+                    st.container_name = cn;
+                }
+                if let Some(ct) = parse_container_type(&type_part.trim().to_ascii_lowercase()) {
+                    st.container_type = ct;
+                }
+            } else if let Some(cn) = parse_container_name(v) {
+                st.container_name = cn;
+                st.container_type = ContainerType::Normal;
+            }
+        }
         _ => {}
     }
 }
@@ -6713,8 +9724,10 @@ impl<'a> CalcParser<'a> {
             "em" => (num * self.em, None),
             "ch" => (num * 0.5 * self.em, None),
             "pt" => (num * 96.0 / 72.0, None),
-            "vw" | "dvw" | "svw" | "lvw" | "cqw" | "cqi" => (num * self.vw / 100.0, None),
-            "vh" | "dvh" | "svh" | "lvh" | "cqh" | "cqb" => (num * self.vh / 100.0, None),
+            "vw" | "dvw" | "svw" | "lvw" => (num * self.vw / 100.0, None),
+            "vh" | "dvh" | "svh" | "lvh" => (num * self.vh / 100.0, None),
+            "cqw" | "cqi" => (num * active_cq_width(self.vw) / 100.0, None),
+            "cqh" | "cqb" => (num * active_cq_height(self.vh) / 100.0, None),
             "vmin" => (num * self.vw.min(self.vh) / 100.0, None),
             "vmax" => (num * self.vw.max(self.vh) / 100.0, None),
             _ => return None,
@@ -6768,18 +9781,20 @@ pub fn parse_len(s: &str, em: f32, rem: f32, vw: f32, vh: f32) -> Option<f32> {
         .strip_suffix("dvw")
         .or_else(|| t.strip_suffix("svw"))
         .or_else(|| t.strip_suffix("lvw"))
-        .or_else(|| t.strip_suffix("cqw"))
-        .or_else(|| t.strip_suffix("cqi"))
     {
         n.trim().parse::<f32>().ok().map(|v| v * vw / 100.0)
+    } else if let Some(n) = t.strip_suffix("cqw").or_else(|| t.strip_suffix("cqi")) {
+        let cw = active_cq_width(vw);
+        n.trim().parse::<f32>().ok().map(|v| v * cw / 100.0)
     } else if let Some(n) = t
         .strip_suffix("dvh")
         .or_else(|| t.strip_suffix("svh"))
         .or_else(|| t.strip_suffix("lvh"))
-        .or_else(|| t.strip_suffix("cqh"))
-        .or_else(|| t.strip_suffix("cqb"))
     {
         n.trim().parse::<f32>().ok().map(|v| v * vh / 100.0)
+    } else if let Some(n) = t.strip_suffix("cqh").or_else(|| t.strip_suffix("cqb")) {
+        let ch = active_cq_height(vh);
+        n.trim().parse::<f32>().ok().map(|v| v * ch / 100.0)
     } else if let Some(n) = t.strip_suffix("vmin") {
         n.trim().parse::<f32>().ok().map(|v| v * vw.min(vh) / 100.0)
     } else if let Some(n) = t.strip_suffix("vmax") {
@@ -8399,22 +11414,35 @@ mod tests {
         let auth_imp = parse_css("#parent { color: #ff0000 !important; }");
         let doc_imp = html::parse_html(r#"<html><body><div id="parent" style="color: #00ff00 !important"></div></body></html>"#);
         let mut imp_styles = vec![ComputedStyle::default(); doc_imp.nodes.len()];
-        let imp_refs = [&auth_imp];
-        let imp_layers = build_layer_map(&imp_refs);
-        let imp_index = RuleIndex::build_normal(&ua_imp, &imp_refs, &imp_layers, false, 800.0, 600.0);
-        compute_subtree(
+        let imp_index = CompiledStyleIndex::build_with_ua(
+            Rc::new(ua_imp),
+            &[Rc::new(auth_imp)],
+            false,
+            800.0,
+            600.0,
+        );
+        let mut ld = Vec::new();
+        let mut pd = Vec::new();
+        compute_subtree_with_index(
             &doc_imp,
             doc_imp.root,
-            &ua_imp,
             &imp_index,
-            &imp_refs,
             false,
             800.0,
             600.0,
             MatchState::default(),
+            &HashSet::new(),
             16.0,
             0,
+            0,
+            false,
+            None,
+            false,
+            true,
             &mut imp_styles,
+            None,
+            &mut ld,
+            &mut pd,
         );
         assert_eq!(
             imp_styles[doc_imp.get_element_by_id("parent").unwrap().0].color,
@@ -8804,5 +11832,440 @@ mod tests {
         let ov4 = &styles[doc.get_element_by_id("ov4").unwrap().0];
         assert_eq!(ov4.overflow_x, Overflow::Scroll);
         assert_eq!(ov4.overflow_y, Overflow::Scroll);
+    }
+
+    #[test]
+    fn phase2a_incremental_restyle_3000_nodes_surgical() {
+        let mut html_buf = String::from("<html><body><ul id=\"list\">");
+        for i in 0..1500 {
+            if i == 750 {
+                html_buf.push_str(
+                    "<li class=\"row\"><span id=\"leaf-target\" class=\"lbl\"></span></li>",
+                );
+            } else {
+                html_buf.push_str("<li class=\"row\"><span class=\"lbl\"></span></li>");
+            }
+        }
+        html_buf.push_str("</ul></body></html>");
+        let mut doc = html::parse_html(&html_buf);
+        assert!(doc.nodes.len() >= 3000);
+
+        let mut css_buf = String::new();
+        for i in 0..36 {
+            css_buf.push_str(&format!(".r{i} {{ padding-top: {}px; }}\n", i + 1));
+        }
+        css_buf.push_str(
+            r#"
+            .row { display: block; padding: 4px 8px; color: #222222; }
+            .lbl { display: inline; color: #333333; }
+            .hl { color: #ff0000; background-color: #111111; }
+            .wide { width: 240px; padding-left: 16px; }
+            "#,
+        );
+        let sheet = Rc::new(parse_css(&css_buf));
+        assert_eq!(sheet.rules.len(), 40);
+
+        let index = CompiledStyleIndex::build(&[sheet], false, 1200.0, 800.0);
+        let mut styles = Vec::new();
+        let leaf = doc.get_element_by_id("leaf-target").unwrap();
+
+        let init = compute_styles_incremental(
+            &mut doc,
+            &index,
+            false,
+            1200.0,
+            800.0,
+            None,
+            None,
+            None,
+            MatchState::default(),
+            &mut styles,
+        );
+        assert!(init.full_restyle);
+        assert_eq!(styles.len(), doc.nodes.len());
+        assert_eq!(styles[leaf.0].color, parse_color("#333333").unwrap());
+
+        doc.add_class(leaf, "hl");
+        let paint_only = compute_styles_incremental(
+            &mut doc,
+            &index,
+            false,
+            1200.0,
+            800.0,
+            None,
+            None,
+            None,
+            MatchState::default(),
+            &mut styles,
+        );
+        assert!(!paint_only.full_restyle);
+        assert!(paint_only.restyled_nodes >= 1 && paint_only.restyled_nodes <= 4);
+        assert_eq!(paint_only.layout_dirty_nodes, 0);
+        assert_eq!(styles[leaf.0].color, parse_color("#ff0000").unwrap());
+        assert_eq!(styles[leaf.0].background, parse_color("#111111").unwrap());
+
+        let noop = compute_styles_incremental(
+            &mut doc,
+            &index,
+            false,
+            1200.0,
+            800.0,
+            None,
+            None,
+            None,
+            MatchState::default(),
+            &mut styles,
+        );
+        assert!(!noop.full_restyle);
+        assert_eq!(noop.restyled_nodes, 0);
+        assert_eq!(noop.layout_dirty_nodes, 0);
+
+        doc.add_class(leaf, "wide");
+        let layout_chg = compute_styles_incremental(
+            &mut doc,
+            &index,
+            false,
+            1200.0,
+            800.0,
+            None,
+            None,
+            None,
+            MatchState::default(),
+            &mut styles,
+        );
+        assert!(!layout_chg.full_restyle);
+        assert!(layout_chg.restyled_nodes >= 1 && layout_chg.restyled_nodes <= 4);
+        assert_eq!(layout_chg.layout_dirty_nodes, 1);
+        assert_eq!(styles[leaf.0].width, SizeVal::Px(240.0));
+        assert_eq!(styles[leaf.0].padding.left, 16.0);
+
+        doc.remove_class(leaf, "hl");
+        let un_hl = compute_styles_incremental(
+            &mut doc,
+            &index,
+            false,
+            1200.0,
+            800.0,
+            None,
+            None,
+            None,
+            MatchState::default(),
+            &mut styles,
+        );
+        assert!(!un_hl.full_restyle);
+        assert!(un_hl.restyled_nodes >= 1 && un_hl.restyled_nodes <= 4);
+        assert_eq!(un_hl.layout_dirty_nodes, 0);
+        assert_eq!(styles[leaf.0].color, parse_color("#333333").unwrap());
+    }
+
+    #[test]
+    fn phase2a_typed_decls_bloom_filter_and_sibling_sharing() {
+        let typed_sheet = parse_css(
+            r#"
+            .typed {
+                display: flex;
+                position: relative;
+                color: #123456;
+                background-color: light-dark(#ffffff, #000000);
+                font-size: 1.5rem;
+                font-weight: 700;
+                width: 50%;
+                margin: 4px auto;
+                padding: 8px 12px;
+                gap: 6px;
+                border-width: 2px;
+                border-radius: 50%;
+                opacity: 0.75;
+                z-index: 10;
+                container-type: inline-size;
+                container-name: main;
+                color: var(--dyn);
+                width: calc(100% - 10px);
+            }
+            "#,
+        );
+        let decls = &typed_sheet.rules[0].1.decls;
+        assert_eq!(decls[0].parsed, ParsedDecl::Display(Display::Flex));
+        assert_eq!(decls[1].parsed, ParsedDecl::Position(Position::Relative));
+        assert_eq!(
+            decls[2].parsed,
+            ParsedDecl::Color(ParsedColor::Static(parse_color("#123456").unwrap()))
+        );
+        assert_eq!(
+            decls[3].parsed,
+            ParsedDecl::BgColor(ParsedColor::LightDark(Color::WHITE, Color::BLACK))
+        );
+        assert_eq!(decls[4].parsed, ParsedDecl::FontSize(CssLen::Rem(1.5)));
+        assert_eq!(decls[5].parsed, ParsedDecl::FontWeight(700));
+        assert_eq!(decls[6].parsed, ParsedDecl::Width(CssSize::Pct(50.0)));
+        assert_eq!(
+            decls[7].parsed,
+            ParsedDecl::MarginQuad([
+                CssSize::Len(CssLen::Px(4.0)),
+                CssSize::Auto,
+                CssSize::Len(CssLen::Px(4.0)),
+                CssSize::Auto,
+            ])
+        );
+        assert_eq!(
+            decls[8].parsed,
+            ParsedDecl::PaddingQuad([
+                CssLen::Px(8.0),
+                CssLen::Px(12.0),
+                CssLen::Px(8.0),
+                CssLen::Px(12.0),
+            ])
+        );
+        assert_eq!(decls[9].parsed, ParsedDecl::Gap(CssLen::Px(6.0), CssLen::Px(6.0)));
+        assert_eq!(decls[10].parsed, ParsedDecl::BorderWidth(CssLen::Px(2.0)));
+        assert_eq!(decls[11].parsed, ParsedDecl::BorderRadius(CssSize::Pct(50.0)));
+        assert_eq!(decls[12].parsed, ParsedDecl::Opacity(0.75));
+        assert_eq!(decls[13].parsed, ParsedDecl::ZIndex(Some(10)));
+        assert_eq!(decls[14].parsed, ParsedDecl::ContainerType(ContainerType::InlineSize));
+        assert_eq!(decls[15].parsed, ParsedDecl::ContainerName(Some("main".into())));
+        assert_eq!(decls[16].parsed, ParsedDecl::Raw);
+        assert_eq!(decls[17].parsed, ParsedDecl::Raw);
+
+        let bloom_doc = html::parse_html(
+            r#"<html><body>
+                <div class="shell"><section id="sec"><article data-kind="post"><p id="hit" class="target">ok</p></article></section></div>
+                <div class="other"><p id="miss" class="target">no</p></div>
+            </body></html>"#,
+        );
+        let bloom_sheet = Rc::new(parse_css(
+            ".shell #sec article[data-kind] .target { color: #aa00ff; }",
+        ));
+        let bloom_idx = CompiledStyleIndex::build(&[bloom_sheet], false, 800.0, 600.0);
+        let target_bucket = bloom_idx.normal.by_class.get("target").unwrap();
+        assert_ne!(target_bucket[0].ancestor_bloom, 0);
+        let bloom_styles = compute_styles_refs(
+            &bloom_doc,
+            &[bloom_idx.sheets[1].as_ref()],
+            false,
+            800.0,
+            600.0,
+            None,
+            None,
+            None,
+        );
+        let hit = bloom_doc.get_element_by_id("hit").unwrap();
+        let miss = bloom_doc.get_element_by_id("miss").unwrap();
+        assert_eq!(bloom_styles[hit.0].color, parse_color("#aa00ff").unwrap());
+        assert_ne!(bloom_styles[miss.0].color, parse_color("#aa00ff").unwrap());
+
+        let mut list_html = String::from("<html><body><ul id=\"shared\">");
+        for i in 0..50 {
+            if i == 10 {
+                list_html.push_str("<li class=\"item\" style=\"color: #00aa00\"></li>");
+            } else {
+                list_html.push_str("<li class=\"item\"></li>");
+            }
+        }
+        list_html.push_str("</ul></body></html>");
+        let mut share_doc = html::parse_html(&list_html);
+        let ul = share_doc.get_element_by_id("shared").unwrap();
+        let hovered_li = share_doc.nodes[ul.0].children[5];
+        let inline_li = share_doc.nodes[ul.0].children[10];
+        let plain_li = share_doc.nodes[ul.0].children[25];
+        let share_sheet = Rc::new(parse_css(
+            r#"
+            .item { color: #112233; padding: 6px; }
+            .item:hover { color: #ff00ff; }
+            "#,
+        ));
+        let share_idx = CompiledStyleIndex::build(&[share_sheet], false, 800.0, 600.0);
+        let mut share_styles = Vec::new();
+        let share_stats = compute_styles_incremental(
+            &mut share_doc,
+            &share_idx,
+            false,
+            800.0,
+            600.0,
+            Some(hovered_li),
+            None,
+            None,
+            MatchState::default(),
+            &mut share_styles,
+        );
+        assert!(share_stats.shared_siblings >= 46);
+        assert_eq!(share_styles[hovered_li.0].color, parse_color("#ff00ff").unwrap());
+        assert_eq!(share_styles[inline_li.0].color, parse_color("#00aa00").unwrap());
+        assert_eq!(share_styles[plain_li.0].color, parse_color("#112233").unwrap());
+        assert_eq!(share_styles[plain_li.0].padding.top, 6.0);
+
+        let mut nth_doc = html::parse_html(
+            r#"<html><body><ul id="nth"><li class="row"></li><li class="row"></li><li class="row"></li></ul></body></html>"#,
+        );
+        let nth_ul = nth_doc.get_element_by_id("nth").unwrap();
+        let nth_kids = nth_doc.nodes[nth_ul.0].children.clone();
+        let nth_sheet = Rc::new(parse_css(
+            r#"
+            .row { color: #111111; }
+            .row:nth-child(2) { color: #ff0000; }
+            "#,
+        ));
+        let nth_idx = CompiledStyleIndex::build(&[nth_sheet], false, 800.0, 600.0);
+        let mut nth_styles = Vec::new();
+        let nth_stats = compute_styles_incremental(
+            &mut nth_doc,
+            &nth_idx,
+            false,
+            800.0,
+            600.0,
+            None,
+            None,
+            None,
+            MatchState::default(),
+            &mut nth_styles,
+        );
+        assert_eq!(nth_stats.shared_siblings, 0);
+        assert_eq!(nth_styles[nth_kids[0].0].color, parse_color("#111111").unwrap());
+        assert_eq!(nth_styles[nth_kids[1].0].color, parse_color("#ff0000").unwrap());
+        assert_eq!(nth_styles[nth_kids[2].0].color, parse_color("#111111").unwrap());
+    }
+
+    #[test]
+    fn phase2a_shadow_dom_host_slotted_part_and_container_props() {
+        let mut doc = html::parse_html(
+            r#"<html class="dark"><body>
+                <div id="host" class="card">
+                    <span id="slotted-item" class="item">A</span>
+                    <span id="unslotted" class="item" slot="missing">B</span>
+                </div>
+                <div id="cwrap" class="cwrap"><div id="cchild" class="cchild"></div></div>
+                <div id="cshort" class="cshort"></div>
+            </body></html>"#,
+        );
+        let host = doc.get_element_by_id("host").unwrap();
+        let slotted_item = doc.get_element_by_id("slotted-item").unwrap();
+        let unslotted = doc.get_element_by_id("unslotted").unwrap();
+        let cwrap = doc.get_element_by_id("cwrap").unwrap();
+        let cchild = doc.get_element_by_id("cchild").unwrap();
+        let cshort = doc.get_element_by_id("cshort").unwrap();
+
+        let sr = doc.attach_shadow(host, true).unwrap();
+        let sh_style = doc.create_element("style", Vec::new());
+        let sh_css = doc.create_text(
+            r#"
+            :host { display: flex; padding-top: 10px; }
+            :host(.card) { border-top-width: 2px; }
+            :host-context(.dark) { background-color: #112233; }
+            ::slotted(.item) { color: #ff0000; font-weight: 700; }
+            button { color: #444444; padding-left: 8px; }
+            "#,
+        );
+        doc.append_child(sh_style, sh_css);
+        doc.append_child(sr, sh_style);
+        let slot_el = doc.create_element("slot", Vec::new());
+        doc.append_child(sr, slot_el);
+        let part_btn = doc.create_element("button", vec![("part".into(), "btn".into())]);
+        doc.append_child(sr, part_btn);
+
+        let outer_sheet = Rc::new(parse_css(
+            r#"
+            #host::part(btn) { color: #00aa00; background-color: #eeeeee; }
+            #host::before { content: "hi"; color: #123456; }
+            .cwrap { container-type: inline-size; container-name: card; }
+            .cshort { container: sidebar / size; }
+            .cchild { width: 100px; color: #0000ff; }
+            @container card (min-width: 600px) {
+                .cchild { width: 50cqw; color: #cc00cc; }
+            }
+            "#,
+        ));
+        let index = CompiledStyleIndex::build(&[outer_sheet], false, 1000.0, 700.0);
+        assert!(index.has_container_rules);
+
+        let mut styles = Vec::new();
+        compute_styles_incremental(
+            &mut doc,
+            &index,
+            false,
+            1000.0,
+            700.0,
+            None,
+            None,
+            None,
+            MatchState::default(),
+            &mut styles,
+        );
+
+        assert_eq!(styles[host.0].display, Display::Flex);
+        assert_eq!(styles[host.0].padding.top, 10.0);
+        assert_eq!(styles[host.0].border_width.top, 2.0);
+        assert_eq!(styles[host.0].background, parse_color("#112233").unwrap());
+
+        assert_eq!(styles[slotted_item.0].color, parse_color("#ff0000").unwrap());
+        assert_eq!(styles[slotted_item.0].font_weight, 700);
+        assert_ne!(styles[unslotted.0].color, parse_color("#ff0000").unwrap());
+
+        assert_eq!(styles[part_btn.0].color, parse_color("#00aa00").unwrap());
+        assert_eq!(styles[part_btn.0].background, parse_color("#eeeeee").unwrap());
+        assert_eq!(styles[part_btn.0].padding.left, 8.0);
+
+        let pseudos = compute_pseudo_styles_with_index(
+            &doc,
+            &index,
+            false,
+            1000.0,
+            700.0,
+            None,
+            None,
+            None,
+            &styles,
+        );
+        assert_eq!(
+            pseudos.before.get(&host).and_then(|s| s.content.as_deref()),
+            Some("hi")
+        );
+
+        assert_eq!(styles[cwrap.0].container_type, ContainerType::InlineSize);
+        assert_eq!(styles[cwrap.0].container_name.as_deref(), Some("card"));
+        assert_eq!(styles[cshort.0].container_type, ContainerType::Size);
+        assert_eq!(styles[cshort.0].container_name.as_deref(), Some("sidebar"));
+
+        assert_eq!(styles[cchild.0].width, SizeVal::Px(100.0));
+        assert_eq!(styles[cchild.0].color, parse_color("#0000ff").unwrap());
+
+        let mut cchild_anc_bloom = 0u64;
+        let mut cur = doc.nodes[cchild.0].parent;
+        while let Some(p) = cur {
+            if let NodeKind::Element(ref pe) = doc.nodes[p.0].kind {
+                cchild_anc_bloom |= pe.elem_bloom;
+            }
+            cur = doc.nodes[p.0].parent;
+        }
+
+        let narrow = eval_container_rules_for_node(
+            &doc,
+            cchild,
+            &styles[cwrap.0],
+            &index,
+            &[(Some("card"), ContainerType::InlineSize, 400.0, 300.0)],
+            false,
+            16.0,
+            1000.0,
+            700.0,
+            &MatchState::default(),
+            cchild_anc_bloom,
+        );
+        assert!(narrow.is_none());
+
+        let wide = eval_container_rules_for_node(
+            &doc,
+            cchild,
+            &styles[cwrap.0],
+            &index,
+            &[(Some("card"), ContainerType::InlineSize, 800.0, 300.0)],
+            false,
+            16.0,
+            1000.0,
+            700.0,
+            &MatchState::default(),
+            cchild_anc_bloom,
+        )
+        .expect("container rule should match at cw=800");
+        assert_eq!(wide.width, SizeVal::Px(400.0));
+        assert_eq!(wide.color, parse_color("#cc00cc").unwrap());
     }
 }

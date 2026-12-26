@@ -6,7 +6,7 @@ use crate::engine_bridge::{
 use crate::gfx::{decode_web_bytes_bg, DecodedWebImage, Image};
 use crate::web::css::{self, BackgroundImage, CssSheet, CursorKind, FontFaceRule};
 use crate::web::display_list::{argb_from_rgb, DisplayList, DisplayRecorder, TextAlign, TextFontSpec};
-use crate::web::dom::{Document, NodeId, SelectedFile};
+use crate::web::dom::{self, Document, NodeId, SelectedFile};
 use crate::web::ext_runtime::{format_context_menu_title, BgLoadSpec, ExtRuntime, FrameSnap, HostCmd};
 use crate::web::gpu;
 use crate::web::html;
@@ -1920,6 +1920,15 @@ struct PageState {
     doc: Rc<RefCell<Document>>,
     raw_html: String,
     sheets: Vec<(Option<(String, String)>, Rc<CssSheet>)>,
+    sheets_version: u64,
+    compiled_style_index: Option<css::CompiledStyleIndex>,
+    style_index_key: (u64, bool, i32, i32),
+    prev_match_state: dom::MatchState,
+    layout_cache: layout::LayoutCache,
+    img_version: u64,
+    last_layout_key: (i32, i32, u32, Option<NodeId>, u64, u64),
+    #[allow(dead_code)]
+    relayout_count: u64,
     loaded_css: HashMap<String, Rc<CssSheet>>,
     inline_sheet_cache: HashMap<(NodeId, u64), Rc<CssSheet>>,
     last_style_sig: u64,
@@ -2452,6 +2461,36 @@ impl PageState {
         self.mark_dirty();
     }
 
+    fn apply_box_scroll_in_place(&mut self, target: NodeId, css_sx: f32, css_sy: f32) -> bool {
+        let scale = self.effective_scale();
+        let clamped = match self.layout.as_mut() {
+            Some(root) => layout::update_box_scroll_in_place(root, target, css_sx * scale, css_sy * scale),
+            None => None,
+        };
+        let Some((clamped_phys_x, clamped_phys_y)) = clamped else {
+            return false;
+        };
+        let inv_scale = 1.0 / scale;
+        let clamped_css = (clamped_phys_x * inv_scale, clamped_phys_y * inv_scale);
+        self.box_scrolls.insert(target, clamped_css);
+        self.layout_bridge.borrow_mut().box_scrolls.insert(target, clamped_css);
+        if self.find_open && !self.find_query.trim().is_empty() {
+            if let Some(root) = self.layout.as_ref() {
+                self.find_matches = find_text_matches_ext(root, &self.find_query, &HashMap::new());
+                if !self.find_matches.is_empty() {
+                    self.find_idx %= self.find_matches.len();
+                } else {
+                    self.find_idx = 0;
+                }
+            }
+        }
+        self.sync_page_selection_text();
+        self.sync_bridge_scroll();
+        self.sync_media_bounds();
+        self.mark_dirty();
+        true
+    }
+
     fn scroll_to_active_match(&mut self) {
         let Some(mut m) = self.find_matches.get(self.find_idx).copied() else { return };
         if let Some((cid, sx_phys, sy_phys)) = m.scroll_container {
@@ -2459,8 +2498,10 @@ impl PageState {
             let next = ((sx_phys * inv_scale).max(0.0), (sy_phys * inv_scale).max(0.0));
             let cur = self.box_scrolls.get(&cid).copied().unwrap_or((0.0, 0.0));
             if (cur.0 - next.0).abs() > 0.5 || (cur.1 - next.1).abs() > 0.5 {
-                self.box_scrolls.insert(cid, next);
-                self.relayout();
+                if !self.apply_box_scroll_in_place(cid, next.0, next.1) {
+                    self.box_scrolls.insert(cid, next);
+                    self.relayout();
+                }
                 if let Some(updated) = self.find_matches.get(self.find_idx).copied() {
                     m = updated;
                 }
@@ -2626,6 +2667,7 @@ impl PageState {
         self.inline_sheet_cache.retain(|k, _| active_inline_keys.contains(k));
         ordered.extend(ext_sheets);
         self.sheets = ordered;
+        self.sheets_version = self.sheets_version.wrapping_add(1);
         let seq = self.nav_seq;
         for sh in &to_queue {
             self.queue_sheet_imports(seq, sh.as_ref());
@@ -3890,8 +3932,16 @@ impl PageState {
             {
                 let mut d = self.doc.borrow_mut();
                 for (id, _, repl) in cached_replacements {
-                    if let Some(crate::web::dom::NodeKind::Text(t)) = d.nodes.get_mut(id.0).map(|n| &mut n.kind) {
+                    let mut updated = false;
+                    if let Some(dom::NodeKind::Text(t)) = d.nodes.get_mut(id.0).map(|n| &mut n.kind) {
                         *t = repl;
+                        updated = true;
+                    }
+                    if updated {
+                        d.mark_layout_dirty(id);
+                        if let Some(p) = d.parent_of(id) {
+                            d.mark_layout_dirty(p);
+                        }
                     }
                 }
                 d.mutation_ver = d.mutation_ver.wrapping_add(1);
@@ -4681,42 +4731,166 @@ impl PageState {
         let inv_scale = 1.0 / scale;
         let eff_vw = (self.vw.max(1) as f32 * inv_scale).max(1.0);
         let eff_vh = (self.vh.max(1) as f32 * inv_scale).max(1.0);
+        let idx_key = (
+            self.sheets_version,
+            self.dark,
+            eff_vw.round() as i32,
+            eff_vh.round() as i32,
+        );
+        if self.compiled_style_index.is_none() || self.style_index_key != idx_key {
+            let sheet_rcs: Vec<Rc<CssSheet>> =
+                self.sheets.iter().map(|(_, s)| Rc::clone(s)).collect();
+            self.compiled_style_index = Some(css::CompiledStyleIndex::build(
+                &sheet_rcs,
+                self.dark,
+                eff_vw,
+                eff_vh,
+            ));
+            self.style_index_key = idx_key;
+            self.doc.borrow_mut().full_restyle_needed = true;
+            self.layout_cache.clear();
+        }
+        let cur_layout_key = (
+            self.vw,
+            self.vh,
+            scale.to_bits(),
+            self.focused,
+            self.img_version,
+            self.sheets_version,
+        );
+        let mut styles = std::mem::take(&mut self.layout_bridge.borrow_mut().styles);
+        let mut doc_mut = self.doc.borrow_mut();
+        let layout_ver = doc_mut.mutation_ver;
+        let new_match_state = dom::MatchState {
+            hovered: self.hovered,
+            focused: self.focused,
+            active: self.active,
+        };
+        let prev_match_state = self.prev_match_state;
+        let index = self
+            .compiled_style_index
+            .as_ref()
+            .expect("compiled style index");
+        let stats = css::compute_styles_incremental(
+            &mut doc_mut,
+            index,
+            self.dark,
+            eff_vw,
+            eff_vh,
+            self.hovered,
+            self.focused,
+            self.active,
+            prev_match_state,
+            &mut styles,
+        );
+        self.prev_match_state = new_match_state;
+        let pseudos = css::compute_pseudo_styles_with_index(
+            &doc_mut,
+            index,
+            self.dark,
+            eff_vw,
+            eff_vh,
+            self.hovered,
+            self.focused,
+            self.active,
+            &styles,
+        );
+        let root_layout_dirty = doc_mut
+            .nodes
+            .get(doc_mut.root.0)
+            .map_or(0, |n| n.dirty)
+            & (dom::DIRTY_LAYOUT | dom::DIRTY_CHILD_LAYOUT);
+        let pseudo_clean = {
+            let lb = self.layout_bridge.borrow();
+            (pseudos.before.is_empty()
+                && pseudos.after.is_empty()
+                && lb.pseudo_before.is_empty()
+                && lb.pseudo_after.is_empty())
+                || (prev_match_state == new_match_state
+                    && lb.pseudo_before.len() == pseudos.before.len()
+                    && lb.pseudo_after.len() == pseudos.after.len()
+                    && pseudos.before.keys().all(|k| {
+                        lb.pseudo_before.contains_key(k)
+                            && (doc_mut.nodes.get(k.0).map_or(0, |n| n.dirty) & dom::DIRTY_PAINT)
+                                == 0
+                    })
+                    && pseudos.after.keys().all(|k| {
+                        lb.pseudo_after.contains_key(k)
+                            && (doc_mut.nodes.get(k.0).map_or(0, |n| n.dirty) & dom::DIRTY_PAINT)
+                                == 0
+                    }))
+        };
+        let paint_only = self.layout.is_some()
+            && !stats.full_restyle
+            && stats.layout_dirty_nodes == 0
+            && root_layout_dirty == 0
+            && self.last_layout_key == cur_layout_key
+            && !index.has_container_rules
+            && !self.find_open
+            && self.reader_overlay.is_none()
+            && pseudo_clean;
+        if paint_only {
+            if let Some(root) = self.layout.as_mut() {
+                layout::update_paint_styles_in_place(root, &doc_mut, &styles, scale);
+            }
+            for node in &mut doc_mut.nodes {
+                node.dirty &= !dom::DIRTY_PAINT;
+            }
+            drop(doc_mut);
+            let bg_urls = if stats.restyled_nodes > 0 {
+                let mut urls = Vec::new();
+                for st in styles
+                    .iter()
+                    .chain(pseudos.before.values())
+                    .chain(pseudos.after.values())
+                {
+                    if let BackgroundImage::Url(ref u) = st.background_image {
+                        if !u.is_empty() {
+                            urls.push(u.clone());
+                        }
+                    }
+                }
+                urls
+            } else {
+                Vec::new()
+            };
+            {
+                let mut lb = self.layout_bridge.borrow_mut();
+                lb.styles = styles;
+                lb.pseudo_before = pseudos.before;
+                lb.pseudo_after = pseudos.after;
+            }
+            if !bg_urls.is_empty() {
+                self.queue_bg_image_urls(self.nav_seq, &bg_urls);
+            }
+            self.flush_observers_and_outputs();
+            if self.doc.borrow().mutation_ver != layout_ver && !self.in_observer_flush {
+                self.in_observer_flush = true;
+                self.relayout();
+                self.in_observer_flush = false;
+                return;
+            }
+            self.last_dom_ver = self.doc.borrow().mutation_ver;
+            self.mark_dirty();
+            return;
+        }
+        let (_, _, prev_scale_bits, prev_focused, prev_img_ver, prev_sheets_ver) =
+            self.last_layout_key;
+        if prev_scale_bits != cur_layout_key.2
+            || prev_focused != cur_layout_key.3
+            || prev_img_ver != cur_layout_key.4
+            || prev_sheets_ver != cur_layout_key.5
+        {
+            self.layout_cache.clear();
+        }
         drop(self.layout.take());
         {
             let mut lb = self.layout_bridge.borrow_mut();
-            lb.styles = Vec::new();
             lb.pseudo_before = HashMap::new();
             lb.pseudo_after = HashMap::new();
             lb.node_rects = HashMap::new();
             lb.box_scrolls = HashMap::new();
         }
-        let doc_ref = self.doc.borrow();
-        let layout_ver = doc_ref.mutation_ver;
-        let (styles, pseudos) = {
-            let sheet_refs: Vec<&CssSheet> = self.sheets.iter().map(|(_, s)| s.as_ref()).collect();
-            let styles = css::compute_styles_refs(
-                &doc_ref,
-                &sheet_refs,
-                self.dark,
-                eff_vw,
-                eff_vh,
-                self.hovered,
-                self.focused,
-                self.active,
-            );
-            let pseudos = css::compute_pseudo_styles_refs(
-                &doc_ref,
-                &sheet_refs,
-                self.dark,
-                eff_vw,
-                eff_vh,
-                self.hovered,
-                self.focused,
-                self.active,
-                &styles,
-            );
-            (styles, pseudos)
-        };
         let (root, total_h) = {
             let mut img_sizes: HashMap<String, (u32, u32)> = self
                 .images
@@ -4733,11 +4907,11 @@ impl PageState {
                 })
                 .collect();
             if scale > 1.0 {
-                for id in doc_ref.iter_elements(doc_ref.root) {
-                    let Some(e) = doc_ref.elem(id) else { continue };
+                for id in doc_mut.iter_elements(doc_mut.root) {
+                    let Some(e) = doc_mut.elem(id) else { continue };
                     if e.tag != "img" { continue; }
-                    let Some((src_hi, d_hi)) = doc_ref.effective_img_src_with_density(id, scale) else { continue };
-                    let Some((src_1, d_1)) = doc_ref.effective_img_src_with_density(id, 1.0) else { continue };
+                    let Some((src_hi, d_hi)) = doc_mut.effective_img_src_with_density(id, scale) else { continue };
+                    let Some((src_1, d_1)) = doc_mut.effective_img_src_with_density(id, 1.0) else { continue };
                     if src_hi != src_1 && d_hi > d_1.max(1.0) {
                         if let (Some(img_hi), Some(img_1)) = (self.images.get(&src_hi), self.images.get(&src_1)) {
                             if Rc::ptr_eq(img_hi, img_1) {
@@ -4756,8 +4930,15 @@ impl PageState {
                 }
             }
             let metrics = self.fonts.metrics();
-            layout::build_layout_ext(
-                &doc_ref,
+            let container_env = layout::LayoutContainerEnv {
+                index,
+                dark: self.dark,
+                vw: eff_vw,
+                vh: eff_vh,
+                match_state: new_match_state,
+            };
+            layout::build_layout_ng(
+                &doc_mut,
                 &styles,
                 self.vw.max(1) as f32,
                 self.vh.max(1) as f32,
@@ -4767,9 +4948,17 @@ impl PageState {
                 &img_sizes,
                 &self.box_scrolls,
                 Some(&pseudos),
+                Some(&mut self.layout_cache),
+                Some(&container_env),
             )
         };
-        drop(doc_ref);
+        doc_mut.clear_layout_dirty_all();
+        for node in &mut doc_mut.nodes {
+            node.dirty &= !dom::DIRTY_PAINT;
+        }
+        drop(doc_mut);
+        self.last_layout_key = cur_layout_key;
+        self.relayout_count = self.relayout_count.wrapping_add(1);
         let mut bg_urls = Vec::new();
         for st in styles
             .iter()
@@ -4910,16 +5099,28 @@ impl PageState {
             self.mark_dirty();
         }
         if !pending_bs.is_empty() {
+            let dom_dirty = self.doc.borrow().mutation_ver != self.last_dom_ver;
             let mut changed_boxes = Vec::new();
+            let mut needs_relayout = false;
             for (nid, sx, sy) in pending_bs {
                 let next = (sx.max(0.0), sy.max(0.0));
-                if self.box_scrolls.get(&nid).copied() != Some(next) {
-                    self.box_scrolls.insert(nid, next);
-                    changed_boxes.push(nid);
+                let prev = self.box_scrolls.get(&nid).copied();
+                if prev != Some(next) {
+                    if !dom_dirty && self.apply_box_scroll_in_place(nid, next.0, next.1) {
+                        if self.box_scrolls.get(&nid).copied().unwrap_or((0.0, 0.0))
+                            != prev.unwrap_or((0.0, 0.0))
+                        {
+                            changed_boxes.push(nid);
+                        }
+                    } else {
+                        self.box_scrolls.insert(nid, next);
+                        needs_relayout = true;
+                        changed_boxes.push(nid);
+                    }
                 }
             }
             if !changed_boxes.is_empty() {
-                if !self.in_observer_flush {
+                if needs_relayout && !self.in_observer_flush {
                     self.in_observer_flush = true;
                     self.relayout();
                     self.in_observer_flush = false;
@@ -5426,11 +5627,17 @@ impl PageState {
     }
 
     fn apply_adclean_sheet(&mut self) {
+        let before = self.sheets.len();
         self.sheets.retain(|(owner, _)| !matches!(owner, Some((o, k)) if o == "__madify__" && k == "__adclean__"));
+        let mut changed = self.sheets.len() != before;
         if ADBLOCK.get() {
             let host = ParsedUrl::parse(&self.url).map(|u| u.host).unwrap_or_default();
             let sheet = Rc::new(css::parse_css(&adclean_css(&host)));
             self.sheets.push((Some(("__madify__".into(), "__adclean__".into())), sheet));
+            changed = true;
+        }
+        if changed {
+            self.sheets_version = self.sheets_version.wrapping_add(1);
         }
     }
 
@@ -5515,6 +5722,7 @@ impl PageState {
     fn register_decoded_img_with_svg_scale(&mut self, raw_key: &str, img: Image, svg_scale: Option<f32>) -> Vec<NodeId> {
         let rc_img = Rc::new(img);
         self.images.insert(raw_key.to_string(), rc_img.clone());
+        self.img_version = self.img_version.wrapping_add(1);
         if let Some(s) = svg_scale {
             self.svg_scales.insert(raw_key.to_string(), s);
         }
@@ -5948,6 +6156,7 @@ impl PageState {
                 let sheet = Rc::new(css::parse_css_with_base(&c, Some(format!("chrome-extension://{}/", ms.ext_id))));
                 self.queue_sheet_fonts(self.nav_seq, sheet.as_ref());
                 self.sheets.push((Some((ms.ext_id.clone(), "__manifest__".into())), sheet));
+                self.sheets_version = self.sheets_version.wrapping_add(1);
             }
             if ms.js.is_empty() { continue; }
             if ms.world.eq_ignore_ascii_case("MAIN") {
@@ -6235,8 +6444,12 @@ impl PageState {
 
         let doc_rc = Rc::new(RefCell::new(doc));
         self.doc = doc_rc.clone();
+        self.compiled_style_index = None;
+        self.layout_cache.clear();
+        self.prev_match_state = dom::MatchState::default();
         self.images.clear();
         self.svg_scales.clear();
+        self.img_version = self.img_version.wrapping_add(1);
         self.requested_images.clear();
         self.requested_css.clear();
         self.autoplay_started.clear();
@@ -6252,6 +6465,7 @@ impl PageState {
         self.waiting_script = None;
         self.defer_scripts.clear();
         self.sheets.clear();
+        self.sheets_version = self.sheets_version.wrapping_add(1);
         self.sync_dynamic_inline_styles();
         self.apply_adclean_sheet();
 
@@ -6353,6 +6567,56 @@ impl PageState {
             }
         }
         self.queue_doc_images(seq);
+        if !self.raw_html.is_empty() {
+            let mut scanner = html::PreloadScanner::new();
+            let mut hints = scanner.feed(&self.raw_html);
+            hints.extend(scanner.finish());
+            let scan_base = scanner
+                .base_href()
+                .and_then(|bh| page_base.as_ref().and_then(|pb| pb.resolve(bh)))
+                .or_else(|| eff_base.clone());
+            if let Some(ref sb) = scan_base {
+                for hint in hints {
+                    if hint
+                        .media
+                        .as_deref()
+                        .is_some_and(|m| m.trim().eq_ignore_ascii_case("print"))
+                    {
+                        continue;
+                    }
+                    let Some(resolved) = sb.resolve(&hint.url).map(|u| u.raw) else {
+                        continue;
+                    };
+                    match hint.kind {
+                        html::PreloadKind::Stylesheet => {
+                            if self.requested_css.len() < MAX_PAGE_STYLESHEETS
+                                && self.requested_css.insert(resolved.clone())
+                            {
+                                self.spawn_subresource(seq, resolved, "stylesheet", String::new());
+                            }
+                        }
+                        html::PreloadKind::Preload => match hint.as_type.as_deref() {
+                            Some(t) if t.eq_ignore_ascii_case("style") => {
+                                if self.requested_css.len() < MAX_PAGE_STYLESHEETS
+                                    && self.requested_css.insert(resolved.clone())
+                                {
+                                    self.spawn_subresource(seq, resolved, "stylesheet", String::new());
+                                }
+                            }
+                            Some(t) if t.eq_ignore_ascii_case("image") => {
+                                if self.requested_images.len() < MAX_DOC_IMAGES
+                                    && self.requested_images.insert(resolved.clone())
+                                {
+                                    self.spawn_subresource(seq, resolved.clone(), "image", resolved);
+                                }
+                            }
+                            _ => {}
+                        },
+                        html::PreloadKind::Image | html::PreloadKind::Script => {}
+                    }
+                }
+            }
+        }
 
         let mut seen_fav = HashSet::new();
         for f in favs {
@@ -9674,8 +9938,11 @@ fn sync_exts_local(env: &EnvCore, want: Vec<(String, PathBuf, bool, bool)>) {
                 }
                 let before = st.sheets.len();
                 st.sheets.retain(|(owner, _)| !matches!(owner, Some((oid, _)) if oid != "__page__" && oid != "__madify__" && !enabled.contains(oid)));
-                if st.sheets.len() != before && !st.suspended {
-                    st.relayout();
+                if st.sheets.len() != before {
+                    st.sheets_version = st.sheets_version.wrapping_add(1);
+                    if !st.suspended {
+                        st.relayout();
+                    }
                 }
             }
         }
@@ -9723,8 +9990,11 @@ fn reload_ext_local(env: &EnvCore, id: String, dir: &Path, on: bool, quiet: bool
                     }
                     let before = st.sheets.len();
                     st.sheets.retain(|(owner, _)| !matches!(owner, Some((oid, _)) if oid == &id));
-                    if st.sheets.len() != before && !st.suspended {
-                        st.relayout();
+                    if st.sheets.len() != before {
+                        st.sheets_version = st.sheets_version.wrapping_add(1);
+                        if !st.suspended {
+                            st.relayout();
+                        }
                     }
                 }
             }
@@ -10137,6 +10407,14 @@ fn create_page_local(
         doc,
         raw_html: String::new(),
         sheets: Vec::new(),
+        sheets_version: 0,
+        compiled_style_index: None,
+        style_index_key: (0, false, 0, 0),
+        prev_match_state: dom::MatchState::default(),
+        layout_cache: layout::LayoutCache::new(),
+        img_version: 0,
+        last_layout_key: (0, 0, 0, None, 0, 0),
+        relayout_count: 0,
         loaded_css: HashMap::new(),
         inline_sheet_cache: HashMap::new(),
         last_style_sig: 0,
@@ -10656,6 +10934,9 @@ fn tick_engine_local() {
                         if st.nav_seq == seq {
                             if st.fonts.webfonts.register_ext(&family, weight, italic, unicode_range.as_deref(), &bytes).is_ok() {
                                 st.fonts.clear_hfonts();
+                                st.layout_cache.clear();
+                                let root_id = st.doc.borrow().root;
+                                st.doc.borrow_mut().mark_layout_dirty(root_id);
                                 mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd_key);
                             } else if !fallback_urls.is_empty() {
                                 st.spawn_font_fetch(seq, family, weight, italic, unicode_range, fallback_urls);
@@ -11706,8 +11987,16 @@ fn handle_page_cmd(_env: &EnvCore, hwnd_key: isize, cmd: PageCmd) {
                         if !replacements.is_empty() {
                             let mut d = st.doc.borrow_mut();
                             for (id, repl) in replacements {
-                                if let Some(crate::web::dom::NodeKind::Text(node_txt)) = d.nodes.get_mut(id.0).map(|n| &mut n.kind) {
+                                let mut updated = false;
+                                if let Some(dom::NodeKind::Text(node_txt)) = d.nodes.get_mut(id.0).map(|n| &mut n.kind) {
                                     *node_txt = repl;
+                                    updated = true;
+                                }
+                                if updated {
+                                    d.mark_layout_dirty(id);
+                                    if let Some(p) = d.parent_of(id) {
+                                        d.mark_layout_dirty(p);
+                                    }
                                 }
                             }
                             d.mutation_ver = d.mutation_ver.wrapping_add(1);
@@ -11762,17 +12051,22 @@ fn handle_page_cmd(_env: &EnvCore, hwnd_key: isize, cmd: PageCmd) {
                 st.queue_sheet_fonts(seq, sheet.as_ref());
                 let eff_key = if key.is_empty() { "__inject__".to_string() } else { key };
                 st.sheets.push((Some((ext_id, eff_key)), sheet));
+                st.sheets_version = st.sheets_version.wrapping_add(1);
                 st.relayout();
             }
         }
         PageCmd::RemoveExtCss { ext_id, key } => {
             if let Ok(mut st) = page.try_borrow_mut() {
                 let key_opt = (!key.is_empty()).then_some(key.as_str());
+                let before = st.sheets.len();
                 st.sheets.retain(|(owner, _)| match (owner.as_ref(), key_opt) {
                     (Some((oid, ok)), Some(k)) => !(oid == &ext_id && ok == k),
                     (Some((oid, ok)), None) => !(oid == &ext_id && ok != "__manifest__"),
                     (None, _) => true,
                 });
+                if st.sheets.len() != before {
+                    st.sheets_version = st.sheets_version.wrapping_add(1);
+                }
                 st.relayout();
             }
         }
@@ -11854,7 +12148,17 @@ fn handle_page_cmd(_env: &EnvCore, hwnd_key: isize, cmd: PageCmd) {
             if !orig.is_empty() {
                 let mut d = st.doc.borrow_mut();
                 for (id, text) in orig {
-                    if let Some(crate::web::dom::NodeKind::Text(t)) = d.nodes.get_mut(id.0).map(|n| &mut n.kind) { *t = text; }
+                    let mut updated = false;
+                    if let Some(dom::NodeKind::Text(t)) = d.nodes.get_mut(id.0).map(|n| &mut n.kind) {
+                        *t = text;
+                        updated = true;
+                    }
+                    if updated {
+                        d.mark_layout_dirty(id);
+                        if let Some(p) = d.parent_of(id) {
+                            d.mark_layout_dirty(p);
+                        }
+                    }
                 }
                 d.mutation_ver = d.mutation_ver.wrapping_add(1);
             }
@@ -12006,9 +12310,12 @@ fn handle_page_cmd(_env: &EnvCore, hwnd_key: isize, cmd: PageCmd) {
                     post(Ev::Audio(st.tab_id, false));
                 }
                 st.layout = None;
+                st.compiled_style_index = None;
+                st.layout_cache.clear();
                 st.images.clear();
                 st.images.shrink_to_fit();
                 st.svg_scales.clear();
+                st.img_version = st.img_version.wrapping_add(1);
                 st.requested_images.clear();
                 {
                     let mut lb = st.layout_bridge.borrow_mut();
@@ -12083,9 +12390,14 @@ fn handle_page_cmd(_env: &EnvCore, hwnd_key: isize, cmd: PageCmd) {
                         }
                     }
                 }
+                let imgs_before = st.images.len();
+                let svgs_before = st.svg_scales.len();
                 st.images.retain(|k, _| active_srcs.contains(k));
                 st.images.shrink_to_fit();
                 st.svg_scales.retain(|k, _| active_srcs.contains(k));
+                if st.images.len() != imgs_before || st.svg_scales.len() != svgs_before {
+                    st.img_version = st.img_version.wrapping_add(1);
+                }
                 st.requested_images.retain(|u| active_srcs.contains(u));
                 {
                     let mut lb = st.layout_bridge.borrow_mut();
@@ -12885,7 +13197,7 @@ fn insert_committed_text(st: &mut PageState, text: &str) {
             let new_pos = {
                 let mut d = st.doc.borrow_mut();
                 let max_len = control_maxlength(&d, fid);
-                d.elem_mut(fid).and_then(|e| {
+                let res = d.elem_mut(fid).and_then(|e| {
                     let len = e.value.chars().count();
                     let c = st.focused_caret.min(len);
                     let (lo, hi) = match st.focused_sel.map(|a| a.min(len)).filter(|&a| a != c) {
@@ -12895,7 +13207,12 @@ fn insert_committed_text(st: &mut PageState, text: &str) {
                     let before_len = e.value.len();
                     let pos = replace_char_range(&mut e.value, lo, hi, &ins, max_len);
                     (e.value.len() != before_len || lo != hi).then_some(pos)
-                })
+                });
+                if res.is_some() {
+                    d.mark_style_dirty(fid);
+                    d.mark_layout_dirty(fid);
+                }
+                res
             };
             if let Some(pos) = new_pos {
                 st.focused_caret = pos;
@@ -12931,6 +13248,8 @@ fn insert_committed_text(st: &mut PageState, text: &str) {
                             e.value != prev
                         });
                         if ok {
+                            d.mark_style_dirty(sf_inp);
+                            d.mark_layout_dirty(sf_inp);
                             d.mutation_ver = d.mutation_ver.wrapping_add(1);
                         }
                         ok
@@ -13027,6 +13346,8 @@ fn update_range_from_x(st: &mut PageState, node: NodeId, box_rect: RectF, x: f32
         return false;
     }
     e.value = next_str;
+    d.mark_style_dirty(node);
+    d.mark_layout_dirty(node);
     d.mutation_ver = d.mutation_ver.wrapping_add(1);
     true
 }
@@ -13084,6 +13405,8 @@ fn apply_select_option(st: &mut PageState, sel_id: NodeId, opt_id: NodeId, next_
                 if let Some(se) = d.elem_mut(sel_id) {
                     se.value = next_val;
                     se.selected_option = Some(opt_id);
+                    d.mark_style_dirty(sel_id);
+                    d.mark_layout_dirty(sel_id);
                 }
                 d.mutation_ver = d.mutation_ver.wrapping_add(1);
             }
@@ -13158,18 +13481,24 @@ fn reset_form_controls(st: &mut PageState, form: NodeId) {
                     let init_chk = e.get_attr("checked").is_some();
                     e.value = init_val;
                     e.checked = init_chk;
+                    d.mark_style_dirty(fid);
+                    d.mark_layout_dirty(fid);
                 }
             }
             "textarea" => {
                 let init_val = d.text_content(fid);
                 if let Some(e) = d.elem_mut(fid) {
                     e.value = init_val;
+                    d.mark_style_dirty(fid);
+                    d.mark_layout_dirty(fid);
                 }
             }
             "select" => {
                 if let Some(se) = d.elem_mut(fid) {
                     se.value.clear();
                     se.selected_option = None;
+                    d.mark_style_dirty(fid);
+                    d.mark_layout_dirty(fid);
                 }
             }
             _ => {}
@@ -13196,6 +13525,8 @@ fn activate_click_default(
                 d.set_radio_checked(eff_node, true);
             } else if let Some(e) = d.elem_mut(eff_node) {
                 e.checked = !e.checked;
+                d.mark_style_dirty(eff_node);
+                d.mark_layout_dirty(eff_node);
                 d.mutation_ver = d.mutation_ver.wrapping_add(1);
             }
         }
@@ -13539,18 +13870,24 @@ fn reset_subframe_form(sf: &mut SubFrame, form: NodeId) {
                     let init_chk = e.get_attr("checked").is_some();
                     e.value = init_val;
                     e.checked = init_chk;
+                    d.mark_style_dirty(fid);
+                    d.mark_layout_dirty(fid);
                 }
             }
             "textarea" => {
                 let init_val = d.text_content(fid);
                 if let Some(e) = d.elem_mut(fid) {
                     e.value = init_val;
+                    d.mark_style_dirty(fid);
+                    d.mark_layout_dirty(fid);
                 }
             }
             "select" => {
                 if let Some(se) = d.elem_mut(fid) {
                     se.value.clear();
                     se.selected_option = None;
+                    d.mark_style_dirty(fid);
+                    d.mark_layout_dirty(fid);
                 }
             }
             _ => {}
@@ -13647,6 +13984,8 @@ fn handle_iframe_click(st: &mut PageState, iframe_node: NodeId, box_rect: RectF,
                             d.set_radio_checked(eff_node, true);
                         } else if let Some(e) = d.elem_mut(eff_node) {
                             e.checked = !e.checked;
+                            d.mark_style_dirty(eff_node);
+                            d.mark_layout_dirty(eff_node);
                             d.mutation_ver = d.mutation_ver.wrapping_add(1);
                         }
                     }
@@ -14559,26 +14898,27 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                         return;
                     } else {
                         let scale = st.effective_scale();
-                        let mut scrolled_box = None;
+                        let mut scrolled_box: Option<(NodeId, f32, f32)> = None;
                         if let Some(root) = st.layout.as_ref() {
                             if let Some((nid, max_sx, max_sy, cur_sx, cur_sy)) = find_scrollable_at(root, xf, yf, st.scroll_x, st.scroll_y, vh) {
                                 if mods.shift && max_sx > 0.5 {
                                     let next_sx = (cur_sx - delta_f * 0.65).clamp(0.0, max_sx);
                                     if (next_sx - cur_sx).abs() > 0.1 {
-                                        st.box_scrolls.insert(nid, (next_sx / scale, cur_sy / scale));
-                                        scrolled_box = Some(nid);
+                                        scrolled_box = Some((nid, next_sx / scale, cur_sy / scale));
                                     }
                                 } else if !mods.shift && max_sy > 0.5 {
                                     let next_sy = (cur_sy - delta_f * 0.65).clamp(0.0, max_sy);
                                     if (next_sy - cur_sy).abs() > 0.1 {
-                                        st.box_scrolls.insert(nid, (cur_sx / scale, next_sy / scale));
-                                        scrolled_box = Some(nid);
+                                        scrolled_box = Some((nid, cur_sx / scale, next_sy / scale));
                                     }
                                 }
                             }
                         }
-                        if let Some(nid) = scrolled_box {
-                            st.relayout();
+                        if let Some((nid, css_sx, css_sy)) = scrolled_box {
+                            if !st.apply_box_scroll_in_place(nid, css_sx, css_sy) {
+                                st.box_scrolls.insert(nid, (css_sx, css_sy));
+                                st.relayout();
+                            }
                             st.dispatch_event_all(nid, "scroll");
                             st.flush_observers_and_outputs();
                         } else if mods.shift {
@@ -14629,20 +14969,22 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                         return;
                     }
                     let scale = st.effective_scale();
-                    let mut scrolled_box = None;
+                    let mut scrolled_box: Option<(NodeId, f32, f32)> = None;
                     if let Some(root) = st.layout.as_ref() {
                         if let Some((nid, max_sx, _max_sy, cur_sx, cur_sy)) = find_scrollable_at(root, xf, yf, st.scroll_x, st.scroll_y, vh) {
                             if max_sx > 0.5 {
                                 let next_sx = (cur_sx + dx).clamp(0.0, max_sx);
                                 if (next_sx - cur_sx).abs() > 0.1 {
-                                    st.box_scrolls.insert(nid, (next_sx / scale, cur_sy / scale));
-                                    scrolled_box = Some(nid);
+                                    scrolled_box = Some((nid, next_sx / scale, cur_sy / scale));
                                 }
                             }
                         }
                     }
-                    if let Some(nid) = scrolled_box {
-                        st.relayout();
+                    if let Some((nid, css_sx, css_sy)) = scrolled_box {
+                        if !st.apply_box_scroll_in_place(nid, css_sx, css_sy) {
+                            st.box_scrolls.insert(nid, (css_sx, css_sy));
+                            st.relayout();
+                        }
                         st.dispatch_event_all(nid, "scroll");
                         st.flush_observers_and_outputs();
                     } else {
@@ -14962,7 +15304,7 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                     if editable_non_pw {
                         let cut_info = {
                             let mut d = st.doc.borrow_mut();
-                            d.elem_mut(fid).map(|e| {
+                            let res = d.elem_mut(fid).map(|e| {
                                 let len = e.value.chars().count();
                                 let c = st.focused_caret.min(len);
                                 let (lo, hi) = match st.focused_sel.map(|a| a.min(len)).filter(|&a| a != c) {
@@ -14974,7 +15316,12 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                                 let slice = e.value[b_lo..b_hi].to_string();
                                 e.value.replace_range(b_lo..b_hi, "");
                                 (slice, lo)
-                            })
+                            });
+                            if res.is_some() {
+                                d.mark_style_dirty(fid);
+                                d.mark_layout_dirty(fid);
+                            }
+                            res
                         };
                         if let Some((slice, lo)) = cut_info {
                             if !slice.is_empty() {
@@ -15005,6 +15352,8 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                             let mut d = sf.doc.borrow_mut();
                             let s = d.elem_mut(sf_inp).map(|e| std::mem::take(&mut e.value));
                             if s.as_deref().is_some_and(|v| !v.is_empty()) {
+                                d.mark_style_dirty(sf_inp);
+                                d.mark_layout_dirty(sf_inp);
                                 d.mutation_ver = d.mutation_ver.wrapping_add(1);
                             }
                             s
@@ -15042,7 +15391,7 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                         let new_pos = {
                             let mut d = st.doc.borrow_mut();
                             let max_len = control_maxlength(&d, fid);
-                            d.elem_mut(fid).map(|e| {
+                            let res = d.elem_mut(fid).map(|e| {
                                 let len = e.value.chars().count();
                                 let c = st.focused_caret.min(len);
                                 let (lo, hi) = match st.focused_sel.map(|a| a.min(len)).filter(|&a| a != c) {
@@ -15050,7 +15399,12 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                                     None => (c, c),
                                 };
                                 replace_char_range(&mut e.value, lo, hi, &pasted, max_len)
-                            })
+                            });
+                            if res.is_some() {
+                                d.mark_style_dirty(fid);
+                                d.mark_layout_dirty(fid);
+                            }
+                            res
                         };
                         if let Some(pos) = new_pos {
                             st.focused_caret = pos;
@@ -15090,6 +15444,8 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                                 e.value != prev
                             });
                             if ok {
+                                d.mark_style_dirty(sf_inp);
+                                d.mark_layout_dirty(sf_inp);
                                 d.mutation_ver = d.mutation_ver.wrapping_add(1);
                             }
                             ok
@@ -15181,6 +15537,8 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                                                 }
                                             });
                                             if ok {
+                                                d.mark_style_dirty(sf_inp);
+                                                d.mark_layout_dirty(sf_inp);
                                                 d.mutation_ver = d.mutation_ver.wrapping_add(1);
                                             }
                                             ok
@@ -15201,6 +15559,8 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                                                 had
                                             });
                                             if ok {
+                                                d.mark_style_dirty(sf_inp);
+                                                d.mark_layout_dirty(sf_inp);
                                                 d.mutation_ver = d.mutation_ver.wrapping_add(1);
                                             }
                                             ok
@@ -15227,6 +15587,8 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                                             let len = e.value.chars().count();
                                             let lo = if sel_all { 0 } else { len };
                                             replace_char_range(&mut e.value, lo, len, "\n", max_len);
+                                            d.mark_style_dirty(sf_inp);
+                                            d.mark_layout_dirty(sf_inp);
                                         }
                                         d.mutation_ver = d.mutation_ver.wrapping_add(1);
                                         drop(d);
@@ -15405,7 +15767,7 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                                 if is_editable_input(&st.doc.borrow(), fid) {
                                     let changed = {
                                         let mut d = st.doc.borrow_mut();
-                                        d.elem_mut(fid).and_then(|e| {
+                                        let res = d.elem_mut(fid).and_then(|e| {
                                             let len = e.value.chars().count();
                                             let c = st.focused_caret.min(len);
                                             let (lo, hi) = match st.focused_sel.map(|a| a.min(len)).filter(|&a| a != c) {
@@ -15414,7 +15776,12 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                                                 None => return None,
                                             };
                                             Some(replace_char_range(&mut e.value, lo, hi, "", None))
-                                        })
+                                        });
+                                        if res.is_some() {
+                                            d.mark_style_dirty(fid);
+                                            d.mark_layout_dirty(fid);
+                                        }
+                                        res
                                     };
                                     if let Some(pos) = changed {
                                         st.focused_caret = pos;
@@ -15432,7 +15799,7 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                                 if is_editable_input(&st.doc.borrow(), fid) {
                                     let changed = {
                                         let mut d = st.doc.borrow_mut();
-                                        d.elem_mut(fid).and_then(|e| {
+                                        let res = d.elem_mut(fid).and_then(|e| {
                                             let len = e.value.chars().count();
                                             let c = st.focused_caret.min(len);
                                             let (lo, hi) = match st.focused_sel.map(|a| a.min(len)).filter(|&a| a != c) {
@@ -15441,7 +15808,12 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                                                 None => return None,
                                             };
                                             Some(replace_char_range(&mut e.value, lo, hi, "", None))
-                                        })
+                                        });
+                                        if res.is_some() {
+                                            d.mark_style_dirty(fid);
+                                            d.mark_layout_dirty(fid);
+                                        }
+                                        res
                                     };
                                     if let Some(pos) = changed {
                                         st.focused_caret = pos;
@@ -15478,6 +15850,8 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                                             d.set_radio_checked(fid, true);
                                         } else if let Some(e) = d.elem_mut(fid) {
                                             e.checked = !e.checked;
+                                            d.mark_style_dirty(fid);
+                                            d.mark_layout_dirty(fid);
                                             d.mutation_ver = d.mutation_ver.wrapping_add(1);
                                         }
                                     }
@@ -15505,7 +15879,7 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                                         let new_pos = {
                                             let mut d = st.doc.borrow_mut();
                                             let max_len = control_maxlength(&d, fid);
-                                            d.elem_mut(fid).map(|e| {
+                                            let res = d.elem_mut(fid).map(|e| {
                                                 let len = e.value.chars().count();
                                                 let c = st.focused_caret.min(len);
                                                 let (lo, hi) = match st.focused_sel.map(|a| a.min(len)).filter(|&a| a != c) {
@@ -15513,7 +15887,12 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                                                     None => (c, c),
                                                 };
                                                 replace_char_range(&mut e.value, lo, hi, "\n", max_len)
-                                            })
+                                            });
+                                            if res.is_some() {
+                                                d.mark_style_dirty(fid);
+                                                d.mark_layout_dirty(fid);
+                                            }
+                                            res
                                         };
                                         if let Some(pos) = new_pos {
                                             st.focused_caret = pos;
@@ -15910,7 +16289,7 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                         if editable_non_pw {
                             let cut_info = {
                                 let mut d = st.doc.borrow_mut();
-                                d.elem_mut(fid).map(|e| {
+                                let res = d.elem_mut(fid).map(|e| {
                                     let len = e.value.chars().count();
                                     let c = st.focused_caret.min(len);
                                     let (lo, hi) = match st.focused_sel.map(|a| a.min(len)).filter(|&a| a != c) {
@@ -15922,7 +16301,12 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                                     let slice = e.value[b_lo..b_hi].to_string();
                                     e.value.replace_range(b_lo..b_hi, "");
                                     (slice, lo)
-                                })
+                                });
+                                if res.is_some() {
+                                    d.mark_style_dirty(fid);
+                                    d.mark_layout_dirty(fid);
+                                }
+                                res
                             };
                             if let Some((slice, lo)) = cut_info {
                                 if !slice.is_empty() {
@@ -16022,6 +16406,8 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                         let mut d = st.doc.borrow_mut();
                         if let Some(e) = d.elem_mut(node) {
                             e.value = color;
+                            d.mark_style_dirty(node);
+                            d.mark_layout_dirty(node);
                         }
                         d.mutation_ver = d.mutation_ver.wrapping_add(1);
                     }
@@ -17001,6 +17387,14 @@ mod tests {
             doc,
             raw_html: html_src.to_string(),
             sheets: Vec::new(),
+            sheets_version: 0,
+            compiled_style_index: None,
+            style_index_key: (0, false, 0, 0),
+            prev_match_state: dom::MatchState::default(),
+            layout_cache: layout::LayoutCache::new(),
+            img_version: 0,
+            last_layout_key: (0, 0, 0, None, 0, 0),
+            relayout_count: 0,
             loaded_css: HashMap::new(),
             inline_sheet_cache: HashMap::new(),
             last_style_sig: 0,
@@ -19429,6 +19823,134 @@ mod tests {
         let _ = tx.send(WorkerCmd::Shutdown);
         drop(tx);
         join.join().expect("engine worker thread clean join");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    fn find_layout_box_by_node<'a>(b: &'a LayoutBox, id: NodeId) -> Option<&'a LayoutBox> {
+        if b.node == id {
+            return Some(b);
+        }
+        for c in &b.children {
+            if let Some(found) = find_layout_box_by_node(c, id) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn phase2b_overflow_scroll_triggers_zero_relayouts() {
+        crate::gfx::startup();
+        let tmp_root = std::env::temp_dir().join(format!("madify_phase2b_scroll_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+        let env = make_test_env(&tmp_root);
+        let html_src = "<!doctype html><html><body style='margin:0'><div id='sc' style='width:200px;height:100px;overflow-y:auto'><div style='height:600px'>tall</div></div></body></html>";
+        let hwnd_key: isize = 971;
+        let page = make_test_page(&env, 971, hwnd_key, "https://scroll.example/", html_src);
+        PAGES.with(|m| {
+            m.borrow_mut().insert(hwnd_key, Rc::clone(&page));
+        });
+
+        let (sc_id, before) = {
+            let mut st = page.borrow_mut();
+            st.relayout();
+            let sc_id = st.doc.borrow().get_element_by_id("sc").expect("sc element");
+            let before = st.relayout_count;
+            assert!(before >= 1);
+
+            assert!(st.apply_box_scroll_in_place(sc_id, 0.0, 120.0));
+            assert_eq!(st.relayout_count, before);
+            assert!(st.frame_dirty);
+            let &(sx, sy) = st.box_scrolls.get(&sc_id).expect("box_scrolls updated");
+            assert_eq!(sx, 0.0);
+            assert!((sy - 120.0).abs() < 0.5, "expected scroll_y ~120, got {sy}");
+            assert_eq!(st.layout_bridge.borrow().box_scrolls.get(&sc_id).copied(), Some((sx, sy)));
+            let sc_box = find_layout_box_by_node(st.layout.as_ref().expect("layout"), sc_id).expect("sc layout box");
+            assert!((sc_box.scroll_y - 120.0).abs() < 0.5 && sc_box.scroll_y > 0.0);
+
+            assert!(st.apply_box_scroll_in_place(sc_id, 0.0, 9999.0));
+            assert_eq!(st.relayout_count, before);
+            let &(_, clamped_sy) = st.box_scrolls.get(&sc_id).expect("clamped box_scrolls");
+            assert!((clamped_sy - 500.0).abs() < 1.0, "expected clamped scroll_y ~500, got {clamped_sy}");
+            let sc_box_clamped = find_layout_box_by_node(st.layout.as_ref().expect("layout"), sc_id).expect("sc layout box");
+            assert!((sc_box_clamped.scroll_y - clamped_sy).abs() < 0.5);
+
+            assert!(st.apply_box_scroll_in_place(sc_id, 0.0, 50.0));
+            (sc_id, before)
+        };
+
+        handle_worker_input(
+            &env,
+            hwnd_key,
+            InputEvent::Wheel {
+                x: 50,
+                y: 50,
+                delta: -120,
+                mods: InputMods::default(),
+                dpi: 96,
+            },
+        );
+        {
+            let st = page.borrow();
+            assert_eq!(st.relayout_count, before);
+            let &(_, wheel_sy) = st.box_scrolls.get(&sc_id).expect("wheel box_scrolls");
+            assert!(wheel_sy > 50.0, "expected wheel scroll_y > 50, got {wheel_sy}");
+            let sc_box = find_layout_box_by_node(st.layout.as_ref().expect("layout"), sc_id).expect("sc layout box");
+            assert!((sc_box.scroll_y - wheel_sy).abs() < 0.5 && sc_box.scroll_y > 50.0);
+        }
+
+        PAGES.with(|m| {
+            m.borrow_mut().remove(&hwnd_key);
+        });
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn phase2b_persistent_style_index_and_incremental_relayout() {
+        crate::gfx::startup();
+        let tmp_root = std::env::temp_dir().join(format!("madify_phase2b_restyle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+        let env = make_test_env(&tmp_root);
+        let html_src = "<!doctype html><html><head><style>body{margin:0;}.sec{width:300px;height:100px;color:#112233;}.leaf{color:#112233;}</style></head><body><div id='s1' class='sec'><div id='leaf1' class='leaf'>Section 1</div></div><div id='s2' class='sec'><div id='leaf2' class='leaf'>Section 2</div></div><div id='s3' class='sec'><div id='leaf3' class='leaf'>Section 3</div></div></body></html>";
+        let page = make_test_page(&env, 972, 972, "https://inc.example/", html_src);
+
+        {
+            let mut st = page.borrow_mut();
+            st.relayout();
+            assert!(st.compiled_style_index.is_some());
+            assert!(st.layout_cache.len() > 0);
+            let initial_relayouts = st.relayout_count;
+            assert_eq!(initial_relayouts, 1);
+
+            let (s1_id, s2_id, leaf1_id) = {
+                let d = st.doc.borrow();
+                (
+                    d.get_element_by_id("s1").expect("s1"),
+                    d.get_element_by_id("s2").expect("s2"),
+                    d.get_element_by_id("leaf1").expect("leaf1"),
+                )
+            };
+
+            st.doc.borrow_mut().set_attr(leaf1_id, "style", "color: red");
+            st.relayout();
+            assert_eq!(st.relayout_count, initial_relayouts);
+            let leaf1_box = find_layout_box_by_node(st.layout.as_ref().expect("layout"), leaf1_id).expect("leaf1 box");
+            assert_eq!(leaf1_box.style.color, css::Color { r: 255, g: 0, b: 0, a: 255 });
+            assert_eq!(st.layout_bridge.borrow().styles[leaf1_id.0].color, css::Color { r: 255, g: 0, b: 0, a: 255 });
+
+            let hits_before = st.layout_cache.hits();
+            st.doc.borrow_mut().set_attr(s1_id, "style", "height: 250px");
+            st.relayout();
+            assert_eq!(st.relayout_count, initial_relayouts + 1);
+            assert!(st.layout_cache.hits() > hits_before);
+            let s1_box = find_layout_box_by_node(st.layout.as_ref().expect("layout"), s1_id).expect("s1 box");
+            let s2_box = find_layout_box_by_node(st.layout.as_ref().expect("layout"), s2_id).expect("s2 box");
+            assert!((s1_box.rect.h - 250.0).abs() < 1.0, "expected s1 height ~250, got {}", s1_box.rect.h);
+            assert!((s2_box.rect.y - 250.0).abs() < 1.0, "expected s2 y ~250, got {}", s2_box.rect.y);
+        }
+
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

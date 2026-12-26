@@ -10,6 +10,132 @@ const MAX_SEL_DEPTH: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodeId(pub usize);
 
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct AtomId(pub u32);
+
+impl AtomId {
+    #[allow(dead_code)]
+    pub const NONE: Self = Self(0);
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub struct AtomTable {
+    map: HashMap<String, AtomId>,
+    strings: Vec<String>,
+}
+
+#[allow(dead_code)]
+impl AtomTable {
+    pub fn intern(&mut self, s: &str) -> AtomId {
+        if s.is_empty() {
+            return AtomId::NONE;
+        }
+        if let Some(&id) = self.map.get(s) {
+            return id;
+        }
+        let id = AtomId((self.strings.len() + 1) as u32);
+        let owned = s.to_string();
+        self.strings.push(owned.clone());
+        self.map.insert(owned, id);
+        id
+    }
+
+    pub fn intern_ascii_lower(&mut self, s: &str) -> AtomId {
+        if s.bytes().all(|b| !b.is_ascii_uppercase()) {
+            self.intern(s)
+        } else {
+            let low = s.to_ascii_lowercase();
+            self.intern(&low)
+        }
+    }
+
+    pub fn get(&self, s: &str) -> Option<AtomId> {
+        self.map.get(s).copied()
+    }
+
+    pub fn as_str(&self, id: AtomId) -> &str {
+        id.0.checked_sub(1)
+            .and_then(|idx| self.strings.get(idx as usize))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+}
+
+#[allow(dead_code)]
+pub const DIRTY_STYLE: u8 = 1 << 0;
+#[allow(dead_code)]
+pub const DIRTY_SUBTREE_STYLE: u8 = 1 << 1;
+#[allow(dead_code)]
+pub const DIRTY_CHILD_STYLE: u8 = 1 << 2;
+#[allow(dead_code)]
+pub const DIRTY_LAYOUT: u8 = 1 << 3;
+#[allow(dead_code)]
+pub const DIRTY_CHILD_LAYOUT: u8 = 1 << 4;
+#[allow(dead_code)]
+pub const DIRTY_PAINT: u8 = 1 << 5;
+
+const DIRTY_INITIAL: u8 = DIRTY_STYLE | DIRTY_LAYOUT | DIRTY_PAINT;
+
+#[allow(dead_code)]
+pub const SEL_FLAG_SIBLING: u16 = 1 << 0;
+#[allow(dead_code)]
+pub const SEL_FLAG_POSITIONAL: u16 = 1 << 1;
+#[allow(dead_code)]
+pub const SEL_FLAG_HAS: u16 = 1 << 2;
+#[allow(dead_code)]
+pub const SEL_FLAG_EMPTY: u16 = 1 << 3;
+#[allow(dead_code)]
+pub const SEL_FLAG_STATE: u16 = 1 << 4;
+#[allow(dead_code)]
+pub const SEL_FLAG_HOST: u16 = 1 << 5;
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StyleInval {
+    Class(NodeId, String),
+    Id(NodeId, String),
+    Attr(NodeId, String),
+    SelfOnly(NodeId),
+    Tree(NodeId),
+    FullRestyle,
+}
+
+#[allow(dead_code)]
+pub fn bloom_hash_feature(prefix: u8, s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h ^= prefix as u64;
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    for b in s.bytes() {
+        h ^= b.to_ascii_lowercase() as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63))
+}
+
+#[allow(dead_code)]
+pub fn compute_elem_bloom(e: &ElemData) -> u64 {
+    let mut bits = 0u64;
+    if !e.tag.is_empty() {
+        bits |= bloom_hash_feature(b'T', &e.tag);
+    }
+    if let Some(id) = e.id() {
+        bits |= bloom_hash_feature(b'#', id);
+    }
+    if let Some(cls_attr) = e.get_attr("class") {
+        for cls in cls_attr.split_whitespace() {
+            bits |= bloom_hash_feature(b'.', cls);
+        }
+    }
+    for (k, _) in &e.attrs {
+        if !k.is_empty() {
+            bits |= bloom_hash_feature(b'[', k);
+        }
+    }
+    bits
+}
+
 #[derive(Clone, Debug)]
 pub struct ElemData {
     pub tag: String,
@@ -18,6 +144,14 @@ pub struct ElemData {
     pub value: String,
     pub checked: bool,
     pub selected_option: Option<NodeId>,
+    #[allow(dead_code)]
+    pub tag_atom: AtomId,
+    #[allow(dead_code)]
+    pub id_atom: Option<AtomId>,
+    #[allow(dead_code)]
+    pub class_atoms: Vec<AtomId>,
+    #[allow(dead_code)]
+    pub elem_bloom: u64,
 }
 
 impl ElemData {
@@ -26,6 +160,11 @@ impl ElemData {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
+    }
+
+    #[allow(dead_code)]
+    pub fn sync_bloom(&mut self) {
+        self.elem_bloom = compute_elem_bloom(self);
     }
 
     pub fn set_attr(&mut self, name: &str, value: &str) {
@@ -41,6 +180,7 @@ impl ElemData {
         } else {
             self.attrs.push((low, value.to_string()));
         }
+        self.sync_bloom();
     }
 
     pub fn has_class(&self, cls: &str) -> bool {
@@ -78,6 +218,8 @@ pub struct Node {
     pub children: Vec<NodeId>,
     pub kind: NodeKind,
     pub shadow_root: Option<NodeId>,
+    #[allow(dead_code)]
+    pub dirty: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -142,6 +284,16 @@ pub struct Document {
     pub canvases: HashMap<NodeId, CanvasBuffer>,
     pub file_inputs: HashMap<NodeId, Vec<SelectedFile>>,
     pub template_contents: HashMap<NodeId, NodeId>,
+    #[allow(dead_code)]
+    pub atoms: AtomTable,
+    #[allow(dead_code)]
+    pub pending_style_invals: Vec<StyleInval>,
+    #[allow(dead_code)]
+    pub full_restyle_needed: bool,
+    #[allow(dead_code)]
+    pub generations: Vec<u32>,
+    #[allow(dead_code)]
+    pub free_list: Vec<usize>,
 }
 
 impl Default for Document {
@@ -159,6 +311,7 @@ impl Document {
                 children: Vec::new(),
                 kind: NodeKind::Document,
                 shadow_root: None,
+                dirty: DIRTY_INITIAL,
             }],
             root,
             mutation_ver: 0,
@@ -167,7 +320,242 @@ impl Document {
             canvases: HashMap::new(),
             file_inputs: HashMap::new(),
             template_contents: HashMap::new(),
+            atoms: AtomTable::default(),
+            pending_style_invals: Vec::new(),
+            full_restyle_needed: true,
+            generations: vec![0],
+            free_list: Vec::new(),
         }
+    }
+
+    fn alloc_node(&mut self, kind: NodeKind) -> NodeId {
+        let node = Node {
+            parent: None,
+            children: Vec::new(),
+            kind,
+            shadow_root: None,
+            dirty: DIRTY_INITIAL,
+        };
+        if let Some(idx) = self.free_list.pop() {
+            if idx < self.nodes.len() {
+                self.nodes[idx] = node;
+                return NodeId(idx);
+            }
+        }
+        let idx = self.nodes.len();
+        self.nodes.push(node);
+        self.generations.push(0);
+        NodeId(idx)
+    }
+
+    #[allow(dead_code)]
+    pub fn sync_elem_atoms(&mut self, id: NodeId) {
+        let Some(node) = self.nodes.get_mut(id.0) else {
+            return;
+        };
+        let NodeKind::Element(e) = &mut node.kind else {
+            return;
+        };
+        e.tag_atom = self.atoms.intern_ascii_lower(&e.tag);
+        let id_str = e
+            .attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("id"))
+            .map(|(_, v)| v.as_str())
+            .filter(|s| !s.is_empty());
+        e.id_atom = id_str.map(|s| self.atoms.intern(s));
+        e.class_atoms.clear();
+        if let Some((_, cls_attr)) = e
+            .attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("class"))
+        {
+            for cls in cls_attr.split_whitespace() {
+                let atom = self.atoms.intern(cls);
+                if !e.class_atoms.contains(&atom) {
+                    e.class_atoms.push(atom);
+                }
+            }
+        }
+        e.elem_bloom = compute_elem_bloom(e);
+    }
+
+    fn parent_or_shadow_host(&self, id: NodeId) -> Option<NodeId> {
+        let node = self.nodes.get(id.0)?;
+        if let Some(p) = node.parent {
+            return Some(p);
+        }
+        match node.kind {
+            NodeKind::ShadowRoot { host, .. } => Some(host),
+            _ => None,
+        }
+    }
+
+    fn owning_shadow_root(&self, mut id: NodeId) -> Option<(NodeId, NodeId)> {
+        let mut steps = 0usize;
+        while steps < self.nodes.len() {
+            steps += 1;
+            let node = self.nodes.get(id.0)?;
+            if let NodeKind::ShadowRoot { host, .. } = node.kind {
+                return Some((id, host));
+            }
+            id = node.parent?;
+        }
+        None
+    }
+
+    fn shadow_host_of_node(&self, id: NodeId) -> Option<NodeId> {
+        self.owning_shadow_root(id).map(|(_, host)| host)
+    }
+
+    #[allow(dead_code)]
+    pub fn mark_style_dirty(&mut self, id: NodeId) {
+        let Some(node) = self.nodes.get_mut(id.0) else {
+            return;
+        };
+        node.dirty |= DIRTY_STYLE | DIRTY_PAINT;
+        let mut cur = self.parent_or_shadow_host(id);
+        while let Some(p) = cur {
+            let Some(pn) = self.nodes.get_mut(p.0) else {
+                break;
+            };
+            if (pn.dirty & DIRTY_CHILD_STYLE) != 0 {
+                break;
+            }
+            pn.dirty |= DIRTY_CHILD_STYLE;
+            cur = self.parent_or_shadow_host(p);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn mark_subtree_style_dirty(&mut self, id: NodeId) {
+        let Some(node) = self.nodes.get_mut(id.0) else {
+            return;
+        };
+        node.dirty |= DIRTY_SUBTREE_STYLE | DIRTY_STYLE | DIRTY_PAINT;
+        let mut cur = self.parent_or_shadow_host(id);
+        while let Some(p) = cur {
+            let Some(pn) = self.nodes.get_mut(p.0) else {
+                break;
+            };
+            if (pn.dirty & DIRTY_CHILD_STYLE) != 0 {
+                break;
+            }
+            pn.dirty |= DIRTY_CHILD_STYLE;
+            cur = self.parent_or_shadow_host(p);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn mark_layout_dirty(&mut self, id: NodeId) {
+        let Some(node) = self.nodes.get_mut(id.0) else {
+            return;
+        };
+        node.dirty |= DIRTY_LAYOUT | DIRTY_PAINT;
+        let mut cur = self.parent_or_shadow_host(id);
+        while let Some(p) = cur {
+            let Some(pn) = self.nodes.get_mut(p.0) else {
+                break;
+            };
+            if (pn.dirty & DIRTY_CHILD_LAYOUT) != 0 {
+                break;
+            }
+            pn.dirty |= DIRTY_CHILD_LAYOUT;
+            cur = self.parent_or_shadow_host(p);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn mark_paint_dirty(&mut self, id: NodeId) {
+        if let Some(node) = self.nodes.get_mut(id.0) {
+            node.dirty |= DIRTY_PAINT;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn record_style_inval(&mut self, inval: StyleInval) {
+        if self.full_restyle_needed {
+            return;
+        }
+        if matches!(inval, StyleInval::FullRestyle) || self.pending_style_invals.len() >= 256 {
+            self.full_restyle_needed = true;
+            self.pending_style_invals.clear();
+        } else {
+            self.pending_style_invals.push(inval);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_style_dirty_all(&mut self) {
+        let mask = !(DIRTY_STYLE | DIRTY_SUBTREE_STYLE | DIRTY_CHILD_STYLE);
+        for node in &mut self.nodes {
+            node.dirty &= mask;
+        }
+        self.pending_style_invals.clear();
+        self.full_restyle_needed = false;
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_layout_dirty_all(&mut self) {
+        let mask = !(DIRTY_LAYOUT | DIRTY_CHILD_LAYOUT);
+        for node in &mut self.nodes {
+            node.dirty &= mask;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn node_generation(&self, id: NodeId) -> u32 {
+        self.generations.get(id.0).copied().unwrap_or(0)
+    }
+
+    #[allow(dead_code)]
+    pub fn recycle_detached_subtree(&mut self, root: NodeId) -> usize {
+        if root == self.root || root.0 >= self.nodes.len() {
+            return 0;
+        }
+        if self.nodes[root.0].parent.is_some() {
+            return 0;
+        }
+        if let NodeKind::ShadowRoot { host, .. } = self.nodes[root.0].kind {
+            if self.nodes.get(host.0).and_then(|n| n.shadow_root) == Some(root) {
+                return 0;
+            }
+        }
+        if self.free_list.contains(&root.0) {
+            return 0;
+        }
+        let mut count = 0usize;
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            if cur == self.root || cur.0 >= self.nodes.len() {
+                continue;
+            }
+            let kids = std::mem::take(&mut self.nodes[cur.0].children);
+            for c in kids {
+                stack.push(c);
+            }
+            if let Some(sr) = self.nodes[cur.0].shadow_root.take() {
+                stack.push(sr);
+            }
+            if let Some(frag) = self.template_contents.remove(&cur) {
+                stack.push(frag);
+            }
+            self.canvases.remove(&cur);
+            self.file_inputs.remove(&cur);
+            if cur.0 < self.generations.len() {
+                self.generations[cur.0] = self.generations[cur.0].wrapping_add(1);
+            }
+            self.nodes[cur.0] = Node {
+                parent: None,
+                children: Vec::new(),
+                kind: NodeKind::Comment(String::new()),
+                shadow_root: None,
+                dirty: 0,
+            };
+            self.free_list.push(cur.0);
+            count += 1;
+        }
+        count
     }
 
     pub fn template_content_id(&mut self, tmpl_id: NodeId) -> NodeId {
@@ -195,14 +583,7 @@ impl Document {
     }
 
     pub fn create_document_fragment(&mut self) -> NodeId {
-        let id = NodeId(self.nodes.len());
-        self.nodes.push(Node {
-            parent: None,
-            children: Vec::new(),
-            kind: NodeKind::Fragment,
-            shadow_root: None,
-        });
-        id
+        self.alloc_node(NodeKind::Fragment)
     }
 
     pub fn create_element(&mut self, tag: &str, attrs: Vec<(String, String)>) -> NodeId {
@@ -222,38 +603,42 @@ impl Document {
                 norm_attrs.push((lk, v));
             }
         }
-        let id = NodeId(self.nodes.len());
-        self.nodes.push(Node {
-            parent: None,
-            children: Vec::new(),
-            kind: NodeKind::Element(ElemData {
-                tag: tag.to_ascii_lowercase(),
-                ns: None,
-                attrs: norm_attrs,
-                value,
-                checked,
-                selected_option: None,
-            }),
-            shadow_root: None,
-        });
+        let id = self.alloc_node(NodeKind::Element(ElemData {
+            tag: tag.to_ascii_lowercase(),
+            ns: None,
+            attrs: norm_attrs,
+            value,
+            checked,
+            selected_option: None,
+            tag_atom: AtomId::NONE,
+            id_atom: None,
+            class_atoms: Vec::new(),
+            elem_bloom: 0,
+        }));
+        self.sync_elem_atoms(id);
         id
     }
 
     pub fn create_element_ns(&mut self, ns: Option<&str>, tag: &str) -> NodeId {
-        let id = NodeId(self.nodes.len());
-        self.nodes.push(Node {
-            parent: None,
-            children: Vec::new(),
-            kind: NodeKind::Element(ElemData {
-                tag: tag.to_ascii_lowercase(),
-                ns: ns.filter(|s| !s.is_empty()).map(str::to_string),
-                attrs: Vec::new(),
-                value: String::new(),
-                checked: false,
-                selected_option: None,
-            }),
-            shadow_root: None,
-        });
+        let ns_opt = ns.filter(|s| !s.is_empty()).map(str::to_string);
+        let stored_tag = if ns_opt.is_some() {
+            tag.to_string()
+        } else {
+            tag.to_ascii_lowercase()
+        };
+        let id = self.alloc_node(NodeKind::Element(ElemData {
+            tag: stored_tag,
+            ns: ns_opt,
+            attrs: Vec::new(),
+            value: String::new(),
+            checked: false,
+            selected_option: None,
+            tag_atom: AtomId::NONE,
+            id_atom: None,
+            class_atoms: Vec::new(),
+            elem_bloom: 0,
+        }));
+        self.sync_elem_atoms(id);
         id
     }
 
@@ -262,14 +647,13 @@ impl Document {
         if !matches!(node.kind, NodeKind::Element(_)) || node.shadow_root.is_some() {
             return None;
         }
-        let sr_id = NodeId(self.nodes.len());
-        self.nodes.push(Node {
-            parent: None,
-            children: Vec::new(),
-            kind: NodeKind::ShadowRoot { host, open },
-            shadow_root: None,
-        });
+        let sr_id = self.alloc_node(NodeKind::ShadowRoot { host, open });
         self.nodes[host.0].shadow_root = Some(sr_id);
+        self.record_style_inval(StyleInval::Tree(host));
+        self.mark_style_dirty(sr_id);
+        self.mark_style_dirty(host);
+        self.mark_layout_dirty(sr_id);
+        self.mark_layout_dirty(host);
         self.mutation_ver = self.mutation_ver.wrapping_add(1);
         Some(sr_id)
     }
@@ -282,26 +666,148 @@ impl Document {
         }
     }
 
+    fn find_first_slot_in_shadow(&self, sr: NodeId, slot_name: &str) -> Option<NodeId> {
+        let sr_node = self.nodes.get(sr.0)?;
+        if !matches!(sr_node.kind, NodeKind::ShadowRoot { .. }) {
+            return None;
+        }
+        let mut stack = Vec::new();
+        for &c in sr_node.children.iter().rev() {
+            stack.push(c);
+        }
+        while let Some(id) = stack.pop() {
+            let Some(n) = self.nodes.get(id.0) else {
+                continue;
+            };
+            let is_inert = match &n.kind {
+                NodeKind::Element(e) => {
+                    if e.tag == "slot" && e.get_attr("name").unwrap_or("") == slot_name {
+                        return Some(id);
+                    }
+                    matches!(e.tag.as_str(), "template" | "noscript")
+                }
+                _ => false,
+            };
+            if !is_inert {
+                for &c in n.children.iter().rev() {
+                    stack.push(c);
+                }
+            }
+        }
+        None
+    }
+
+    #[allow(dead_code)]
+    pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
+        let slot_name = match &self.nodes.get(node.0)?.kind {
+            NodeKind::Element(e) => e.get_attr("slot").unwrap_or(""),
+            NodeKind::Text(_) => "",
+            _ => return None,
+        };
+        let host = self.parent_of(node)?;
+        let sr = self.nodes.get(host.0)?.shadow_root?;
+        self.find_first_slot_in_shadow(sr, slot_name)
+    }
+
+    #[allow(dead_code)]
+    pub fn assigned_nodes(&self, slot: NodeId, flatten: bool) -> Vec<NodeId> {
+        self.assigned_nodes_inner(slot, flatten, 0)
+    }
+
+    fn assigned_nodes_inner(&self, slot: NodeId, flatten: bool, depth: usize) -> Vec<NodeId> {
+        let Some(se) = self.elem(slot) else {
+            return Vec::new();
+        };
+        if se.tag != "slot" {
+            return Vec::new();
+        }
+        let Some((sr, host)) = self.owning_shadow_root(slot) else {
+            return Vec::new();
+        };
+        let slot_name = se.get_attr("name").unwrap_or("");
+        let mut assigned = Vec::new();
+        if self.find_first_slot_in_shadow(sr, slot_name) == Some(slot) {
+            if let Some(host_node) = self.nodes.get(host.0) {
+                for &child in &host_node.children {
+                    let child_slot = match self.nodes.get(child.0).map(|n| &n.kind) {
+                        Some(NodeKind::Element(e)) => Some(e.get_attr("slot").unwrap_or("")),
+                        Some(NodeKind::Text(_)) => Some(""),
+                        _ => None,
+                    };
+                    if child_slot == Some(slot_name) {
+                        assigned.push(child);
+                    }
+                }
+            }
+        }
+        if !flatten {
+            return assigned;
+        }
+        let slottables: Vec<NodeId> = if assigned.is_empty() {
+            self.nodes[slot.0]
+                .children
+                .iter()
+                .copied()
+                .filter(|&c| {
+                    matches!(
+                        self.nodes.get(c.0).map(|n| &n.kind),
+                        Some(NodeKind::Element(_) | NodeKind::Text(_))
+                    )
+                })
+                .collect()
+        } else {
+            assigned
+        };
+        let mut out = Vec::with_capacity(slottables.len());
+        for node in slottables {
+            let is_shadow_slot = self.elem(node).is_some_and(|e| e.tag == "slot")
+                && self.owning_shadow_root(node).is_some();
+            if is_shadow_slot && depth < 16 {
+                out.extend(self.assigned_nodes_inner(node, true, depth + 1));
+            } else {
+                out.push(node);
+            }
+        }
+        out
+    }
+
+    #[allow(dead_code)]
+    pub fn assigned_elements(&self, slot: NodeId, flatten: bool) -> Vec<NodeId> {
+        self.assigned_nodes(slot, flatten)
+            .into_iter()
+            .filter(|&id| {
+                matches!(
+                    self.nodes.get(id.0).map(|n| &n.kind),
+                    Some(NodeKind::Element(_))
+                )
+            })
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    pub fn matches_part(&self, id: NodeId, part_spec: &str) -> bool {
+        let Some(e) = self.elem(id) else {
+            return false;
+        };
+        let Some(attr) = e.get_attr("part") else {
+            return false;
+        };
+        let mut has_req = false;
+        for req in part_spec.split_whitespace() {
+            has_req = true;
+            if !attr.split_whitespace().any(|tok| tok == req) {
+                return false;
+            }
+        }
+        has_req
+    }
+
     pub fn create_text(&mut self, text: &str) -> NodeId {
-        let id = NodeId(self.nodes.len());
-        self.nodes.push(Node {
-            parent: None,
-            children: Vec::new(),
-            kind: NodeKind::Text(text.to_string()),
-            shadow_root: None,
-        });
-        id
+        self.alloc_node(NodeKind::Text(text.to_string()))
     }
 
     pub fn create_comment(&mut self, text: &str) -> NodeId {
-        let id = NodeId(self.nodes.len());
-        self.nodes.push(Node {
-            parent: None,
-            children: Vec::new(),
-            kind: NodeKind::Comment(text.to_string()),
-            shadow_root: None,
-        });
-        id
+        self.alloc_node(NodeKind::Comment(text.to_string()))
     }
 
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
@@ -317,6 +823,9 @@ impl Document {
             return;
         }
         if let Some((old_parent, prev, next)) = self.detach(child) {
+            self.record_style_inval(StyleInval::Tree(old_parent));
+            self.mark_style_dirty(old_parent);
+            self.mark_layout_dirty(old_parent);
             self.record_mutation(DomMutation::ChildList {
                 target: old_parent,
                 added: Vec::new(),
@@ -328,6 +837,11 @@ impl Document {
         let prev_sibling = self.nodes[parent.0].children.last().copied();
         self.nodes[child.0].parent = Some(parent);
         self.nodes[parent.0].children.push(child);
+        self.record_style_inval(StyleInval::Tree(parent));
+        self.mark_style_dirty(child);
+        self.mark_style_dirty(parent);
+        self.mark_layout_dirty(child);
+        self.mark_layout_dirty(parent);
         self.mutation_ver = self.mutation_ver.wrapping_add(1);
         self.record_mutation(DomMutation::ChildList {
             target: parent,
@@ -356,6 +870,9 @@ impl Document {
         };
         if let Some(pos) = self.nodes[parent.0].children.iter().position(|&c| c == ref_id) {
             if let Some((old_parent, prev, next)) = self.detach(new_child) {
+                self.record_style_inval(StyleInval::Tree(old_parent));
+                self.mark_style_dirty(old_parent);
+                self.mark_layout_dirty(old_parent);
                 self.record_mutation(DomMutation::ChildList {
                     target: old_parent,
                     added: Vec::new(),
@@ -375,6 +892,11 @@ impl Document {
             let next_sibling = self.nodes[parent.0].children.get(adj_pos).copied();
             self.nodes[new_child.0].parent = Some(parent);
             self.nodes[parent.0].children.insert(adj_pos, new_child);
+            self.record_style_inval(StyleInval::Tree(parent));
+            self.mark_style_dirty(new_child);
+            self.mark_style_dirty(parent);
+            self.mark_layout_dirty(new_child);
+            self.mark_layout_dirty(parent);
             self.mutation_ver = self.mutation_ver.wrapping_add(1);
             self.record_mutation(DomMutation::ChildList {
                 target: parent,
@@ -501,6 +1023,9 @@ impl Document {
             return;
         }
         if let Some((old_parent, prev, next)) = self.detach(node) {
+            self.record_style_inval(StyleInval::Tree(old_parent));
+            self.mark_style_dirty(old_parent);
+            self.mark_layout_dirty(old_parent);
             self.record_mutation(DomMutation::ChildList {
                 target: old_parent,
                 added: Vec::new(),
@@ -519,6 +1044,9 @@ impl Document {
             for &c in &old {
                 self.nodes[c.0].parent = None;
             }
+            self.record_style_inval(StyleInval::Tree(parent));
+            self.mark_style_dirty(parent);
+            self.mark_layout_dirty(parent);
             self.record_mutation(DomMutation::ChildList {
                 target: parent,
                 added: Vec::new(),
@@ -568,17 +1096,65 @@ impl Document {
     }
 
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
-        if let Some(e) = self.elem_mut(id) {
-            let low = name.to_ascii_lowercase();
-            let old_value = e.get_attr(&low).map(str::to_string);
+        let low = name.to_ascii_lowercase();
+        let old_value = {
+            let Some(e) = self.elem_mut(id) else {
+                return;
+            };
+            let old = e.get_attr(&low).map(str::to_string);
             e.set_attr(name, value);
-            self.mutation_ver = self.mutation_ver.wrapping_add(1);
-            self.record_mutation(DomMutation::Attributes {
-                target: id,
-                name: low,
-                old_value,
-            });
+            old
+        };
+        self.sync_elem_atoms(id);
+        if low == "class" {
+            let old_set: HashSet<&str> = old_value
+                .as_deref()
+                .map(|s| s.split_whitespace().collect())
+                .unwrap_or_default();
+            let new_set: HashSet<&str> = value.split_whitespace().collect();
+            let mut seen_old = HashSet::new();
+            if let Some(old_str) = old_value.as_deref() {
+                for c in old_str.split_whitespace() {
+                    if !new_set.contains(c) && seen_old.insert(c) {
+                        self.record_style_inval(StyleInval::Class(id, c.to_string()));
+                    }
+                }
+            }
+            let mut seen_new = HashSet::new();
+            for c in value.split_whitespace() {
+                if !old_set.contains(c) && seen_new.insert(c) {
+                    self.record_style_inval(StyleInval::Class(id, c.to_string()));
+                }
+            }
+        } else if low == "id" {
+            if old_value.as_deref() != Some(value) {
+                if let Some(old_id) = old_value.as_deref().filter(|s| !s.is_empty()) {
+                    self.record_style_inval(StyleInval::Id(id, old_id.to_string()));
+                }
+                if !value.is_empty() {
+                    self.record_style_inval(StyleInval::Id(id, value.to_string()));
+                }
+            }
+        } else if low == "style" {
+            self.record_style_inval(StyleInval::SelfOnly(id));
+        } else {
+            self.record_style_inval(StyleInval::Attr(id, low.clone()));
         }
+        self.mark_style_dirty(id);
+        if low == "slot" || low == "name" {
+            if let Some(p) = self.parent_of(id) {
+                self.mark_layout_dirty(p);
+            }
+            if let Some(host) = self.shadow_host_of_node(id) {
+                self.mark_layout_dirty(host);
+            }
+        }
+        self.mutation_ver = self.mutation_ver.wrapping_add(1);
+        self.record_mutation(DomMutation::Attributes {
+            target: id,
+            name: low,
+            old_value,
+        });
     }
 
     pub fn remove_attr(&mut self, id: NodeId, name: &str) {
@@ -603,6 +1179,34 @@ impl Document {
             }
         }
         if changed {
+            self.sync_elem_atoms(id);
+            if low == "class" {
+                let mut seen = HashSet::new();
+                if let Some(old_str) = old_value.as_deref() {
+                    for c in old_str.split_whitespace() {
+                        if seen.insert(c) {
+                            self.record_style_inval(StyleInval::Class(id, c.to_string()));
+                        }
+                    }
+                }
+            } else if low == "id" {
+                if let Some(old_id) = old_value.as_deref().filter(|s| !s.is_empty()) {
+                    self.record_style_inval(StyleInval::Id(id, old_id.to_string()));
+                }
+            } else if low == "style" {
+                self.record_style_inval(StyleInval::SelfOnly(id));
+            } else {
+                self.record_style_inval(StyleInval::Attr(id, low.clone()));
+            }
+            self.mark_style_dirty(id);
+            if low == "slot" || low == "name" {
+                if let Some(p) = self.parent_of(id) {
+                    self.mark_layout_dirty(p);
+                }
+                if let Some(host) = self.shadow_host_of_node(id) {
+                    self.mark_layout_dirty(host);
+                }
+            }
             self.mutation_ver = self.mutation_ver.wrapping_add(1);
             self.record_mutation(DomMutation::Attributes {
                 target: id,
@@ -617,17 +1221,23 @@ impl Document {
     }
 
     pub fn add_class(&mut self, id: NodeId, cls: &str) {
-        let Some(e) = self.elem_mut(id) else { return };
-        if e.has_class(cls) {
-            return;
-        }
-        let old_value = e.get_attr("class").map(str::to_string);
-        let mut cur = old_value.clone().unwrap_or_default();
-        if !cur.is_empty() {
-            cur.push(' ');
-        }
-        cur.push_str(cls);
-        e.set_attr("class", &cur);
+        let old_value = {
+            let Some(e) = self.elem_mut(id) else { return };
+            if e.has_class(cls) {
+                return;
+            }
+            let old = e.get_attr("class").map(str::to_string);
+            let mut cur = old.clone().unwrap_or_default();
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(cls);
+            e.set_attr("class", &cur);
+            old
+        };
+        self.sync_elem_atoms(id);
+        self.record_style_inval(StyleInval::Class(id, cls.to_string()));
+        self.mark_style_dirty(id);
         self.mutation_ver = self.mutation_ver.wrapping_add(1);
         self.record_mutation(DomMutation::Attributes {
             target: id,
@@ -637,11 +1247,17 @@ impl Document {
     }
 
     pub fn remove_class(&mut self, id: NodeId, cls: &str) {
-        let Some(e) = self.elem_mut(id) else { return };
-        let Some(cur) = e.get_attr("class") else { return };
-        let old_value = Some(cur.to_string());
-        let next: Vec<&str> = cur.split_whitespace().filter(|c| *c != cls).collect();
-        e.set_attr("class", &next.join(" "));
+        let old_value = {
+            let Some(e) = self.elem_mut(id) else { return };
+            let Some(cur) = e.get_attr("class") else { return };
+            let old = Some(cur.to_string());
+            let next: Vec<&str> = cur.split_whitespace().filter(|c| *c != cls).collect();
+            e.set_attr("class", &next.join(" "));
+            old
+        };
+        self.sync_elem_atoms(id);
+        self.record_style_inval(StyleInval::Class(id, cls.to_string()));
+        self.mark_style_dirty(id);
         self.mutation_ver = self.mutation_ver.wrapping_add(1);
         self.record_mutation(DomMutation::Attributes {
             target: id,
@@ -683,18 +1299,34 @@ impl Document {
     }
 
     pub fn set_text_data(&mut self, id: NodeId, data: &str) {
-        let old_value = match self.nodes.get_mut(id.0).map(|n| &mut n.kind) {
-            Some(NodeKind::Text(s) | NodeKind::Comment(s)) => {
+        let (old_value, is_text) = match self.nodes.get_mut(id.0).map(|n| &mut n.kind) {
+            Some(NodeKind::Text(s)) => {
                 if s == data {
                     return;
                 }
                 let old = s.clone();
                 s.clear();
                 s.push_str(data);
-                old
+                (old, true)
+            }
+            Some(NodeKind::Comment(s)) => {
+                if s == data {
+                    return;
+                }
+                let old = s.clone();
+                s.clear();
+                s.push_str(data);
+                (old, false)
             }
             _ => return,
         };
+        self.mark_layout_dirty(id);
+        if is_text && old_value.is_empty() != data.is_empty() {
+            if let Some(parent) = self.parent_of(id) {
+                self.record_style_inval(StyleInval::SelfOnly(parent));
+                self.mark_style_dirty(parent);
+            }
+        }
         self.mutation_ver = self.mutation_ver.wrapping_add(1);
         self.record_mutation(DomMutation::CharacterData {
             target: id,
@@ -716,6 +1348,13 @@ impl Document {
         }
         self.mutation_ver = self.mutation_ver.wrapping_add(1);
         if !removed.is_empty() || !added.is_empty() {
+            self.record_style_inval(StyleInval::Tree(id));
+            if let Some(&t) = added.first() {
+                self.mark_style_dirty(t);
+                self.mark_layout_dirty(t);
+            }
+            self.mark_style_dirty(id);
+            self.mark_layout_dirty(id);
             self.record_mutation(DomMutation::ChildList {
                 target: id,
                 added,
@@ -731,7 +1370,12 @@ impl Document {
         for &c in &removed {
             self.nodes[c.0].parent = None;
         }
-        let frag = html::parse_fragment(markup);
+        let frag = match &self.nodes[id.0].kind {
+            NodeKind::Element(e) => {
+                html::parse_fragment_with_context(markup, &e.tag, e.ns.as_deref())
+            }
+            _ => html::parse_fragment(markup),
+        };
         let roots = frag.nodes[frag.root.0].children.clone();
         let mut added = Vec::with_capacity(roots.len());
         let prev_logging = self.mutation_logging;
@@ -745,6 +1389,13 @@ impl Document {
         self.mutation_logging = prev_logging;
         self.mutation_ver = self.mutation_ver.wrapping_add(1);
         if !removed.is_empty() || !added.is_empty() {
+            self.record_style_inval(StyleInval::Tree(id));
+            if let Some(&first) = added.first() {
+                self.mark_style_dirty(first);
+                self.mark_layout_dirty(first);
+            }
+            self.mark_style_dirty(id);
+            self.mark_layout_dirty(id);
             self.record_mutation(DomMutation::ChildList {
                 target: id,
                 added,
@@ -761,12 +1412,24 @@ impl Document {
                 self.create_element("div", Vec::new())
             }
             NodeKind::Element(e) => {
-                let nid = self.create_element(&e.tag, e.attrs.clone());
-                if let Some(dst) = self.elem_mut(nid) {
-                    dst.ns = e.ns.clone();
-                    dst.value = e.value.clone();
-                    dst.checked = e.checked;
-                }
+                let nid = if let Some(ns) = e.ns.as_deref() {
+                    let nid = self.create_element_ns(Some(ns), &e.tag);
+                    if let Some(dst) = self.elem_mut(nid) {
+                        dst.attrs = e.attrs.clone();
+                        dst.value = e.value.clone();
+                        dst.checked = e.checked;
+                    }
+                    self.sync_elem_atoms(nid);
+                    nid
+                } else {
+                    let nid = self.create_element(&e.tag, e.attrs.clone());
+                    if let Some(dst) = self.elem_mut(nid) {
+                        dst.value = e.value.clone();
+                        dst.checked = e.checked;
+                    }
+                    self.sync_elem_atoms(nid);
+                    nid
+                };
                 nid
             }
             NodeKind::Text(t) => self.create_text(t),
@@ -774,7 +1437,9 @@ impl Document {
         };
         for &c in &src.nodes[id.0].children {
             let child = self.import_subtree(src, c);
-            self.append_child(new_id, child);
+            self.nodes[child.0].parent = Some(new_id);
+            self.nodes[new_id.0].children.push(child);
+            self.nodes[new_id.0].dirty |= DIRTY_CHILD_STYLE | DIRTY_CHILD_LAYOUT;
         }
         new_id
     }
@@ -1804,6 +2469,20 @@ impl Document {
     }
 
     #[allow(dead_code)]
+    pub fn matches_compiled_with_bloom(
+        &self,
+        id: NodeId,
+        sel: &CompiledSelector,
+        state: &MatchState,
+        anc_bloom: u64,
+    ) -> bool {
+        if (sel.ancestor_bloom & anc_bloom) != sel.ancestor_bloom {
+            return false;
+        }
+        self.matches_compiled(id, sel, state)
+    }
+
+    #[allow(dead_code)]
     pub fn matches_compiled_depth(
         &self,
         id: NodeId,
@@ -2619,6 +3298,27 @@ impl Document {
                     }
                 }
             }
+            "host-context" => {
+                if self.nodes[id.0].shadow_root.is_none() || depth + 1 >= MAX_SEL_DEPTH {
+                    return false;
+                }
+                let Some(inner) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                let mut cur = Some(id);
+                let mut steps = 0usize;
+                while let Some(cand) = cur {
+                    if steps >= self.nodes.len() {
+                        break;
+                    }
+                    steps += 1;
+                    if self.matches_selector_with_state_depth(cand, inner, state, depth + 1) {
+                        return true;
+                    }
+                    cur = self.parent_or_shadow_host(cand);
+                }
+                false
+            }
             "open" => matches!(e.tag.as_str(), "details" | "dialog") && e.get_attr("open").is_some(),
             "defined" => !e.tag.contains('-'),
             "read-write" => self.is_read_write(id),
@@ -2727,6 +3427,9 @@ impl Document {
         if let Some(e) = self.elem_mut(id) {
             e.value = next_val;
         }
+        self.record_style_inval(StyleInval::SelfOnly(id));
+        self.mark_style_dirty(id);
+        self.mark_layout_dirty(id);
         self.mutation_ver = self.mutation_ver.wrapping_add(1);
     }
 
@@ -2785,8 +3488,14 @@ impl Document {
                 if let Some(oe) = self.elem_mut(other) {
                     oe.checked = false;
                 }
+                self.record_style_inval(StyleInval::SelfOnly(other));
+                self.mark_style_dirty(other);
+                self.mark_layout_dirty(other);
             }
         }
+        self.record_style_inval(StyleInval::SelfOnly(id));
+        self.mark_style_dirty(id);
+        self.mark_layout_dirty(id);
         self.mutation_ver = self.mutation_ver.wrapping_add(1);
     }
 
@@ -2818,10 +3527,14 @@ impl Document {
         if let Some(e) = self.elem_mut(sel_id) {
             e.value = val;
             e.selected_option = Some(oid);
-            self.mutation_ver = self.mutation_ver.wrapping_add(1);
-            return true;
+        } else {
+            return false;
         }
-        false
+        self.record_style_inval(StyleInval::SelfOnly(sel_id));
+        self.mark_style_dirty(sel_id);
+        self.mark_layout_dirty(sel_id);
+        self.mutation_ver = self.mutation_ver.wrapping_add(1);
+        true
     }
 
     pub fn set_select_value(&mut self, sel_id: NodeId, val: &str) -> bool {
@@ -2849,10 +3562,14 @@ impl Document {
         if let Some(e) = self.elem_mut(sel_id) {
             e.value = opt_val;
             e.selected_option = Some(oid);
-            self.mutation_ver = self.mutation_ver.wrapping_add(1);
-            return true;
+        } else {
+            return false;
         }
-        false
+        self.record_style_inval(StyleInval::SelfOnly(sel_id));
+        self.mark_style_dirty(sel_id);
+        self.mark_layout_dirty(sel_id);
+        self.mutation_ver = self.mutation_ver.wrapping_add(1);
+        true
     }
 
     pub fn selected_option_node(&self, sel_id: NodeId) -> Option<NodeId> {
@@ -3103,6 +3820,89 @@ pub struct CompiledSelector {
     pub parts: Vec<(Option<char>, SimpleCompound)>,
     pub key: SelectorKey,
     pub pseudo_el: Option<String>,
+    pub pseudo_arg: Option<String>,
+    pub ancestor_bloom: u64,
+    pub sel_flags: u16,
+}
+
+fn compute_selector_flags(parts: &[(Option<char>, SimpleCompound)], depth: usize) -> u16 {
+    if depth >= 8 {
+        return 0;
+    }
+    let mut flags = 0u16;
+    for (comb, comp) in parts {
+        if matches!(comb, Some('+' | '~')) {
+            flags |= SEL_FLAG_SIBLING;
+        }
+        for pseudo in &comp.pseudos {
+            let (name_raw, arg) = match pseudo.find('(') {
+                Some(pos) => (
+                    &pseudo[..pos],
+                    pseudo.strip_suffix(')').map(|s| &s[pos + 1..]),
+                ),
+                None => (pseudo.as_str(), None),
+            };
+            let pname = name_raw.to_ascii_lowercase();
+            match pname.as_str() {
+                "first-child"
+                | "last-child"
+                | "only-child"
+                | "first-of-type"
+                | "last-of-type"
+                | "only-of-type"
+                | "nth-child"
+                | "nth-last-child"
+                | "nth-of-type"
+                | "nth-last-of-type" => flags |= SEL_FLAG_POSITIONAL,
+                "has" => {
+                    flags |= SEL_FLAG_HAS;
+                    if let Some(inner) = arg.map(str::trim).filter(|s| !s.is_empty()) {
+                        for raw_rel in split_selector_list(inner) {
+                            let rel = raw_rel.trim();
+                            if rel.is_empty() {
+                                continue;
+                            }
+                            let anchored = format!(":scope {rel}");
+                            if let Some(chain) = parse_selector_chain(&anchored) {
+                                flags |= compute_selector_flags(&chain, depth + 1);
+                            }
+                        }
+                    }
+                }
+                "empty" => flags |= SEL_FLAG_EMPTY,
+                "hover" | "focus" | "active" | "focus-within" | "focus-visible" => {
+                    flags |= SEL_FLAG_STATE;
+                }
+                "host" | "host-context" => {
+                    flags |= SEL_FLAG_HOST;
+                    if let Some(inner) = arg.map(str::trim).filter(|s| !s.is_empty()) {
+                        for sub in split_selector_list(inner) {
+                            let t = sub.trim();
+                            if !t.is_empty() {
+                                if let Some(chain) = parse_selector_chain(t) {
+                                    flags |= compute_selector_flags(&chain, depth + 1);
+                                }
+                            }
+                        }
+                    }
+                }
+                "not" | "is" | "where" => {
+                    if let Some(inner) = arg.map(str::trim).filter(|s| !s.is_empty()) {
+                        for sub in split_selector_list(inner) {
+                            let t = sub.trim();
+                            if !t.is_empty() {
+                                if let Some(chain) = parse_selector_chain(t) {
+                                    flags |= compute_selector_flags(&chain, depth + 1);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    flags
 }
 
 #[allow(dead_code)]
@@ -3113,7 +3913,7 @@ pub fn compile_selector_list(sel_list: &str) -> Vec<CompiledSelector> {
         if raw.is_empty() {
             continue;
         }
-        let Some((base, pseudo_el)) = strip_compiled_pseudo_element(raw) else {
+        let Some((base, pseudo_el, pseudo_arg)) = strip_compiled_pseudo_element(raw) else {
             continue;
         };
         let Some(parts) = parse_selector_chain(base.trim()) else {
@@ -3135,18 +3935,50 @@ pub fn compile_selector_list(sel_list: &str) -> Vec<CompiledSelector> {
         } else {
             SelectorKey::Universal
         };
+        let mut ancestor_bloom = 0u64;
+        for k in 0..parts.len().saturating_sub(1) {
+            if matches!(parts[k + 1].0, Some(' ') | Some('>')) {
+                let comp = &parts[k].1;
+                if let Some(ref tag) = comp.tag {
+                    if tag != "*" && !tag.is_empty() {
+                        ancestor_bloom |= bloom_hash_feature(b'T', tag);
+                    }
+                }
+                if let Some(ref id) = comp.id {
+                    if !id.is_empty() {
+                        ancestor_bloom |= bloom_hash_feature(b'#', id);
+                    }
+                }
+                for cls in &comp.classes {
+                    if !cls.is_empty() {
+                        ancestor_bloom |= bloom_hash_feature(b'.', cls);
+                    }
+                }
+                for (attr_name, _, _, _) in &comp.attrs {
+                    if !attr_name.is_empty() {
+                        ancestor_bloom |= bloom_hash_feature(b'[', attr_name);
+                    }
+                }
+            }
+        }
+        let sel_flags = compute_selector_flags(&parts, 0);
         out.push(CompiledSelector {
             raw: raw.to_string(),
             parts,
             key,
             pseudo_el,
+            pseudo_arg,
+            ancestor_bloom,
+            sel_flags,
         });
     }
     out
 }
 
 #[allow(dead_code)]
-fn strip_compiled_pseudo_element(raw: &str) -> Option<(std::borrow::Cow<'_, str>, Option<String>)> {
+fn strip_compiled_pseudo_element(
+    raw: &str,
+) -> Option<(std::borrow::Cow<'_, str>, Option<String>, Option<String>)> {
     let bytes = raw.as_bytes();
     let mut quote: Option<u8> = None;
     let mut parens = 0i32;
@@ -3188,7 +4020,9 @@ fn strip_compiled_pseudo_element(raw: &str) -> Option<(std::borrow::Cow<'_, str>
                     if name.starts_with('-') {
                         return None;
                     }
+                    let mut pseudo_arg: Option<String> = None;
                     if end < bytes.len() && bytes[end] == b'(' {
+                        let arg_start = end + 1;
                         let mut depth = 1i32;
                         let mut pquote: Option<u8> = None;
                         end += 1;
@@ -3218,11 +4052,15 @@ fn strip_compiled_pseudo_element(raw: &str) -> Option<(std::borrow::Cow<'_, str>
                         if depth != 0 {
                             return None;
                         }
+                        let inner = raw[arg_start..end - 1].trim();
+                        if !inner.is_empty() {
+                            pseudo_arg = Some(inner.to_string());
+                        }
                     }
                     if end != bytes.len() {
                         return None;
                     }
-                    return Some((pseudo_el_base(&raw[..i]), Some(name)));
+                    return Some((pseudo_el_base(&raw[..i]), Some(name), pseudo_arg));
                 }
                 last_single_colon = Some(i);
             }
@@ -3237,10 +4075,14 @@ fn strip_compiled_pseudo_element(raw: &str) -> Option<(std::borrow::Cow<'_, str>
             || tail.eq_ignore_ascii_case("first-line")
             || tail.eq_ignore_ascii_case("first-letter")
         {
-            return Some((pseudo_el_base(&raw[..pos]), Some(tail.to_ascii_lowercase())));
+            return Some((
+                pseudo_el_base(&raw[..pos]),
+                Some(tail.to_ascii_lowercase()),
+                None,
+            ));
         }
     }
-    Some((std::borrow::Cow::Borrowed(raw), None))
+    Some((std::borrow::Cow::Borrowed(raw), None, None))
 }
 
 #[allow(dead_code)]
@@ -3905,7 +4747,7 @@ fn escape_html(s: &str, out: &mut String) {
     }
 }
 
-fn svg_tag_name(tag: &str) -> &str {
+pub(crate) fn svg_tag_name(tag: &str) -> &str {
     match tag {
         "lineargradient" => "linearGradient",
         "radialgradient" => "radialGradient",
@@ -3924,7 +4766,7 @@ fn svg_tag_name(tag: &str) -> &str {
     }
 }
 
-fn svg_attr_name(name: &str) -> &str {
+pub(crate) fn svg_attr_name(name: &str) -> &str {
     match name {
         "viewbox" => "viewBox",
         "preserveaspectratio" => "preserveAspectRatio",
@@ -4991,5 +5833,377 @@ mod tests {
                 "https://example.com/dark.css",
             ]
         );
+    }
+
+    #[test]
+    fn dom_gen2_atoms_dirty_bits_and_free_list() {
+        let mut doc = Document::new();
+        assert!(doc.full_restyle_needed);
+        assert_eq!(doc.atoms.as_str(AtomId::NONE), "");
+        assert_eq!(doc.atoms.intern(""), AtomId::NONE);
+
+        let div = doc.create_element(
+            "DIV",
+            vec![
+                ("id".into(), "hero".into()),
+                ("class".into(), "card primary".into()),
+                ("data-role".into(), "banner".into()),
+            ],
+        );
+        let div_atom = doc.atoms.get("div").unwrap();
+        assert_eq!(doc.atoms.intern_ascii_lower("Div"), div_atom);
+        assert_eq!(doc.atoms.as_str(div_atom), "div");
+        let hero_atom = doc.atoms.get("hero").unwrap();
+        let card_atom = doc.atoms.get("card").unwrap();
+        let primary_atom = doc.atoms.get("primary").unwrap();
+        {
+            let e = doc.elem(div).unwrap();
+            assert_eq!(e.tag_atom, div_atom);
+            assert_eq!(e.id_atom, Some(hero_atom));
+            assert_eq!(e.class_atoms, vec![card_atom, primary_atom]);
+            let expected_bloom = bloom_hash_feature(b'T', "div")
+                | bloom_hash_feature(b'#', "hero")
+                | bloom_hash_feature(b'.', "card")
+                | bloom_hash_feature(b'.', "primary")
+                | bloom_hash_feature(b'[', "id")
+                | bloom_hash_feature(b'[', "class")
+                | bloom_hash_feature(b'[', "data-role");
+            assert_eq!(e.elem_bloom, expected_bloom);
+        }
+        assert_eq!(
+            doc.nodes[div.0].dirty,
+            DIRTY_STYLE | DIRTY_LAYOUT | DIRTY_PAINT
+        );
+
+        let child = doc.create_element_ns(Some("http://www.w3.org/2000/svg"), "SVG");
+        assert_eq!(
+            doc.elem(child).unwrap().tag_atom,
+            doc.atoms.get("svg").unwrap()
+        );
+        let leaf = doc.create_element("span", Vec::new());
+        let txt = doc.create_text("");
+        doc.append_child(doc.root, div);
+        doc.append_child(div, child);
+        doc.append_child(child, leaf);
+        doc.append_child(leaf, txt);
+
+        let sr = doc.attach_shadow(div, true).unwrap();
+        let sh_inner = doc.create_element("b", Vec::new());
+        doc.append_child(sr, sh_inner);
+
+        doc.clear_style_dirty_all();
+        doc.clear_layout_dirty_all();
+        assert!(!doc.full_restyle_needed);
+        assert!(doc.pending_style_invals.is_empty());
+        assert_eq!(
+            doc.nodes[doc.root.0].dirty
+                & (DIRTY_STYLE | DIRTY_CHILD_STYLE | DIRTY_LAYOUT | DIRTY_CHILD_LAYOUT),
+            0
+        );
+
+        doc.add_class(leaf, "active");
+        assert_eq!(
+            doc.pending_style_invals,
+            vec![StyleInval::Class(leaf, "active".into())]
+        );
+        assert!(doc
+            .elem(leaf)
+            .unwrap()
+            .class_atoms
+            .contains(&doc.atoms.get("active").unwrap()));
+        assert_ne!(
+            doc.elem(leaf).unwrap().elem_bloom & bloom_hash_feature(b'.', "active"),
+            0
+        );
+        assert_ne!(doc.nodes[leaf.0].dirty & (DIRTY_STYLE | DIRTY_PAINT), 0);
+        assert_ne!(doc.nodes[child.0].dirty & DIRTY_CHILD_STYLE, 0);
+        assert_ne!(doc.nodes[div.0].dirty & DIRTY_CHILD_STYLE, 0);
+        assert_ne!(doc.nodes[doc.root.0].dirty & DIRTY_CHILD_STYLE, 0);
+
+        doc.clear_style_dirty_all();
+        doc.remove_class(leaf, "active");
+        assert_eq!(
+            doc.pending_style_invals,
+            vec![StyleInval::Class(leaf, "active".into())]
+        );
+        assert!(doc.elem(leaf).unwrap().class_atoms.is_empty());
+
+        doc.clear_style_dirty_all();
+        doc.set_attr(div, "class", "card accent");
+        assert_eq!(
+            doc.pending_style_invals,
+            vec![
+                StyleInval::Class(div, "primary".into()),
+                StyleInval::Class(div, "accent".into()),
+            ]
+        );
+
+        doc.clear_style_dirty_all();
+        doc.set_attr(div, "id", "next-hero");
+        assert_eq!(
+            doc.pending_style_invals,
+            vec![
+                StyleInval::Id(div, "hero".into()),
+                StyleInval::Id(div, "next-hero".into()),
+            ]
+        );
+        assert_eq!(doc.elem(div).unwrap().id_atom, doc.atoms.get("next-hero"));
+
+        doc.clear_style_dirty_all();
+        doc.set_attr(leaf, "style", "color: red");
+        assert_eq!(doc.pending_style_invals, vec![StyleInval::SelfOnly(leaf)]);
+
+        doc.clear_style_dirty_all();
+        doc.clear_layout_dirty_all();
+        doc.set_text_data(txt, "non-empty");
+        assert_eq!(doc.pending_style_invals, vec![StyleInval::SelfOnly(leaf)]);
+        assert_ne!(doc.nodes[txt.0].dirty & DIRTY_LAYOUT, 0);
+        assert_ne!(doc.nodes[leaf.0].dirty & (DIRTY_STYLE | DIRTY_CHILD_LAYOUT), 0);
+
+        doc.clear_style_dirty_all();
+        doc.mark_style_dirty(sh_inner);
+        assert_ne!(doc.nodes[sr.0].dirty & DIRTY_CHILD_STYLE, 0);
+        assert_ne!(doc.nodes[div.0].dirty & DIRTY_CHILD_STYLE, 0);
+        assert_ne!(doc.nodes[doc.root.0].dirty & DIRTY_CHILD_STYLE, 0);
+
+        doc.clear_style_dirty_all();
+        doc.clear_layout_dirty_all();
+        doc.mark_layout_dirty(sh_inner);
+        assert_ne!(doc.nodes[sh_inner.0].dirty & DIRTY_LAYOUT, 0);
+        assert_ne!(doc.nodes[sr.0].dirty & DIRTY_CHILD_LAYOUT, 0);
+        assert_ne!(doc.nodes[div.0].dirty & DIRTY_CHILD_LAYOUT, 0);
+        assert_ne!(doc.nodes[doc.root.0].dirty & DIRTY_CHILD_LAYOUT, 0);
+
+        doc.clear_style_dirty_all();
+        for i in 0..257 {
+            doc.record_style_inval(StyleInval::Class(leaf, format!("c{i}")));
+        }
+        assert!(doc.full_restyle_needed);
+        assert!(doc.pending_style_invals.is_empty());
+
+        let attached_recycled = doc.recycle_detached_subtree(child);
+        assert_eq!(attached_recycled, 0);
+        assert_eq!(doc.recycle_detached_subtree(doc.root), 0);
+
+        doc.remove_node(child);
+        assert!(doc.free_list.is_empty());
+        assert_eq!(doc.parent_of(leaf), Some(child));
+        doc.append_child(div, child);
+        assert_eq!(doc.parent_of(child), Some(div));
+
+        doc.remove_node(child);
+        let g_child_before = doc.node_generation(child);
+        let g_leaf_before = doc.node_generation(leaf);
+        let nodes_before = doc.nodes.len();
+        let recycled = doc.recycle_detached_subtree(child);
+        assert_eq!(recycled, 3);
+        assert_eq!(doc.node_generation(child), g_child_before + 1);
+        assert_eq!(doc.node_generation(leaf), g_leaf_before + 1);
+        assert_eq!(doc.free_list.len(), 3);
+        assert_eq!(doc.recycle_detached_subtree(child), 0);
+
+        let reused = doc.create_element("p", vec![("class".into(), "fresh".into())]);
+        assert_eq!(doc.nodes.len(), nodes_before);
+        assert!(reused == child || reused == leaf || reused == txt);
+        assert_eq!(doc.node_generation(reused), 1);
+        assert_eq!(doc.elem(reused).unwrap().tag, "p");
+        assert_eq!(
+            doc.elem(reused).unwrap().tag_atom,
+            doc.atoms.get("p").unwrap()
+        );
+        assert_eq!(
+            doc.nodes[reused.0].dirty,
+            DIRTY_STYLE | DIRTY_LAYOUT | DIRTY_PAINT
+        );
+    }
+
+    #[test]
+    fn compiled_selector_ancestor_bloom_and_flags() {
+        let doc = html::parse_html(
+            r##"<html><body>
+                <section id="wrap" class="outer" data-k="1">
+                    <div class="a">
+                        <span class="b"></span>
+                        <em id="target1" class="c"></em>
+                    </div>
+                </section>
+                <main>
+                    <div class="uncle"></div>
+                    <section class="parent">
+                        <em id="target2" class="leaf"></em>
+                    </section>
+                </main>
+            </body></html>"##,
+        );
+        let state = MatchState::default();
+        let wrap = doc.get_element_by_id("wrap").unwrap();
+        let t1 = doc.get_element_by_id("target1").unwrap();
+        let t2 = doc.get_element_by_id("target2").unwrap();
+
+        let anc_bloom_of = |mut id: NodeId| -> u64 {
+            let mut bits = 0u64;
+            while let Some(p) = doc.parent_of(id) {
+                if let Some(e) = doc.elem(p) {
+                    bits |= e.elem_bloom;
+                }
+                id = p;
+            }
+            bits
+        };
+
+        let s_ab_plus_c = &compile_selector_list("div.a > span.b + em.c")[0];
+        let exp_a = bloom_hash_feature(b'T', "div") | bloom_hash_feature(b'.', "a");
+        assert_eq!(s_ab_plus_c.ancestor_bloom, exp_a);
+        assert_eq!(s_ab_plus_c.sel_flags, SEL_FLAG_SIBLING);
+        assert!(doc.matches_compiled_with_bloom(t1, s_ab_plus_c, &state, anc_bloom_of(t1)));
+        assert!(!doc.matches_compiled_with_bloom(t1, s_ab_plus_c, &state, 0));
+
+        let s_desc = &compile_selector_list("section#wrap[data-k] em.c")[0];
+        let exp_wrap = bloom_hash_feature(b'T', "section")
+            | bloom_hash_feature(b'#', "wrap")
+            | bloom_hash_feature(b'[', "data-k");
+        assert_eq!(s_desc.ancestor_bloom, exp_wrap);
+        assert_eq!(s_desc.sel_flags, 0);
+        assert!(doc.matches_compiled_with_bloom(t1, s_desc, &state, anc_bloom_of(t1)));
+        assert!(!doc.matches_compiled_with_bloom(t1, s_desc, &state, anc_bloom_of(wrap)));
+
+        let s_uncle = &compile_selector_list("div.uncle + section.parent > em.leaf")[0];
+        let exp_parent = bloom_hash_feature(b'T', "section") | bloom_hash_feature(b'.', "parent");
+        assert_eq!(s_uncle.ancestor_bloom, exp_parent);
+        assert_eq!(s_uncle.sel_flags, SEL_FLAG_SIBLING);
+        let t2_anc = anc_bloom_of(t2);
+        assert!(doc.matches_compiled_with_bloom(t2, s_uncle, &state, t2_anc));
+        assert!(!doc.matches_compiled_with_bloom(t2, s_uncle, &state, 0));
+
+        assert_eq!(
+            compile_selector_list("li:nth-child(2n+1)")[0].sel_flags,
+            SEL_FLAG_POSITIONAL
+        );
+        assert_eq!(
+            compile_selector_list("li:first-child")[0].sel_flags,
+            SEL_FLAG_POSITIONAL
+        );
+        assert_eq!(
+            compile_selector_list("section:has(> .needle)")[0].sel_flags,
+            SEL_FLAG_HAS
+        );
+        assert_eq!(
+            compile_selector_list("div:empty")[0].sel_flags,
+            SEL_FLAG_EMPTY
+        );
+        assert_eq!(
+            compile_selector_list("a:hover")[0].sel_flags,
+            SEL_FLAG_STATE
+        );
+        assert_eq!(
+            compile_selector_list("input:focus-visible")[0].sel_flags,
+            SEL_FLAG_STATE
+        );
+        assert_eq!(
+            compile_selector_list("div:focus-within")[0].sel_flags,
+            SEL_FLAG_STATE
+        );
+        assert_eq!(
+            compile_selector_list(":host(.active)")[0].sel_flags,
+            SEL_FLAG_HOST
+        );
+        assert_eq!(
+            compile_selector_list(":host-context(.dark)")[0].sel_flags,
+            SEL_FLAG_HOST
+        );
+        assert_eq!(
+            compile_selector_list("li:first-child + li:hover:has(> span):empty")[0].sel_flags,
+            SEL_FLAG_SIBLING | SEL_FLAG_POSITIONAL | SEL_FLAG_STATE | SEL_FLAG_HAS | SEL_FLAG_EMPTY
+        );
+    }
+
+    #[test]
+    fn shadow_dom_v1_slots_host_context_slotted_and_part() {
+        let mut doc = html::parse_html(
+            r##"<html><body class="theme dark">
+                <div id="host" class="box">
+                    <h2 id="title" slot="header">Title</h2>
+                    <p id="body-p">Body</p>
+                    <span id="orphan" slot="missing">Ghost</span>
+                </div>
+                <div id="plain"></div>
+            </body></html>"##,
+        );
+        let host = doc.get_element_by_id("host").unwrap();
+        let plain = doc.get_element_by_id("plain").unwrap();
+        let title = doc.get_element_by_id("title").unwrap();
+        let body_p = doc.get_element_by_id("body-p").unwrap();
+        let orphan = doc.get_element_by_id("orphan").unwrap();
+        let text_child = doc.create_text("loose");
+        doc.append_child(host, text_child);
+
+        let sr = doc.attach_shadow(host, true).unwrap();
+        let slot_hdr = doc.create_element("slot", vec![("name".into(), "header".into())]);
+        let slot_hdr_dup = doc.create_element("slot", vec![("name".into(), "header".into())]);
+        let slot_def = doc.create_element("slot", Vec::new());
+        let slot_fb = doc.create_element("slot", vec![("name".into(), "footer".into())]);
+        let fb_span = doc.create_element("span", Vec::new());
+        doc.append_child(slot_fb, fb_span);
+        let part_btn = doc.create_element("button", vec![("part".into(), "btn primary".into())]);
+        doc.append_child(sr, slot_hdr);
+        doc.append_child(sr, slot_hdr_dup);
+        doc.append_child(sr, slot_def);
+        doc.append_child(sr, slot_fb);
+        doc.append_child(sr, part_btn);
+
+        assert_eq!(doc.assigned_slot(title), Some(slot_hdr));
+        assert_eq!(doc.assigned_slot(body_p), Some(slot_def));
+        assert_eq!(doc.assigned_slot(text_child), Some(slot_def));
+        assert_eq!(doc.assigned_slot(orphan), None);
+
+        assert_eq!(doc.assigned_nodes(slot_hdr, false), vec![title]);
+        assert_eq!(doc.assigned_nodes(slot_hdr_dup, false), Vec::<NodeId>::new());
+        let def_nodes = doc.assigned_nodes(slot_def, false);
+        assert!(def_nodes.contains(&body_p));
+        assert!(def_nodes.contains(&text_child));
+        assert_eq!(doc.assigned_elements(slot_def, false), vec![body_p]);
+
+        assert_eq!(doc.assigned_nodes(slot_fb, false), Vec::<NodeId>::new());
+        assert_eq!(doc.assigned_nodes(slot_fb, true), vec![fb_span]);
+        assert_eq!(doc.assigned_elements(slot_fb, true), vec![fb_span]);
+
+        let inner_host = doc.create_element("inner-card", Vec::new());
+        let outer_slot = doc.create_element("slot", vec![("name".into(), "nested".into())]);
+        let nested_item = doc.create_element("em", vec![("slot".into(), "nested".into())]);
+        doc.append_child(host, nested_item);
+        doc.append_child(inner_host, outer_slot);
+        doc.append_child(sr, inner_host);
+        let inner_sr = doc.attach_shadow(inner_host, true).unwrap();
+        let inner_slot = doc.create_element("slot", Vec::new());
+        doc.append_child(inner_sr, inner_slot);
+        assert_eq!(doc.assigned_nodes(inner_slot, false), vec![outer_slot]);
+        assert_eq!(doc.assigned_nodes(inner_slot, true), vec![nested_item]);
+        assert_eq!(doc.assigned_elements(inner_slot, true), vec![nested_item]);
+
+        assert!(doc.matches_selector(host, ":host-context(.dark)"));
+        assert!(doc.matches_selector(host, ":host-context(body.theme)"));
+        assert!(doc.matches_selector(host, ":host-context(.box)"));
+        assert!(!doc.matches_selector(host, ":host-context(.light)"));
+        assert!(!doc.matches_selector(plain, ":host-context(.dark)"));
+
+        let slotted = compile_selector_list(
+            "::slotted(.item), slot::slotted(span.lbl), my-card::part(btn primary), span::before",
+        );
+        assert_eq!(slotted.len(), 4);
+        assert_eq!(slotted[0].pseudo_el.as_deref(), Some("slotted"));
+        assert_eq!(slotted[0].pseudo_arg.as_deref(), Some(".item"));
+        assert_eq!(slotted[1].pseudo_el.as_deref(), Some("slotted"));
+        assert_eq!(slotted[1].pseudo_arg.as_deref(), Some("span.lbl"));
+        assert_eq!(slotted[2].pseudo_el.as_deref(), Some("part"));
+        assert_eq!(slotted[2].pseudo_arg.as_deref(), Some("btn primary"));
+        assert_eq!(slotted[3].pseudo_el.as_deref(), Some("before"));
+        assert_eq!(slotted[3].pseudo_arg, None);
+
+        assert!(doc.matches_part(part_btn, "btn"));
+        assert!(doc.matches_part(part_btn, "primary btn"));
+        assert!(!doc.matches_part(part_btn, "btn secondary"));
+        assert!(!doc.matches_part(part_btn, "BTN"));
+        assert!(!doc.matches_part(part_btn, "   "));
+        assert!(!doc.matches_part(plain, "btn"));
     }
 }
