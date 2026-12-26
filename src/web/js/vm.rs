@@ -1,10 +1,13 @@
 #![allow(dead_code)]
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::bytecode::{BytecodeChunk, ChunkPool, Op, UpvalueDesc};
 use super::gc::{GcClosure, GcHeap, GcKind, GcUpvalue, UpvalueLoc};
+use super::jit_x64::{
+    self, JitCode, JitEntryFn, JIT_DEOPT_SENTINEL, JIT_STEP_BUDGET, JIT_TIER_UP_THRESHOLD,
+};
 use super::value::{AtomId, GcRef, Value};
 
 const MAX_VM_FRAMES: usize = 64;
@@ -95,6 +98,80 @@ struct TryHandler {
     catch_ip: usize,
 }
 
+#[derive(Debug)]
+enum JitEntry {
+    Compiled(JitCode),
+    Unsupported,
+}
+
+#[derive(Debug)]
+struct JitCacheSlot {
+    code_len: usize,
+    consts_len: usize,
+    local_count: u16,
+    entry: JitEntry,
+}
+
+#[derive(Debug, Default)]
+struct JitCache {
+    entries: HashMap<u32, JitCacheSlot>,
+    pool_high_water: usize,
+}
+
+impl JitCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.pool_high_water = 0;
+    }
+
+    fn get_or_compile(
+        &mut self,
+        pool: &ChunkPool,
+        chunk_id: u32,
+        compiled_chunks: &mut u64,
+    ) -> Option<(JitEntryFn, usize, *const u64)> {
+        if pool.len() < self.pool_high_water {
+            self.entries.clear();
+        }
+        self.pool_high_water = pool.len();
+
+        let chunk = pool.get(chunk_id)?;
+        let stale = self.entries.get(&chunk_id).is_some_and(|slot| {
+            slot.code_len != chunk.code.len()
+                || slot.consts_len != chunk.consts.len()
+                || slot.local_count != chunk.local_count
+        });
+        if stale {
+            self.entries.remove(&chunk_id);
+        }
+
+        let slot = self.entries.entry(chunk_id).or_insert_with(|| {
+            let entry = match jit_x64::compile_chunk(chunk) {
+                Some(code) => {
+                    *compiled_chunks = compiled_chunks.saturating_add(1);
+                    JitEntry::Compiled(code)
+                }
+                None => JitEntry::Unsupported,
+            };
+            JitCacheSlot {
+                code_len: chunk.code.len(),
+                consts_len: chunk.consts.len(),
+                local_count: chunk.local_count,
+                entry,
+            }
+        });
+
+        match &slot.entry {
+            JitEntry::Compiled(code) => Some((
+                code.entry(),
+                code.local_count(),
+                chunk.consts.as_ptr().cast::<u64>(),
+            )),
+            JitEntry::Unsupported => None,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Vm {
     frames: Vec<CallFrame>,
@@ -103,6 +180,11 @@ pub struct Vm {
     try_stack: Vec<TryHandler>,
     step_count: u64,
     pending_budget_steps: usize,
+    jit_cache: JitCache,
+    jit_locals: Vec<u64>,
+    jit_compiled_chunks: u64,
+    jit_executions: u64,
+    jit_deopts: u64,
 }
 
 impl Vm {
@@ -113,6 +195,46 @@ impl Vm {
     #[inline]
     pub fn step_count(&self) -> u64 {
         self.step_count
+    }
+
+    #[inline]
+    pub fn jit_stats(&self) -> (u64, u64, u64) {
+        (
+            self.jit_compiled_chunks,
+            self.jit_executions,
+            self.jit_deopts,
+        )
+    }
+
+    pub fn clear_jit_cache(&mut self) {
+        self.jit_cache.clear();
+    }
+
+    fn run_jit_prepared(
+        &mut self,
+        entry_fn: JitEntryFn,
+        consts_ptr: *const u64,
+        host: &mut dyn VmHost,
+    ) -> Result<Option<Value>, VmError> {
+        let mut budget = JIT_STEP_BUDGET;
+        let ret_bits = unsafe { entry_fn(self.jit_locals.as_mut_ptr(), consts_ptr, &mut budget) };
+
+        let steps_used = JIT_STEP_BUDGET.saturating_sub(budget).max(1);
+        self.step_count = self.step_count.wrapping_add(steps_used);
+        let budget_charge = self
+            .pending_budget_steps
+            .saturating_add(steps_used as usize);
+        self.pending_budget_steps = 0;
+
+        if ret_bits == JIT_DEOPT_SENTINEL {
+            self.jit_deopts = self.jit_deopts.saturating_add(1);
+            host.check_budget(budget_charge)?;
+            return Ok(None);
+        }
+
+        host.check_budget(budget_charge)?;
+        self.jit_executions = self.jit_executions.saturating_add(1);
+        Ok(Some(jit_x64::value_from_bits(ret_bits)))
     }
 
     pub fn gc_safepoint(&self, heap: &mut GcHeap, pool: &ChunkPool) {
@@ -196,13 +318,30 @@ impl Vm {
                 "Maximum call stack size exceeded".into(),
             ));
         }
-        let (local_count, is_strict) = {
+        let (local_count, is_strict, hot_count) = {
             let chunk = pool
                 .get_mut(chunk_id)
                 .ok_or_else(|| VmError::Internal(format!("Invalid bytecode chunk id {chunk_id}")))?;
             chunk.hot_count = chunk.hot_count.saturating_add(1);
-            (chunk_local_slots(chunk), chunk.is_strict)
+            (chunk_local_slots(chunk), chunk.is_strict, chunk.hot_count)
         };
+
+        if hot_count >= JIT_TIER_UP_THRESHOLD {
+            if let Some((entry_fn, jit_locals_n, consts_ptr)) =
+                self.jit_cache
+                    .get_or_compile(pool, chunk_id, &mut self.jit_compiled_chunks)
+            {
+                let copy_n = args.len().min(jit_locals_n);
+                self.jit_locals.clear();
+                self.jit_locals
+                    .extend(args[..copy_n].iter().map(|v| v.raw_bits()));
+                self.jit_locals
+                    .resize(jit_locals_n, Value::UNDEFINED.raw_bits());
+                if let Some(val) = self.run_jit_prepared(entry_fn, consts_ptr, host)? {
+                    return Ok(val);
+                }
+            }
+        }
 
         let entry_frame_depth = self.frames.len();
         let entry_stack_len = self.stack.len();
@@ -966,6 +1105,7 @@ impl Vm {
                         try_vm!(
                             self.push_closure_call(
                                 pool,
+                                host,
                                 cl_ref,
                                 cl_chunk_id,
                                 this_val,
@@ -1106,6 +1246,7 @@ impl Vm {
                         try_vm!(
                             self.push_closure_call(
                                 pool,
+                                host,
                                 cl_ref,
                                 cl_chunk_id,
                                 this_val,
@@ -1185,6 +1326,7 @@ impl Vm {
                         try_vm!(
                             self.push_closure_call(
                                 pool,
+                                host,
                                 cl_ref,
                                 cl_chunk_id,
                                 this_val,
@@ -1285,6 +1427,7 @@ impl Vm {
     fn push_closure_call(
         &mut self,
         pool: &mut ChunkPool,
+        host: &mut dyn VmHost,
         cl_ref: GcRef,
         cl_chunk_id: u32,
         this_val: Value,
@@ -1297,13 +1440,35 @@ impl Vm {
                 "Maximum call stack size exceeded".into(),
             ));
         }
-        let (local_count, is_strict) = {
+        let (local_count, is_strict, hot_count) = {
             let chunk = pool.get_mut(cl_chunk_id).ok_or_else(|| {
                 VmError::Internal(format!("Invalid closure chunk id {cl_chunk_id}"))
             })?;
             chunk.hot_count = chunk.hot_count.saturating_add(1);
-            (chunk_local_slots(chunk), chunk.is_strict)
+            (chunk_local_slots(chunk), chunk.is_strict, chunk.hot_count)
         };
+
+        if hot_count >= JIT_TIER_UP_THRESHOLD {
+            if let Some((entry_fn, jit_locals_n, consts_ptr)) =
+                self.jit_cache
+                    .get_or_compile(pool, cl_chunk_id, &mut self.jit_compiled_chunks)
+            {
+                let copy_n = argc.min(jit_locals_n);
+                self.jit_locals.clear();
+                self.jit_locals.extend(
+                    self.stack[args_start..args_start + copy_n]
+                        .iter()
+                        .map(|v| v.raw_bits()),
+                );
+                self.jit_locals
+                    .resize(jit_locals_n, Value::UNDEFINED.raw_bits());
+                if let Some(val) = self.run_jit_prepared(entry_fn, consts_ptr, host)? {
+                    self.stack.truncate(call_base);
+                    self.stack.push(val);
+                    return Ok(());
+                }
+            }
+        }
 
         let copy_n = argc.min(local_count);
         if copy_n > 0 && args_start != call_base {

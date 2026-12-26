@@ -3,6 +3,7 @@ pub mod compiler;
 pub mod gc;
 pub mod ic;
 pub mod intl_win;
+pub mod jit_x64;
 pub mod shape;
 pub mod value;
 pub mod vm;
