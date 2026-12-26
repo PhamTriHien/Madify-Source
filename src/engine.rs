@@ -24,11 +24,13 @@ use crate::web::net::{
     ERR_DNS, ERR_TIMEOUT, ERR_TLS,
 };
 use crate::web::os_d2d;
+use crate::web::os_uia;
 use crate::web::paint::{
     compute_input_caret_xy, measure_input_caret_for_click, record_inspector_overlay_with_ime,
     record_page_v2, textarea_visual_line_bounds, textarea_visual_move_vert, FindOverlay,
     FontCache, InputCaret, InspectorOverlay, PaintOverlay, QuickTip,
 };
+use crate::web::sandbox::{SiteInstanceKey, SiteInstanceManager, SwHibernationTracker};
 use crate::web::security::{check_x_frame_options, CspDirective, CspPolicySet, RequestMode};
 use crate::web::sqlite_store::{CacheStorageDb, IndexedDbStore};
 use crate::web::url::{
@@ -75,7 +77,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, KillTimer,
     MoveWindow, PostMessageW, SetTimer, ShowWindow, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CONTEXTMENU, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CONTEXTMENU, WM_ERASEBKGND, WM_GETOBJECT, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_PAINT, WM_SETFOCUS, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_XBUTTONUP,
     WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
@@ -85,7 +88,7 @@ pub use crate::web::net::DlOp;
 
 pub const TIMER_LOOP_ID: usize = 6;
 const TICK_ENGINE_BUDGET_MS: u64 = 24;
-const PAGE_JS_EXEC_BUDGET_MS: u64 = 150;
+const PAGE_JS_EXEC_BUDGET_MS: u64 = 1000;
 const MAX_PAGE_STYLESHEETS: usize = 64;
 const MAX_SUBFRAME_STYLESHEETS: usize = 24;
 const MAX_PAGE_MODULES: usize = 96;
@@ -361,6 +364,8 @@ struct EngineEnvCore {
     next_reply_id: Cell<u64>,
     port_owners: RefCell<HashMap<u64, ((String, String), Option<u64>, bool)>>,
     port_initiators: RefCell<HashMap<u64, ((String, String), Option<u64>, bool)>>,
+    site_instances: RefCell<SiteInstanceManager>,
+    sw_hibernation: RefCell<SwHibernationTracker>,
     pending_net_events: RefCell<VecDeque<NetEvent>>,
     net_rx: RefCell<mpsc::Receiver<NetEvent>>,
     net_tx: mpsc::Sender<NetEvent>,
@@ -1352,7 +1357,7 @@ fn dispatch_port_disconnect_to_endpoint(
     } else if wk.1 == "__OFFSCREEN__" {
         let _ = with_offscreen(env, &wk.0, |eng| eng.dispatch_port_disconnect(port_id));
     } else {
-        let _ = with_bg(env, &wk.0, |bg| bg.dispatch_port_disconnect(port_id));
+        let _ = with_bg_if_live(env, &wk.0, |bg| bg.dispatch_port_disconnect(port_id));
     }
     None
 }
@@ -1388,7 +1393,7 @@ fn cleanup_tab_ext_state(env: &EnvCore, tab_id: u64) {
         out
     };
     for (pid, eid) in dead_ports {
-        let _ = with_bg(env, &eid, |bg| bg.dispatch_port_disconnect(pid));
+        let _ = with_bg_if_live(env, &eid, |bg| bg.dispatch_port_disconnect(pid));
         let _ = with_offscreen(env, &eid, |eng| eng.dispatch_port_disconnect(pid));
         notify_ext_pages_port_disconnect(env, &eid, pid, Some(tab_id), "ISOLATED");
     }
@@ -1447,7 +1452,7 @@ fn cleanup_subframe_ext_state(env: &EnvCore, tab_id: u64, node: NodeId, frame_id
     });
     let sf_wk = format!("__SF__:{frame_id}:ISOLATED");
     for (pid, eid) in dead_ports {
-        let _ = with_bg(env, &eid, |bg| bg.dispatch_port_disconnect(pid));
+        let _ = with_bg_if_live(env, &eid, |bg| bg.dispatch_port_disconnect(pid));
         let _ = with_offscreen(env, &eid, |eng| eng.dispatch_port_disconnect(pid));
         notify_ext_pages_port_disconnect(env, &eid, pid, Some(tab_id), &sf_wk);
     }
@@ -1837,6 +1842,7 @@ pub struct ViewHandle {
 impl ViewHandle {
     pub fn close(&self) {
         engine_bridge::remove_ui_tab(self.hwnd_raw);
+        os_uia::remove_uia_snapshot(self.hwnd_raw);
         let _ = self.worker_tx.send(WorkerCmd::ClosePage { hwnd_key: self.hwnd_raw });
         if self.hwnd_raw != 0 {
             unsafe {
@@ -2619,6 +2625,7 @@ impl PageState {
     fn on_root_scroll_changed(&mut self) {
         self.sync_bridge_scroll();
         self.sync_media_bounds();
+        self.publish_uia_snapshot();
         self.dispatch_window_event_all("scroll");
         self.flush_observers_and_outputs();
     }
@@ -3605,6 +3612,38 @@ impl PageState {
         PAGE_META.with(|m| {
             m.borrow_mut().insert(hwnd_key, (tab_id, ext_id));
         });
+        if !self.url.is_empty() {
+            if let Ok(mut sites) = self.env.site_instances.try_borrow_mut() {
+                let _ = sites.assign_tab(hwnd_key, &self.url);
+            }
+        }
+    }
+
+    fn publish_uia_snapshot(&self) {
+        let Some(ref root_box) = self.layout else { return };
+        let doc_ref = self.doc.borrow();
+        let fallback_title = if self.last_title.is_empty() {
+            doc_ref.title()
+        } else {
+            String::new()
+        };
+        let title = if self.last_title.is_empty() {
+            fallback_title.as_str()
+        } else {
+            self.last_title.as_str()
+        };
+        let snap = os_uia::build_uia_snapshot(
+            &doc_ref,
+            root_box,
+            title,
+            &self.url,
+            self.scroll_x,
+            self.scroll_y,
+            self.vw.max(1) as f32,
+            self.vh.max(1) as f32,
+            self.focused,
+        );
+        os_uia::update_uia_snapshot(self.hwnd_key, snap);
     }
 
     fn get_or_create_subframe_ext_world(&mut self, node: NodeId, ext_id: &str, world: &str) -> Option<&mut JsEngine> {
@@ -5039,6 +5078,7 @@ impl PageState {
                 return;
             }
             self.last_dom_ver = self.doc.borrow().mutation_ver;
+            self.publish_uia_snapshot();
             self.mark_dirty();
             return;
         }
@@ -5220,6 +5260,7 @@ impl PageState {
             ov.layout = r_root;
             self.reader_overlay = Some(ov);
         }
+        self.publish_uia_snapshot();
         self.mark_dirty();
     }
 
@@ -6290,6 +6331,11 @@ impl PageState {
             post(Ev::InstallCrx(cid));
             post(Ev::Loaded(self.tab_id, true, 0));
             return;
+        }
+        if !raw_url.is_empty() {
+            if let Ok(mut sites) = self.env.site_instances.try_borrow_mut() {
+                let _ = sites.assign_tab(self.hwnd_key, raw_url);
+            }
         }
         if !self.private {
             self.env.ext.clear_tab_dnr_state(self.tab_id);
@@ -7753,14 +7799,249 @@ fn flush_bg_outputs(env: &EnvCore, eid: &str, out: EngineOutputs) {
     }
 }
 
-fn with_bg<R>(env: &EnvCore, ext_id: &str, f: impl FnOnce(&mut JsEngine) -> R) -> Option<R> {
-    let (res, out) = {
+fn is_mv3_sw_ext(env: &EnvCore, ext_id: &str) -> bool {
+    let Some(meta) = env.ext.meta(ext_id) else {
+        return false;
+    };
+    let mv = meta
+        .manifest
+        .get("manifest_version")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if mv < 3 {
+        return false;
+    }
+    meta.manifest
+        .get("background")
+        .and_then(|b| b.get("service_worker"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn sync_sw_bg_ports(env: &EnvCore, ext_id: &str, live_ports: usize) {
+    let Ok(mut sw_hib) = env.sw_hibernation.try_borrow_mut() else {
+        return;
+    };
+    let Some(mut tracked) = sw_hib.state(ext_id).map(|s| s.active_ports) else {
+        return;
+    };
+    while tracked < live_ports {
+        sw_hib.inc_ports(ext_id);
+        tracked += 1;
+    }
+    while tracked > live_ports {
+        sw_hib.dec_ports(ext_id);
+        tracked -= 1;
+    }
+}
+
+fn ensure_bg_awake(env: &EnvCore, ext_id: &str) -> bool {
+    let already_live = env
+        .bg_engines
+        .try_borrow()
+        .is_ok_and(|bm| bm.contains_key(ext_id));
+    if already_live {
+        if let Ok(mut sw_hib) = env.sw_hibernation.try_borrow_mut() {
+            if sw_hib.state(ext_id).is_some() {
+                sw_hib.touch(ext_id, Instant::now());
+            }
+        }
+        return true;
+    }
+    let was_hibernated = env
+        .sw_hibernation
+        .try_borrow_mut()
+        .is_ok_and(|mut sw_hib| {
+            if sw_hib.is_hibernated(ext_id) {
+                sw_hib.touch(ext_id, Instant::now())
+            } else {
+                false
+            }
+        });
+    if !was_hibernated {
+        return false;
+    }
+    let Some(spec) = env.ext.bg_load_spec(ext_id) else {
+        if let Ok(mut sw_hib) = env.sw_hibernation.try_borrow_mut() {
+            sw_hib.unregister(ext_id);
+        }
+        return false;
+    };
+    let (eng, mg_opt, boot_out) = start_bg_worker(env, ext_id, spec, None);
+    let boot_ports = eng.ctx.ext_ports.len();
+    if let Some(mg) = mg_opt {
+        if let Ok(mut mm) = env.bg_modules.try_borrow_mut() {
+            mm.insert(ext_id.to_string(), mg);
+        }
+    }
+    if let Ok(mut bm) = env.bg_engines.try_borrow_mut() {
+        bm.insert(ext_id.to_string(), eng);
+    } else {
+        return false;
+    }
+    sync_sw_bg_ports(env, ext_id, boot_ports);
+    if !boot_out.cmds.is_empty()
+        || !boot_out.fetches.is_empty()
+        || !boot_out.msgs.is_empty()
+        || !boot_out.ws_cmds.is_empty()
+        || !boot_out.dyn_imps.is_empty()
+    {
+        flush_bg_outputs(env, ext_id, boot_out);
+    }
+    true
+}
+
+fn bg_has_active_work(env: &EnvCore, ext_id: &str, bg: &mut JsEngine) -> bool {
+    bg.drain_microtasks();
+    if bg.next_timer_deadline().is_some()
+        || !bg.ctx.ext_ports.is_empty()
+        || !bg.ctx.pending_host_rpcs.is_empty()
+        || !bg.ctx.pending_fetches.is_empty()
+        || !bg.ctx.host_cmds.is_empty()
+        || !bg.ctx.out_ext_msgs.is_empty()
+        || !bg.ctx.out_ws_cmds.is_empty()
+        || !bg.ctx.pending_mod_imports.is_empty()
+    {
+        return true;
+    }
+    if env
+        .bg_ws_txs
+        .try_borrow()
+        .is_ok_and(|ws| ws.keys().any(|(eid, _)| eid == ext_id))
+    {
+        return true;
+    }
+    if env.host_rpc_waiters.try_borrow().is_ok_and(|waiters| {
+        waiters
+            .values()
+            .any(|t| matches!(t, JsTarget::Background(eid) if eid == ext_id))
+    }) {
+        return true;
+    }
+    if env.pending_async_replies.try_borrow().is_ok_and(|replies| {
+        replies.values().any(|(tab, _, (eid, wk), _)| {
+            tab.is_none() && eid == ext_id && wk != "__OFFSCREEN__"
+        })
+    }) {
+        return true;
+    }
+    false
+}
+
+fn hibernate_idle_mv3_workers(env: &EnvCore, now: Instant) -> usize {
+    let live_port_counts: Vec<(String, usize)> = match env.bg_engines.try_borrow() {
+        Ok(bm) => bm
+            .iter()
+            .map(|(eid, bg)| (eid.clone(), bg.ctx.ext_ports.len()))
+            .collect(),
+        Err(_) => return 0,
+    };
+    for (eid, lp) in live_port_counts {
+        sync_sw_bg_ports(env, &eid, lp);
+    }
+    let candidates = match env.sw_hibernation.try_borrow_mut() {
+        Ok(mut sw_hib) => sw_hib.collect_idle_to_hibernate(now),
+        Err(_) => return 0,
+    };
+    if candidates.is_empty() {
+        return 0;
+    }
+    let mut hibernated = 0usize;
+    for ext_id in candidates {
+        let (keep_awake, pending_out) = {
+            let Ok(mut bm) = env.bg_engines.try_borrow_mut() else {
+                continue;
+            };
+            match bm.get_mut(&ext_id) {
+                Some(bg) => {
+                    let active = bg_has_active_work(env, &ext_id, bg);
+                    let out = if active
+                        && (!bg.ctx.host_cmds.is_empty()
+                            || !bg.ctx.out_ext_msgs.is_empty()
+                            || !bg.ctx.pending_fetches.is_empty()
+                            || !bg.ctx.out_ws_cmds.is_empty()
+                            || !bg.ctx.pending_mod_imports.is_empty())
+                    {
+                        Some(drain_engine_outputs(bg))
+                    } else {
+                        None
+                    };
+                    (active, out)
+                }
+                None => continue,
+            }
+        };
+        if keep_awake {
+            if let Ok(mut sw_hib) = env.sw_hibernation.try_borrow_mut() {
+                sw_hib.touch(&ext_id, now);
+            }
+            if let Some(out) = pending_out {
+                flush_bg_outputs(env, &ext_id, out);
+            }
+            continue;
+        }
+        let removed_eng = env
+            .bg_engines
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut bm| bm.remove(&ext_id));
+        if let Ok(mut mm) = env.bg_modules.try_borrow_mut() {
+            mm.remove(&ext_id);
+        }
+        if let Some(eng) = removed_eng {
+            drop(eng);
+            hibernated += 1;
+        }
+    }
+    hibernated
+}
+
+fn record_tab_site_crash(env: &EnvCore, hwnd_key: isize, fallback_url: Option<&str>) -> usize {
+    let Ok(mut sites) = env.site_instances.try_borrow_mut() else {
+        return 0;
+    };
+    let site_key = sites
+        .site_for_tab(hwnd_key)
+        .cloned()
+        .or_else(|| fallback_url.filter(|u| !u.is_empty()).map(SiteInstanceKey::from_url));
+    let Some(site_key) = site_key else {
+        return 0;
+    };
+    sites.record_site_crash(&site_key)
+}
+
+fn with_bg_if_live<R>(env: &EnvCore, ext_id: &str, f: impl FnOnce(&mut JsEngine) -> R) -> Option<R> {
+    let (res, out, live_ports) = {
         let mut bm = env.bg_engines.try_borrow_mut().ok()?;
         let bg = bm.get_mut(ext_id)?;
         let r = f(bg);
         let o = drain_engine_outputs(bg);
-        (r, o)
+        let lp = bg.ctx.ext_ports.len();
+        (r, o, lp)
     };
+    if let Ok(mut sw_hib) = env.sw_hibernation.try_borrow_mut() {
+        if sw_hib.state(ext_id).is_some() {
+            sw_hib.touch(ext_id, Instant::now());
+        }
+    }
+    sync_sw_bg_ports(env, ext_id, live_ports);
+    flush_bg_outputs(env, ext_id, out);
+    Some(res)
+}
+
+fn with_bg<R>(env: &EnvCore, ext_id: &str, f: impl FnOnce(&mut JsEngine) -> R) -> Option<R> {
+    if !ensure_bg_awake(env, ext_id) {
+        return None;
+    }
+    let (res, out, live_ports) = {
+        let mut bm = env.bg_engines.try_borrow_mut().ok()?;
+        let bg = bm.get_mut(ext_id)?;
+        let r = f(bg);
+        let o = drain_engine_outputs(bg);
+        let lp = bg.ctx.ext_ports.len();
+        (r, o, lp)
+    };
+    sync_sw_bg_ports(env, ext_id, live_ports);
     flush_bg_outputs(env, ext_id, out);
     Some(res)
 }
@@ -8018,7 +8299,7 @@ fn close_offscreen_local(env: &EnvCore, ext_id: &str, reply_id: u64) {
     };
     if !dead_ports.is_empty() {
         for pid in dead_ports {
-            let _ = with_bg(env, ext_id, |bg| bg.dispatch_port_disconnect(pid));
+            let _ = with_bg_if_live(env, ext_id, |bg| bg.dispatch_port_disconnect(pid));
             notify_ext_pages_port_disconnect(env, ext_id, pid, None, "__OFFSCREEN__");
         }
     }
@@ -9694,7 +9975,7 @@ fn route_ext_messages_inner(
                 } else {
                     if !pages_only {
                         if from_tab.is_some() || from_offscreen {
-                            let _ = with_bg(env, &ext_id, |bg| bg.dispatch_port_disconnect(port_id));
+                            let _ = with_bg_if_live(env, &ext_id, |bg| bg.dispatch_port_disconnect(port_id));
                         }
                         if !from_offscreen {
                             let _ = with_offscreen(env, &ext_id, |eng| eng.dispatch_port_disconnect(port_id));
@@ -9907,10 +10188,18 @@ pub fn broadcast_storage_changed(ext_id: &str, area: &str, changes: &Value) {
 }
 
 fn broadcast_bg_event(env: &EnvCore, event: &str, args: Vec<Value>) {
-    let bg_ids: Vec<String> = match env.bg_engines.try_borrow() {
+    let mut bg_ids: Vec<String> = match env.bg_engines.try_borrow() {
         Ok(bm) => bm.keys().cloned().collect(),
         Err(_) => return,
     };
+    if let Ok(sw_hib) = env.sw_hibernation.try_borrow() {
+        for eid in env.ext.ext_ids_enabled() {
+            if sw_hib.is_hibernated(&eid) && !bg_ids.contains(&eid) {
+                bg_ids.push(eid);
+            }
+        }
+    }
+    bg_ids.sort();
     for eid in bg_ids {
         let _ = with_bg(env, &eid, |bg| bg.dispatch_ext_event(event, args.clone()));
     }
@@ -10129,20 +10418,44 @@ fn sync_exts_local(env: &EnvCore, want: Vec<(String, PathBuf, bool, bool)>) {
     {
         let mut bg_map = env.bg_engines.borrow_mut();
         let mut mod_map = env.bg_modules.borrow_mut();
+        let mut sw_hib = env.sw_hibernation.borrow_mut();
+        let removed_ids: Vec<String> = bg_map
+            .keys()
+            .filter(|id| !enabled.contains(*id))
+            .cloned()
+            .collect();
         bg_map.retain(|id, _| enabled.contains(id));
         mod_map.retain(|id, _| enabled.contains(id));
+        for id in &removed_ids {
+            sw_hib.unregister(id);
+        }
+        for (id, _, on, gone) in &want {
+            if *gone || !*on {
+                sw_hib.unregister(id);
+            }
+        }
         for id in enabled_sorted {
-            if !bg_map.contains_key(&id) {
+            let already_live = bg_map.contains_key(&id);
+            let already_hibernated = sw_hib.is_hibernated(&id);
+            if !already_live && (!already_hibernated || event_map.contains_key(&id)) {
                 if let Some(spec) = env.ext.bg_load_spec(&id) {
+                    let is_mv3_sw = spec.is_sw && is_mv3_sw_ext(env, &id);
                     let lifecycle = event_map
                         .get(&id)
                         .map(|(r, p)| (r.as_str(), p.as_deref()));
                     let (eng, mg_opt, out) = start_bg_worker(env, &id, spec, lifecycle);
+                    let boot_ports = eng.ctx.ext_ports.len();
                     pending_side_effects.push((id.clone(), out));
                     if let Some(mg) = mg_opt {
                         mod_map.insert(id.clone(), mg);
                     }
-                    bg_map.insert(id, eng);
+                    bg_map.insert(id.clone(), eng);
+                    if is_mv3_sw {
+                        sw_hib.register(&id, Instant::now());
+                        for _ in 0..boot_ports {
+                            sw_hib.inc_ports(&id);
+                        }
+                    }
                 }
             }
         }
@@ -10216,6 +10529,7 @@ fn reload_ext_local(env: &EnvCore, id: String, dir: &Path, on: bool, quiet: bool
     if ok {
         env.bg_engines.borrow_mut().remove(&id);
         env.bg_modules.borrow_mut().remove(&id);
+        env.sw_hibernation.borrow_mut().unregister(&id);
         env.bg_ws_txs.borrow_mut().retain(|(eid, _), _| eid != &id);
         env.offscreen_engines.borrow_mut().remove(&id);
         env.offscreen_modules.borrow_mut().remove(&id);
@@ -10252,14 +10566,20 @@ fn reload_ext_local(env: &EnvCore, id: String, dir: &Path, on: bool, quiet: bool
         });
         if on {
             if let Some(spec) = env.ext.bg_load_spec(&id) {
+                let is_mv3_sw = spec.is_sw && is_mv3_sw_ext(env, &id);
                 let lifecycle = ev_opt
                     .as_ref()
                     .map(|(r, p)| (r.as_str(), p.as_deref()));
                 let (eng, mg_opt, out) = start_bg_worker(env, &id, spec, lifecycle);
+                let boot_ports = eng.ctx.ext_ports.len();
                 if let Some(mg) = mg_opt {
                     env.bg_modules.borrow_mut().insert(id.clone(), mg);
                 }
                 env.bg_engines.borrow_mut().insert(id.clone(), eng);
+                if is_mv3_sw {
+                    env.sw_hibernation.borrow_mut().register(&id, Instant::now());
+                    sync_sw_bg_ports(env, &id, boot_ports);
+                }
                 flush_bg_outputs(env, &id, out);
             }
         }
@@ -10471,7 +10791,8 @@ pub fn shutdown() {
 
 fn clear_local_engine_state() {
     PAGES.with(|m| {
-        for p in m.borrow().values() {
+        for (&hwnd_key, p) in m.borrow().iter() {
+            os_uia::remove_uia_snapshot(hwnd_key);
             if let Ok(mut st) = p.try_borrow_mut() {
                 st.clear_published_blobs();
                 st.media_nodes.clear();
@@ -10501,6 +10822,8 @@ fn clear_local_engine_state() {
             env.pending_async_replies.borrow_mut().clear();
             env.port_owners.borrow_mut().clear();
             env.port_initiators.borrow_mut().clear();
+            *env.site_instances.borrow_mut() = SiteInstanceManager::default();
+            *env.sw_hibernation.borrow_mut() = SwHibernationTracker::default();
             env.pending_net_events.borrow_mut().clear();
         }
         *e.borrow_mut() = None;
@@ -10779,7 +11102,17 @@ fn create_page_local(
 fn close_page_local(hwnd_key: isize) {
     let page_opt = PAGES.with(|p| p.borrow_mut().remove(&hwnd_key));
     PAGE_META.with(|p| { p.borrow_mut().remove(&hwnd_key); });
-    let Some(state) = page_opt else { return };
+    os_uia::remove_uia_snapshot(hwnd_key);
+    let Some(state) = page_opt else {
+        ACTIVE_ENV.with(|e| {
+            if let Some(env) = e.borrow().as_ref() {
+                if let Ok(mut sites) = env.site_instances.try_borrow_mut() {
+                    sites.remove_tab(hwnd_key);
+                }
+            }
+        });
+        return;
+    };
     let (env, tab_id, burn, jar, ls, ss, had_audio, had_fs) = {
         let mut st = state.borrow_mut();
         st.clear_published_blobs();
@@ -10813,6 +11146,9 @@ fn close_page_local(hwnd_key: isize) {
     if burn {
         jar.clear();
         ls.clear();
+    }
+    if let Ok(mut sites) = env.site_instances.try_borrow_mut() {
+        sites.remove_tab(hwnd_key);
     }
     env.ext.clear_tab_action_state(tab_id);
     env.ext.clear_tab_dnr_state(tab_id);
@@ -10909,6 +11245,8 @@ fn run_engine_worker_loop(
         next_reply_id: Cell::new(1),
         port_owners: RefCell::new(HashMap::new()),
         port_initiators: RefCell::new(HashMap::new()),
+        site_instances: RefCell::new(SiteInstanceManager::default()),
+        sw_hibernation: RefCell::new(SwHibernationTracker::default()),
         pending_net_events: RefCell::new(VecDeque::new()),
         net_rx: RefCell::new(net_rx),
         net_tx,
@@ -10970,10 +11308,22 @@ fn run_engine_worker_loop(
                     last_mem_refresh = Instant::now();
                 }
                 WorkerCmd::Input { hwnd_key, ev } => {
-                    handle_worker_input(&env, hwnd_key, ev);
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        handle_worker_input(&env, hwnd_key, ev);
+                    }))
+                    .is_err()
+                    {
+                        record_tab_site_crash(&env, hwnd_key, None);
+                    }
                 }
                 WorkerCmd::PageOp { hwnd_key, cmd } => {
-                    handle_page_cmd(&env, hwnd_key, cmd);
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        handle_page_cmd(&env, hwnd_key, cmd);
+                    }))
+                    .is_err()
+                    {
+                        record_tab_site_crash(&env, hwnd_key, None);
+                    }
                 }
                 WorkerCmd::MediaSnaps { hwnd_key, snaps } => {
                     if let Some(p) = PAGES.with(|m| m.borrow().get(&hwnd_key).cloned()) {
@@ -11153,8 +11503,14 @@ fn tick_engine_local() {
             NetEvent::PageLoaded { tab_id, seq, url, result, preparsed } => {
                 if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
                     if let Ok(mut st) = p.try_borrow_mut() {
-                        st.on_page_loaded(seq, url, result, preparsed);
                         let h = st.hwnd_key;
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            st.on_page_loaded(seq, url, result, preparsed);
+                        }))
+                        .is_err()
+                        {
+                            record_tab_site_crash(&env, h, Some(&st.url));
+                        }
                         dirty_relayout_hwnds.retain(|&x| x != h);
                         dirty_hash_hwnds.retain(|&x| x != h);
                     }
@@ -11858,9 +12214,18 @@ fn tick_engine_local() {
         for eid in bg_ids {
             let out_opt = {
                 let Ok(mut bm) = env.bg_engines.try_borrow_mut() else { continue };
-                bm.get_mut(&eid).and_then(|bg| bg.tick_timers(now).then(|| drain_engine_outputs(bg)))
+                bm.get_mut(&eid).and_then(|bg| {
+                    bg.tick_timers(now)
+                        .then(|| (drain_engine_outputs(bg), bg.ctx.ext_ports.len()))
+                })
             };
-            if let Some(out) = out_opt {
+            if let Some((out, live_ports)) = out_opt {
+                if let Ok(mut sw_hib) = env.sw_hibernation.try_borrow_mut() {
+                    if sw_hib.state(&eid).is_some() {
+                        sw_hib.touch(&eid, now);
+                    }
+                }
+                sync_sw_bg_ports(&env, &eid, live_ports);
                 flush_bg_outputs(&env, &eid, out);
             }
         }
@@ -11879,6 +12244,7 @@ fn tick_engine_local() {
             dispatch_ext_event_to_ext(&env, &eid, "alarms.onAlarm", vec![alarm]);
         }
         drain_deferred_ext_msgs_global(&env);
+        let _ = hibernate_idle_mv3_workers(&env, Instant::now());
     }
 
     for hwnd_raw in dirty_relayout_hwnds {
@@ -16683,6 +17049,11 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
 pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let key = hwnd.0 as isize;
     match msg {
+        WM_GETOBJECT => {
+            if let Some(res) = os_uia::handle_wm_getobject(hwnd, wp, lp) {
+                return res;
+            }
+        }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -17403,6 +17774,8 @@ mod tests {
             next_reply_id: Cell::new(1),
             port_owners: RefCell::new(HashMap::new()),
             port_initiators: RefCell::new(HashMap::new()),
+            site_instances: RefCell::new(SiteInstanceManager::default()),
+            sw_hibernation: RefCell::new(SwHibernationTracker::default()),
             pending_net_events: RefCell::new(VecDeque::new()),
             net_rx: RefCell::new(net_rx),
             net_tx,
@@ -17574,6 +17947,8 @@ mod tests {
             next_reply_id: Cell::new(1),
             port_owners: RefCell::new(HashMap::new()),
             port_initiators: RefCell::new(HashMap::new()),
+            site_instances: RefCell::new(SiteInstanceManager::default()),
+            sw_hibernation: RefCell::new(SwHibernationTracker::default()),
             pending_net_events: RefCell::new(VecDeque::new()),
             net_rx: RefCell::new(net_rx),
             net_tx,
@@ -20369,6 +20744,255 @@ mod tests {
         );
         assert!(env.host_rpc_waiters.borrow().contains_key(&9731));
 
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn phase5b_engine_uia_site_isolation_and_mv3_sw_hibernation() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "madify_phase5b_engine_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let mv3_dir = tmp_root.join("ext_mv3");
+        let mv2_dir = tmp_root.join("ext_mv2");
+        std::fs::create_dir_all(&mv3_dir).unwrap();
+        std::fs::create_dir_all(&mv2_dir).unwrap();
+        std::fs::write(
+            mv3_dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Phase5bSw","version":"1.0","background":{"service_worker":"sw.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            mv3_dir.join("sw.js"),
+            concat!(
+                "globalThis.bootCount = (globalThis.bootCount || 0) + 1;\n",
+                "chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {",
+                "  if (msg && msg.ping) { sendResponse({ pong: msg.ping + 1, woke: true }); }",
+                "});\n",
+                "chrome.runtime.onConnect.addListener(port => { globalThis.lastPort = port.name; });\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            mv2_dir.join("manifest.json"),
+            r#"{"manifest_version":2,"name":"Phase5bMv2","version":"1.0","background":{"scripts":["bg.js"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(mv2_dir.join("bg.js"), "globalThis.mv2Alive = true;").unwrap();
+
+        let env = make_test_env(&tmp_root);
+        ACTIVE_ENV.with(|s| *s.borrow_mut() = Some(env.clone()));
+
+        let hwnd_gh: isize = 9501;
+        let hwnd_ex: isize = 9502;
+        let hwnd_gh_api: isize = 9503;
+        let page_gh = make_test_page(&env, 9501, hwnd_gh, "about:blank", "");
+        let page_ex = make_test_page(&env, 9502, hwnd_ex, "about:blank", "");
+        let page_gh_api = make_test_page(&env, 9503, hwnd_gh_api, "about:blank", "");
+        PAGES.with(|m| {
+            let mut map = m.borrow_mut();
+            map.insert(hwnd_gh, page_gh.clone());
+            map.insert(hwnd_ex, page_ex.clone());
+            map.insert(hwnd_gh_api, page_gh_api.clone());
+        });
+
+        let gh_html = concat!(
+            "<!doctype html><html><head><title>Madify UIA Live</title></head>",
+            "<body style=\"margin:0;\">",
+            "<h1 id=\"hdr\">Live Accessibility Tree</h1>",
+            "<a id=\"docs-link\" href=\"https://example.com/docs\">Documentation</a>",
+            "<button id=\"run-btn\">Run Action</button>",
+            "<input id=\"query-box\" type=\"text\" aria-label=\"Search\" value=\"phase5b\" />",
+            "</body></html>"
+        );
+        let mk_resp = |final_url: &str, body: &str| HttpResponse {
+            final_url: final_url.to_string(),
+            status: 200,
+            status_text: "OK".into(),
+            headers: Vec::new(),
+            content_type: "text/html; charset=utf-8".into(),
+            content_disposition: String::new(),
+            content_length: Some(body.len() as u64),
+            content_range: String::new(),
+            redirected: false,
+            body: body.as_bytes().to_vec(),
+        };
+
+        {
+            let mut st = page_gh.borrow_mut();
+            let seq = st.nav_seq;
+            st.on_page_loaded(
+                seq,
+                "https://github.com/madriztra/Madify".into(),
+                Ok(mk_resp("https://github.com/madriztra/Madify", gh_html)),
+                None,
+            );
+        }
+        {
+            let mut st = page_ex.borrow_mut();
+            let seq = st.nav_seq;
+            st.on_page_loaded(
+                seq,
+                "https://example.com/index.html".into(),
+                Ok(mk_resp(
+                    "https://example.com/index.html",
+                    "<!doctype html><html><head><title>Example</title></head><body><p>Hello</p></body></html>",
+                )),
+                None,
+            );
+        }
+        {
+            let mut st = page_gh_api.borrow_mut();
+            let seq = st.nav_seq;
+            st.on_page_loaded(
+                seq,
+                "https://api.github.com/repos".into(),
+                Ok(mk_resp(
+                    "https://api.github.com/repos",
+                    "<!doctype html><html><head><title>API</title></head><body><p>Repos</p></body></html>",
+                )),
+                None,
+            );
+        }
+
+        // 1. Verify cross-origin site isolation, same-site grouping, and crash isolation.
+        let (gh_site, ex_site) = {
+            let sites = env.site_instances.borrow();
+            assert_eq!(sites.instance_count(), 2);
+            assert_eq!(sites.tab_count(), 3);
+            let k_gh = sites.site_for_tab(hwnd_gh).expect("github site").clone();
+            let k_ex = sites.site_for_tab(hwnd_ex).expect("example site").clone();
+            let k_api = sites.site_for_tab(hwnd_gh_api).expect("api.github site").clone();
+            assert_eq!(k_gh, k_api);
+            assert_ne!(k_gh, k_ex);
+            assert_eq!(k_gh.site, "github.com");
+            assert_eq!(k_ex.site, "example.com");
+            (k_gh, k_ex)
+        };
+        assert_eq!(record_tab_site_crash(&env, hwnd_gh, None), 1);
+        {
+            let sites = env.site_instances.borrow();
+            assert_eq!(sites.get_instance(&gh_site).unwrap().crash_count, 1);
+            assert_eq!(sites.get_instance(&ex_site).unwrap().crash_count, 0);
+        }
+
+        // 2. Verify live UIA snapshot published from real HTML + Layout.
+        let snap = os_uia::get_uia_snapshot(hwnd_gh).expect("UIA snapshot for github tab");
+        assert_eq!(snap.title, "Madify UIA Live");
+        assert_eq!(snap.url, "https://github.com/madriztra/Madify");
+        assert_eq!(snap.nodes[0].control_type_id, os_uia::UiaRole::Document.control_type_id());
+        assert!(snap
+            .nodes
+            .iter()
+            .any(|n| n.heading_level == Some(1) && n.name.contains("Live Accessibility Tree")));
+        assert!(snap
+            .nodes
+            .iter()
+            .any(|n| n.control_type_id == os_uia::UiaRole::Hyperlink.control_type_id()
+                && n.automation_id == "docs-link"));
+        assert!(snap
+            .nodes
+            .iter()
+            .any(|n| n.control_type_id == os_uia::UiaRole::Button.control_type_id()
+                && n.automation_id == "run-btn"));
+        assert!(snap
+            .nodes
+            .iter()
+            .any(|n| n.control_type_id == os_uia::UiaRole::Edit.control_type_id()
+                && n.automation_id == "query-box"
+                && n.value.as_deref() == Some("phase5b")));
+
+        // Verify clean teardown removes UIA snapshots and site instances.
+        close_page_local(hwnd_gh);
+        assert!(os_uia::get_uia_snapshot(hwnd_gh).is_none());
+        assert!(env.site_instances.borrow().site_for_tab(hwnd_gh).is_none());
+        assert_eq!(env.site_instances.borrow().instance_count(), 2);
+        close_page_local(hwnd_gh_api);
+        assert!(os_uia::get_uia_snapshot(hwnd_gh_api).is_none());
+        assert_eq!(env.site_instances.borrow().instance_count(), 1);
+        close_page_local(hwnd_ex);
+        assert!(os_uia::get_uia_snapshot(hwnd_ex).is_none());
+        assert_eq!(env.site_instances.borrow().instance_count(), 0);
+        assert_eq!(env.site_instances.borrow().tab_count(), 0);
+
+        // 3. Verify MV3 SW 30s idle hibernation, port/timer keepalive, and transparent revival.
+        sync_exts_local(
+            &env,
+            vec![
+                ("ext_mv3".into(), mv3_dir.clone(), true, false),
+                ("ext_mv2".into(), mv2_dir.clone(), true, false),
+            ],
+        );
+        assert!(env.bg_engines.borrow().contains_key("ext_mv3"));
+        assert!(env.bg_engines.borrow().contains_key("ext_mv2"));
+        assert!(env.sw_hibernation.borrow().state("ext_mv3").is_some());
+        assert!(env.sw_hibernation.borrow().state("ext_mv2").is_none());
+
+        let t0 = Instant::now();
+        assert_eq!(hibernate_idle_mv3_workers(&env, t0 + Duration::from_secs(10)), 0);
+        assert!(env.bg_engines.borrow().contains_key("ext_mv3"));
+
+        assert_eq!(hibernate_idle_mv3_workers(&env, t0 + Duration::from_secs(35)), 1);
+        assert!(!env.bg_engines.borrow().contains_key("ext_mv3"));
+        assert!(env.bg_engines.borrow().contains_key("ext_mv2"));
+        assert!(env.sw_hibernation.borrow().is_hibernated("ext_mv3"));
+        assert_eq!(env.sw_hibernation.borrow().stats("ext_mv3"), Some((true, 1, 0)));
+
+        // Subsequent message from an extension popup transparently revives the hibernated MV3 SW.
+        let hwnd_pop: isize = 9510;
+        let popup = make_test_page(
+            &env,
+            9510,
+            hwnd_pop,
+            "chrome-extension://ext_mv3/popup.html",
+            "<html><body>popup</body></html>",
+        );
+        PAGES.with(|m| { m.borrow_mut().insert(hwnd_pop, popup.clone()); });
+        PAGE_META.with(|m| {
+            m.borrow_mut().insert(hwnd_pop, (9510, Some("ext_mv3".to_string())));
+        });
+        {
+            let mut st = popup.borrow_mut();
+            st.js
+                .eval("globalThis.reply = 0; chrome.runtime.sendMessage({ ping: 99 }).then(r => { globalThis.reply = r.pong; });")
+                .unwrap();
+            st.flush_js_all();
+            assert_eq!(st.js.eval("globalThis.reply").unwrap().to_str_val(), "100");
+        }
+        assert!(env.bg_engines.borrow().contains_key("ext_mv3"));
+        assert!(!env.sw_hibernation.borrow().is_hibernated("ext_mv3"));
+        assert_eq!(env.sw_hibernation.borrow().stats("ext_mv3"), Some((false, 1, 1)));
+
+        // Active open port keeps MV3 SW awake past idle timeout; closing tab releases port.
+        {
+            let mut st = popup.borrow_mut();
+            st.js
+                .eval("globalThis.keepPort = chrome.runtime.connect({ name: 'keepalive' });")
+                .unwrap();
+            st.flush_js_all();
+        }
+        assert_eq!(env.sw_hibernation.borrow().state("ext_mv3").unwrap().active_ports, 1);
+        assert_eq!(hibernate_idle_mv3_workers(&env, Instant::now() + Duration::from_secs(35)), 0);
+        assert!(env.bg_engines.borrow().contains_key("ext_mv3"));
+        assert!(!env.sw_hibernation.borrow().is_hibernated("ext_mv3"));
+
+        close_page_local(hwnd_pop);
+        assert_eq!(env.sw_hibernation.borrow().state("ext_mv3").unwrap().active_ports, 0);
+        assert_eq!(hibernate_idle_mv3_workers(&env, Instant::now() + Duration::from_secs(35)), 1);
+        assert!(!env.bg_engines.borrow().contains_key("ext_mv3"));
+        assert_eq!(env.sw_hibernation.borrow().stats("ext_mv3"), Some((true, 2, 1)));
+
+        // Pending JS timer also prevents hibernation.
+        let _ = with_bg(&env, "ext_mv3", |bg| {
+            let _ = bg.eval("setTimeout(() => {}, 60000);");
+        });
+        assert!(env.bg_engines.borrow().contains_key("ext_mv3"));
+        assert_eq!(hibernate_idle_mv3_workers(&env, Instant::now() + Duration::from_secs(35)), 0);
+        assert!(env.bg_engines.borrow().contains_key("ext_mv3"));
+        assert!(!env.sw_hibernation.borrow().is_hibernated("ext_mv3"));
+
+        clear_local_engine_state();
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

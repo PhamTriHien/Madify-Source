@@ -2524,6 +2524,10 @@ fn exec_set_prop_ic(
         }
     }
 
+    if obj.is_node() {
+        return host.set_host_prop(heap, obj, key, val);
+    }
+
     if is_strict {
         return Err(VmError::TypeError(format!(
             "Cannot create property '{}' on primitive",

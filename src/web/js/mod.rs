@@ -22,6 +22,7 @@ use crate::web::regex::{JsRegex, RegexFlags};
 use crate::web::security::{CspPolicySet, RequestMode};
 use crate::web::sqlite_store::{CacheStorageDb, CacheStorageEntry, IndexedDbStore, OriginKvDb};
 use crate::web::url::{b64_decode, b64_encode, encode_uri_component, parse_query, percent_decode, ParsedUrl};
+use crate::web::webgl::{gl, WebGlContext};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -3426,6 +3427,7 @@ pub struct JsCtx {
     fullscreen_el: Option<NodeId>,
     pip_el: Option<NodeId>,
     canvas_ctxs: HashMap<NodeId, Rc<RefCell<JsObject>>>,
+    webgl_ctxs: HashMap<NodeId, (Rc<RefCell<WebGlContext>>, Rc<RefCell<JsObject>>)>,
     pub adblock: bool,
     pub in_user_gesture: bool,
     pub opened_by_script: bool,
@@ -3476,6 +3478,7 @@ impl JsCtx {
         self.custom_elements.clear();
         self.custom_elem_waiters.clear();
         self.canvas_ctxs.clear();
+        self.webgl_ctxs.clear();
         for eng in self.audio_contexts.drain(..) {
             eng.borrow_mut().close();
         }
@@ -3758,6 +3761,7 @@ impl JsEngine {
             fullscreen_el: None,
             pip_el: None,
             canvas_ctxs: HashMap::new(),
+            webgl_ctxs: HashMap::new(),
             adblock: true,
             in_user_gesture: false,
             opened_by_script: false,
@@ -10111,6 +10115,1034 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
         }));
     }
     ctx.canvas_ctxs.insert(id, o.clone());
+    JsVal::Obj(o)
+}
+
+const GL_CONSTS: &[(&str, u32)] = &[
+    ("DEPTH_BUFFER_BIT", gl::DEPTH_BUFFER_BIT),
+    ("STENCIL_BUFFER_BIT", gl::STENCIL_BUFFER_BIT),
+    ("COLOR_BUFFER_BIT", gl::COLOR_BUFFER_BIT),
+    ("POINTS", gl::POINTS),
+    ("LINES", gl::LINES),
+    ("LINE_LOOP", gl::LINE_LOOP),
+    ("LINE_STRIP", gl::LINE_STRIP),
+    ("TRIANGLES", gl::TRIANGLES),
+    ("TRIANGLE_STRIP", gl::TRIANGLE_STRIP),
+    ("TRIANGLE_FAN", gl::TRIANGLE_FAN),
+    ("ZERO", gl::ZERO),
+    ("ONE", gl::ONE),
+    ("SRC_COLOR", gl::SRC_COLOR),
+    ("ONE_MINUS_SRC_COLOR", gl::ONE_MINUS_SRC_COLOR),
+    ("SRC_ALPHA", gl::SRC_ALPHA),
+    ("ONE_MINUS_SRC_ALPHA", gl::ONE_MINUS_SRC_ALPHA),
+    ("DST_ALPHA", gl::DST_ALPHA),
+    ("ONE_MINUS_DST_ALPHA", gl::ONE_MINUS_DST_ALPHA),
+    ("DST_COLOR", gl::DST_COLOR),
+    ("ONE_MINUS_DST_COLOR", gl::ONE_MINUS_DST_COLOR),
+    ("SRC_ALPHA_SATURATE", gl::SRC_ALPHA_SATURATE),
+    ("CONSTANT_COLOR", gl::CONSTANT_COLOR),
+    ("ONE_MINUS_CONSTANT_COLOR", gl::ONE_MINUS_CONSTANT_COLOR),
+    ("CONSTANT_ALPHA", gl::CONSTANT_ALPHA),
+    ("ONE_MINUS_CONSTANT_ALPHA", gl::ONE_MINUS_CONSTANT_ALPHA),
+    ("FUNC_ADD", gl::FUNC_ADD),
+    ("MIN", gl::MIN),
+    ("MAX", gl::MAX),
+    ("FUNC_SUBTRACT", gl::FUNC_SUBTRACT),
+    ("FUNC_REVERSE_SUBTRACT", gl::FUNC_REVERSE_SUBTRACT),
+    ("ARRAY_BUFFER", gl::ARRAY_BUFFER),
+    ("ELEMENT_ARRAY_BUFFER", gl::ELEMENT_ARRAY_BUFFER),
+    ("UNIFORM_BUFFER", gl::UNIFORM_BUFFER),
+    ("STREAM_DRAW", gl::STREAM_DRAW),
+    ("STATIC_DRAW", gl::STATIC_DRAW),
+    ("DYNAMIC_DRAW", gl::DYNAMIC_DRAW),
+    ("CULL_FACE", gl::CULL_FACE),
+    ("DEPTH_TEST", gl::DEPTH_TEST),
+    ("STENCIL_TEST", gl::STENCIL_TEST),
+    ("DITHER", gl::DITHER),
+    ("BLEND", gl::BLEND),
+    ("SCISSOR_TEST", gl::SCISSOR_TEST),
+    ("POLYGON_OFFSET_FILL", gl::POLYGON_OFFSET_FILL),
+    ("FRONT", gl::FRONT),
+    ("BACK", gl::BACK),
+    ("FRONT_AND_BACK", gl::FRONT_AND_BACK),
+    ("CW", gl::CW),
+    ("CCW", gl::CCW),
+    ("NEVER", gl::NEVER),
+    ("LESS", gl::LESS),
+    ("EQUAL", gl::EQUAL),
+    ("LEQUAL", gl::LEQUAL),
+    ("GREATER", gl::GREATER),
+    ("NOTEQUAL", gl::NOTEQUAL),
+    ("GEQUAL", gl::GEQUAL),
+    ("ALWAYS", gl::ALWAYS),
+    ("NO_ERROR", gl::NO_ERROR),
+    ("INVALID_ENUM", gl::INVALID_ENUM),
+    ("INVALID_VALUE", gl::INVALID_VALUE),
+    ("INVALID_OPERATION", gl::INVALID_OPERATION),
+    ("OUT_OF_MEMORY", gl::OUT_OF_MEMORY),
+    ("INVALID_FRAMEBUFFER_OPERATION", gl::INVALID_FRAMEBUFFER_OPERATION),
+    ("BYTE", gl::BYTE),
+    ("UNSIGNED_BYTE", gl::UNSIGNED_BYTE),
+    ("SHORT", gl::SHORT),
+    ("UNSIGNED_SHORT", gl::UNSIGNED_SHORT),
+    ("INT", gl::INT),
+    ("UNSIGNED_INT", gl::UNSIGNED_INT),
+    ("FLOAT", gl::FLOAT),
+    ("DEPTH_COMPONENT", gl::DEPTH_COMPONENT),
+    ("RED", gl::RED),
+    ("ALPHA", gl::ALPHA),
+    ("RGB", gl::RGB),
+    ("RGBA", gl::RGBA),
+    ("LUMINANCE", gl::LUMINANCE),
+    ("LUMINANCE_ALPHA", gl::LUMINANCE_ALPHA),
+    ("RG", gl::RG),
+    ("RGB8", gl::RGB8),
+    ("RGBA8", gl::RGBA8),
+    ("FRAGMENT_SHADER", gl::FRAGMENT_SHADER),
+    ("VERTEX_SHADER", gl::VERTEX_SHADER),
+    ("SHADER_TYPE", gl::SHADER_TYPE),
+    ("DELETE_STATUS", gl::DELETE_STATUS),
+    ("COMPILE_STATUS", gl::COMPILE_STATUS),
+    ("LINK_STATUS", gl::LINK_STATUS),
+    ("VALIDATE_STATUS", gl::VALIDATE_STATUS),
+    ("ATTACHED_SHADERS", gl::ATTACHED_SHADERS),
+    ("ACTIVE_UNIFORMS", gl::ACTIVE_UNIFORMS),
+    ("ACTIVE_ATTRIBUTES", gl::ACTIVE_ATTRIBUTES),
+    ("TEXTURE_2D", gl::TEXTURE_2D),
+    ("TEXTURE_CUBE_MAP", gl::TEXTURE_CUBE_MAP),
+    ("TEXTURE_MAG_FILTER", gl::TEXTURE_MAG_FILTER),
+    ("TEXTURE_MIN_FILTER", gl::TEXTURE_MIN_FILTER),
+    ("TEXTURE_WRAP_S", gl::TEXTURE_WRAP_S),
+    ("TEXTURE_WRAP_T", gl::TEXTURE_WRAP_T),
+    ("NEAREST", gl::NEAREST),
+    ("LINEAR", gl::LINEAR),
+    ("NEAREST_MIPMAP_NEAREST", gl::NEAREST_MIPMAP_NEAREST),
+    ("LINEAR_MIPMAP_NEAREST", gl::LINEAR_MIPMAP_NEAREST),
+    ("NEAREST_MIPMAP_LINEAR", gl::NEAREST_MIPMAP_LINEAR),
+    ("LINEAR_MIPMAP_LINEAR", gl::LINEAR_MIPMAP_LINEAR),
+    ("REPEAT", gl::REPEAT),
+    ("CLAMP_TO_EDGE", gl::CLAMP_TO_EDGE),
+    ("MIRRORED_REPEAT", gl::MIRRORED_REPEAT),
+    ("VENDOR", gl::VENDOR),
+    ("RENDERER", gl::RENDERER),
+    ("VERSION", gl::VERSION),
+    ("SHADING_LANGUAGE_VERSION", gl::SHADING_LANGUAGE_VERSION),
+    ("SUBPIXEL_BITS", gl::SUBPIXEL_BITS),
+    ("RED_BITS", gl::RED_BITS),
+    ("GREEN_BITS", gl::GREEN_BITS),
+    ("BLUE_BITS", gl::BLUE_BITS),
+    ("ALPHA_BITS", gl::ALPHA_BITS),
+    ("DEPTH_BITS", gl::DEPTH_BITS),
+    ("STENCIL_BITS", gl::STENCIL_BITS),
+    ("MAX_TEXTURE_SIZE", gl::MAX_TEXTURE_SIZE),
+    ("MAX_VIEWPORT_DIMS", gl::MAX_VIEWPORT_DIMS),
+    ("MAX_RENDERBUFFER_SIZE", gl::MAX_RENDERBUFFER_SIZE),
+    ("MAX_CUBE_MAP_TEXTURE_SIZE", gl::MAX_CUBE_MAP_TEXTURE_SIZE),
+    ("MAX_VERTEX_ATTRIBS", gl::MAX_VERTEX_ATTRIBS),
+    ("MAX_TEXTURE_IMAGE_UNITS", gl::MAX_TEXTURE_IMAGE_UNITS),
+    ("MAX_VERTEX_TEXTURE_IMAGE_UNITS", gl::MAX_VERTEX_TEXTURE_IMAGE_UNITS),
+    ("MAX_COMBINED_TEXTURE_IMAGE_UNITS", gl::MAX_COMBINED_TEXTURE_IMAGE_UNITS),
+    ("MAX_VERTEX_UNIFORM_VECTORS", gl::MAX_VERTEX_UNIFORM_VECTORS),
+    ("MAX_VARYING_VECTORS", gl::MAX_VARYING_VECTORS),
+    ("MAX_FRAGMENT_UNIFORM_VECTORS", gl::MAX_FRAGMENT_UNIFORM_VECTORS),
+    ("UNPACK_ALIGNMENT", gl::UNPACK_ALIGNMENT),
+    ("UNPACK_FLIP_Y_WEBGL", gl::UNPACK_FLIP_Y_WEBGL),
+    ("UNPACK_PREMULTIPLY_ALPHA_WEBGL", gl::UNPACK_PREMULTIPLY_ALPHA_WEBGL),
+];
+
+fn gl_u32(a: &[JsVal], idx: usize) -> u32 {
+    a.get(idx).map_or(0, |v| to_i32_wrap(v.to_num()) as u32)
+}
+
+fn gl_i32(a: &[JsVal], idx: usize) -> i32 {
+    a.get(idx).map_or(0, |v| to_i32_wrap(v.to_num()))
+}
+
+fn gl_usize(a: &[JsVal], idx: usize) -> usize {
+    let n = a.get(idx).map_or(0.0, JsVal::to_num);
+    if !n.is_finite() || n <= 0.0 { 0 } else { n.trunc() as usize }
+}
+
+fn gl_f32(a: &[JsVal], idx: usize) -> f32 {
+    let n = a.get(idx).map_or(0.0, JsVal::to_num);
+    if n.is_finite() { n as f32 } else { 0.0 }
+}
+
+fn gl_bool(a: &[JsVal], idx: usize) -> bool {
+    a.get(idx).is_some_and(JsVal::is_truthy)
+}
+
+fn make_gl_handle(proto: Rc<RefCell<JsObject>>, key: &str, id: u32) -> JsVal {
+    if id == 0 {
+        return JsVal::Null;
+    }
+    let o = JsObject::with_proto(proto);
+    {
+        let mut g = o.borrow_mut();
+        g.props.insert(key.into(), JsVal::Num(id as f64));
+        g.non_enum.insert(key.into());
+    }
+    JsVal::Obj(o)
+}
+
+fn read_gl_handle(v: Option<&JsVal>, key: &str) -> u32 {
+    match v {
+        Some(JsVal::Obj(o)) => o
+            .borrow()
+            .props
+            .get(key)
+            .map(JsVal::to_num)
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .map_or(0, |n| n as u32),
+        Some(JsVal::Num(n)) if n.is_finite() && *n >= 0.0 => *n as u32,
+        _ => 0,
+    }
+}
+
+fn make_gl_uniform_loc(proto: Rc<RefCell<JsObject>>, loc: i32) -> JsVal {
+    if loc < 0 {
+        return JsVal::Null;
+    }
+    let o = JsObject::with_proto(proto);
+    {
+        let mut g = o.borrow_mut();
+        g.props.insert("__gl_loc".into(), JsVal::Num(loc as f64));
+        g.non_enum.insert("__gl_loc".into());
+    }
+    JsVal::Obj(o)
+}
+
+fn read_gl_uniform_loc(v: Option<&JsVal>) -> Option<i32> {
+    match v {
+        Some(JsVal::Obj(o)) => o
+            .borrow()
+            .props
+            .get("__gl_loc")
+            .map(JsVal::to_num)
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .map(|n| n as i32),
+        Some(JsVal::Num(n)) if n.is_finite() && *n >= 0.0 => Some(*n as i32),
+        _ => None,
+    }
+}
+
+fn extract_gl_buffer_bytes(
+    val: Option<&JsVal>,
+    src_offset: Option<&JsVal>,
+    length: Option<&JsVal>,
+) -> Option<Vec<u8>> {
+    let v = val?;
+    let elem_size = match v {
+        JsVal::Obj(o) => o.borrow().typed_kind.map_or(1, TypedArrayKind::elem_size),
+        _ => 1,
+    };
+    let raw = extract_bytes(v)?;
+    let off_elems = src_offset
+        .filter(|x| !matches!(x, JsVal::Undef | JsVal::Null))
+        .map(|x| {
+            let n = x.to_num();
+            if n.is_finite() && n > 0.0 { n.trunc() as usize } else { 0 }
+        })
+        .unwrap_or(0);
+    let off_bytes = off_elems.saturating_mul(elem_size);
+    if off_bytes >= raw.len() {
+        return Some(Vec::new());
+    }
+    let len_elems = length
+        .filter(|x| !matches!(x, JsVal::Undef | JsVal::Null))
+        .map(|x| {
+            let n = x.to_num();
+            if n.is_finite() && n > 0.0 { n.trunc() as usize } else { 0 }
+        })
+        .unwrap_or(0);
+    let end_bytes = if len_elems > 0 {
+        off_bytes.saturating_add(len_elems.saturating_mul(elem_size)).min(raw.len())
+    } else {
+        raw.len()
+    };
+    Some(raw[off_bytes..end_bytes].to_vec())
+}
+
+fn extract_f32_vec(
+    v: Option<&JsVal>,
+    src_offset: Option<&JsVal>,
+    src_length: Option<&JsVal>,
+) -> Vec<f32> {
+    let Some(val) = v else { return Vec::new() };
+    let mut vals = match val {
+        JsVal::Arr(a) => a
+            .borrow()
+            .elems
+            .iter()
+            .map(|e| {
+                let n = e.to_num();
+                if n.is_finite() { n as f32 } else { 0.0 }
+            })
+            .collect(),
+        JsVal::Obj(o) => {
+            let g = o.borrow();
+            let (Some(kind), Some(buf), Some((off, byte_len))) =
+                (g.typed_kind, g.buffer.as_ref(), g.byte_view)
+            else {
+                return Vec::new();
+            };
+            let b = buf.borrow();
+            let s = off.min(b.len());
+            let e = off.saturating_add(byte_len).min(b.len());
+            let slice = &b[s..e];
+            let sz = kind.elem_size();
+            let count = slice.len() / sz;
+            let mut out = Vec::with_capacity(count);
+            if kind == TypedArrayKind::Float32 {
+                for chunk in slice.chunks_exact(4) {
+                    out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+            } else {
+                for i in 0..count {
+                    if let Some(n) = kind.read(slice, i * sz) {
+                        out.push(if n.is_finite() { n as f32 } else { 0.0 });
+                    }
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    };
+    let off = src_offset
+        .filter(|x| !matches!(x, JsVal::Undef | JsVal::Null))
+        .map(|x| {
+            let n = x.to_num();
+            if n.is_finite() && n > 0.0 { n.trunc() as usize } else { 0 }
+        })
+        .unwrap_or(0);
+    if off >= vals.len() {
+        return Vec::new();
+    }
+    if off > 0 {
+        vals.drain(..off);
+    }
+    let len = src_length
+        .filter(|x| !matches!(x, JsVal::Undef | JsVal::Null))
+        .map(|x| {
+            let n = x.to_num();
+            if n.is_finite() && n > 0.0 { n.trunc() as usize } else { 0 }
+        })
+        .unwrap_or(0);
+    if len > 0 && len < vals.len() {
+        vals.truncate(len);
+    }
+    vals
+}
+
+fn pbgra_pixels_to_rgba(pixels: &[u32]) -> Vec<u8> {
+    let mut out = vec![0u8; pixels.len() * 4];
+    for (i, &px) in pixels.iter().enumerate() {
+        let a = (px >> 24) & 0xFF;
+        let mut r = (px >> 16) & 0xFF;
+        let mut g = (px >> 8) & 0xFF;
+        let mut b = px & 0xFF;
+        if a > 0 && a < 255 {
+            r = ((r * 255 + a / 2) / a).min(255);
+            g = ((g * 255 + a / 2) / a).min(255);
+            b = ((b * 255 + a / 2) / a).min(255);
+        }
+        let dp = i * 4;
+        out[dp] = r as u8;
+        out[dp + 1] = g as u8;
+        out[dp + 2] = b as u8;
+        out[dp + 3] = a as u8;
+    }
+    out
+}
+
+fn extract_gl_tex_source(
+    ctx: &JsCtx,
+    self_canvas_id: NodeId,
+    src: &JsVal,
+) -> Option<(u32, u32, Vec<u8>)> {
+    match src {
+        JsVal::Node(src_id) => {
+            if *src_id != self_canvas_id {
+                if let Some((src_gl, _)) = ctx.webgl_ctxs.get(src_id).cloned() {
+                    sync_webgl_canvas_size(ctx, *src_id, &src_gl);
+                    if let Some(d) = &ctx.doc {
+                        let mut db = d.borrow_mut();
+                        let buf = ensure_canvas_buf(&mut db, *src_id);
+                        src_gl.borrow_mut().readback_to_canvas_buffer(buf);
+                    }
+                }
+            }
+            let d = ctx.doc.as_ref()?;
+            let canvas_opt = {
+                let mut db = d.borrow_mut();
+                if db.canvases.contains_key(src_id) {
+                    let b = db.canvases.get(src_id).unwrap();
+                    Some((b.width, b.height, pbgra_pixels_to_rgba(&b.pixels)))
+                } else if db.elem(*src_id).is_some_and(|e| e.tag == "canvas") {
+                    let b = ensure_canvas_buf(&mut db, *src_id);
+                    Some((b.width, b.height, pbgra_pixels_to_rgba(&b.pixels)))
+                } else {
+                    None
+                }
+            };
+            if canvas_opt.is_some() {
+                return canvas_opt;
+            }
+            let raw_src = {
+                let db = d.borrow();
+                if db.elem(*src_id).is_some_and(|e| e.tag == "img") {
+                    db.get_attr(*src_id, "src").map(String::from)
+                } else {
+                    None
+                }
+            };
+            raw_src.and_then(|raw| {
+                let img = lookup_layout_image(ctx, &raw)?;
+                let (w, h, bgra) = rasterize_gfx_image_bgra(&img)?;
+                Some((w, h, pbgra_pixels_to_rgba(&bgra)))
+            })
+        }
+        JsVal::Obj(src_obj) => {
+            let (w_f, h_f, data_opt, raw_src) = {
+                let g = src_obj.borrow();
+                (
+                    g.props.get("width").map_or(0.0, JsVal::to_num),
+                    g.props.get("height").map_or(0.0, JsVal::to_num),
+                    g.props.get("data").cloned(),
+                    g.props.get("src").map(JsVal::to_str_val).filter(|s| !s.is_empty()),
+                )
+            };
+            if w_f.is_finite() && h_f.is_finite() && w_f >= 1.0 && h_f >= 1.0 {
+                if let Some(bytes) = data_opt.as_ref().and_then(extract_bytes) {
+                    let w = (w_f.trunc() as u32).min(4096);
+                    let h = (h_f.trunc() as u32).min(4096);
+                    if bytes.len() >= (w as usize) * (h as usize) * 4 {
+                        return Some((w, h, bytes));
+                    }
+                }
+            }
+            raw_src.and_then(|raw| {
+                let img = lookup_layout_image(ctx, &raw)?;
+                let (w, h, bgra) = rasterize_gfx_image_bgra(&img)?;
+                Some((w, h, pbgra_pixels_to_rgba(&bgra)))
+            })
+        }
+        _ => None,
+    }
+}
+
+fn sync_webgl_canvas_size(ctx: &JsCtx, id: NodeId, gl_rc: &Rc<RefCell<WebGlContext>>) {
+    let Some(d) = &ctx.doc else { return };
+    let (bw, bh) = {
+        let mut db = d.borrow_mut();
+        let buf = ensure_canvas_buf(&mut db, id);
+        (buf.width, buf.height)
+    };
+    let mut gl_ctx = gl_rc.borrow_mut();
+    if gl_ctx.width() != bw || gl_ctx.height() != bh {
+        let _ = gl_ctx.resize(bw, bh);
+    }
+}
+
+fn readback_webgl_to_canvas(ctx: &mut JsCtx, id: NodeId, gl_rc: &Rc<RefCell<WebGlContext>>) {
+    let Some(d) = &ctx.doc else { return };
+    let mut db = d.borrow_mut();
+    let buf = ensure_canvas_buf(&mut db, id);
+    gl_rc.borrow_mut().readback_to_canvas_buffer(buf);
+    ctx.canvas_dirty = true;
+}
+
+fn make_canvas_webgl_ctx(ctx: &mut JsCtx, id: NodeId, is_webgl2: bool) -> JsVal {
+    if ctx.canvas_ctxs.contains_key(&id) {
+        return JsVal::Null;
+    }
+    if let Some((existing_gl, existing_obj)) = ctx.webgl_ctxs.get(&id) {
+        if existing_gl.borrow().is_webgl2() == is_webgl2 {
+            return JsVal::Obj(existing_obj.clone());
+        }
+        return JsVal::Null;
+    }
+    let (w, h) = if let Some(d) = &ctx.doc {
+        let mut db = d.borrow_mut();
+        let buf = ensure_canvas_buf(&mut db, id);
+        (buf.width, buf.height)
+    } else {
+        (300, 150)
+    };
+    let Ok(gl_ctx) = WebGlContext::new(w, h, is_webgl2) else {
+        return JsVal::Null;
+    };
+    let gl_rc = Rc::new(RefCell::new(gl_ctx));
+    let o = JsObject::with_proto(ctx.protos.object_proto.clone());
+    {
+        let mut g = o.borrow_mut();
+        for &(name, val) in GL_CONSTS {
+            g.props.insert(name.into(), JsVal::Num(val as f64));
+        }
+        for i in 0..16u32 {
+            g.props.insert(format!("TEXTURE{i}"), JsVal::Num((gl::TEXTURE0 + i) as f64));
+        }
+        g.props.insert("canvas".into(), JsVal::Node(id));
+
+        let gl_w = gl_rc.clone();
+        g.getters.insert(
+            "drawingBufferWidth".into(),
+            Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+                sync_webgl_canvas_size(c, id, &gl_w);
+                Ok(JsVal::Num(gl_w.borrow().width() as f64))
+            }))),
+        );
+        let gl_h = gl_rc.clone();
+        g.getters.insert(
+            "drawingBufferHeight".into(),
+            Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+                sync_webgl_canvas_size(c, id, &gl_h);
+                Ok(JsVal::Num(gl_h.borrow().height() as f64))
+            }))),
+        );
+
+        macro_rules! gl_fn {
+            ($obj:expr, $gl_src:expr, $name:expr, |$c:ident, $gl:ident, $a:ident| $body:block) => {{
+                let $gl = $gl_src.clone();
+                $obj.props.insert($name.into(), nf(move |$c, _, $a| $body));
+            }};
+        }
+
+        // State
+        gl_fn!(g, gl_rc, "viewport", |_c, gl_c, a| {
+            gl_c.borrow_mut().viewport(gl_i32(&a, 0), gl_i32(&a, 1), gl_i32(&a, 2), gl_i32(&a, 3));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "scissor", |_c, gl_c, a| {
+            gl_c.borrow_mut().scissor(gl_i32(&a, 0), gl_i32(&a, 1), gl_i32(&a, 2), gl_i32(&a, 3));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "clearColor", |_c, gl_c, a| {
+            gl_c.borrow_mut().clear_color(gl_f32(&a, 0), gl_f32(&a, 1), gl_f32(&a, 2), gl_f32(&a, 3));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "clearDepth", |_c, gl_c, a| {
+            gl_c.borrow_mut().clear_depth(gl_f32(&a, 0));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "clearStencil", |_c, gl_c, a| {
+            gl_c.borrow_mut().clear_stencil(gl_i32(&a, 0));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "clear", |c, gl_c, a| {
+            sync_webgl_canvas_size(c, id, &gl_c);
+            gl_c.borrow_mut().clear(gl_u32(&a, 0));
+            readback_webgl_to_canvas(c, id, &gl_c);
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "enable", |_c, gl_c, a| {
+            gl_c.borrow_mut().enable(gl_u32(&a, 0));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "disable", |_c, gl_c, a| {
+            gl_c.borrow_mut().disable(gl_u32(&a, 0));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "blendFunc", |_c, gl_c, a| {
+            gl_c.borrow_mut().blend_func(gl_u32(&a, 0), gl_u32(&a, 1));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "blendFuncSeparate", |_c, gl_c, a| {
+            gl_c.borrow_mut().blend_func_separate(
+                gl_u32(&a, 0),
+                gl_u32(&a, 1),
+                gl_u32(&a, 2),
+                gl_u32(&a, 3),
+            );
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "blendEquation", |_c, gl_c, a| {
+            gl_c.borrow_mut().blend_equation(gl_u32(&a, 0));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "blendColor", |_c, gl_c, a| {
+            gl_c.borrow_mut().blend_color(gl_f32(&a, 0), gl_f32(&a, 1), gl_f32(&a, 2), gl_f32(&a, 3));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "depthFunc", |_c, gl_c, a| {
+            gl_c.borrow_mut().depth_func(gl_u32(&a, 0));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "depthMask", |_c, gl_c, a| {
+            gl_c.borrow_mut().depth_mask(gl_bool(&a, 0));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "depthRange", |_c, gl_c, a| {
+            gl_c.borrow_mut().depth_range(gl_f32(&a, 0), gl_f32(&a, 1));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "colorMask", |_c, gl_c, a| {
+            gl_c.borrow_mut().color_mask(
+                gl_bool(&a, 0),
+                gl_bool(&a, 1),
+                gl_bool(&a, 2),
+                gl_bool(&a, 3),
+            );
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "cullFace", |_c, gl_c, a| {
+            gl_c.borrow_mut().cull_face(gl_u32(&a, 0));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "frontFace", |_c, gl_c, a| {
+            gl_c.borrow_mut().front_face(gl_u32(&a, 0));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "pixelStorei", |_c, gl_c, a| {
+            gl_c.borrow_mut().pixel_storei(gl_u32(&a, 0), gl_i32(&a, 1));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "getError", |_c, gl_c, _a| {
+            Ok(JsVal::Num(gl_c.borrow_mut().get_error() as f64))
+        });
+        gl_fn!(g, gl_rc, "getParameter", |c, gl_c, a| {
+            let pname = gl_u32(&a, 0);
+            if pname == gl::MAX_VIEWPORT_DIMS {
+                let mut bytes = Vec::with_capacity(8);
+                bytes.extend_from_slice(&4096i32.to_le_bytes());
+                bytes.extend_from_slice(&4096i32.to_le_bytes());
+                let buf = Rc::new(RefCell::new(bytes));
+                let ab = make_array_buffer_obj(buf.clone(), c.protos.array_buffer_proto.clone());
+                return Ok(make_typed_array_obj(
+                    TypedArrayKind::Int32,
+                    buf,
+                    0,
+                    2,
+                    ab,
+                    c.protos.typed_array_proto.clone(),
+                ));
+            }
+            let gl_ref = gl_c.borrow();
+            if let Some(s) = gl_ref.get_parameter_string(pname) {
+                return Ok(JsVal::Str(s));
+            }
+            if let Some(n) = gl_ref.get_parameter_i32(pname) {
+                return Ok(JsVal::Num(n as f64));
+            }
+            Ok(JsVal::Null)
+        });
+        g.props.insert("getSupportedExtensions".into(), nf(|_, _, _| Ok(js_arr_empty())));
+        g.props.insert("getExtension".into(), nf(|_, _, _| Ok(JsVal::Null)));
+        g.props.insert("isContextLost".into(), nf(|_, _, _| Ok(JsVal::Bool(false))));
+        g.props.insert("flush".into(), nf(|_, _, _| Ok(JsVal::Undef)));
+        g.props.insert("finish".into(), nf(|_, _, _| Ok(JsVal::Undef)));
+
+        // Buffers & VAOs
+        gl_fn!(g, gl_rc, "createBuffer", |c, gl_c, _a| {
+            let b = gl_c.borrow_mut().create_buffer();
+            Ok(make_gl_handle(c.protos.object_proto.clone(), "__gl_buf", b))
+        });
+        gl_fn!(g, gl_rc, "bindBuffer", |_c, gl_c, a| {
+            gl_c.borrow_mut().bind_buffer(gl_u32(&a, 0), read_gl_handle(a.get(1), "__gl_buf"));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "bufferData", |_c, gl_c, a| {
+            let target = gl_u32(&a, 0);
+            let usage = gl_u32(&a, 2);
+            match a.get(1) {
+                Some(JsVal::Num(n)) => {
+                    if n.is_finite() && *n >= 0.0 && *n <= (64 * 1024 * 1024) as f64 {
+                        let zeros = vec![0u8; n.trunc() as usize];
+                        gl_c.borrow_mut().buffer_data(target, &zeros, usage);
+                    }
+                }
+                Some(JsVal::Null | JsVal::Undef) | None => {
+                    gl_c.borrow_mut().buffer_data(target, &[], usage);
+                }
+                src => {
+                    if let Some(bytes) = extract_gl_buffer_bytes(src, a.get(3), a.get(4)) {
+                        gl_c.borrow_mut().buffer_data(target, &bytes, usage);
+                    }
+                }
+            }
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "bufferSubData", |_c, gl_c, a| {
+            let target = gl_u32(&a, 0);
+            let offset = gl_usize(&a, 1);
+            if let Some(bytes) = extract_gl_buffer_bytes(a.get(2), a.get(3), a.get(4)) {
+                gl_c.borrow_mut().buffer_sub_data(target, offset, &bytes);
+            }
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "deleteBuffer", |_c, gl_c, a| {
+            gl_c.borrow_mut().delete_buffer(read_gl_handle(a.first(), "__gl_buf"));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "createVertexArray", |c, gl_c, _a| {
+            let v = gl_c.borrow_mut().create_vertex_array();
+            Ok(make_gl_handle(c.protos.object_proto.clone(), "__gl_vao", v))
+        });
+        gl_fn!(g, gl_rc, "bindVertexArray", |_c, gl_c, a| {
+            gl_c.borrow_mut().bind_vertex_array(read_gl_handle(a.first(), "__gl_vao"));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "deleteVertexArray", |_c, gl_c, a| {
+            gl_c.borrow_mut().delete_vertex_array(read_gl_handle(a.first(), "__gl_vao"));
+            Ok(JsVal::Undef)
+        });
+
+        // Shaders & Programs
+        gl_fn!(g, gl_rc, "createShader", |c, gl_c, a| {
+            let sh = gl_c.borrow_mut().create_shader(gl_u32(&a, 0));
+            Ok(make_gl_handle(c.protos.object_proto.clone(), "__gl_shader", sh))
+        });
+        gl_fn!(g, gl_rc, "shaderSource", |_c, gl_c, a| {
+            let sh = read_gl_handle(a.first(), "__gl_shader");
+            let src = a.get(1).map(JsVal::to_str_val).unwrap_or_default();
+            gl_c.borrow_mut().shader_source(sh, &src);
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "compileShader", |_c, gl_c, a| {
+            gl_c.borrow_mut().compile_shader(read_gl_handle(a.first(), "__gl_shader"));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "getShaderParameter", |_c, gl_c, a| {
+            let sh = read_gl_handle(a.first(), "__gl_shader");
+            let pname = gl_u32(&a, 1);
+            let v = gl_c.borrow().get_shader_parameter(sh, pname);
+            match pname {
+                gl::COMPILE_STATUS | gl::DELETE_STATUS => Ok(JsVal::Bool(v != 0)),
+                _ => Ok(JsVal::Num(v as f64)),
+            }
+        });
+        gl_fn!(g, gl_rc, "getShaderInfoLog", |_c, gl_c, a| {
+            let sh = read_gl_handle(a.first(), "__gl_shader");
+            Ok(JsVal::Str(gl_c.borrow().get_shader_info_log(sh)))
+        });
+        gl_fn!(g, gl_rc, "deleteShader", |_c, gl_c, a| {
+            gl_c.borrow_mut().delete_shader(read_gl_handle(a.first(), "__gl_shader"));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "createProgram", |c, gl_c, _a| {
+            let p = gl_c.borrow_mut().create_program();
+            Ok(make_gl_handle(c.protos.object_proto.clone(), "__gl_prog", p))
+        });
+        gl_fn!(g, gl_rc, "attachShader", |_c, gl_c, a| {
+            let prog = read_gl_handle(a.first(), "__gl_prog");
+            let sh = read_gl_handle(a.get(1), "__gl_shader");
+            gl_c.borrow_mut().attach_shader(prog, sh);
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "linkProgram", |_c, gl_c, a| {
+            gl_c.borrow_mut().link_program(read_gl_handle(a.first(), "__gl_prog"));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "useProgram", |_c, gl_c, a| {
+            gl_c.borrow_mut().use_program(read_gl_handle(a.first(), "__gl_prog"));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "getProgramParameter", |_c, gl_c, a| {
+            let prog = read_gl_handle(a.first(), "__gl_prog");
+            let pname = gl_u32(&a, 1);
+            let v = gl_c.borrow().get_program_parameter(prog, pname);
+            match pname {
+                gl::LINK_STATUS | gl::VALIDATE_STATUS | gl::DELETE_STATUS => Ok(JsVal::Bool(v != 0)),
+                _ => Ok(JsVal::Num(v as f64)),
+            }
+        });
+        gl_fn!(g, gl_rc, "getProgramInfoLog", |_c, gl_c, a| {
+            let prog = read_gl_handle(a.first(), "__gl_prog");
+            Ok(JsVal::Str(gl_c.borrow().get_program_info_log(prog)))
+        });
+        gl_fn!(g, gl_rc, "deleteProgram", |_c, gl_c, a| {
+            gl_c.borrow_mut().delete_program(read_gl_handle(a.first(), "__gl_prog"));
+            Ok(JsVal::Undef)
+        });
+        g.props.insert("validateProgram".into(), nf(|_, _, a| {
+            let _prog = read_gl_handle(a.first(), "__gl_prog");
+            Ok(JsVal::Undef)
+        }));
+
+        // Attributes & Uniforms
+        gl_fn!(g, gl_rc, "getAttribLocation", |_c, gl_c, a| {
+            let prog = read_gl_handle(a.first(), "__gl_prog");
+            let name = a.get(1).map(JsVal::to_str_val).unwrap_or_default();
+            Ok(JsVal::Num(gl_c.borrow().get_attrib_location(prog, &name) as f64))
+        });
+        gl_fn!(g, gl_rc, "enableVertexAttribArray", |_c, gl_c, a| {
+            gl_c.borrow_mut().enable_vertex_attrib_array(gl_u32(&a, 0));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "disableVertexAttribArray", |_c, gl_c, a| {
+            gl_c.borrow_mut().disable_vertex_attrib_array(gl_u32(&a, 0));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "vertexAttribPointer", |_c, gl_c, a| {
+            gl_c.borrow_mut().vertex_attrib_pointer(
+                gl_u32(&a, 0),
+                gl_i32(&a, 1),
+                gl_u32(&a, 2),
+                gl_bool(&a, 3),
+                gl_i32(&a, 4),
+                gl_usize(&a, 5),
+            );
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "getUniformLocation", |c, gl_c, a| {
+            let prog = read_gl_handle(a.first(), "__gl_prog");
+            let name = a.get(1).map(JsVal::to_str_val).unwrap_or_default();
+            match gl_c.borrow().get_uniform_location(prog, &name) {
+                Some(loc) if loc >= 0 => Ok(make_gl_uniform_loc(c.protos.object_proto.clone(), loc)),
+                _ => Ok(JsVal::Null),
+            }
+        });
+        gl_fn!(g, gl_rc, "uniform1f", |_c, gl_c, a| {
+            if let Some(loc) = read_gl_uniform_loc(a.first()) {
+                gl_c.borrow_mut().uniform1f(loc, gl_f32(&a, 1));
+            }
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "uniform2f", |_c, gl_c, a| {
+            if let Some(loc) = read_gl_uniform_loc(a.first()) {
+                gl_c.borrow_mut().uniform2f(loc, gl_f32(&a, 1), gl_f32(&a, 2));
+            }
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "uniform3f", |_c, gl_c, a| {
+            if let Some(loc) = read_gl_uniform_loc(a.first()) {
+                gl_c.borrow_mut().uniform3f(loc, gl_f32(&a, 1), gl_f32(&a, 2), gl_f32(&a, 3));
+            }
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "uniform4f", |_c, gl_c, a| {
+            if let Some(loc) = read_gl_uniform_loc(a.first()) {
+                gl_c.borrow_mut().uniform4f(
+                    loc,
+                    gl_f32(&a, 1),
+                    gl_f32(&a, 2),
+                    gl_f32(&a, 3),
+                    gl_f32(&a, 4),
+                );
+            }
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "uniform1i", |_c, gl_c, a| {
+            if let Some(loc) = read_gl_uniform_loc(a.first()) {
+                gl_c.borrow_mut().uniform1i(loc, gl_i32(&a, 1));
+            }
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "uniform2i", |_c, gl_c, a| {
+            if let Some(loc) = read_gl_uniform_loc(a.first()) {
+                gl_c.borrow_mut().uniform2i(loc, gl_i32(&a, 1), gl_i32(&a, 2));
+            }
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "uniform3i", |_c, gl_c, a| {
+            if let Some(loc) = read_gl_uniform_loc(a.first()) {
+                gl_c.borrow_mut().uniform3i(loc, gl_i32(&a, 1), gl_i32(&a, 2), gl_i32(&a, 3));
+            }
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "uniform4i", |_c, gl_c, a| {
+            if let Some(loc) = read_gl_uniform_loc(a.first()) {
+                gl_c.borrow_mut().uniform4i(
+                    loc,
+                    gl_i32(&a, 1),
+                    gl_i32(&a, 2),
+                    gl_i32(&a, 3),
+                    gl_i32(&a, 4),
+                );
+            }
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "uniform1fv", |_c, gl_c, a| {
+            if let Some(loc) = read_gl_uniform_loc(a.first()) {
+                let v = extract_f32_vec(a.get(1), a.get(2), a.get(3));
+                if !v.is_empty() {
+                    gl_c.borrow_mut().uniform1f(loc, v[0]);
+                }
+            }
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "uniform2fv", |_c, gl_c, a| {
+            if let Some(loc) = read_gl_uniform_loc(a.first()) {
+                let v = extract_f32_vec(a.get(1), a.get(2), a.get(3));
+                if v.len() >= 2 {
+                    gl_c.borrow_mut().uniform2f(loc, v[0], v[1]);
+                }
+            }
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "uniform3fv", |_c, gl_c, a| {
+            if let Some(loc) = read_gl_uniform_loc(a.first()) {
+                let v = extract_f32_vec(a.get(1), a.get(2), a.get(3));
+                if v.len() >= 3 {
+                    gl_c.borrow_mut().uniform3f(loc, v[0], v[1], v[2]);
+                }
+            }
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "uniform4fv", |_c, gl_c, a| {
+            if let Some(loc) = read_gl_uniform_loc(a.first()) {
+                let v = extract_f32_vec(a.get(1), a.get(2), a.get(3));
+                if v.len() >= 4 {
+                    gl_c.borrow_mut().uniform4f(loc, v[0], v[1], v[2], v[3]);
+                }
+            }
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "uniformMatrix3fv", |_c, gl_c, a| {
+            if let Some(loc) = read_gl_uniform_loc(a.first()) {
+                let transpose = gl_bool(&a, 1);
+                let v = extract_f32_vec(a.get(2), a.get(3), a.get(4));
+                gl_c.borrow_mut().uniform_matrix3fv(loc, transpose, &v);
+            }
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "uniformMatrix4fv", |_c, gl_c, a| {
+            if let Some(loc) = read_gl_uniform_loc(a.first()) {
+                let transpose = gl_bool(&a, 1);
+                let v = extract_f32_vec(a.get(2), a.get(3), a.get(4));
+                gl_c.borrow_mut().uniform_matrix4fv(loc, transpose, &v);
+            }
+            Ok(JsVal::Undef)
+        });
+
+        // Textures
+        gl_fn!(g, gl_rc, "createTexture", |c, gl_c, _a| {
+            let t = gl_c.borrow_mut().create_texture();
+            Ok(make_gl_handle(c.protos.object_proto.clone(), "__gl_tex", t))
+        });
+        gl_fn!(g, gl_rc, "activeTexture", |_c, gl_c, a| {
+            gl_c.borrow_mut().active_texture(gl_u32(&a, 0));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "bindTexture", |_c, gl_c, a| {
+            gl_c.borrow_mut().bind_texture(gl_u32(&a, 0), read_gl_handle(a.get(1), "__gl_tex"));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "texParameteri", |_c, gl_c, a| {
+            gl_c.borrow_mut().tex_parameteri(gl_u32(&a, 0), gl_u32(&a, 1), gl_i32(&a, 2));
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "texImage2D", |c, gl_c, a| {
+            let target = gl_u32(&a, 0);
+            let level = gl_i32(&a, 1);
+            let internalformat = gl_u32(&a, 2);
+            if a.len() >= 9 {
+                let width = gl_i32(&a, 3);
+                let height = gl_i32(&a, 4);
+                let border = gl_i32(&a, 5);
+                let format = gl_u32(&a, 6);
+                let type_ = gl_u32(&a, 7);
+                let pixels = match a.get(8) {
+                    None | Some(JsVal::Null | JsVal::Undef) => None,
+                    src => extract_gl_buffer_bytes(src, a.get(9), None),
+                };
+                let w_u = if width > 0 { width as u32 } else { 0 };
+                let h_u = if height > 0 { height as u32 } else { 0 };
+                gl_c.borrow_mut().tex_image_2d(
+                    target,
+                    level,
+                    internalformat,
+                    w_u,
+                    h_u,
+                    border,
+                    format,
+                    type_,
+                    pixels.as_deref(),
+                );
+            } else if a.len() >= 6 {
+                if let Some(src_val) = a.get(5) {
+                    if let Some((w, h, rgba)) = extract_gl_tex_source(c, id, src_val) {
+                        gl_c.borrow_mut().tex_image_2d(
+                            target,
+                            level,
+                            internalformat,
+                            w,
+                            h,
+                            0,
+                            gl::RGBA,
+                            gl::UNSIGNED_BYTE,
+                            Some(&rgba),
+                        );
+                    }
+                }
+            }
+            Ok(JsVal::Undef)
+        });
+        g.props.insert("generateMipmap".into(), nf(|_, _, a| {
+            let _target = gl_u32(&a, 0);
+            Ok(JsVal::Undef)
+        }));
+        gl_fn!(g, gl_rc, "deleteTexture", |_c, gl_c, a| {
+            gl_c.borrow_mut().delete_texture(read_gl_handle(a.first(), "__gl_tex"));
+            Ok(JsVal::Undef)
+        });
+
+        // Draw & Readback
+        gl_fn!(g, gl_rc, "drawArrays", |c, gl_c, a| {
+            sync_webgl_canvas_size(c, id, &gl_c);
+            gl_c.borrow_mut().draw_arrays(gl_u32(&a, 0), gl_i32(&a, 1), gl_i32(&a, 2));
+            readback_webgl_to_canvas(c, id, &gl_c);
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "drawElements", |c, gl_c, a| {
+            sync_webgl_canvas_size(c, id, &gl_c);
+            gl_c.borrow_mut().draw_elements(
+                gl_u32(&a, 0),
+                gl_i32(&a, 1),
+                gl_u32(&a, 2),
+                gl_usize(&a, 3),
+            );
+            readback_webgl_to_canvas(c, id, &gl_c);
+            Ok(JsVal::Undef)
+        });
+        gl_fn!(g, gl_rc, "readPixels", |c, gl_c, a| {
+            sync_webgl_canvas_size(c, id, &gl_c);
+            let x = gl_i32(&a, 0);
+            let y = gl_i32(&a, 1);
+            let w_i = gl_i32(&a, 2);
+            let h_i = gl_i32(&a, 3);
+            if w_i <= 0 || h_i <= 0 {
+                return Ok(JsVal::Undef);
+            }
+            let rgba = gl_c.borrow_mut().read_pixels(x, y, w_i as u32, h_i as u32);
+            if let Some(JsVal::Obj(dst)) = a.get(6) {
+                let (buf_opt, view_opt, kind_opt) = {
+                    let dg = dst.borrow();
+                    (dg.buffer.clone(), dg.byte_view, dg.typed_kind)
+                };
+                if let Some(buf) = buf_opt {
+                    let mut b = buf.borrow_mut();
+                    let (off, byte_len) = view_opt.unwrap_or((0, b.len()));
+                    let dst_elem_off = gl_usize(&a, 7);
+                    let elem_sz = kind_opt.map_or(1, TypedArrayKind::elem_size);
+                    let start = off.saturating_add(dst_elem_off.saturating_mul(elem_sz));
+                    let limit = off.saturating_add(byte_len).min(b.len());
+                    if start < limit {
+                        match kind_opt {
+                            None
+                            | Some(
+                                TypedArrayKind::Uint8
+                                | TypedArrayKind::Uint8Clamped
+                                | TypedArrayKind::Int8,
+                            ) => {
+                                let n = rgba.len().min(limit - start);
+                                b[start..start + n].copy_from_slice(&rgba[..n]);
+                            }
+                            Some(kind) => {
+                                let max_elems = (limit - start) / elem_sz;
+                                let n = rgba.len().min(max_elems);
+                                for i in 0..n {
+                                    kind.write(&mut b, start + i * elem_sz, rgba[i] as f64);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(JsVal::Undef)
+        });
+    }
+    ctx.webgl_ctxs.insert(id, (gl_rc, o.clone()));
     JsVal::Obj(o)
 }
 
@@ -30047,14 +31079,28 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
             }
             "getContext" => return Ok(nf(move |c, _, a| {
                 let kind = a.first().map(JsVal::to_str_val).unwrap_or_default();
-                if kind == "2d" {
-                    Ok(make_canvas_2d_ctx(c, id))
-                } else {
-                    Ok(JsVal::Null)
+                match kind.as_str() {
+                    "2d" => {
+                        if c.webgl_ctxs.contains_key(&id) {
+                            Ok(JsVal::Null)
+                        } else {
+                            Ok(make_canvas_2d_ctx(c, id))
+                        }
+                    }
+                    "webgl" | "experimental-webgl" => Ok(make_canvas_webgl_ctx(c, id, false)),
+                    "webgl2" => Ok(make_canvas_webgl_ctx(c, id, true)),
+                    _ => Ok(JsVal::Null),
                 }
             })),
             "toDataURL" => return Ok(nf(move |c, _, _| {
-                let Some(d) = &c.doc else { return Ok(JsVal::Str("data:,".into())) };
+                let Some(d) = c.doc.clone() else { return Ok(JsVal::Str("data:,".into())) };
+                if let Some((gl_rc, _)) = c.webgl_ctxs.get(&id).cloned() {
+                    sync_webgl_canvas_size(c, id, &gl_rc);
+                    let mut db = d.borrow_mut();
+                    let buf = ensure_canvas_buf(&mut db, id);
+                    gl_rc.borrow_mut().readback_to_canvas_buffer(buf);
+                    return Ok(JsVal::Str(encode_canvas_png_data_url(buf)));
+                }
                 let mut db = d.borrow_mut();
                 let buf = ensure_canvas_buf(&mut db, id);
                 Ok(JsVal::Str(encode_canvas_png_data_url(buf)))
@@ -31161,13 +32207,19 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
             if tag_lower.as_deref() == Some("canvas") && (prop == "width" || prop == "height") {
                 if let Some(d) = &ctx.doc {
                     let dim = val.to_num().max(1.0).min(4096.0) as u32;
-                    let mut db = d.borrow_mut();
-                    let (cur_w, cur_h) = db.canvases.get(id).map(|b| (b.width, b.height)).unwrap_or((300, 150));
-                    let (nw, nh) = if prop == "width" { (dim, cur_h) } else { (cur_w, dim) };
-                    db.canvases.insert(*id, CanvasBuffer::new(nw, nh));
-                    db.set_attr(*id, prop, &dim.to_string());
-                    db.mark_layout_dirty(*id);
-                    db.mutation_ver = db.mutation_ver.wrapping_add(1);
+                    let (nw, nh) = {
+                        let mut db = d.borrow_mut();
+                        let (cur_w, cur_h) = db.canvases.get(id).map(|b| (b.width, b.height)).unwrap_or((300, 150));
+                        let (nw, nh) = if prop == "width" { (dim, cur_h) } else { (cur_w, dim) };
+                        db.canvases.insert(*id, CanvasBuffer::new(nw, nh));
+                        db.set_attr(*id, prop, &dim.to_string());
+                        db.mark_layout_dirty(*id);
+                        db.mutation_ver = db.mutation_ver.wrapping_add(1);
+                        (nw, nh)
+                    };
+                    if let Some((gl_rc, _)) = ctx.webgl_ctxs.get(id) {
+                        let _ = gl_rc.borrow_mut().resize(nw, nh);
+                    }
                 }
                 return Ok(());
             }
@@ -36825,6 +37877,128 @@ mod tests {
         assert_eq!(
             eng.eval("__mseState()").unwrap().to_str_val(),
             "true|false|closed|true|true|NotSupportedError|1|false|true|ended|sourceopen,updatestart,update,updateend,sourceended"
+        );
+    }
+
+    #[test]
+    fn phase5b_js_canvas_webgl2_d3d11_render_and_readpixels() {
+        let doc = Rc::new(RefCell::new(html::parse_html(
+            r#"<!doctype html><html><body><canvas id="glc" width="64" height="64"></canvas></body></html>"#,
+        )));
+        let mut eng = JsEngine::new(Some(doc.clone()), "https://example.com/", None, None);
+        let res = eng
+            .eval(
+                r##"
+                const c = document.getElementById("glc");
+                const gl = c.getContext("webgl2");
+                const sameCtx = c.getContext("webgl2") === gl;
+                const no2d = c.getContext("2d") === null;
+                const noGl1 = c.getContext("webgl") === null;
+                const hasCanvas = gl.canvas === c;
+                const dimsOk = gl.drawingBufferWidth === 64 && gl.drawingBufferHeight === 64;
+                const verOk = String(gl.getParameter(gl.VERSION)).includes("WebGL 2.0");
+                const renOk = String(gl.getParameter(gl.RENDERER)).includes("Direct3D 11");
+
+                const vsSrc = [
+                    "#version 300 es",
+                    "precision highp float;",
+                    "layout(location = 0) in vec2 aPos;",
+                    "void main() {",
+                    "  gl_Position = vec4(aPos, 0.0, 1.0);",
+                    "}"
+                ].join("\n");
+                const fsSrc = [
+                    "#version 300 es",
+                    "precision highp float;",
+                    "uniform vec4 uColor;",
+                    "out vec4 fragColor;",
+                    "void main() {",
+                    "  fragColor = uColor;",
+                    "}"
+                ].join("\n");
+
+                const vs = gl.createShader(gl.VERTEX_SHADER);
+                gl.shaderSource(vs, vsSrc);
+                gl.compileShader(vs);
+                const vsOk = gl.getShaderParameter(vs, gl.COMPILE_STATUS) === true;
+
+                const fs = gl.createShader(gl.FRAGMENT_SHADER);
+                gl.shaderSource(fs, fsSrc);
+                gl.compileShader(fs);
+                const fsOk = gl.getShaderParameter(fs, gl.COMPILE_STATUS) === true;
+
+                const prog = gl.createProgram();
+                gl.attachShader(prog, vs);
+                gl.attachShader(prog, fs);
+                gl.linkProgram(prog);
+                const linkOk = gl.getProgramParameter(prog, gl.LINK_STATUS) === true;
+                gl.useProgram(prog);
+
+                const posLoc = gl.getAttribLocation(prog, "aPos");
+                const colorLoc = gl.getUniformLocation(prog, "uColor");
+                const vbo = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+                gl.bufferData(
+                    gl.ARRAY_BUFFER,
+                    new Float32Array([0.0, 0.6, -0.6, -0.6, 0.6, -0.6]),
+                    gl.STATIC_DRAW
+                );
+                gl.enableVertexAttribArray(posLoc);
+                gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+                gl.clearColor(0, 0, 1, 1);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                gl.uniform4f(colorLoc, 1, 0, 0, 1);
+                gl.drawArrays(gl.TRIANGLES, 0, 3);
+                const errOk = gl.getError() === gl.NO_ERROR;
+
+                const center = new Uint8Array(4);
+                gl.readPixels(32, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, center);
+                const corner = new Uint8Array(4);
+                gl.readPixels(0, 63, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, corner);
+
+                [
+                    sameCtx,
+                    no2d,
+                    noGl1,
+                    hasCanvas,
+                    dimsOk,
+                    verOk,
+                    renOk,
+                    vsOk,
+                    fsOk,
+                    linkOk,
+                    posLoc,
+                    colorLoc !== null,
+                    errOk,
+                    [center[0], center[1], center[2], center[3]].join(","),
+                    [corner[0], corner[1], corner[2], corner[3]].join(","),
+                ].join("|");
+                "##,
+            )
+            .unwrap()
+            .to_str_val();
+
+        assert_eq!(
+            res,
+            "true|true|true|true|true|true|true|true|true|true|0|true|true|255,0,0,255|0,0,255,255"
+        );
+        assert!(eng.take_canvas_dirty());
+
+        let canvas_id = doc.borrow().get_element_by_id("glc").expect("glc canvas");
+        let db = doc.borrow();
+        let buf = db.canvases.get(&canvas_id).expect("WebGL CanvasBuffer");
+        assert_eq!((buf.width, buf.height), (64, 64));
+        assert_eq!(
+            buf.pixels[0], 0xFF00_00FF,
+            "corner CanvasBuffer pixel={:#010X}",
+            buf.pixels[0]
+        );
+        assert_eq!(
+            buf.pixels[32 * 64 + 32],
+            0xFFFF_0000,
+            "center CanvasBuffer pixel={:#010X}",
+            buf.pixels[32 * 64 + 32]
         );
     }
 }
