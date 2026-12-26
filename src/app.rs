@@ -70,6 +70,10 @@ pub const WM_ENGINE: u32 = WM_APP + 9;
 
 static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static CROSS_QUEUE: std::sync::OnceLock<std::sync::Mutex<VecDeque<CrossEv>>> = std::sync::OnceLock::new();
+static GLOBAL_EV_QUEUE: std::sync::OnceLock<std::sync::Mutex<VecDeque<Ev>>> =
+    std::sync::OnceLock::new();
+static DRAIN_POSTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 pub enum CrossEv {
     ExtRpc(crate::web::ext_runtime::HostCmd),
@@ -136,7 +140,7 @@ pub enum Ev {
     /// Selesai dimuat: berhasil atau tidak, dan kode galat mesin.
     Loaded(u64, bool, i32),
     Nav(u64, bool, bool),
-    Favicon(u64, Option<Image>, Vec<u8>),
+    Favicon(u64, Vec<u8>),
     FaviconUrl(u64, String),
     Download(u64, i32),
     OpenTab(u64, String),
@@ -583,8 +587,19 @@ pub struct App {
 }
 
 pub fn post(ev: Ev) {
-    QUEUE.with_borrow_mut(|q| q.push_back(ev));
-    let _ = unsafe { PostMessageW(Some(MAIN.get()), WM_DRAIN, WPARAM(0), LPARAM(0)) };
+    let q = GLOBAL_EV_QUEUE.get_or_init(|| std::sync::Mutex::new(VecDeque::new()));
+    if let Ok(mut g) = q.lock() {
+        g.push_back(ev);
+    }
+    let raw = match main_hwnd_raw() {
+        0 => MAIN.get().0 as isize,
+        r => r,
+    };
+    if raw != 0 && !DRAIN_POSTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        if unsafe { PostMessageW(Some(HWND(raw as _)), WM_DRAIN, WPARAM(0), LPARAM(0)) }.is_err() {
+            DRAIN_POSTED.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 pub fn dispatch(ev: Ev) {
@@ -592,19 +607,35 @@ pub fn dispatch(ev: Ev) {
     drain();
 }
 
-pub fn drain() {
-    if let Some(q) = CROSS_QUEUE.get() {
+fn drain_shared_queues() {
+    DRAIN_POSTED.store(false, std::sync::atomic::Ordering::Release);
+    if let Some(q) = GLOBAL_EV_QUEUE.get() {
         if let Ok(mut g) = q.lock() {
-            while let Some(cev) = g.pop_front() {
-                let ev = match cev {
-                    CrossEv::ExtRpc(cmd) => Ev::ExtRpc(cmd),
-                    CrossEv::TrReq(id, raw) => Ev::TrReq(id, raw),
-                };
-                QUEUE.with_borrow_mut(|local| local.push_back(ev));
+            if !g.is_empty() {
+                QUEUE.with_borrow_mut(|local| local.extend(g.drain(..)));
             }
         }
     }
+    if let Some(q) = CROSS_QUEUE.get() {
+        if let Ok(mut g) = q.lock() {
+            if !g.is_empty() {
+                QUEUE.with_borrow_mut(|local| {
+                    while let Some(cev) = g.pop_front() {
+                        let ev = match cev {
+                            CrossEv::ExtRpc(cmd) => Ev::ExtRpc(cmd),
+                            CrossEv::TrReq(id, raw) => Ev::TrReq(id, raw),
+                        };
+                        local.push_back(ev);
+                    }
+                });
+            }
+        }
+    }
+}
+
+pub fn drain() {
     loop {
+        drain_shared_queues();
         let modals = APP.with(|a| {
             let Ok(mut a) = a.try_borrow_mut() else { return None };
             let app = a.as_mut()?;
@@ -1648,10 +1679,10 @@ impl App {
                     self.tabs[i].fwd = f;
                 }
             }
-            Ev::Favicon(id, img, bytes) => {
+            Ev::Favicon(id, bytes) => {
                 if let Some(i) = self.index(id) {
                     let host = host_of(&self.tabs[i].url).to_string();
-                    let img = img.map(Rc::new);
+                    let img = (!bytes.is_empty()).then(|| Image::from_bytes(&bytes)).flatten().map(Rc::new);
                     let marked = self.marks.iter().any(|b| host_of(&b.url) == host);
                     // Logo bookmark yang lebih tajam tidak ditimpa versi kecil dari halaman.
                     let sharper = marked && matches!((self.icons.get(&host), &img), (Some(a), Some(b)) if a.size().0 > b.size().0);

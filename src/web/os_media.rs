@@ -362,6 +362,7 @@ pub struct MediaPlayer {
     video_hwnd: Option<HWND>,
     pip_hwnd: Option<HWND>,
     temp_file: Option<PathBuf>,
+    #[cfg(test)]
     error_reported: bool,
 }
 
@@ -428,6 +429,7 @@ impl MediaPlayer {
             video_hwnd,
             pip_hwnd: None,
             temp_file: None,
+            #[cfg(test)]
             error_reported: false,
         })
     }
@@ -552,6 +554,7 @@ impl MediaPlayer {
         self.shared.last_error.load(Ordering::Acquire) != 0
     }
 
+    #[cfg(test)]
     pub fn poll_error_event(&mut self) -> bool {
         if !self.error_reported && self.has_error() {
             self.error_reported = true;

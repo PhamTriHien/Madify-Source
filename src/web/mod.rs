@@ -13,3 +13,4 @@ pub mod os_media;
 pub mod paint;
 pub mod regex;
 pub mod url;
+pub mod worker_pool;

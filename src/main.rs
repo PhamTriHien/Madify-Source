@@ -4,6 +4,7 @@
 mod app;
 mod crx;
 mod engine;
+mod engine_bridge;
 mod gfx;
 mod google;
 mod icon;
