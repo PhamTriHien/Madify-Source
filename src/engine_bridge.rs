@@ -256,6 +256,8 @@ pub struct MediaUiSnap {
     pub duration: f64,
     pub muted: bool,
     pub pip_closed: bool,
+    pub video_width: u32,
+    pub video_height: u32,
 }
 
 #[allow(dead_code)]
@@ -608,6 +610,7 @@ pub fn coalesce_worker_cmds(cmds: &mut Vec<WorkerCmd>) {
 
 #[derive(Clone, Copy)]
 struct MediaMeta {
+    has_video: bool,
     muted: bool,
     volume: f32,
     rate: f32,
@@ -617,6 +620,7 @@ struct MediaMeta {
 impl Default for MediaMeta {
     fn default() -> Self {
         Self {
+            has_video: false,
             muted: false,
             volume: 1.0,
             rate: 1.0,
@@ -638,6 +642,7 @@ pub struct UiTabState {
     pub committed: Option<CommittedFrame>,
     pub media_players: HashMap<NodeId, MediaPlayer>,
     media_meta: HashMap<NodeId, MediaMeta>,
+    last_surface_size: (u32, u32),
 }
 
 #[allow(dead_code)]
@@ -655,6 +660,7 @@ impl UiTabState {
             committed: None,
             media_players: HashMap::new(),
             media_meta: HashMap::new(),
+            last_surface_size: (0, 0),
         }
     }
 
@@ -708,15 +714,30 @@ impl UiTabState {
             )
         };
 
+        let mut surface_recreated = false;
         if self.gpu_surface.is_none() {
             self.gpu_surface = GpuSurface::new(self.hwnd, init_w, init_h);
+            surface_recreated = self.gpu_surface.is_some();
         }
         let presented = self
             .gpu_surface
             .as_mut()
             .is_some_and(|gs| gs.present(dl, wf));
-        if !presented {
+        if presented {
+            let resized = self.last_surface_size != (init_w, init_h);
+            self.last_surface_size = (init_w, init_h);
+            if (surface_recreated || resized) && !self.media_players.is_empty() {
+                if let Some(surface) = self.gpu_surface.as_ref() {
+                    for (&node, player) in self.media_players.iter_mut() {
+                        if self.media_meta.get(&node).map_or(true, |m| m.has_video) {
+                            let _ = player.attach_dcomp_surface(surface);
+                        }
+                    }
+                }
+            }
+        } else {
             self.gpu_surface = None;
+            self.last_surface_size = (0, 0);
             if let Some(hdc) = dc {
                 if let Some((pw, ph, pbgra)) = gpu::render_display_list_to_pbgra(dl, wf) {
                     unsafe {
@@ -740,6 +761,7 @@ impl UiTabState {
 
     pub fn close(&mut self) {
         self.gpu_surface = None;
+        self.last_surface_size = (0, 0);
         self.committed = None;
         self.shutdown_media();
     }
@@ -1101,8 +1123,14 @@ fn install_or_fail_media_player(
             player.set_rate(meta.rate);
             let mut pending = Some(player);
             let displaced = with_ui_tab_mut(hwnd_key, |tab| {
+                let mut player = pending.take().unwrap();
+                if meta.has_video {
+                    if let Some(surface) = tab.gpu_surface.as_ref() {
+                        let _ = player.attach_dcomp_surface(surface);
+                    }
+                }
                 tab.media_meta.insert(node, meta);
-                tab.media_players.insert(node, pending.take().unwrap())
+                tab.media_players.insert(node, player)
             })
             .flatten();
             if let Some(mut old) = displaced {
@@ -1131,6 +1159,8 @@ fn install_or_fail_media_player(
                 duration: 0.0,
                 muted: meta.muted,
                 pip_closed: false,
+                video_width: 0,
+                video_height: 0,
             });
         }
     }
@@ -1159,6 +1189,7 @@ fn apply_media_ops(
                 };
                 let player = MediaPlayer::open(hwnd, &url, has_video, autoplay).ok();
                 let meta = MediaMeta {
+                    has_video,
                     muted,
                     volume,
                     rate,
@@ -1183,6 +1214,7 @@ fn apply_media_ops(
                 let ext_hint = mime_to_ext_hint(&mime);
                 let player = MediaPlayer::open_bytes(hwnd, &bytes, ext_hint, has_video, autoplay);
                 let meta = MediaMeta {
+                    has_video,
                     muted,
                     volume,
                     rate,
@@ -1308,6 +1340,11 @@ pub fn poll_ui_media(worker_tx: &mpsc::Sender<WorkerCmd>) -> bool {
                     mp.set_mute(meta.muted);
                     mp.set_volume(meta.volume);
                     mp.set_rate(meta.rate);
+                    if meta.has_video {
+                        if let Some(surface) = tab.gpu_surface.as_ref() {
+                            let _ = mp.attach_dcomp_surface(surface);
+                        }
+                    }
                 }
                 let pip_closed = mp.poll_pip_closed();
                 let has_error = mp.has_error();
@@ -1321,6 +1358,11 @@ pub fn poll_ui_media(worker_tx: &mpsc::Sender<WorkerCmd>) -> bool {
                     playing = true;
                     paused = false;
                 }
+                let (video_width, video_height) = if meta.has_video && !has_error {
+                    mp.native_size()
+                } else {
+                    (0, 0)
+                };
                 snaps.push(MediaUiSnap {
                     node,
                     playing,
@@ -1331,6 +1373,8 @@ pub fn poll_ui_media(worker_tx: &mpsc::Sender<WorkerCmd>) -> bool {
                     duration: mp.duration_secs(),
                     muted: meta.muted,
                     pip_closed,
+                    video_width,
+                    video_height,
                 });
             }
             if !snaps.is_empty() {

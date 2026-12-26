@@ -9,6 +9,7 @@ pub mod html;
 pub mod js;
 pub mod layout;
 pub mod net;
+pub mod os_audio;
 pub mod os_d2d;
 pub mod os_media;
 pub mod paint;

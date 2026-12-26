@@ -28,7 +28,8 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+    D3D11CreateDevice, ID3D11Device, ID3D11Multithread, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -51,6 +52,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
 use windows::Win32::System::Com::STREAM_SEEK_SET;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
@@ -452,6 +454,8 @@ struct SharedGpuContext {
     d2d_device: ID2D1Device,
     d2d_factory: ID2D1Factory1,
     dcomp: Option<IDCompositionDevice>,
+    #[allow(dead_code)]
+    mf_dxgi_manager: Option<IMFDXGIDeviceManager>,
     dxgi_factory: IDXGIFactory2,
     #[allow(dead_code)]
     dxgi_device: IDXGIDevice,
@@ -485,14 +489,22 @@ impl Drop for SharedGpuContext {
 }
 
 fn create_d3d11_device() -> Option<ID3D11Device> {
-    for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+    let attempts = [
+        (
+            D3D_DRIVER_TYPE_HARDWARE,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        ),
+        (D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT),
+        (D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT),
+    ];
+    for (driver, flags) in attempts {
         let mut device: Option<ID3D11Device> = None;
         let hr = unsafe {
             D3D11CreateDevice(
                 None::<&IDXGIAdapter>,
                 driver,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                flags,
                 None,
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -502,11 +514,23 @@ fn create_d3d11_device() -> Option<ID3D11Device> {
         };
         if hr.is_ok() {
             if let Some(dev) = device {
+                if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+                    let _ = unsafe { mt.SetMultithreadProtected(true) };
+                }
                 return Some(dev);
             }
         }
     }
     None
+}
+
+fn create_mf_dxgi_device_manager(d3d_device: &ID3D11Device) -> Option<IMFDXGIDeviceManager> {
+    let mut reset_token: u32 = 0;
+    let mut mgr: Option<IMFDXGIDeviceManager> = None;
+    unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr) }.ok()?;
+    let mgr = mgr?;
+    unsafe { mgr.ResetDevice(d3d_device, reset_token) }.ok()?;
+    Some(mgr)
 }
 
 impl SharedGpuContext {
@@ -540,6 +564,7 @@ impl SharedGpuContext {
 
         let dcomp: Option<IDCompositionDevice> =
             unsafe { DCompositionCreateDevice(&dxgi_device).ok() };
+        let mf_dxgi_manager = create_mf_dxgi_device_manager(&d3d_device);
 
         let init_color = D2D1_COLOR_F {
             r: 0.0,
@@ -561,6 +586,7 @@ impl SharedGpuContext {
             d2d_device,
             d2d_factory,
             dcomp,
+            mf_dxgi_manager,
             dxgi_factory,
             dxgi_device,
             d3d_device,
@@ -1724,6 +1750,38 @@ pub fn shutdown_gpu_tls() {
     });
 }
 
+#[allow(dead_code)]
+pub fn shared_d3d11_device() -> Option<ID3D11Device> {
+    GPU_CTX
+        .try_with(|slot| {
+            let mut guard = slot.try_borrow_mut().ok()?;
+            if guard.is_none() {
+                *guard = SharedGpuContext::create();
+            }
+            guard.as_ref().map(|ctx| ctx.d3d_device.clone())
+        })
+        .ok()
+        .flatten()
+}
+
+#[allow(dead_code)]
+pub fn shared_dcomp_and_dxgi_manager() -> Option<(IDCompositionDevice, IMFDXGIDeviceManager)> {
+    GPU_CTX
+        .try_with(|slot| {
+            let mut guard = slot.try_borrow_mut().ok()?;
+            if guard.is_none() {
+                *guard = SharedGpuContext::create();
+            }
+            let ctx = guard.as_ref()?;
+            Some((
+                ctx.dcomp.as_ref()?.clone(),
+                ctx.mf_dxgi_manager.as_ref()?.clone(),
+            ))
+        })
+        .ok()
+        .flatten()
+}
+
 fn create_swap_chain_target_bitmap(
     dc: &ID2D1DeviceContext,
     swap_chain: &IDXGISwapChain1,
@@ -1854,6 +1912,48 @@ impl GpuSurface {
                 }
             });
         }
+    }
+
+    pub fn attach_child_visual(&self, visual: &IDCompositionVisual) -> bool {
+        let Some(res) = self.res.as_ref() else {
+            return false;
+        };
+        if unsafe {
+            res.dcomp_visual
+                .AddVisual(visual, true, None::<&IDCompositionVisual>)
+        }
+        .is_err()
+        {
+            return false;
+        }
+        self.commit_dcomp()
+    }
+
+    pub fn detach_child_visual(&self, visual: &IDCompositionVisual) -> bool {
+        let Some(res) = self.res.as_ref() else {
+            return false;
+        };
+        if unsafe { res.dcomp_visual.RemoveVisual(visual) }.is_err() {
+            return false;
+        }
+        self.commit_dcomp()
+    }
+
+    pub fn commit_dcomp(&self) -> bool {
+        if self.res.is_none() {
+            return false;
+        }
+        GPU_CTX
+            .try_with(|slot| {
+                let Ok(guard) = slot.try_borrow() else {
+                    return false;
+                };
+                let Some(dcomp) = guard.as_ref().and_then(|ctx| ctx.dcomp.as_ref()) else {
+                    return false;
+                };
+                unsafe { dcomp.Commit() }.is_ok()
+            })
+            .unwrap_or(false)
     }
 
     fn rebuild(&mut self, width: u32, height: u32) -> bool {
@@ -2556,6 +2656,41 @@ mod tests {
         assert!(w_wrap < w_line && w_wrap <= 105.0, "wrapped w={w_wrap}, single w={w_line}");
         assert!(h_wrap > h_line * 1.5, "wrapped h={h_wrap}, single h={h_line}");
 
+        shutdown_gpu_tls();
+    }
+
+    #[test]
+    fn phase4b_gpu_shared_d3d11_multithread_and_mf_dxgi_device_manager() {
+        let dev = shared_d3d11_device().expect("shared D3D11 device");
+        let dev2 = shared_d3d11_device().expect("reused shared D3D11 device");
+        assert_eq!(dev.as_raw(), dev2.as_raw());
+
+        let mt: ID3D11Multithread = dev.cast().expect("ID3D11Multithread");
+        assert!(
+            unsafe { mt.GetMultithreadProtected() }.as_bool(),
+            "shared D3D11 device should be multithread-protected"
+        );
+
+        let mgr = GPU_CTX
+            .with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .and_then(|ctx| ctx.mf_dxgi_manager.clone())
+            })
+            .expect("SharedGpuContext should initialize IMFDXGIDeviceManager");
+        let handle = unsafe { mgr.OpenDeviceHandle() }.expect("OpenDeviceHandle");
+        unsafe { mgr.CloseDeviceHandle(handle) }.expect("CloseDeviceHandle");
+
+        if let Some((dcomp, shared_mgr)) = shared_dcomp_and_dxgi_manager() {
+            assert_eq!(shared_mgr.as_raw(), mgr.as_raw());
+            let visual = unsafe { dcomp.CreateVisual() }.expect("CreateVisual");
+            drop(visual);
+        }
+
+        drop(mgr);
+        drop(mt);
+        drop(dev2);
+        drop(dev);
         shutdown_gpu_tls();
     }
 }

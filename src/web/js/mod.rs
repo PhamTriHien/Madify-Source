@@ -12,6 +12,11 @@ use crate::web::dom::{CanvasBuffer, Document, DomMutation, FormFieldValue, NodeI
 use crate::web::ext_runtime::{ExtRuntime, HostCmd};
 use crate::web::html;
 use crate::web::net::{self, CookieJar, CredentialsMode, HttpRequest, HttpResponse, NetErr, RedirectMode, WsEvent};
+use crate::web::os_audio::{
+    AudioContextState, AudioGraph, AudioNodeId, AudioNodeKind, AudioParam, BiquadFilterType,
+    OscillatorType, WebAudioEngine,
+};
+use crate::web::os_media::is_type_supported_mse;
 use crate::web::regex::{JsRegex, RegexFlags};
 use crate::web::security::{CspPolicySet, RequestMode};
 use crate::web::sqlite_store::{CacheStorageDb, CacheStorageEntry, IndexedDbStore, OriginKvDb};
@@ -1545,6 +1550,9 @@ pub struct JsObject {
     readable_stream: Option<Rc<RefCell<ReadableStreamState>>>,
     writable_stream: Option<Rc<RefCell<WritableStreamState>>>,
     text_decoder_pending: Option<Rc<RefCell<Vec<u8>>>>,
+    audio_node: Option<(Arc<Mutex<AudioGraph>>, AudioNodeId)>,
+    audio_buffer: Option<Rc<AudioBufferData>>,
+    media_source: Option<Rc<RefCell<MediaSourceState>>>,
     pub frozen: bool,
 }
 
@@ -3427,6 +3435,7 @@ pub struct JsCtx {
     console_timers: HashMap<String, Instant>,
     console_counts: HashMap<String, u64>,
     active_event_paths: Vec<(usize, Vec<NodeId>, NodeId)>,
+    audio_contexts: Vec<Rc<RefCell<WebAudioEngine>>>,
     vm_runtime: Option<Box<VmRuntime>>,
     pub vm_compiled_calls: u64,
 }
@@ -3466,6 +3475,9 @@ impl JsCtx {
         self.custom_elements.clear();
         self.custom_elem_waiters.clear();
         self.canvas_ctxs.clear();
+        for eng in self.audio_contexts.drain(..) {
+            eng.borrow_mut().close();
+        }
         self.blob_urls.clear();
         self.history_stack.clear();
         self.eval_fn = None;
@@ -3755,6 +3767,7 @@ impl JsEngine {
             console_timers: HashMap::new(),
             console_counts: HashMap::new(),
             active_event_paths: Vec::new(),
+            audio_contexts: Vec::new(),
             vm_runtime: Some(Box::new(VmRuntime::new())),
             vm_compiled_calls: 0,
         };
@@ -13904,6 +13917,33 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]
             );
             if let Some(obj) = a.into_iter().next() {
+                if let JsVal::Obj(ref o) = obj {
+                    let ms_state = o.borrow().media_source.clone();
+                    if let Some(ms) = ms_state {
+                        let should_open = {
+                            let mut st = ms.borrow_mut();
+                            if st.ready_state == MediaSourceReadyState::Closed {
+                                st.ready_state = MediaSourceReadyState::Open;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_open {
+                            let ms_obj = o.clone();
+                            c.microtasks.push_back(Microtask::Call {
+                                func: nf(move |ctx, _, _| {
+                                    let ev = make_simple_event(ctx, "sourceopen");
+                                    fire_obj_event(ctx, &ms_obj, "sourceopen", ev);
+                                    Ok(JsVal::Undef)
+                                }),
+                                this: JsVal::Undef,
+                                args: Vec::new(),
+                                next: None,
+                            });
+                        }
+                    }
+                }
                 c.blob_urls.insert(url.clone(), obj);
             }
             Ok(JsVal::Str(url))
@@ -16194,6 +16234,1474 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         fr_cls.statics.borrow_mut().props.insert(k.into(), JsVal::Num(v));
     }
     global.borrow_mut().define("FileReader".into(), JsVal::Class(fr_cls), false);
+
+    install_webaudio_builtins(global, &protos);
+    install_mediasource_builtins(global, &protos);
+}
+
+struct AudioBufferData {
+    channels: Vec<Rc<RefCell<Vec<u8>>>>,
+    sample_rate: f32,
+}
+
+#[derive(Clone, Copy)]
+enum AudioParamTarget {
+    OscFrequency,
+    OscDetune,
+    Gain,
+    FilterFrequency,
+    FilterQ,
+    FilterGain,
+    BufferPlaybackRate,
+}
+
+fn audio_param_mut(node: &mut AudioNodeKind, target: AudioParamTarget) -> Option<&mut AudioParam> {
+    match (node, target) {
+        (AudioNodeKind::Oscillator { frequency, .. }, AudioParamTarget::OscFrequency) => Some(frequency),
+        (AudioNodeKind::Oscillator { detune, .. }, AudioParamTarget::OscDetune) => Some(detune),
+        (AudioNodeKind::Gain { gain }, AudioParamTarget::Gain) => Some(gain),
+        (AudioNodeKind::BiquadFilter { frequency, .. }, AudioParamTarget::FilterFrequency) => Some(frequency),
+        (AudioNodeKind::BiquadFilter { q, .. }, AudioParamTarget::FilterQ) => Some(q),
+        (AudioNodeKind::BiquadFilter { gain_db, .. }, AudioParamTarget::FilterGain) => Some(gain_db),
+        (AudioNodeKind::BufferSource { playback_rate, .. }, AudioParamTarget::BufferPlaybackRate) => Some(playback_rate),
+        _ => None,
+    }
+}
+
+fn make_audio_param_obj(
+    obj_proto: Rc<RefCell<JsObject>>,
+    graph: Arc<Mutex<AudioGraph>>,
+    node_id: AudioNodeId,
+    target: AudioParamTarget,
+    default_value: f32,
+) -> JsVal {
+    let o = JsObject::with_proto(obj_proto);
+    {
+        let mut g = o.borrow_mut();
+        g.props.insert("defaultValue".into(), JsVal::Num(default_value as f64));
+
+        let g_get = Arc::clone(&graph);
+        g.getters.insert("value".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            let v = g_get
+                .lock()
+                .ok()
+                .and_then(|mut guard| {
+                    let t = guard.current_time();
+                    guard
+                        .node_mut(node_id)
+                        .and_then(|n| audio_param_mut(n, target))
+                        .map(|p| p.sample_at(t) as f64)
+                })
+                .unwrap_or(default_value as f64);
+            Ok(JsVal::Num(v))
+        }))));
+
+        let g_set = Arc::clone(&graph);
+        g.setters.insert("value".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+            let v = a.first().map_or(f64::NAN, JsVal::to_num);
+            if v.is_finite() {
+                if let Ok(mut guard) = g_set.lock() {
+                    let t = guard.current_time();
+                    if let Some(p) = guard.node_mut(node_id).and_then(|n| audio_param_mut(n, target)) {
+                        let vf = v as f32;
+                        p.value = vf;
+                        if (p.sample_at(t) - vf).abs() > 0.0 {
+                            p.set_value_at_time(vf, t);
+                        }
+                    }
+                }
+            }
+            Ok(JsVal::Undef)
+        }))));
+
+        let g_sv = Arc::clone(&graph);
+        g.props.insert("setValueAtTime".into(), nf(move |c, this, a| {
+            let v = a.first().map_or(f64::NAN, JsVal::to_num);
+            let t = a.get(1).filter(|x| !matches!(x, JsVal::Undef)).map_or(0.0, JsVal::to_num);
+            if !v.is_finite() || !t.is_finite() {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "TypeError",
+                    "AudioParam.setValueAtTime requires finite numeric arguments",
+                )));
+            }
+            if let Ok(mut guard) = g_sv.lock() {
+                if let Some(p) = guard.node_mut(node_id).and_then(|n| audio_param_mut(n, target)) {
+                    p.set_value_at_time(v as f32, t.max(0.0));
+                }
+            }
+            Ok(this)
+        }));
+
+        let g_lr = graph;
+        g.props.insert("linearRampToValueAtTime".into(), nf(move |c, this, a| {
+            let v = a.first().map_or(f64::NAN, JsVal::to_num);
+            let t = a.get(1).filter(|x| !matches!(x, JsVal::Undef)).map_or(0.0, JsVal::to_num);
+            if !v.is_finite() || !t.is_finite() {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "TypeError",
+                    "AudioParam.linearRampToValueAtTime requires finite numeric arguments",
+                )));
+            }
+            if let Ok(mut guard) = g_lr.lock() {
+                if let Some(p) = guard.node_mut(node_id).and_then(|n| audio_param_mut(n, target)) {
+                    p.linear_ramp_to_value_at_time(v as f32, t.max(0.0));
+                }
+            }
+            Ok(this)
+        }));
+    }
+    JsVal::Obj(o)
+}
+
+fn make_audio_node_base(
+    node_proto: Rc<RefCell<JsObject>>,
+    graph: Arc<Mutex<AudioGraph>>,
+    node_id: AudioNodeId,
+    inputs: usize,
+    outputs: usize,
+) -> Rc<RefCell<JsObject>> {
+    let o = JsObject::with_proto(node_proto);
+    {
+        let mut g = o.borrow_mut();
+        g.audio_node = Some((Arc::clone(&graph), node_id));
+        g.props.insert("numberOfInputs".into(), JsVal::Num(inputs as f64));
+        g.props.insert("numberOfOutputs".into(), JsVal::Num(outputs as f64));
+        g.props.insert("channelCount".into(), JsVal::Num(2.0));
+
+        let g_conn = Arc::clone(&graph);
+        g.props.insert("connect".into(), nf(move |c, _, a| {
+            let Some(dst_val) = a.into_iter().next() else {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "TypeError",
+                    "AudioNode.connect requires a destination AudioNode",
+                )));
+            };
+            let JsVal::Obj(ref dst_obj) = dst_val else {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "TypeError",
+                    "AudioNode.connect destination is not an AudioNode",
+                )));
+            };
+            let Some((dst_graph, dst_id)) = dst_obj.borrow().audio_node.clone() else {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "TypeError",
+                    "AudioNode.connect destination is not an AudioNode",
+                )));
+            };
+            if !Arc::ptr_eq(&g_conn, &dst_graph) {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidAccessError",
+                    "Cannot connect AudioNodes from different AudioContexts",
+                )));
+            }
+            let connected = g_conn
+                .lock()
+                .map(|mut guard| guard.connect(node_id, dst_id))
+                .unwrap_or(false);
+            if !connected {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "NotSupportedError",
+                    "Cannot connect AudioNode: invalid or cyclic graph edge",
+                )));
+            }
+            Ok(dst_val)
+        }));
+
+        let g_disc = graph;
+        g.props.insert("disconnect".into(), nf(move |_, _, _| {
+            if let Ok(mut guard) = g_disc.lock() {
+                guard.disconnect(node_id);
+            }
+            Ok(JsVal::Undef)
+        }));
+    }
+    o
+}
+
+fn sync_audio_buffer_to_graph(graph: &Arc<Mutex<AudioGraph>>, id: AudioNodeId, data: &AudioBufferData) {
+    let pcm_channels: Vec<Vec<f32>> = data
+        .channels
+        .iter()
+        .map(|ch| {
+            let bytes = ch.borrow();
+            bytes
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect()
+        })
+        .collect();
+    if let Ok(mut guard) = graph.lock() {
+        if let Some(AudioNodeKind::BufferSource {
+            channels,
+            sample_rate,
+            cursor,
+            ..
+        }) = guard.node_mut(id)
+        {
+            *channels = pcm_channels;
+            *sample_rate = data.sample_rate;
+            *cursor = 0.0;
+        }
+    }
+}
+
+fn install_webaudio_builtins(global: &EnvRef, protos: &Intrinsics) {
+    let fn_proto = &protos.function_proto;
+    let audio_ctx_proto = JsObject::with_proto(protos.event_target_proto.clone());
+    let audio_node_proto = JsObject::with_proto(protos.event_target_proto.clone());
+    let ctx_proto_c = audio_ctx_proto.clone();
+    let node_proto_c = audio_node_proto.clone();
+
+    let audio_ctx_cls = make_native_class(Some("AudioContext"), audio_ctx_proto, fn_proto, move |c, this, a| {
+        let sample_rate_opt = match a.first() {
+            Some(arg @ JsVal::Obj(_)) => {
+                let sr = get_prop(c, arg, "sampleRate")?.to_num();
+                if sr.is_finite() && sr > 0.0 { Some(sr as f32) } else { None }
+            }
+            _ => None,
+        };
+
+        let engine = Rc::new(RefCell::new(WebAudioEngine::new(sample_rate_opt)));
+        c.audio_contexts.push(engine.clone());
+        let graph = Arc::clone(engine.borrow().graph());
+
+        let dest_obj = make_audio_node_base(
+            node_proto_c.clone(),
+            Arc::clone(&graph),
+            AudioGraph::destination(),
+            1,
+            0,
+        );
+        dest_obj.borrow_mut().props.insert("maxChannelCount".into(), JsVal::Num(2.0));
+
+        let o = match this {
+            JsVal::Obj(o) => o,
+            _ => JsObject::with_proto(ctx_proto_c.clone()),
+        };
+        {
+            let mut g = o.borrow_mut();
+
+            let g_sr = Arc::clone(&graph);
+            g.getters.insert("sampleRate".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+                let sr = g_sr.lock().map(|gd| gd.sample_rate() as f64).unwrap_or(48_000.0);
+                Ok(JsVal::Num(sr))
+            }))));
+
+            let g_ct = Arc::clone(&graph);
+            g.getters.insert("currentTime".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+                let t = g_ct.lock().map(|gd| gd.current_time()).unwrap_or(0.0);
+                Ok(JsVal::Num(t))
+            }))));
+
+            let g_st = Arc::clone(&graph);
+            g.getters.insert("state".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+                let st = g_st.lock().map(|gd| gd.state()).unwrap_or(AudioContextState::Closed);
+                let s = match st {
+                    AudioContextState::Suspended => "suspended",
+                    AudioContextState::Running => "running",
+                    AudioContextState::Closed => "closed",
+                };
+                Ok(JsVal::Str(s.into()))
+            }))));
+
+            let dest_c = dest_obj.clone();
+            g.getters.insert("destination".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+                Ok(JsVal::Obj(dest_c.clone()))
+            }))));
+
+            let e_res = engine.clone();
+            g.props.insert("resume".into(), nf(move |c, _, _| {
+                let p = c.new_promise();
+                match e_res.borrow_mut().resume() {
+                    Ok(()) => c.resolve_promise(&p, JsVal::Undef),
+                    Err(msg) => c.reject_promise(
+                        &p,
+                        make_error_obj_with_proto(c.protos.error_proto.clone(), "InvalidStateError", &msg),
+                    ),
+                }
+                Ok(JsVal::Promise(p))
+            }));
+
+            let e_sus = engine.clone();
+            g.props.insert("suspend".into(), nf(move |c, _, _| {
+                e_sus.borrow_mut().suspend();
+                let p = c.new_promise();
+                c.resolve_promise(&p, JsVal::Undef);
+                Ok(JsVal::Promise(p))
+            }));
+
+            let e_cls = engine;
+            g.props.insert("close".into(), nf(move |c, _, _| {
+                e_cls.borrow_mut().close();
+                let p = c.new_promise();
+                c.resolve_promise(&p, JsVal::Undef);
+                Ok(JsVal::Promise(p))
+            }));
+
+            let g_osc = Arc::clone(&graph);
+            let np_osc = node_proto_c.clone();
+            g.props.insert("createOscillator".into(), nf(move |c, _, _| {
+                let id = g_osc
+                    .lock()
+                    .map_err(|_| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "InvalidStateError", "AudioGraph lock poisoned")))?
+                    .create_oscillator();
+                let node = make_audio_node_base(np_osc.clone(), Arc::clone(&g_osc), id, 0, 1);
+                {
+                    let mut ng = node.borrow_mut();
+                    let gt = Arc::clone(&g_osc);
+                    ng.getters.insert("type".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+                        let s = gt
+                            .lock()
+                            .ok()
+                            .and_then(|gd| match gd.node(id) {
+                                Some(AudioNodeKind::Oscillator { wave, .. }) => Some(match wave {
+                                    OscillatorType::Sine => "sine",
+                                    OscillatorType::Square => "square",
+                                    OscillatorType::Sawtooth => "sawtooth",
+                                    OscillatorType::Triangle => "triangle",
+                                }),
+                                _ => None,
+                            })
+                            .unwrap_or("sine");
+                        Ok(JsVal::Str(s.into()))
+                    }))));
+                    let st = Arc::clone(&g_osc);
+                    ng.setters.insert("type".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+                        let w = match a.first().map(JsVal::to_str_val).unwrap_or_default().as_str() {
+                            "sine" => Some(OscillatorType::Sine),
+                            "square" => Some(OscillatorType::Square),
+                            "sawtooth" => Some(OscillatorType::Sawtooth),
+                            "triangle" => Some(OscillatorType::Triangle),
+                            _ => None,
+                        };
+                        if let Some(new_w) = w {
+                            if let Ok(mut gd) = st.lock() {
+                                if let Some(AudioNodeKind::Oscillator { wave, .. }) = gd.node_mut(id) {
+                                    *wave = new_w;
+                                }
+                            }
+                        }
+                        Ok(JsVal::Undef)
+                    }))));
+                    ng.props.insert(
+                        "frequency".into(),
+                        make_audio_param_obj(c.protos.object_proto.clone(), Arc::clone(&g_osc), id, AudioParamTarget::OscFrequency, 440.0),
+                    );
+                    ng.props.insert(
+                        "detune".into(),
+                        make_audio_param_obj(c.protos.object_proto.clone(), Arc::clone(&g_osc), id, AudioParamTarget::OscDetune, 0.0),
+                    );
+                    let gs = Arc::clone(&g_osc);
+                    ng.props.insert("start".into(), nf(move |_, _, a| {
+                        let when = a.first().filter(|v| !matches!(v, JsVal::Undef)).map_or(0.0, JsVal::to_num);
+                        if when.is_finite() {
+                            if let Ok(mut gd) = gs.lock() {
+                                if let Some(AudioNodeKind::Oscillator { start_time, .. }) = gd.node_mut(id) {
+                                    *start_time = Some(when.max(0.0));
+                                }
+                            }
+                        }
+                        Ok(JsVal::Undef)
+                    }));
+                    let ge = Arc::clone(&g_osc);
+                    ng.props.insert("stop".into(), nf(move |_, _, a| {
+                        if let Ok(mut gd) = ge.lock() {
+                            let when = match a.first().filter(|v| !matches!(v, JsVal::Undef)) {
+                                Some(v) => v.to_num(),
+                                None => gd.current_time(),
+                            };
+                            if when.is_finite() {
+                                if let Some(AudioNodeKind::Oscillator { stop_time, .. }) = gd.node_mut(id) {
+                                    *stop_time = Some(when.max(0.0));
+                                }
+                            }
+                        }
+                        Ok(JsVal::Undef)
+                    }));
+                }
+                Ok(JsVal::Obj(node))
+            }));
+
+            let g_gain = Arc::clone(&graph);
+            let np_gain = node_proto_c.clone();
+            g.props.insert("createGain".into(), nf(move |c, _, _| {
+                let id = g_gain
+                    .lock()
+                    .map_err(|_| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "InvalidStateError", "AudioGraph lock poisoned")))?
+                    .create_gain();
+                let node = make_audio_node_base(np_gain.clone(), Arc::clone(&g_gain), id, 1, 1);
+                node.borrow_mut().props.insert(
+                    "gain".into(),
+                    make_audio_param_obj(c.protos.object_proto.clone(), Arc::clone(&g_gain), id, AudioParamTarget::Gain, 1.0),
+                );
+                Ok(JsVal::Obj(node))
+            }));
+
+            let g_flt = Arc::clone(&graph);
+            let np_flt = node_proto_c.clone();
+            g.props.insert("createBiquadFilter".into(), nf(move |c, _, _| {
+                let id = g_flt
+                    .lock()
+                    .map_err(|_| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "InvalidStateError", "AudioGraph lock poisoned")))?
+                    .create_biquad_filter();
+                let node = make_audio_node_base(np_flt.clone(), Arc::clone(&g_flt), id, 1, 1);
+                {
+                    let mut ng = node.borrow_mut();
+                    let gt = Arc::clone(&g_flt);
+                    ng.getters.insert("type".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+                        let s = gt
+                            .lock()
+                            .ok()
+                            .and_then(|gd| match gd.node(id) {
+                                Some(AudioNodeKind::BiquadFilter { kind, .. }) => Some(match kind {
+                                    BiquadFilterType::Lowpass => "lowpass",
+                                    BiquadFilterType::Highpass => "highpass",
+                                    BiquadFilterType::Bandpass => "bandpass",
+                                    BiquadFilterType::Notch => "notch",
+                                    BiquadFilterType::Peaking => "peaking",
+                                }),
+                                _ => None,
+                            })
+                            .unwrap_or("lowpass");
+                        Ok(JsVal::Str(s.into()))
+                    }))));
+                    let st = Arc::clone(&g_flt);
+                    ng.setters.insert("type".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+                        let fk = match a.first().map(JsVal::to_str_val).unwrap_or_default().as_str() {
+                            "lowpass" => Some(BiquadFilterType::Lowpass),
+                            "highpass" => Some(BiquadFilterType::Highpass),
+                            "bandpass" => Some(BiquadFilterType::Bandpass),
+                            "notch" => Some(BiquadFilterType::Notch),
+                            "peaking" => Some(BiquadFilterType::Peaking),
+                            _ => None,
+                        };
+                        if let Some(new_k) = fk {
+                            if let Ok(mut gd) = st.lock() {
+                                if let Some(AudioNodeKind::BiquadFilter { kind, .. }) = gd.node_mut(id) {
+                                    *kind = new_k;
+                                }
+                            }
+                        }
+                        Ok(JsVal::Undef)
+                    }))));
+                    ng.props.insert(
+                        "frequency".into(),
+                        make_audio_param_obj(c.protos.object_proto.clone(), Arc::clone(&g_flt), id, AudioParamTarget::FilterFrequency, 350.0),
+                    );
+                    ng.props.insert(
+                        "Q".into(),
+                        make_audio_param_obj(c.protos.object_proto.clone(), Arc::clone(&g_flt), id, AudioParamTarget::FilterQ, 1.0),
+                    );
+                    ng.props.insert(
+                        "gain".into(),
+                        make_audio_param_obj(c.protos.object_proto.clone(), Arc::clone(&g_flt), id, AudioParamTarget::FilterGain, 0.0),
+                    );
+                }
+                Ok(JsVal::Obj(node))
+            }));
+
+            g.props.insert("createBuffer".into(), nf(move |c, _, a| {
+                let ch_f = a.first().map_or(f64::NAN, JsVal::to_num);
+                let len_f = a.get(1).map_or(f64::NAN, JsVal::to_num);
+                let sr_f = a.get(2).map_or(f64::NAN, JsVal::to_num);
+                if !ch_f.is_finite() || ch_f < 1.0 || ch_f > 32.0 {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "NotSupportedError",
+                        "AudioContext.createBuffer: numberOfChannels must be between 1 and 32",
+                    )));
+                }
+                if !len_f.is_finite() || len_f < 1.0 || len_f > 67_108_864.0 {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "NotSupportedError",
+                        "AudioContext.createBuffer: length must be positive",
+                    )));
+                }
+                if !sr_f.is_finite() || sr_f <= 0.0 {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "NotSupportedError",
+                        "AudioContext.createBuffer: sampleRate must be positive",
+                    )));
+                }
+                let num_ch = ch_f as usize;
+                let length = len_f as usize;
+                let f32_proto = c.global.borrow().get("Float32Array")
+                    .and_then(|v| if let JsVal::Class(cls) = v { Some(cls.prototype.clone()) } else { None })
+                    .unwrap_or_else(|| c.protos.typed_array_proto.clone());
+                let mut ch_bufs = Vec::with_capacity(num_ch);
+                let mut ch_views = Vec::with_capacity(num_ch);
+                for _ in 0..num_ch {
+                    let bytes = Rc::new(RefCell::new(vec![0u8; length.saturating_mul(4)]));
+                    let ab = make_array_buffer_obj(bytes.clone(), c.protos.array_buffer_proto.clone());
+                    let view = make_typed_array_obj(TypedArrayKind::Float32, bytes.clone(), 0, length, ab, f32_proto.clone());
+                    ch_bufs.push(bytes);
+                    ch_views.push(view);
+                }
+                let buf_data = Rc::new(AudioBufferData {
+                    channels: ch_bufs,
+                    sample_rate: sr_f as f32,
+                });
+                let bo = JsObject::with_proto(c.protos.object_proto.clone());
+                {
+                    let mut bg = bo.borrow_mut();
+                    bg.audio_buffer = Some(buf_data);
+                    bg.props.insert("numberOfChannels".into(), JsVal::Num(num_ch as f64));
+                    bg.props.insert("length".into(), JsVal::Num(length as f64));
+                    bg.props.insert("sampleRate".into(), JsVal::Num(sr_f));
+                    bg.props.insert("duration".into(), JsVal::Num(length as f64 / sr_f));
+                    bg.props.insert("__madify_channel_arrays".into(), JsVal::Arr(JsArray::from_vec(ch_views)));
+                    bg.non_enum.insert("__madify_channel_arrays".into());
+                    bg.props.insert("getChannelData".into(), nf(|c, this, a| {
+                        let ch_raw = a.first().map_or(f64::NAN, JsVal::to_num);
+                        if !ch_raw.is_finite() || ch_raw < 0.0 || ch_raw.fract() != 0.0 {
+                            return Err(JsErr::Throw(make_error_obj_with_proto(
+                                c.protos.error_proto.clone(),
+                                "IndexSizeError",
+                                "AudioBuffer.getChannelData: channel index out of bounds",
+                            )));
+                        }
+                        let idx = ch_raw as usize;
+                        if let JsVal::Obj(o) = this {
+                            let arr = o.borrow().props.get("__madify_channel_arrays").cloned();
+                            if let Some(JsVal::Arr(a_rc)) = arr {
+                                if let Some(v) = a_rc.borrow().elems.get(idx).cloned() {
+                                    return Ok(v);
+                                }
+                            }
+                        }
+                        Err(JsErr::Throw(make_error_obj_with_proto(
+                            c.protos.error_proto.clone(),
+                            "IndexSizeError",
+                            "AudioBuffer.getChannelData: channel index out of bounds",
+                        )))
+                    }));
+                }
+                Ok(JsVal::Obj(bo))
+            }));
+
+            let g_bs = Arc::clone(&graph);
+            let np_bs = node_proto_c.clone();
+            g.props.insert("createBufferSource".into(), nf(move |c, _, _| {
+                let id = {
+                    let mut gd = g_bs
+                        .lock()
+                        .map_err(|_| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "InvalidStateError", "AudioGraph lock poisoned")))?;
+                    let sr = gd.sample_rate();
+                    gd.create_buffer_source(Vec::new(), sr)
+                };
+                let node = make_audio_node_base(np_bs.clone(), Arc::clone(&g_bs), id, 0, 1);
+                let attached: Rc<RefCell<Option<Rc<AudioBufferData>>>> = Rc::new(RefCell::new(None));
+                {
+                    let mut ng = node.borrow_mut();
+                    ng.getters.insert("buffer".into(), Rc::new(JsFunc::Native(Rc::new(|_, this, _| {
+                        if let JsVal::Obj(o) = this {
+                            return Ok(o.borrow().props.get("__madify_audio_buf_js").cloned().unwrap_or(JsVal::Null));
+                        }
+                        Ok(JsVal::Null)
+                    }))));
+                    let g_bset = Arc::clone(&g_bs);
+                    let att_set = attached.clone();
+                    ng.setters.insert("buffer".into(), Rc::new(JsFunc::Native(Rc::new(move |c, this, a| {
+                        let val = a.into_iter().next().unwrap_or(JsVal::Null);
+                        match val {
+                            JsVal::Null | JsVal::Undef => {
+                                if let JsVal::Obj(o) = this {
+                                    o.borrow_mut().props.remove("__madify_audio_buf_js");
+                                }
+                                *att_set.borrow_mut() = None;
+                                if let Ok(mut gd) = g_bset.lock() {
+                                    if let Some(AudioNodeKind::BufferSource { channels, cursor, .. }) = gd.node_mut(id) {
+                                        channels.clear();
+                                        *cursor = 0.0;
+                                    }
+                                }
+                                Ok(JsVal::Undef)
+                            }
+                            JsVal::Obj(ref bo) => {
+                                let Some(buf_data) = bo.borrow().audio_buffer.clone() else {
+                                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                                        c.protos.error_proto.clone(),
+                                        "TypeError",
+                                        "AudioBufferSourceNode.buffer must be an AudioBuffer or null",
+                                    )));
+                                };
+                                if let JsVal::Obj(o) = this {
+                                    let mut og = o.borrow_mut();
+                                    og.props.insert("__madify_audio_buf_js".into(), val.clone());
+                                    og.non_enum.insert("__madify_audio_buf_js".into());
+                                }
+                                *att_set.borrow_mut() = Some(buf_data.clone());
+                                sync_audio_buffer_to_graph(&g_bset, id, &buf_data);
+                                Ok(JsVal::Undef)
+                            }
+                            _ => Err(JsErr::Throw(make_error_obj_with_proto(
+                                c.protos.error_proto.clone(),
+                                "TypeError",
+                                "AudioBufferSourceNode.buffer must be an AudioBuffer or null",
+                            ))),
+                        }
+                    }))));
+                    let g_lg = Arc::clone(&g_bs);
+                    ng.getters.insert("loop".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+                        let lp = g_lg
+                            .lock()
+                            .ok()
+                            .and_then(|gd| match gd.node(id) {
+                                Some(AudioNodeKind::BufferSource { looping, .. }) => Some(*looping),
+                                _ => None,
+                            })
+                            .unwrap_or(false);
+                        Ok(JsVal::Bool(lp))
+                    }))));
+                    let g_ls = Arc::clone(&g_bs);
+                    ng.setters.insert("loop".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+                        let lp = a.first().is_some_and(JsVal::is_truthy);
+                        if let Ok(mut gd) = g_ls.lock() {
+                            if let Some(AudioNodeKind::BufferSource { looping, .. }) = gd.node_mut(id) {
+                                *looping = lp;
+                            }
+                        }
+                        Ok(JsVal::Undef)
+                    }))));
+                    ng.props.insert(
+                        "playbackRate".into(),
+                        make_audio_param_obj(c.protos.object_proto.clone(), Arc::clone(&g_bs), id, AudioParamTarget::BufferPlaybackRate, 1.0),
+                    );
+                    let g_st = Arc::clone(&g_bs);
+                    let att_st = attached;
+                    ng.props.insert("start".into(), nf(move |_, _, a| {
+                        if let Some(ref buf_data) = *att_st.borrow() {
+                            sync_audio_buffer_to_graph(&g_st, id, buf_data);
+                        }
+                        let when = a.first().filter(|v| !matches!(v, JsVal::Undef)).map_or(0.0, JsVal::to_num);
+                        if when.is_finite() {
+                            if let Ok(mut gd) = g_st.lock() {
+                                if let Some(AudioNodeKind::BufferSource { start_time, .. }) = gd.node_mut(id) {
+                                    *start_time = Some(when.max(0.0));
+                                }
+                            }
+                        }
+                        Ok(JsVal::Undef)
+                    }));
+                    let g_sp = Arc::clone(&g_bs);
+                    ng.props.insert("stop".into(), nf(move |_, _, a| {
+                        if let Ok(mut gd) = g_sp.lock() {
+                            let when = match a.first().filter(|v| !matches!(v, JsVal::Undef)) {
+                                Some(v) => v.to_num(),
+                                None => gd.current_time(),
+                            };
+                            if when.is_finite() {
+                                if let Some(AudioNodeKind::BufferSource { stop_time, .. }) = gd.node_mut(id) {
+                                    *stop_time = Some(when.max(0.0));
+                                }
+                            }
+                        }
+                        Ok(JsVal::Undef)
+                    }));
+                }
+                Ok(JsVal::Obj(node))
+            }));
+
+            let g_an = graph;
+            let np_an = node_proto_c.clone();
+            g.props.insert("createAnalyser".into(), nf(move |c, _, _| {
+                let id = g_an
+                    .lock()
+                    .map_err(|_| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "InvalidStateError", "AudioGraph lock poisoned")))?
+                    .create_analyser(2048);
+                let node = make_audio_node_base(np_an.clone(), Arc::clone(&g_an), id, 1, 1);
+                {
+                    let mut ng = node.borrow_mut();
+                    let g_fg = Arc::clone(&g_an);
+                    ng.getters.insert("fftSize".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+                        let sz = g_fg
+                            .lock()
+                            .ok()
+                            .and_then(|gd| match gd.node(id) {
+                                Some(AudioNodeKind::Analyser { fft_size, .. }) => Some(*fft_size),
+                                _ => None,
+                            })
+                            .unwrap_or(2048);
+                        Ok(JsVal::Num(sz as f64))
+                    }))));
+                    let g_fs = Arc::clone(&g_an);
+                    ng.setters.insert("fftSize".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
+                        let raw = a.first().map_or(f64::NAN, JsVal::to_num);
+                        let sz = raw as usize;
+                        if !raw.is_finite() || raw.fract() != 0.0 || raw < 32.0 || raw > 32768.0 || !sz.is_power_of_two() {
+                            return Err(JsErr::Throw(make_error_obj_with_proto(
+                                c.protos.error_proto.clone(),
+                                "IndexSizeError",
+                                "AnalyserNode.fftSize must be a power of 2 between 32 and 32768",
+                            )));
+                        }
+                        if let Ok(mut gd) = g_fs.lock() {
+                            if let Some(AudioNodeKind::Analyser { fft_size, ring, write_pos }) = gd.node_mut(id) {
+                                *fft_size = sz;
+                                ring.clear();
+                                ring.resize(sz, 0.0);
+                                *write_pos = 0;
+                            }
+                        }
+                        Ok(JsVal::Undef)
+                    }))));
+                    let g_bc = Arc::clone(&g_an);
+                    ng.getters.insert("frequencyBinCount".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+                        let sz = g_bc
+                            .lock()
+                            .ok()
+                            .and_then(|gd| match gd.node(id) {
+                                Some(AudioNodeKind::Analyser { fft_size, .. }) => Some(*fft_size / 2),
+                                _ => None,
+                            })
+                            .unwrap_or(1024);
+                        Ok(JsVal::Num(sz as f64))
+                    }))));
+                    let g_td = Arc::clone(&g_an);
+                    ng.props.insert("getFloatTimeDomainData".into(), nf(move |c, _, a| {
+                        let arg = a.first().unwrap_or(&JsVal::Undef);
+                        let (kind, buf, off, elem_len, _) = typed_array_ctx_info(arg, &c.protos.error_proto)?;
+                        if kind != TypedArrayKind::Float32 {
+                            return Err(JsErr::Throw(make_error_obj_with_proto(
+                                c.protos.error_proto.clone(),
+                                "TypeError",
+                                "AnalyserNode.getFloatTimeDomainData requires a Float32Array",
+                            )));
+                        }
+                        let mut tmp = vec![0.0f32; elem_len];
+                        if let Ok(gd) = g_td.lock() {
+                            let _ = gd.analyser_time_domain(id, &mut tmp);
+                        }
+                        let mut b = buf.borrow_mut();
+                        for (i, &sample) in tmp.iter().enumerate() {
+                            let pos = off + i * 4;
+                            if let Some(dst) = b.get_mut(pos..pos + 4) {
+                                dst.copy_from_slice(&sample.to_le_bytes());
+                            }
+                        }
+                        Ok(JsVal::Undef)
+                    }));
+                    let g_bf = Arc::clone(&g_an);
+                    ng.props.insert("getByteFrequencyData".into(), nf(move |c, _, a| {
+                        let arg = a.first().unwrap_or(&JsVal::Undef);
+                        let (kind, buf, off, elem_len, _) = typed_array_ctx_info(arg, &c.protos.error_proto)?;
+                        if kind != TypedArrayKind::Uint8 {
+                            return Err(JsErr::Throw(make_error_obj_with_proto(
+                                c.protos.error_proto.clone(),
+                                "TypeError",
+                                "AnalyserNode.getByteFrequencyData requires a Uint8Array",
+                            )));
+                        }
+                        let mut tmp = vec![0u8; elem_len];
+                        if let Ok(gd) = g_bf.lock() {
+                            let _ = gd.analyser_byte_frequency(id, &mut tmp);
+                        }
+                        let mut b = buf.borrow_mut();
+                        if let Some(dst) = b.get_mut(off..off + elem_len) {
+                            dst.copy_from_slice(&tmp);
+                        }
+                        Ok(JsVal::Undef)
+                    }));
+                }
+                Ok(JsVal::Obj(node))
+            }));
+        }
+        Ok(JsVal::Obj(o))
+    });
+    global.borrow_mut().define("AudioContext".into(), JsVal::Class(audio_ctx_cls.clone()), false);
+    global.borrow_mut().define("webkitAudioContext".into(), JsVal::Class(audio_ctx_cls), false);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MediaSourceReadyState {
+    Closed,
+    Open,
+    Ended,
+}
+
+impl MediaSourceReadyState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::Open => "open",
+            Self::Ended => "ended",
+        }
+    }
+}
+
+struct SourceBufferState {
+    updating: bool,
+    bytes_appended: Vec<u8>,
+    ranges: Vec<(f64, f64)>,
+    cursor_sec: f64,
+    mode: String,
+    timestamp_offset: f64,
+    op_seq: u64,
+}
+
+struct MediaSourceState {
+    ready_state: MediaSourceReadyState,
+    duration: f64,
+    buffers: Vec<Rc<RefCell<SourceBufferState>>>,
+}
+
+fn make_simple_event(ctx: &JsCtx, ev_type: &str) -> JsVal {
+    let ev = JsObject::with_proto(ctx.protos.event_proto.clone());
+    let ts = ctx.start_instant.elapsed().as_secs_f64() * 1000.0;
+    {
+        let mut eg = ev.borrow_mut();
+        eg.props.insert("type".into(), JsVal::Str(ev_type.to_string()));
+        eg.props.insert("bubbles".into(), JsVal::Bool(false));
+        eg.props.insert("cancelable".into(), JsVal::Bool(false));
+        eg.props.insert("composed".into(), JsVal::Bool(false));
+        eg.props.insert("defaultPrevented".into(), JsVal::Bool(false));
+        eg.props.insert("eventPhase".into(), JsVal::Num(0.0));
+        eg.props.insert("isTrusted".into(), JsVal::Bool(true));
+        eg.props.insert("timeStamp".into(), JsVal::Num(ts));
+    }
+    JsVal::Obj(ev)
+}
+
+fn extract_buffer_source_bytes(v: &JsVal) -> Option<Vec<u8>> {
+    let JsVal::Obj(o) = v else { return None };
+    let g = o.borrow();
+    if g.byte_view.is_none() && !g.getters.contains_key("byteLength") {
+        return None;
+    }
+    let buf = g.buffer.as_ref()?;
+    let b = buf.borrow();
+    match g.byte_view {
+        Some((off, len)) => {
+            let s = off.min(b.len());
+            let e = off.saturating_add(len).min(b.len());
+            Some(b[s..e].to_vec())
+        }
+        None => Some(b.clone()),
+    }
+}
+
+fn parse_mvhd_duration_sec(payload: &[u8]) -> Option<f64> {
+    let version = *payload.first()?;
+    let (timescale, duration) = if version == 0 {
+        let ts = u32::from_be_bytes(payload.get(12..16)?.try_into().ok()?) as f64;
+        let dur = u32::from_be_bytes(payload.get(16..20)?.try_into().ok()?);
+        if dur == u32::MAX { return None; }
+        (ts, dur as f64)
+    } else if version == 1 {
+        let ts = u32::from_be_bytes(payload.get(20..24)?.try_into().ok()?) as f64;
+        let dur = u64::from_be_bytes(payload.get(24..32)?.try_into().ok()?);
+        if dur == u64::MAX { return None; }
+        (ts, dur as f64)
+    } else {
+        return None;
+    };
+    if timescale > 0.0 && duration > 0.0 {
+        Some(duration / timescale)
+    } else {
+        None
+    }
+}
+
+fn parse_sidx_duration_sec(payload: &[u8]) -> Option<f64> {
+    let version = *payload.first()?;
+    let timescale = u32::from_be_bytes(payload.get(8..12)?.try_into().ok()?) as f64;
+    if timescale <= 0.0 {
+        return None;
+    }
+    let refs_off = if version == 0 { 20 } else if version == 1 { 28 } else { return None };
+    let ref_count = u16::from_be_bytes(payload.get(refs_off + 2..refs_off + 4)?.try_into().ok()?) as usize;
+    let mut total_dur: u64 = 0;
+    let mut pos = refs_off + 4;
+    for _ in 0..ref_count {
+        let entry = payload.get(pos..pos + 12)?;
+        let sub_dur = u32::from_be_bytes(entry[4..8].try_into().ok()?) as u64;
+        total_dur = total_dur.saturating_add(sub_dur);
+        pos += 12;
+    }
+    if total_dur > 0 {
+        Some(total_dur as f64 / timescale)
+    } else {
+        None
+    }
+}
+
+fn parse_isobmff_segment_duration_sec(bytes: &[u8]) -> Option<f64> {
+    let mut pos = 0usize;
+    let mut steps = 0usize;
+    while pos + 8 <= bytes.len() && steps < 256 {
+        steps += 1;
+        let size32 = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
+        let box_type = &bytes[pos + 4..pos + 8];
+        let (box_size, header_len) = if size32 == 0 {
+            (bytes.len() - pos, 8usize)
+        } else if size32 == 1 {
+            let ext = u64::from_be_bytes(bytes.get(pos + 8..pos + 16)?.try_into().ok()?) as usize;
+            (ext, 16usize)
+        } else {
+            (size32, 8usize)
+        };
+        if box_size < header_len || pos.saturating_add(box_size) > bytes.len() {
+            break;
+        }
+        let payload = &bytes[pos + header_len..pos + box_size];
+        if box_type == b"sidx" {
+            if let Some(d) = parse_sidx_duration_sec(payload) {
+                return Some(d);
+            }
+        } else if box_type == b"moov" {
+            let mut cpos = 0usize;
+            let mut csteps = 0usize;
+            while cpos + 8 <= payload.len() && csteps < 128 {
+                csteps += 1;
+                let csz = u32::from_be_bytes(payload[cpos..cpos + 4].try_into().ok()?) as usize;
+                let cty = &payload[cpos + 4..cpos + 8];
+                if csz < 8 || cpos.saturating_add(csz) > payload.len() {
+                    break;
+                }
+                if cty == b"mvhd" {
+                    if let Some(d) = parse_mvhd_duration_sec(&payload[cpos + 8..cpos + csz]) {
+                        return Some(d);
+                    }
+                }
+                cpos += csz;
+            }
+        }
+        pos += box_size;
+    }
+    None
+}
+
+fn merge_time_range(ranges: &mut Vec<(f64, f64)>, start: f64, end: f64) {
+    if !start.is_finite() || !end.is_finite() || end <= start {
+        return;
+    }
+    ranges.push((start.max(0.0), end));
+    ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 + 1e-9 {
+                if e > last.1 {
+                    last.1 = e;
+                }
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    *ranges = merged;
+}
+
+fn remove_time_range(ranges: &mut Vec<(f64, f64)>, start: f64, end: f64) {
+    if !start.is_finite() || !end.is_finite() || end <= start {
+        return;
+    }
+    let mut out = Vec::with_capacity(ranges.len() + 1);
+    for &(r0, r1) in ranges.iter() {
+        if r1 <= start || r0 >= end {
+            out.push((r0, r1));
+        } else {
+            if r0 < start {
+                out.push((r0, start));
+            }
+            if r1 > end {
+                out.push((end, r1));
+            }
+        }
+    }
+    *ranges = out;
+}
+
+fn make_time_ranges_obj(obj_proto: Rc<RefCell<JsObject>>, sb_state: Rc<RefCell<SourceBufferState>>) -> JsVal {
+    let o = JsObject::with_proto(obj_proto);
+    {
+        let mut g = o.borrow_mut();
+        let st_len = sb_state.clone();
+        g.getters.insert("length".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            Ok(JsVal::Num(st_len.borrow().ranges.len() as f64))
+        }))));
+        let st_start = sb_state.clone();
+        g.props.insert("start".into(), nf(move |c, _, a| {
+            let raw = a.first().map_or(f64::NAN, JsVal::to_num);
+            if !raw.is_finite() || raw < 0.0 || raw.fract() != 0.0 {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "IndexSizeError",
+                    "TimeRanges.start index out of range",
+                )));
+            }
+            let idx = raw as usize;
+            match st_start.borrow().ranges.get(idx) {
+                Some(&(s, _)) => Ok(JsVal::Num(s)),
+                None => Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "IndexSizeError",
+                    "TimeRanges.start index out of range",
+                ))),
+            }
+        }));
+        let st_end = sb_state;
+        g.props.insert("end".into(), nf(move |c, _, a| {
+            let raw = a.first().map_or(f64::NAN, JsVal::to_num);
+            if !raw.is_finite() || raw < 0.0 || raw.fract() != 0.0 {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "IndexSizeError",
+                    "TimeRanges.end index out of range",
+                )));
+            }
+            let idx = raw as usize;
+            match st_end.borrow().ranges.get(idx) {
+                Some(&(_, e)) => Ok(JsVal::Num(e)),
+                None => Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "IndexSizeError",
+                    "TimeRanges.end index out of range",
+                ))),
+            }
+        }));
+    }
+    JsVal::Obj(o)
+}
+
+fn make_source_buffer_obj(
+    sb_proto: Rc<RefCell<JsObject>>,
+    ms_state: Rc<RefCell<MediaSourceState>>,
+    ms_weak: Weak<RefCell<JsObject>>,
+    sb_state: Rc<RefCell<SourceBufferState>>,
+) -> JsVal {
+    let o = JsObject::with_proto(sb_proto);
+    {
+        let mut g = o.borrow_mut();
+
+        let st_upd = sb_state.clone();
+        g.getters.insert("updating".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            Ok(JsVal::Bool(st_upd.borrow().updating))
+        }))));
+
+        let st_buf = sb_state.clone();
+        g.getters.insert("buffered".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+            Ok(make_time_ranges_obj(c.protos.object_proto.clone(), st_buf.clone()))
+        }))));
+
+        let st_mg = sb_state.clone();
+        g.getters.insert("mode".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            Ok(JsVal::Str(st_mg.borrow().mode.clone()))
+        }))));
+        let st_ms = sb_state.clone();
+        g.setters.insert("mode".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
+            if st_ms.borrow().updating {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidStateError",
+                    "Cannot change SourceBuffer.mode while updating",
+                )));
+            }
+            let m = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            if matches!(m.as_str(), "segments" | "sequence") {
+                st_ms.borrow_mut().mode = m;
+            }
+            Ok(JsVal::Undef)
+        }))));
+
+        let st_tg = sb_state.clone();
+        g.getters.insert("timestampOffset".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            Ok(JsVal::Num(st_tg.borrow().timestamp_offset))
+        }))));
+        let st_ts = sb_state.clone();
+        g.setters.insert("timestampOffset".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
+            if st_ts.borrow().updating {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidStateError",
+                    "Cannot change SourceBuffer.timestampOffset while updating",
+                )));
+            }
+            let v = a.first().map_or(f64::NAN, JsVal::to_num);
+            if v.is_finite() {
+                st_ts.borrow_mut().timestamp_offset = v;
+            }
+            Ok(JsVal::Undef)
+        }))));
+
+        let ms_app = ms_state.clone();
+        let msw_app = ms_weak;
+        let st_app = sb_state.clone();
+        g.props.insert("appendBuffer".into(), nf(move |c, this, a| {
+            let JsVal::Obj(sb_obj) = this else {
+                return Ok(JsVal::Undef);
+            };
+            let reopen = {
+                let mut ms = ms_app.borrow_mut();
+                match ms.ready_state {
+                    MediaSourceReadyState::Closed => {
+                        return Err(JsErr::Throw(make_error_obj_with_proto(
+                            c.protos.error_proto.clone(),
+                            "InvalidStateError",
+                            "MediaSource is closed",
+                        )));
+                    }
+                    MediaSourceReadyState::Ended => {
+                        ms.ready_state = MediaSourceReadyState::Open;
+                        true
+                    }
+                    MediaSourceReadyState::Open => false,
+                }
+            };
+            if reopen {
+                if let Some(ms_obj) = msw_app.upgrade() {
+                    c.microtasks.push_back(Microtask::Call {
+                        func: nf(move |ctx, _, _| {
+                            let ev = make_simple_event(ctx, "sourceopen");
+                            fire_obj_event(ctx, &ms_obj, "sourceopen", ev);
+                            Ok(JsVal::Undef)
+                        }),
+                        this: JsVal::Undef,
+                        args: Vec::new(),
+                        next: None,
+                    });
+                }
+            }
+            if st_app.borrow().updating {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidStateError",
+                    "SourceBuffer is already updating",
+                )));
+            }
+            let Some(bytes) = a.first().and_then(extract_buffer_source_bytes) else {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "TypeError",
+                    "SourceBuffer.appendBuffer requires an ArrayBuffer or ArrayBufferView",
+                )));
+            };
+            let op_id = {
+                let mut sb = st_app.borrow_mut();
+                sb.updating = true;
+                sb.op_seq += 1;
+                sb.op_seq
+            };
+            let st_task = st_app.clone();
+            let ms_task = ms_app.clone();
+            c.microtasks.push_back(Microtask::Call {
+                func: nf(move |ctx, _, _| {
+                    if st_task.borrow().op_seq != op_id {
+                        return Ok(JsVal::Undef);
+                    }
+                    let ev_start = make_simple_event(ctx, "updatestart");
+                    fire_obj_event(ctx, &sb_obj, "updatestart", ev_start);
+                    if st_task.borrow().op_seq != op_id {
+                        return Ok(JsVal::Undef);
+                    }
+                    let new_end = {
+                        let mut sb = st_task.borrow_mut();
+                        if !bytes.is_empty() {
+                            sb.bytes_appended.extend_from_slice(&bytes);
+                            let dur = parse_isobmff_segment_duration_sec(&bytes)
+                                .unwrap_or_else(|| (bytes.len() as f64 / 128_000.0).max(0.001));
+                            let start = if sb.mode == "sequence" {
+                                sb.cursor_sec
+                            } else {
+                                sb.cursor_sec.max(sb.timestamp_offset.max(0.0))
+                            };
+                            let end = start + dur;
+                            merge_time_range(&mut sb.ranges, start, end);
+                            sb.cursor_sec = end;
+                        }
+                        sb.updating = false;
+                        sb.ranges.last().map(|&(_, e)| e)
+                    };
+                    if let Some(end_sec) = new_end {
+                        let mut ms = ms_task.borrow_mut();
+                        if ms.duration.is_nan() || end_sec > ms.duration {
+                            ms.duration = end_sec;
+                        }
+                    }
+                    let ev_upd = make_simple_event(ctx, "update");
+                    fire_obj_event(ctx, &sb_obj, "update", ev_upd);
+                    let ev_end = make_simple_event(ctx, "updateend");
+                    fire_obj_event(ctx, &sb_obj, "updateend", ev_end);
+                    Ok(JsVal::Undef)
+                }),
+                this: JsVal::Undef,
+                args: Vec::new(),
+                next: None,
+            });
+            Ok(JsVal::Undef)
+        }));
+
+        let ms_rm = ms_state.clone();
+        let st_rm = sb_state.clone();
+        g.props.insert("remove".into(), nf(move |c, this, a| {
+            let JsVal::Obj(sb_obj) = this else {
+                return Ok(JsVal::Undef);
+            };
+            let start = a.first().map_or(f64::NAN, JsVal::to_num);
+            let end = a.get(1).map_or(f64::NAN, JsVal::to_num);
+            if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "TypeError",
+                    "SourceBuffer.remove requires valid non-negative start < end",
+                )));
+            }
+            if ms_rm.borrow().ready_state != MediaSourceReadyState::Open {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidStateError",
+                    "MediaSource is not open",
+                )));
+            }
+            if st_rm.borrow().updating {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidStateError",
+                    "SourceBuffer is already updating",
+                )));
+            }
+            let op_id = {
+                let mut sb = st_rm.borrow_mut();
+                sb.updating = true;
+                sb.op_seq += 1;
+                sb.op_seq
+            };
+            let st_task = st_rm.clone();
+            c.microtasks.push_back(Microtask::Call {
+                func: nf(move |ctx, _, _| {
+                    if st_task.borrow().op_seq != op_id {
+                        return Ok(JsVal::Undef);
+                    }
+                    let ev_start = make_simple_event(ctx, "updatestart");
+                    fire_obj_event(ctx, &sb_obj, "updatestart", ev_start);
+                    if st_task.borrow().op_seq != op_id {
+                        return Ok(JsVal::Undef);
+                    }
+                    {
+                        let mut sb = st_task.borrow_mut();
+                        remove_time_range(&mut sb.ranges, start, end);
+                        sb.cursor_sec = sb.ranges.last().map_or(0.0, |&(_, e)| e);
+                        if sb.ranges.is_empty() {
+                            sb.bytes_appended.clear();
+                        }
+                        sb.updating = false;
+                    }
+                    let ev_upd = make_simple_event(ctx, "update");
+                    fire_obj_event(ctx, &sb_obj, "update", ev_upd);
+                    let ev_end = make_simple_event(ctx, "updateend");
+                    fire_obj_event(ctx, &sb_obj, "updateend", ev_end);
+                    Ok(JsVal::Undef)
+                }),
+                this: JsVal::Undef,
+                args: Vec::new(),
+                next: None,
+            });
+            Ok(JsVal::Undef)
+        }));
+
+        let ms_ab = ms_state;
+        let st_ab = sb_state;
+        g.props.insert("abort".into(), nf(move |c, this, _| {
+            let JsVal::Obj(sb_obj) = this else {
+                return Ok(JsVal::Undef);
+            };
+            if ms_ab.borrow().ready_state != MediaSourceReadyState::Open {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidStateError",
+                    "MediaSource is not open",
+                )));
+            }
+            let was_updating = {
+                let mut sb = st_ab.borrow_mut();
+                if sb.updating {
+                    sb.op_seq += 1;
+                    sb.updating = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if was_updating {
+                let ev_ab = make_simple_event(c, "abort");
+                fire_obj_event(c, &sb_obj, "abort", ev_ab);
+                let ev_end = make_simple_event(c, "updateend");
+                fire_obj_event(c, &sb_obj, "updateend", ev_end);
+            }
+            Ok(JsVal::Undef)
+        }));
+    }
+    JsVal::Obj(o)
+}
+
+fn install_mediasource_builtins(global: &EnvRef, protos: &Intrinsics) {
+    let fn_proto = &protos.function_proto;
+    let ms_proto = JsObject::with_proto(protos.event_target_proto.clone());
+    let sb_proto = JsObject::with_proto(protos.event_target_proto.clone());
+    let ms_proto_c = ms_proto.clone();
+    let sb_proto_c = sb_proto.clone();
+
+    let ms_cls = make_native_class(Some("MediaSource"), ms_proto, fn_proto, move |_, this, _| {
+        let state = Rc::new(RefCell::new(MediaSourceState {
+            ready_state: MediaSourceReadyState::Closed,
+            duration: f64::NAN,
+            buffers: Vec::new(),
+        }));
+        let sb_list = JsArray::from_vec(Vec::new());
+        let active_sb_list = JsArray::from_vec(Vec::new());
+        let o = match this {
+            JsVal::Obj(o) => o,
+            _ => JsObject::with_proto(ms_proto_c.clone()),
+        };
+        let ms_weak = Rc::downgrade(&o);
+        {
+            let mut g = o.borrow_mut();
+            g.media_source = Some(state.clone());
+            g.props.insert("sourceBuffers".into(), JsVal::Arr(sb_list.clone()));
+            g.props.insert("activeSourceBuffers".into(), JsVal::Arr(active_sb_list.clone()));
+
+            let st_rs = state.clone();
+            g.getters.insert("readyState".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+                Ok(JsVal::Str(st_rs.borrow().ready_state.as_str().into()))
+            }))));
+
+            let st_dg = state.clone();
+            g.getters.insert("duration".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+                Ok(JsVal::Num(st_dg.borrow().duration))
+            }))));
+            let st_ds = state.clone();
+            g.setters.insert("duration".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
+                let v = a.first().map_or(f64::NAN, JsVal::to_num);
+                if v.is_nan() || v < 0.0 {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "TypeError",
+                        "MediaSource.duration must be a non-negative number",
+                    )));
+                }
+                let mut ms = st_ds.borrow_mut();
+                if ms.ready_state != MediaSourceReadyState::Open {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "InvalidStateError",
+                        "MediaSource.readyState is not 'open'",
+                    )));
+                }
+                if ms.buffers.iter().any(|b| b.borrow().updating) {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "InvalidStateError",
+                        "Cannot set MediaSource.duration while a SourceBuffer is updating",
+                    )));
+                }
+                ms.duration = v;
+                Ok(JsVal::Undef)
+            }))));
+
+            let st_add = state.clone();
+            let sbp_add = sb_proto_c.clone();
+            let sbl_add = sb_list;
+            let asbl_add = active_sb_list;
+            let msw_add = ms_weak;
+            g.props.insert("addSourceBuffer".into(), nf(move |c, _, a| {
+                if st_add.borrow().ready_state != MediaSourceReadyState::Open {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "InvalidStateError",
+                        "MediaSource.readyState is not 'open'",
+                    )));
+                }
+                let mime = a
+                    .first()
+                    .filter(|v| !matches!(v, JsVal::Undef | JsVal::Null))
+                    .map(JsVal::to_str_val)
+                    .unwrap_or_default();
+                if !is_type_supported_mse(&mime) {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "NotSupportedError",
+                        &format!("Unsupported MediaSource MIME type: {mime}"),
+                    )));
+                }
+                let sb_state = Rc::new(RefCell::new(SourceBufferState {
+                    updating: false,
+                    bytes_appended: Vec::new(),
+                    ranges: Vec::new(),
+                    cursor_sec: 0.0,
+                    mode: "segments".into(),
+                    timestamp_offset: 0.0,
+                    op_seq: 0,
+                }));
+                st_add.borrow_mut().buffers.push(sb_state.clone());
+                let sb_val = make_source_buffer_obj(sbp_add.clone(), st_add.clone(), msw_add.clone(), sb_state);
+                sbl_add.borrow_mut().elems.push(sb_val.clone());
+                asbl_add.borrow_mut().elems.push(sb_val.clone());
+                Ok(sb_val)
+            }));
+
+            let st_end = state;
+            g.props.insert("endOfStream".into(), nf(move |c, this, _| {
+                {
+                    let mut ms = st_end.borrow_mut();
+                    if ms.ready_state != MediaSourceReadyState::Open {
+                        return Err(JsErr::Throw(make_error_obj_with_proto(
+                            c.protos.error_proto.clone(),
+                            "InvalidStateError",
+                            "MediaSource.readyState is not 'open'",
+                        )));
+                    }
+                    if ms.buffers.iter().any(|b| b.borrow().updating) {
+                        return Err(JsErr::Throw(make_error_obj_with_proto(
+                            c.protos.error_proto.clone(),
+                            "InvalidStateError",
+                            "Cannot call endOfStream while a SourceBuffer is updating",
+                        )));
+                    }
+                    ms.ready_state = MediaSourceReadyState::Ended;
+                    if ms.duration.is_nan() {
+                        let max_end = ms
+                            .buffers
+                            .iter()
+                            .filter_map(|b| b.borrow().ranges.last().map(|&(_, e)| e))
+                            .fold(0.0f64, f64::max);
+                        ms.duration = max_end;
+                    }
+                }
+                if let JsVal::Obj(ms_obj) = this {
+                    c.microtasks.push_back(Microtask::Call {
+                        func: nf(move |ctx, _, _| {
+                            let ev = make_simple_event(ctx, "sourceended");
+                            fire_obj_event(ctx, &ms_obj, "sourceended", ev);
+                            Ok(JsVal::Undef)
+                        }),
+                        this: JsVal::Undef,
+                        args: Vec::new(),
+                        next: None,
+                    });
+                }
+                Ok(JsVal::Undef)
+            }));
+        }
+        Ok(JsVal::Obj(o))
+    });
+    ms_cls.statics.borrow_mut().props.insert("isTypeSupported".into(), nf(|_, _, a| {
+        let mime = a
+            .first()
+            .filter(|v| !matches!(v, JsVal::Undef | JsVal::Null))
+            .map(JsVal::to_str_val)
+            .unwrap_or_default();
+        Ok(JsVal::Bool(is_type_supported_mse(&mime)))
+    }));
+    global.borrow_mut().define("MediaSource".into(), JsVal::Class(ms_cls), false);
 }
 
 #[derive(Clone, Copy)]
@@ -35162,5 +36670,160 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn phase4b_js_webaudio_context_and_mediasource_mse() {
+        let mut eng = JsEngine::new(None, "https://example.com/", None, None);
+        let audio_setup = eng
+            .eval(
+                r#"
+                const aliasOk = window.AudioContext === window.webkitAudioContext;
+                const ctx = new AudioContext({ sampleRate: 48000 });
+                const osc = ctx.createOscillator();
+                const gain = ctx.createGain();
+                const filter = ctx.createBiquadFilter();
+                const analyser = ctx.createAnalyser();
+                const buf = ctx.createBuffer(2, 128, 48000);
+                const ch0 = buf.getChannelData(0);
+                ch0[0] = 0.25;
+                const src = ctx.createBufferSource();
+                src.buffer = buf;
+                src.loop = true;
+                src.playbackRate.value = 1.0;
+
+                osc.type = "sine";
+                osc.frequency.value = 440;
+                osc.detune.value = 0;
+                gain.gain.setValueAtTime(0.5, 0);
+                filter.type = "lowpass";
+                filter.frequency.value = 2000;
+                filter.Q.value = 1.0;
+                filter.gain.value = 0;
+                analyser.fftSize = 256;
+
+                const chained = osc.connect(gain).connect(filter).connect(analyser).connect(ctx.destination);
+                osc.start(0);
+                globalThis.__audioCtx = ctx;
+                globalThis.__analyser = analyser;
+
+                [
+                    aliasOk,
+                    ctx.sampleRate,
+                    ctx.state,
+                    chained === ctx.destination,
+                    osc.frequency.value,
+                    gain.gain.value,
+                    analyser.frequencyBinCount,
+                    buf.numberOfChannels,
+                    buf.length,
+                    ch0 instanceof Float32Array,
+                    ch0[0],
+                    src.buffer === buf,
+                    src.loop,
+                ].join("|");
+                "#,
+            )
+            .unwrap()
+            .to_str_val();
+        assert_eq!(
+            audio_setup,
+            "true|48000|suspended|true|440|0.5|128|2|128|true|0.25|true|true"
+        );
+        assert_eq!(eng.ctx.audio_contexts.len(), 1);
+
+        {
+            let graph = Arc::clone(eng.ctx.audio_contexts[0].borrow().graph());
+            let mut guard = graph.lock().unwrap();
+            let mut out_l = [0.0f32; crate::web::os_audio::RENDER_QUANTUM];
+            let mut out_r = [0.0f32; crate::web::os_audio::RENDER_QUANTUM];
+            for _ in 0..8 {
+                guard.render_quantum(&mut out_l, &mut out_r);
+            }
+        }
+
+        let dsp_and_close = eng
+            .eval(
+                r#"
+                const td = new Float32Array(256);
+                const fd = new Uint8Array(128);
+                __analyser.getFloatTimeDomainData(td);
+                __analyser.getByteFrequencyData(fd);
+                let tdPeak = 0;
+                for (let i = 0; i < td.length; i++) {
+                    const a = Math.abs(td[i]);
+                    if (a > tdPeak) tdPeak = a;
+                }
+                let fdPeak = 0;
+                for (let i = 0; i < fd.length; i++) {
+                    if (fd[i] > fdPeak) fdPeak = fd[i];
+                }
+                globalThis.__closedState = "";
+                __audioCtx.close().then(() => {
+                    globalThis.__closedState = __audioCtx.state;
+                });
+                [tdPeak > 0.1, fdPeak > 50, __audioCtx.currentTime > 0, __audioCtx.state].join("|");
+                "#,
+            )
+            .unwrap()
+            .to_str_val();
+        assert_eq!(dsp_and_close, "true|true|true|closed");
+        eng.drain_microtasks();
+        assert_eq!(eng.eval("__closedState").unwrap().to_str_val(), "closed");
+
+        eng.eval(
+            r#"
+            const supOk = MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E"');
+            const badOk = MediaSource.isTypeSupported('video/invalid-xyz');
+            const ms = new MediaSource();
+            const initState = ms.readyState;
+            const isEvTarget = ms instanceof EventTarget;
+            const events = [];
+            let badMimeErr = "";
+            let bufferedOk = false;
+            let updatingAfter = true;
+            let sbCount = 0;
+            ms.addEventListener("sourceopen", () => {
+                events.push("sourceopen");
+                try {
+                    ms.addSourceBuffer("video/invalid-xyz");
+                } catch (e) {
+                    badMimeErr = e.name;
+                }
+                const sb = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+                sbCount = ms.sourceBuffers.length;
+                sb.addEventListener("updatestart", () => events.push("updatestart"));
+                sb.addEventListener("update", () => events.push("update"));
+                sb.addEventListener("updateend", () => {
+                    events.push("updateend");
+                    updatingAfter = sb.updating;
+                    bufferedOk = sb.buffered.length === 1 && sb.buffered.start(0) === 0 && sb.buffered.end(0) > 0;
+                    ms.endOfStream();
+                });
+                sb.appendBuffer(new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112]));
+            });
+            ms.addEventListener("sourceended", () => events.push("sourceended"));
+            const blobUrl = URL.createObjectURL(ms);
+            globalThis.__mseState = () => [
+                supOk,
+                badOk,
+                initState,
+                isEvTarget,
+                blobUrl.startsWith("blob:"),
+                badMimeErr,
+                sbCount,
+                updatingAfter,
+                bufferedOk,
+                ms.readyState,
+                events.join(","),
+            ].join("|");
+            "#,
+        )
+        .unwrap();
+        eng.drain_microtasks();
+        assert_eq!(
+            eng.eval("__mseState()").unwrap().to_str_val(),
+            "true|false|closed|true|true|NotSupportedError|1|false|true|ended|sourceopen,updatestart,update,updateend,sourceended"
+        );
     }
 }
