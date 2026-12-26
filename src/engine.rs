@@ -1,8 +1,10 @@
 use crate::app::{key_to_cmd, main_hwnd_raw, post, post_cross, CrossEv, Ev, ExtEv, WM_ENGINE};
-use crate::gfx::{decode_web_bytes_bg, Canvas, DecodedWebImage, Image, Surface};
+use crate::gfx::{decode_web_bytes_bg, DecodedWebImage, Image};
 use crate::web::css::{self, BackgroundImage, CssSheet, CursorKind, FontFaceRule};
+use crate::web::display_list::{argb_from_rgb, DisplayList, DisplayRecorder, TextAlign, TextFontSpec};
 use crate::web::dom::{Document, NodeId, SelectedFile};
 use crate::web::ext_runtime::{format_context_menu_title, BgLoadSpec, ExtRuntime, FrameSnap, HostCmd};
+use crate::web::gpu::{self, GpuSurface};
 use crate::web::html;
 use crate::web::js::{
     extract_module_imports, parse_import_map, resolve_import_specifier, JsEngine, JsVal,
@@ -20,8 +22,8 @@ use crate::web::net::{
 use crate::web::os_d2d;
 use crate::web::os_media;
 use crate::web::paint::{
-    compute_input_caret_xy, measure_input_caret_for_click, render_inspector_overlay_with_ime,
-    render_page_v2, textarea_visual_line_bounds, textarea_visual_move_vert, FindOverlay,
+    compute_input_caret_xy, measure_input_caret_for_click, record_inspector_overlay_with_ime,
+    record_page_v2, textarea_visual_line_bounds, textarea_visual_move_vert, FindOverlay,
     FontCache, InputCaret, InspectorOverlay, PaintOverlay, QuickTip,
 };
 use crate::web::url::{
@@ -41,11 +43,10 @@ use windows::Win32::Foundation::{
     CloseHandle, COLORREF, E_FAIL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, DeleteDC, DrawTextW, EndPaint, GetCurrentObject, GetDC, GetDIBits,
-    GetDeviceCaps, InvalidateRect, ReleaseDC, ScreenToClient, SelectObject, SetBkMode,
-    SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchBlt, BITMAPINFO, BITMAPINFOHEADER,
-    DIB_RGB_COLORS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HALFTONE, HBITMAP, HDC,
-    HORZRES, OBJ_BITMAP, PAINTSTRUCT, SRCCOPY, TRANSPARENT, VERTRES,
+    BeginPaint, ClientToScreen, DeleteDC, EndPaint, GetDeviceCaps, InvalidateRect, ScreenToClient,
+    SetBrushOrgEx, SetDIBitsToDevice, SetStretchBltMode, StretchDIBits, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, HDC, HORZRES, PAINTSTRUCT, SRCCOPY,
+    VERTRES,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
@@ -1765,6 +1766,7 @@ impl ViewHandle {
         PAGE_META.with(|p| { p.borrow_mut().remove(&(self.hwnd.0 as isize)); });
         let (env, tab_id, burn, jar, ls, ss, had_audio, had_fs) = {
             let mut st = self.state.borrow_mut();
+            st.gpu_surface = None;
             st.shutdown_media();
             st.ws_txs.clear();
             st.subframes.clear();
@@ -1826,7 +1828,7 @@ struct SubFrame {
     scroll_y: f32,
     total_w: f32,
     total_h: f32,
-    surface: Option<Surface>,
+    display_list: Option<Arc<DisplayList>>,
     last_w: i32,
     last_h: i32,
     last_dom_ver: u64,
@@ -1964,6 +1966,7 @@ struct PageState {
     quick_pos: (i32, i32),
     quick_tip: Option<QuickTipData>,
     fonts: FontCache,
+    gpu_surface: Option<GpuSurface>,
     tr_orig: HashMap<NodeId, String>,
     tr_title_orig: Option<String>,
     tr_tl: String,
@@ -2724,7 +2727,7 @@ impl PageState {
                 scroll_y: 0.0,
                 total_w: 0.0,
                 total_h: 0.0,
-                surface: None,
+                display_list: None,
                 last_w: 0,
                 last_h: 0,
                 last_dom_ver: init_ver,
@@ -3293,7 +3296,7 @@ impl PageState {
         }
     }
 
-    fn prepare_subframes(&mut self, dc: HDC) {
+    fn prepare_subframes(&mut self) {
         if self.subframes.is_empty() {
             return;
         }
@@ -3308,7 +3311,7 @@ impl PageState {
         let focused_sf = self.focused_subframe;
         let sf_sel_all = self.focused_subframe_sel_all;
         let empty_scrolls: HashMap<NodeId, (f32, f32)> = HashMap::new();
-        let empty_iframes: HashMap<NodeId, (&Surface, i32, i32)> = HashMap::new();
+        let empty_iframes: HashMap<NodeId, (Arc<DisplayList>, i32, i32)> = HashMap::new();
         for (nid, cw, ch) in targets {
             if cw <= 0 || ch <= 0 {
                 continue;
@@ -3319,7 +3322,7 @@ impl PageState {
                 || sf.layout.is_none()
                 || sf.last_w != cw
                 || sf.last_h != ch
-                || sf.surface.is_none()
+                || sf.display_list.is_none()
                 || doc_ver != sf.last_dom_ver
                 || (sf.last_scale - scale).abs() > 0.001;
             if !needs_rebuild {
@@ -3377,8 +3380,6 @@ impl PageState {
                 let len = doc_ref.elem(fid).map(|e| e.value.chars().count()).unwrap_or(0);
                 InputCaret { node: fid, caret: len, sel_anchor: (sf_sel_all && len > 0).then_some(0) }
             });
-            let surf = Surface::new(dc, cw, ch);
-            let canvas = Canvas::new(surf.dc);
             let ov = PaintOverlay {
                 selection_2d: None,
                 find_matches: &[],
@@ -3387,8 +3388,7 @@ impl PageState {
                 ime_preedit: None,
                 iframes: &empty_iframes,
             };
-            render_page_v2(
-                &canvas,
+            let dl = record_page_v2(
                 &sub_root,
                 &sf.images,
                 cw,
@@ -3409,7 +3409,7 @@ impl PageState {
             sf.total_w = sub_w;
             sf.total_h = sub_h;
             sf.layout = Some(sub_root);
-            sf.surface = Some(surf);
+            sf.display_list = Some(Arc::new(dl));
             sf.last_w = cw;
             sf.last_h = ch;
             sf.last_dom_ver = doc_ver;
@@ -9233,6 +9233,7 @@ pub fn shutdown() {
     PAGES.with(|m| {
         for p in m.borrow().values() {
             if let Ok(mut st) = p.try_borrow_mut() {
+                st.gpu_surface = None;
                 st.shutdown_media();
                 st.ws_txs.clear();
                 st.subframes.clear();
@@ -9261,6 +9262,7 @@ pub fn shutdown() {
         }
         *e.borrow_mut() = None;
     });
+    gpu::shutdown_gpu_tls();
     os_d2d::shutdown_d2d_tls();
 }
 
@@ -9420,7 +9422,7 @@ pub fn tick_engine() {
                         if st.nav_seq == seq {
                             st.record_net_log(if ok { 200 } else { 0 }, &src, byte_len);
                             let (img_opt, svg_s) = if let Some(d) = decoded {
-                                (Image::from_pbgra(d.w, d.h, &d.pbgra), None)
+                                (Image::from_pbgra_owned(d.w, d.h, d.pbgra), None)
                             } else if ok && !bytes.is_empty() {
                                 let scale = st.effective_scale();
                                 decode_web_image(&bytes, &ct, scale)
@@ -9571,7 +9573,7 @@ pub fn tick_engine() {
                         if st.nav_seq == seq && ok && (decoded.is_some() || !bytes.is_empty()) {
                             let scale = st.effective_scale();
                             let (img_opt, svg_s) = if let Some(d) = decoded {
-                                (Image::from_pbgra(d.w, d.h, &d.pbgra), None)
+                                (Image::from_pbgra_owned(d.w, d.h, d.pbgra), None)
                             } else {
                                 decode_web_image(&bytes, &ct, scale)
                             };
@@ -10395,6 +10397,7 @@ pub fn create_view(env: &Env, parent: HWND, id: u64, burn: bool) -> windows::cor
         quick_pos: (0, 0),
         quick_tip: None,
         fonts: FontCache::default(),
+        gpu_surface: None,
         tr_orig: HashMap::new(),
         tr_title_orig: None,
         tr_tl: String::new(),
@@ -10739,34 +10742,27 @@ impl View {
     pub fn capture_visible_png(&self, format: &str) -> Option<String> {
         let mut st = self.handle.state.borrow_mut();
         let (w, h) = (st.vw.max(1), st.vh.max(1));
-        let hwnd = st.hwnd;
         let p_media = st.paint_media_map();
-        let bgra = unsafe {
-            let ref_dc = GetDC(Some(hwnd));
-            if ref_dc.is_invalid() {
-                return None;
-            }
-            let surf = Surface::new(ref_dc, w, h);
-            let canvas = Canvas::new(surf.dc);
-            let s = &mut *st;
-            s.prepare_subframes(ref_dc);
-            let empty_iframes: HashMap<NodeId, (&Surface, i32, i32)> = HashMap::new();
-            if let Some(ov) = s.reader_overlay.as_ref() {
-                let empty_imgs = HashMap::new();
-                let po = PaintOverlay {
-                    selection_2d: None,
-                    find_matches: &[],
-                    find_cur: 0,
-                    caret: None,
-                    ime_preedit: None,
-                    iframes: &empty_iframes,
-                };
-                render_page_v2(&canvas, &ov.layout, &empty_imgs, w, h, 0.0, ov.scroll_y, ov.total_w, ov.total_h, &po, None, None, ov.paper_rgb, &mut s.fonts, None, None);
-            } else if let Some(root) = s.layout.as_ref() {
-                let iframe_map: HashMap<NodeId, (&Surface, i32, i32)> = s
+        let s = &mut *st;
+        let dl = if let Some(ov) = s.reader_overlay.as_ref() {
+            let empty_imgs = HashMap::new();
+            let empty_iframes: HashMap<NodeId, (Arc<DisplayList>, i32, i32)> = HashMap::new();
+            let po = PaintOverlay {
+                selection_2d: None,
+                find_matches: &[],
+                find_cur: 0,
+                caret: None,
+                ime_preedit: None,
+                iframes: &empty_iframes,
+            };
+            record_page_v2(&ov.layout, &empty_imgs, w, h, 0.0, ov.scroll_y, ov.total_w, ov.total_h, &po, None, None, ov.paper_rgb, &mut s.fonts, None, None)
+        } else {
+            s.prepare_subframes();
+            if let Some(root) = s.layout.as_ref() {
+                let iframe_map: HashMap<NodeId, (Arc<DisplayList>, i32, i32)> = s
                     .subframes
                     .iter()
-                    .filter_map(|(&nid, sf)| sf.surface.as_ref().map(|su| (nid, (su, sf.last_w, sf.last_h))))
+                    .filter_map(|(&nid, sf)| sf.display_list.as_ref().map(|d| (nid, (Arc::clone(d), sf.last_w, sf.last_h))))
                     .collect();
                 let po = PaintOverlay {
                     selection_2d: None,
@@ -10777,35 +10773,14 @@ impl View {
                     iframes: &iframe_map,
                 };
                 let doc_ref = s.doc.borrow();
-                render_page_v2(&canvas, root, &s.images, w, h, s.scroll_x, s.scroll_y, s.total_w, s.total_h, &po, None, None, s.paper_rgb, &mut s.fonts, Some(&doc_ref.canvases), Some(&p_media));
+                record_page_v2(root, &s.images, w, h, s.scroll_x, s.scroll_y, s.total_w, s.total_h, &po, None, None, s.paper_rgb, &mut s.fonts, Some(&doc_ref.canvases), Some(&p_media))
             } else {
-                canvas.fill(&RECT { left: 0, top: 0, right: w, bottom: h }, s.paper_rgb);
+                DisplayList::empty(w, h, argb_from_rgb(s.paper_rgb))
             }
-            let mut bi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
-            let hbmp = HBITMAP(GetCurrentObject(surf.dc, OBJ_BITMAP).0);
-            let rows = GetDIBits(surf.dc, hbmp, 0, h as u32, Some(buf.as_mut_ptr().cast()), &mut bi, DIB_RGB_COLORS);
-            let _ = ReleaseDC(Some(hwnd), ref_dc);
-            if rows == 0 {
-                return None;
-            }
-            for px in buf.chunks_exact_mut(4) {
-                px[3] = 0xff;
-            }
-            buf
         };
+        let (pw, ph, pbgra) = gpu::render_display_list_to_pbgra(&dl, Some(s.fonts.webfonts.sfnt_blobs()))?;
         let is_jpeg = format.eq_ignore_ascii_case("jpeg") || format.eq_ignore_ascii_case("jpg");
-        let bytes = encode_bgra_image(w, h, &bgra, is_jpeg)?;
+        let bytes = encode_bgra_image(pw as i32, ph as i32, &pbgra, is_jpeg)?;
         let mime = if is_jpeg { "image/jpeg" } else { "image/png" };
         Some(format!("data:{mime};base64,{}", b64_encode(&bytes)))
     }
@@ -11198,10 +11173,11 @@ impl View {
                 sf.images.shrink_to_fit();
                 sf.svg_scales.clear();
                 sf.requested_images.clear();
-                sf.surface = None;
+                sf.display_list = None;
                 sf.layout = None;
                 sf.dirty = true;
             }
+            st.gpu_surface = None;
             st.fonts.clear_hfonts();
             st.js.ctx.logs.clear();
             for w in st.ext_worlds.values_mut() {
@@ -11333,44 +11309,65 @@ impl View {
                 let dst_h = (vh as f32 * scale).round() as i32;
                 let total_h = st.total_h.max(vh as f32);
                 let pages = ((total_h / vh as f32).ceil() as i32).clamp(1, 50);
-                let hwnd = st.hwnd;
-                let screen_dc = GetDC(Some(hwnd));
-                if !screen_dc.is_invalid() {
-                    st.prepare_subframes(screen_dc);
-                    if let Some(root) = st.layout.clone() {
-                        let imgs = st.images.clone();
-                        let tw = st.total_w;
-                        let th = st.total_h;
-                        let p_media = st.paint_media_map();
-                        let canvases_opt = st.doc.borrow().canvases.clone();
-                        let paper = st.paper_rgb;
-                        let s = &mut *st;
-                        let iframe_map: HashMap<NodeId, (&Surface, i32, i32)> = s
-                            .subframes
-                            .iter()
-                            .filter_map(|(&nid, sf)| sf.surface.as_ref().map(|su| (nid, (su, sf.last_w, sf.last_h))))
-                            .collect();
-                        let po = PaintOverlay {
-                            selection_2d: None,
-                            find_matches: &[],
-                            find_cur: 0,
-                            caret: None,
-                            ime_preedit: None,
-                            iframes: &iframe_map,
-                        };
-                        for p in 0..pages {
-                            if StartPage(pdc) <= 0 { break; }
-                            let sy = (p * vh) as f32;
-                            let surf = Surface::new(screen_dc, vw, vh);
-                            let canvas = Canvas::new(surf.dc);
-                            render_page_v2(&canvas, &root, &imgs, vw, vh, 0.0, sy, tw, th, &po, None, None, paper, &mut s.fonts, Some(&canvases_opt), Some(&p_media));
+                st.prepare_subframes();
+                if let Some(root) = st.layout.clone() {
+                    let imgs = st.images.clone();
+                    let tw = st.total_w;
+                    let th = st.total_h;
+                    let p_media = st.paint_media_map();
+                    let canvases_opt = st.doc.borrow().canvases.clone();
+                    let paper = st.paper_rgb;
+                    let s = &mut *st;
+                    let iframe_map: HashMap<NodeId, (Arc<DisplayList>, i32, i32)> = s
+                        .subframes
+                        .iter()
+                        .filter_map(|(&nid, sf)| sf.display_list.as_ref().map(|d| (nid, (Arc::clone(d), sf.last_w, sf.last_h))))
+                        .collect();
+                    let po = PaintOverlay {
+                        selection_2d: None,
+                        find_matches: &[],
+                        find_cur: 0,
+                        caret: None,
+                        ime_preedit: None,
+                        iframes: &iframe_map,
+                    };
+                    for p in 0..pages {
+                        if StartPage(pdc) <= 0 { break; }
+                        let sy = (p * vh) as f32;
+                        let dl = record_page_v2(&root, &imgs, vw, vh, 0.0, sy, tw, th, &po, None, None, paper, &mut s.fonts, Some(&canvases_opt), Some(&p_media));
+                        if let Some((bw, bh, pbgra)) = gpu::render_display_list_to_pbgra(&dl, Some(s.fonts.webfonts.sfnt_blobs())) {
+                            let bi = BITMAPINFO {
+                                bmiHeader: BITMAPINFOHEADER {
+                                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                                    biWidth: bw as i32,
+                                    biHeight: -(bh as i32),
+                                    biPlanes: 1,
+                                    biBitCount: 32,
+                                    biCompression: BI_RGB.0,
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            };
                             let _ = SetStretchBltMode(pdc, HALFTONE);
                             let _ = SetBrushOrgEx(pdc, 0, 0, None);
-                            let _ = StretchBlt(pdc, 0, 0, dst_w, dst_h, Some(surf.dc), 0, 0, vw, vh, SRCCOPY);
-                            let _ = EndPage(pdc);
+                            StretchDIBits(
+                                pdc,
+                                0,
+                                0,
+                                dst_w,
+                                dst_h,
+                                0,
+                                0,
+                                bw as i32,
+                                bh as i32,
+                                Some(pbgra.as_ptr().cast()),
+                                &bi,
+                                DIB_RGB_COLORS,
+                                SRCCOPY,
+                            );
                         }
+                        let _ = EndPage(pdc);
                     }
-                    let _ = ReleaseDC(Some(hwnd), screen_dc);
                 }
                 let _ = EndDoc(pdc);
             }
@@ -12331,71 +12328,123 @@ fn fullscreen_bar_layout(w: i32, scale: f32) -> (i32, i32, i32, i32, i32) {
     (play_w, track_l, track_r, right_icons_w, fs_w)
 }
 
-fn paint_fullscreen_video_bar(
-    c: &Canvas,
+fn record_fullscreen_video_bar(
     w: i32,
     h: i32,
     bar_h: i32,
     scale: f32,
     state: (bool, f64, f64, bool),
-    fonts: &mut FontCache,
-) {
+) -> DisplayList {
+    let mut rec = DisplayRecorder::new(w, h, 0xFF00_0000);
+    if bar_h <= 0 {
+        return rec.finish();
+    }
     let (playing, pos, dur, muted) = state;
-    let bar = RECT { left: 0, top: h - bar_h, right: w, bottom: h };
-    c.shade(&bar, 0xe614_141a);
-    let cy = (bar.top + bar.bottom) / 2;
+    let bar_top = h - bar_h;
+    rec.fill_rect(0.0, bar_top as f32, w as f32, bar_h as f32, 0xe614_141a);
+    let cy = (bar_top + h) / 2;
     let (play_w, track_l, track_r, right_icons_w, fs_w) = fullscreen_bar_layout(w, scale);
     let px = play_w / 2;
     if playing {
-        c.shade(&RECT { left: px - 5, top: cy - 6, right: px - 2, bottom: cy + 6 }, 0xffff_ffff);
-        c.shade(&RECT { left: px + 2, top: cy - 6, right: px + 5, bottom: cy + 6 }, 0xffff_ffff);
+        rec.fill_rect((px - 5) as f32, (cy - 6) as f32, 3.0, 12.0, 0xffff_ffff);
+        rec.fill_rect((px + 2) as f32, (cy - 6) as f32, 3.0, 12.0, 0xffff_ffff);
     } else {
         for col in 0..9 {
             let half = (8 - col) / 2;
-            c.shade(
-                &RECT { left: px - 4 + col, top: cy - half, right: px - 3 + col, bottom: cy + half + 1 },
+            rec.fill_rect(
+                (px - 4 + col) as f32,
+                (cy - half) as f32,
+                1.0,
+                (2 * half + 1) as f32,
                 0xffff_ffff,
             );
         }
     }
-    let track = RECT { left: track_l, top: cy - 2, right: track_r, bottom: cy + 2 };
-    c.round(&track, 2, 0x66ff_ffff);
+    let track_w = (track_r - track_l).max(0);
+    rec.fill_rounded_rect(track_l as f32, (cy - 2) as f32, track_w as f32, 4.0, 2.0, 0x66ff_ffff);
     let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
-    let fill_w = ((track.right - track.left) as f64 * frac).round() as i32;
+    let fill_w = (track_w as f64 * frac).round() as i32;
     if fill_w > 0 {
-        c.round(&RECT { right: (track.left + fill_w).min(track.right), ..track }, 2, 0xff4f_8cff);
+        rec.fill_rounded_rect(
+            track_l as f32,
+            (cy - 2) as f32,
+            fill_w.min(track_w) as f32,
+            4.0,
+            2.0,
+            0xff4f_8cff,
+        );
     }
     if w >= (260.0 * scale).round() as i32 {
         let label = format!("{} / {}", format_fs_media_time(pos), format_fs_media_time(dur));
-        let font = fonts.get(&[], 11.5 * scale, 400, false, false, false, false);
-        let mut trc = RECT {
-            left: track_r + 6,
-            top: bar.top,
-            right: bar.right - right_icons_w - 4,
-            bottom: bar.bottom,
+        let tx = (track_r + 6) as f32;
+        let tw = ((w - right_icons_w - 4) - (track_r + 6)).max(0) as f32;
+        let font = TextFontSpec {
+            family: "Segoe UI".to_string(),
+            fallbacks: Vec::new(),
+            size: 11.5 * scale,
+            weight: 400,
+            italic: false,
+            mono: false,
+            underline: false,
+            line_through: false,
         };
-        let mut wide: Vec<u16> = label.encode_utf16().collect();
-        unsafe {
-            let old = SelectObject(c.dc, font.into());
-            SetBkMode(c.dc, TRANSPARENT);
-            SetTextColor(c.dc, COLORREF(0x00e6_dcdc));
-            DrawTextW(c.dc, &mut wide, &mut trc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            SelectObject(c.dc, old);
-        }
+        rec.draw_text(
+            label,
+            tx,
+            bar_top as f32,
+            tw,
+            bar_h as f32,
+            0xffdc_dce6,
+            font,
+            TextAlign::Right,
+            false,
+            false,
+            true,
+        );
     }
-    let mx = bar.right - if fs_w > 0 { fs_w + (right_icons_w - fs_w) / 2 } else { right_icons_w / 2 };
-    c.shade(&RECT { left: mx - 6, top: cy - 3, right: mx - 2, bottom: cy + 3 }, 0xffe8_e8f0);
-    c.shade(&RECT { left: mx - 2, top: cy - 5, right: mx, bottom: cy + 5 }, 0xffe8_e8f0);
+    let mx = w - if fs_w > 0 { fs_w + (right_icons_w - fs_w) / 2 } else { right_icons_w / 2 };
+    rec.fill_rect((mx - 6) as f32, (cy - 3) as f32, 4.0, 6.0, 0xffe8_e8f0);
+    rec.fill_rect((mx - 2) as f32, (cy - 5) as f32, 2.0, 10.0, 0xffe8_e8f0);
     if muted {
-        c.shade(&RECT { left: mx + 2, top: cy - 3, right: mx + 4, bottom: cy + 3 }, 0xffff_6b6b);
+        rec.fill_rect((mx + 2) as f32, (cy - 3) as f32, 2.0, 6.0, 0xffff_6b6b);
     } else {
-        c.shade(&RECT { left: mx + 2, top: cy - 3, right: mx + 3, bottom: cy + 3 }, 0xffe8_e8f0);
-        c.shade(&RECT { left: mx + 4, top: cy - 5, right: mx + 5, bottom: cy + 5 }, 0xffe8_e8f0);
+        rec.fill_rect((mx + 2) as f32, (cy - 3) as f32, 1.0, 6.0, 0xffe8_e8f0);
+        rec.fill_rect((mx + 4) as f32, (cy - 5) as f32, 1.0, 10.0, 0xffe8_e8f0);
     }
     if fs_w > 0 {
-        let fx = bar.right - fs_w / 2;
-        c.ring(&RECT { left: fx - 6, top: cy - 4, right: fx + 6, bottom: cy + 4 }, 1, 1, 0xffe8_e8f0, 0xffe8_e8f0);
-        c.shade(&RECT { left: fx - 2, top: cy - 1, right: fx + 2, bottom: cy + 1 }, 0xffe8_e8f0);
+        let fx = w - fs_w / 2;
+        rec.stroke_rounded_rect((fx - 6) as f32, (cy - 4) as f32, 12.0, 8.0, 1.0, 1.0, 0xffe8_e8f0);
+        rec.fill_rect((fx - 2) as f32, (cy - 1) as f32, 4.0, 2.0, 0xffe8_e8f0);
+    }
+    rec.finish()
+}
+
+unsafe fn blit_pbgra_to_dc(dc: HDC, dst_w: i32, dst_h: i32, src_w: u32, src_h: u32, pbgra: &[u8]) {
+    if dst_w <= 0 || dst_h <= 0 || src_w == 0 || src_h == 0 {
+        return;
+    }
+    let expected = (src_w as usize).saturating_mul(src_h as usize).saturating_mul(4);
+    if pbgra.len() < expected {
+        return;
+    }
+    let bi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: src_w as i32,
+            biHeight: -(src_h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    if dst_w as u32 == src_w && dst_h as u32 == src_h {
+        SetDIBitsToDevice(dc, 0, 0, src_w, src_h, 0, 0, 0, src_h, pbgra.as_ptr().cast(), &bi, DIB_RGB_COLORS);
+    } else {
+        let _ = SetStretchBltMode(dc, HALFTONE);
+        let _ = SetBrushOrgEx(dc, 0, 0, None);
+        StretchDIBits(dc, 0, 0, dst_w, dst_h, 0, 0, src_w as i32, src_h as i32, Some(pbgra.as_ptr().cast()), &bi, DIB_RGB_COLORS, SRCCOPY);
     }
 }
 
@@ -12838,20 +12887,15 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
             if let Some(st_rc) = state {
                 if let Ok(mut st) = st_rc.try_borrow_mut() {
                     let (w, h) = (st.vw.max(1), st.vh.max(1));
-                    let surf = Surface::new(dc, w, h);
-                    let canvas = Canvas::new(surf.dc);
                     let p_media = st.paint_media_map();
                     let s = &mut *st;
-                    if let Some((fs_vid, bar_h)) = s.fullscreen_video_and_bar_h().filter(|_| s.reader_overlay.is_none()) {
-                        canvas.fill(&RECT { left: 0, top: 0, right: w, bottom: h }, 0x0000_0000);
-                        if bar_h > 0 {
-                            let mstate = p_media.get(&fs_vid).copied().unwrap_or((false, 0.0, 0.0, false));
-                            let scale = s.effective_scale();
-                            paint_fullscreen_video_bar(&canvas, w, h, bar_h, scale, mstate, &mut s.fonts);
-                        }
+                    let mut dl = if let Some((fs_vid, bar_h)) = s.fullscreen_video_and_bar_h().filter(|_| s.reader_overlay.is_none()) {
+                        let mstate = p_media.get(&fs_vid).copied().unwrap_or((false, 0.0, 0.0, false));
+                        let scale = s.effective_scale();
+                        record_fullscreen_video_bar(w, h, bar_h, scale, mstate)
                     } else if let Some(ov) = s.reader_overlay.as_ref() {
                         let empty_imgs = HashMap::new();
-                        let empty_iframes: HashMap<NodeId, (&Surface, i32, i32)> = HashMap::new();
+                        let empty_iframes: HashMap<NodeId, (Arc<DisplayList>, i32, i32)> = HashMap::new();
                         let po = PaintOverlay {
                             selection_2d: None,
                             find_matches: &[],
@@ -12860,9 +12904,9 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                             ime_preedit: None,
                             iframes: &empty_iframes,
                         };
-                        render_page_v2(&canvas, &ov.layout, &empty_imgs, w, h, 0.0, ov.scroll_y, ov.total_w, ov.total_h, &po, None, None, ov.paper_rgb, &mut s.fonts, None, None);
+                        record_page_v2(&ov.layout, &empty_imgs, w, h, 0.0, ov.scroll_y, ov.total_w, ov.total_h, &po, None, None, ov.paper_rgb, &mut s.fonts, None, None)
                     } else {
-                        s.prepare_subframes(dc);
+                        s.prepare_subframes();
                         if let Some(root) = s.layout.as_ref() {
                             let (sx, sy, tw, th, sel, paper) = (s.scroll_x, s.scroll_y, s.total_w, s.total_h, s.selection, s.paper_rgb);
                             let fbar = s.find_open.then(|| FindOverlay {
@@ -12896,10 +12940,10 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                             } else {
                                 None
                             };
-                            let iframe_map: HashMap<NodeId, (&Surface, i32, i32)> = s
+                            let iframe_map: HashMap<NodeId, (Arc<DisplayList>, i32, i32)> = s
                                 .subframes
                                 .iter()
-                                .filter_map(|(&nid, sf)| sf.surface.as_ref().map(|su| (nid, (su, sf.last_w, sf.last_h))))
+                                .filter_map(|(&nid, sf)| sf.display_list.as_ref().map(|d| (nid, (Arc::clone(d), sf.last_w, sf.last_h))))
                                 .collect();
                             let po = PaintOverlay {
                                 selection_2d: sel,
@@ -12910,11 +12954,11 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                                 iframes: &iframe_map,
                             };
                             let doc_ref = s.doc.borrow();
-                            render_page_v2(&canvas, root, &s.images, w, h, sx, sy, tw, th, &po, fbar.as_ref(), qtip.as_ref(), paper, &mut s.fonts, Some(&doc_ref.canvases), Some(&p_media));
+                            record_page_v2(root, &s.images, w, h, sx, sy, tw, th, &po, fbar.as_ref(), qtip.as_ref(), paper, &mut s.fonts, Some(&doc_ref.canvases), Some(&p_media))
                         } else {
-                            canvas.fill(&RECT { left: 0, top: 0, right: w, bottom: h }, s.paper_rgb);
+                            DisplayList::empty(w, h, argb_from_rgb(s.paper_rgb))
                         }
-                    }
+                    };
                     if s.inspector_open {
                         let console_rows: Vec<(u8, String)> = s
                             .js
@@ -12953,9 +12997,22 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
                             && s.focused_subframe.is_none()
                             && !s.ime_preedit.is_empty())
                             .then_some(s.ime_preedit.as_str());
-                        render_inspector_overlay_with_ime(&canvas, &insp, insp_ime, w, h, &mut s.fonts);
+                        record_inspector_overlay_with_ime(&mut dl, &insp, insp_ime, w, h, &mut s.fonts);
                     }
-                    surf.copy_to(dc, 0, 0);
+                    let webfonts = Some(s.fonts.webfonts.sfnt_blobs());
+                    if s.gpu_surface.is_none() {
+                        s.gpu_surface = GpuSurface::new(hwnd, w as u32, h as u32);
+                    }
+                    let presented = s
+                        .gpu_surface
+                        .as_mut()
+                        .is_some_and(|gs| gs.present(&dl, webfonts));
+                    if !presented {
+                        s.gpu_surface = None;
+                        if let Some((pw, ph, pbgra)) = gpu::render_display_list_to_pbgra(&dl, webfonts) {
+                            blit_pbgra_to_dc(dc, w, h, pw, ph, &pbgra);
+                        }
+                    }
                 }
             }
             let _ = EndPaint(hwnd, &ps);
@@ -15990,6 +16047,7 @@ mod tests {
             quick_pos: (0, 0),
             quick_tip: None,
             fonts: FontCache::default(),
+            gpu_surface: None,
             tr_orig: HashMap::new(),
             tr_title_orig: None,
             tr_tl: String::new(),

@@ -1,7 +1,9 @@
 pub mod css;
+pub mod display_list;
 pub mod dom;
 pub mod ext_runtime;
 pub mod font;
+pub mod gpu;
 pub mod html;
 pub mod js;
 pub mod layout;

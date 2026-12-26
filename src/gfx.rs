@@ -1,8 +1,11 @@
 //! Pembungkus tipis GDI/GDI+ untuk menggambar antarmuka tanpa HTML.
 use crate::lang::rtl;
+use std::cell::Cell;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{COLORREF, POINT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows::Win32::Foundation::{COLORREF, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus::*;
 use windows::Win32::Graphics::Imaging::{
@@ -57,91 +60,105 @@ pub fn startup() {
     unsafe { GdiplusStartup(&mut token, &input, null_mut()) };
 }
 
-/// `1`: gambarnya nyaris hitam, jadi hilang di latar gelap.
-pub struct Image(*mut GpBitmap, bool);
+#[allow(dead_code)]
+pub struct PbgraImage {
+    pub id: u64,
+    pub w: u32,
+    pub h: u32,
+    pub pixels: Vec<u8>,
+}
+
+static NEXT_IMAGE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_image_id() -> u64 {
+    NEXT_IMAGE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn validate_pbgra_len(w: u32, h: u32, len: usize) -> bool {
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let Some(pixels) = u64::from(w).checked_mul(u64::from(h)) else {
+        return false;
+    };
+    if pixels > MAX_DECODE_PIXELS {
+        return false;
+    }
+    let Some(expected_len) = pixels.checked_mul(4).and_then(|b| usize::try_from(b).ok()) else {
+        return false;
+    };
+    len == expected_len
+}
+
+/// `black`: gambarnya nyaris hitam, jadi hilang di latar gelap.
+pub struct Image {
+    #[allow(dead_code)]
+    id: u64,
+    gp: Cell<*mut GpBitmap>,
+    pbgra: OnceLock<Option<Arc<PbgraImage>>>,
+    black: bool,
+}
 
 impl Image {
     pub fn from_stream(s: &IStream) -> Option<Self> {
         let mut b = null_mut();
         unsafe { GdipCreateBitmapFromStream(s, &mut b) };
-        (!b.is_null()).then(|| Self(b, black(b)))
+        (!b.is_null()).then(|| Self {
+            id: next_image_id(),
+            gp: Cell::new(b),
+            pbgra: OnceLock::new(),
+            black: black(b),
+        })
     }
     /// Tidak seperti `from_file`, berkas asalnya tidak terkunci selama gambarnya dipakai.
     pub fn from_bytes(raw: &[u8]) -> Option<Self> {
         Self::from_stream(&unsafe { SHCreateMemStream(Some(raw)) }?)
     }
+    pub fn from_pbgra_owned(w: u32, h: u32, pbgra: Vec<u8>) -> Option<Self> {
+        if !validate_pbgra_len(w, h, pbgra.len()) {
+            return None;
+        }
+        let is_black = black_from_pbgra(w, h, &pbgra);
+        let id = next_image_id();
+        let cell = OnceLock::new();
+        let _ = cell.set(Some(Arc::new(PbgraImage { id, w, h, pixels: pbgra })));
+        Some(Self {
+            id,
+            gp: Cell::new(null_mut()),
+            pbgra: cell,
+            black: is_black,
+        })
+    }
+    #[cfg(test)]
     pub fn from_pbgra(w: u32, h: u32, pbgra: &[u8]) -> Option<Self> {
-        if w == 0 || h == 0 {
+        if !validate_pbgra_len(w, h, pbgra.len()) {
             return None;
         }
-        let pixels = u64::from(w).checked_mul(u64::from(h))?;
-        if pixels > MAX_DECODE_PIXELS {
-            return None;
+        Self::from_pbgra_owned(w, h, pbgra.to_vec())
+    }
+    fn gp_bitmap(&self) -> *mut GpBitmap {
+        let existing = self.gp.get();
+        if !existing.is_null() {
+            return existing;
         }
-        let expected_len = usize::try_from(pixels.checked_mul(4)?).ok()?;
-        if pbgra.len() != expected_len {
-            return None;
+        let Some(p) = self.pbgra.get().and_then(|o| o.as_ref()) else {
+            return null_mut();
+        };
+        let bmp = create_gp_bitmap_from_pbgra(p.w, p.h, &p.pixels);
+        if !bmp.is_null() {
+            self.gp.set(bmp);
         }
-        let iw = i32::try_from(w).ok()?;
-        let ih = i32::try_from(h).ok()?;
-        let row_bytes = (w as usize).checked_mul(4)?;
-        let mut bmp: *mut GpBitmap = null_mut();
-        unsafe {
-            let st = GdipCreateBitmapFromScan0(
-                iw,
-                ih,
-                0,
-                PIXEL_FORMAT_32BPP_PARGB,
-                None,
-                &mut bmp,
-            );
-            if st != Status(0) || bmp.is_null() {
-                if !bmp.is_null() {
-                    GdipDisposeImage(bmp as _);
-                }
-                return None;
-            }
-            let lock_rect = Rect { X: 0, Y: 0, Width: iw, Height: ih };
-            let mut data = BitmapData::default();
-            let lock_st = GdipBitmapLockBits(
-                bmp,
-                &lock_rect,
-                ImageLockModeWrite.0 as u32,
-                PIXEL_FORMAT_32BPP_PARGB,
-                &mut data,
-            );
-            if lock_st != Status(0) || data.Scan0.is_null() {
-                if lock_st == Status(0) {
-                    GdipBitmapUnlockBits(bmp, &mut data);
-                }
-                GdipDisposeImage(bmp as _);
-                return None;
-            }
-            let copied = if data.Stride.unsigned_abs() as usize >= row_bytes {
-                let mut ok = true;
-                for row in 0..(h as usize) {
-                    let Some(row_off) = isize::try_from(row)
-                        .ok()
-                        .and_then(|r| r.checked_mul(data.Stride as isize))
-                    else {
-                        ok = false;
-                        break;
-                    };
-                    let src = pbgra.as_ptr().add(row * row_bytes);
-                    let dst = (data.Scan0 as *mut u8).offset(row_off);
-                    std::ptr::copy_nonoverlapping(src, dst, row_bytes);
-                }
-                ok
-            } else {
-                false
-            };
-            let unlock_st = GdipBitmapUnlockBits(bmp, &mut data);
-            if !copied || unlock_st != Status(0) {
-                GdipDisposeImage(bmp as _);
-                return None;
-            }
-            Some(Self(bmp, black(bmp)))
-        }
+        bmp
+    }
+    #[allow(dead_code)]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    #[allow(dead_code)]
+    pub fn pbgra_data(&self) -> Option<Arc<PbgraImage>> {
+        self.pbgra
+            .get_or_init(|| extract_pbgra_from_gp(self.id, self.gp.get()))
+            .clone()
     }
     #[allow(dead_code)]
     pub fn from_web_bytes(raw: &[u8], content_type: &str) -> Option<Self> {
@@ -150,24 +167,169 @@ impl Image {
         }
         Self::from_bytes(raw).or_else(|| {
             let (w, h, pbgra) = decode_wic_bgra(raw, MAX_WEB_IMG_DIM)?;
-            Self::from_pbgra(w, h, &pbgra)
+            Self::from_pbgra_owned(w, h, pbgra)
         })
     }
     pub fn is_black(&self) -> bool {
-        self.1
+        self.black
     }
     pub fn from_file(path: &std::path::Path) -> Option<Self> {
         let mut b = null_mut();
         unsafe { GdipCreateBitmapFromFile(&HSTRING::from(path), &mut b) };
-        (!b.is_null()).then_some(Self(b, false))
+        (!b.is_null()).then(|| Self {
+            id: next_image_id(),
+            gp: Cell::new(b),
+            pbgra: OnceLock::new(),
+            black: false,
+        })
     }
     pub fn size(&self) -> (i32, i32) {
+        if let Some(p) = self.pbgra.get().and_then(|o| o.as_ref()) {
+            return (p.w.max(1) as i32, p.h.max(1) as i32);
+        }
+        let bmp = self.gp.get();
+        if bmp.is_null() {
+            return (1, 1);
+        }
         let (mut w, mut h) = (0, 0);
         unsafe {
-            GdipGetImageWidth(self.0 as _, &mut w);
-            GdipGetImageHeight(self.0 as _, &mut h);
+            GdipGetImageWidth(bmp as _, &mut w);
+            GdipGetImageHeight(bmp as _, &mut h);
         }
         (w.max(1) as i32, h.max(1) as i32)
+    }
+}
+
+fn create_gp_bitmap_from_pbgra(w: u32, h: u32, pbgra: &[u8]) -> *mut GpBitmap {
+    if !validate_pbgra_len(w, h, pbgra.len()) {
+        return null_mut();
+    }
+    let Result::Ok(iw) = i32::try_from(w) else { return null_mut(); };
+    let Result::Ok(ih) = i32::try_from(h) else { return null_mut(); };
+    let Some(row_bytes) = (w as usize).checked_mul(4) else { return null_mut(); };
+    let mut bmp: *mut GpBitmap = null_mut();
+    unsafe {
+        let st = GdipCreateBitmapFromScan0(
+            iw,
+            ih,
+            0,
+            PIXEL_FORMAT_32BPP_PARGB,
+            None,
+            &mut bmp,
+        );
+        if st != Status(0) || bmp.is_null() {
+            if !bmp.is_null() {
+                GdipDisposeImage(bmp as _);
+            }
+            return null_mut();
+        }
+        let lock_rect = Rect { X: 0, Y: 0, Width: iw, Height: ih };
+        let mut data = BitmapData::default();
+        let lock_st = GdipBitmapLockBits(
+            bmp,
+            &lock_rect,
+            ImageLockModeWrite.0 as u32,
+            PIXEL_FORMAT_32BPP_PARGB,
+            &mut data,
+        );
+        if lock_st != Status(0) || data.Scan0.is_null() {
+            if lock_st == Status(0) {
+                GdipBitmapUnlockBits(bmp, &mut data);
+            }
+            GdipDisposeImage(bmp as _);
+            return null_mut();
+        }
+        let copied = if data.Stride.unsigned_abs() as usize >= row_bytes {
+            let mut ok = true;
+            for row in 0..(h as usize) {
+                let Some(row_off) = isize::try_from(row)
+                    .ok()
+                    .and_then(|r| r.checked_mul(data.Stride as isize))
+                else {
+                    ok = false;
+                    break;
+                };
+                let src = pbgra.as_ptr().add(row * row_bytes);
+                let dst = (data.Scan0 as *mut u8).offset(row_off);
+                std::ptr::copy_nonoverlapping(src, dst, row_bytes);
+            }
+            ok
+        } else {
+            false
+        };
+        let unlock_st = GdipBitmapUnlockBits(bmp, &mut data);
+        if !copied || unlock_st != Status(0) {
+            GdipDisposeImage(bmp as _);
+            return null_mut();
+        }
+        bmp
+    }
+}
+
+#[allow(dead_code)]
+fn extract_pbgra_from_gp(id: u64, bmp: *mut GpBitmap) -> Option<Arc<PbgraImage>> {
+    if bmp.is_null() {
+        return None;
+    }
+    let (mut w, mut h) = (0u32, 0u32);
+    unsafe {
+        if GdipGetImageWidth(bmp as _, &mut w) != Status(0)
+            || GdipGetImageHeight(bmp as _, &mut h) != Status(0)
+        {
+            return None;
+        }
+    }
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let pixel_count = u64::from(w).checked_mul(u64::from(h))?;
+    if pixel_count > MAX_DECODE_PIXELS {
+        return None;
+    }
+    let iw = i32::try_from(w).ok()?;
+    let ih = i32::try_from(h).ok()?;
+    let row_bytes = (w as usize).checked_mul(4)?;
+    let total_bytes = usize::try_from(pixel_count.checked_mul(4)?).ok()?;
+    let lock_rect = Rect { X: 0, Y: 0, Width: iw, Height: ih };
+    let mut data = BitmapData::default();
+    unsafe {
+        let lock_st = GdipBitmapLockBits(
+            bmp,
+            &lock_rect,
+            ImageLockModeRead.0 as u32,
+            PIXEL_FORMAT_32BPP_PARGB,
+            &mut data,
+        );
+        if lock_st != Status(0) || data.Scan0.is_null() {
+            if lock_st == Status(0) {
+                GdipBitmapUnlockBits(bmp, &mut data);
+            }
+            return None;
+        }
+        let mut pixels = vec![0u8; total_bytes];
+        let copied = if data.Stride.unsigned_abs() as usize >= row_bytes {
+            let mut ok = true;
+            for row in 0..(h as usize) {
+                let Some(row_off) = isize::try_from(row)
+                    .ok()
+                    .and_then(|r| r.checked_mul(data.Stride as isize))
+                else {
+                    ok = false;
+                    break;
+                };
+                let src = (data.Scan0 as *const u8).offset(row_off);
+                let dst = pixels.as_mut_ptr().add(row * row_bytes);
+                std::ptr::copy_nonoverlapping(src, dst, row_bytes);
+            }
+            ok
+        } else {
+            false
+        };
+        let unlock_st = GdipBitmapUnlockBits(bmp, &mut data);
+        if !copied || unlock_st != Status(0) {
+            return None;
+        }
+        Some(Arc::new(PbgraImage { id, w, h, pixels }))
     }
 }
 
@@ -193,9 +355,34 @@ fn black(b: *mut GpBitmap) -> bool {
     seen > 0 && dark * 10 > seen * 9
 }
 
+fn black_from_pbgra(w: u32, h: u32, pbgra: &[u8]) -> bool {
+    if w == 0 || h == 0 || w > 256 || h > 256 {
+        return false;
+    }
+    let (mut seen, mut dark) = (0, 0);
+    for i in 0..400u32 {
+        let x = ((i % 20 * 2 + 1) * w / 40) as usize;
+        let y = ((i / 20 * 2 + 1) * h / 40) as usize;
+        let off = (y * w as usize + x) * 4;
+        if off + 4 > pbgra.len() {
+            continue;
+        }
+        let a = pbgra[off + 3];
+        if a > 128 {
+            seen += 1;
+            let max_ch = u32::from(pbgra[off].max(pbgra[off + 1]).max(pbgra[off + 2]));
+            dark += (max_ch * 255 < 72 * u32::from(a)) as i32;
+        }
+    }
+    seen > 0 && dark * 10 > seen * 9
+}
+
 impl Drop for Image {
     fn drop(&mut self) {
-        unsafe { GdipDisposeImage(self.0 as _) };
+        let bmp = self.gp.get();
+        if !bmp.is_null() {
+            unsafe { GdipDisposeImage(bmp as _) };
+        }
     }
 }
 
@@ -463,8 +650,11 @@ impl Canvas {
     }
 
     pub fn image(&self, img: &Image, r: &RECT) {
-        unsafe {
-            GdipDrawImageRectI(self.g, img.0 as _, r.left, r.top, r.right - r.left, r.bottom - r.top);
+        let bmp = img.gp_bitmap();
+        if !bmp.is_null() {
+            unsafe {
+                GdipDrawImageRectI(self.g, bmp as _, r.left, r.top, r.right - r.left, r.bottom - r.top);
+            }
         }
     }
 
@@ -480,145 +670,6 @@ impl Canvas {
             self.image(img, r);
             GdipRestoreGraphics(self.g, state);
             GdipDeletePath(p);
-        }
-    }
-
-    pub fn save_state(&self) -> (i32, u32) {
-        unsafe {
-            let dc_state = SaveDC(self.dc);
-            let mut gp_state = 0u32;
-            GdipSaveGraphics(self.g, &mut gp_state);
-            (dc_state, gp_state)
-        }
-    }
-
-    pub fn restore_state(&self, st: (i32, u32)) {
-        unsafe {
-            GdipRestoreGraphics(self.g, st.1);
-            let _ = RestoreDC(self.dc, st.0);
-        }
-    }
-
-    pub fn clip_rect(&self, x: i32, y: i32, w: i32, h: i32) {
-        let cw = w.max(0);
-        let ch = h.max(0);
-        unsafe {
-            let _ = IntersectClipRect(self.dc, x, y, x + cw, y + ch);
-            GdipSetClipRectI(self.g, x, y, cw, ch, CombineModeIntersect);
-        }
-    }
-
-    pub fn clip_round(&self, r: &RECT, radius: i32) {
-        let w = r.right - r.left;
-        let h = r.bottom - r.top;
-        if w <= 0 || h <= 0 {
-            self.clip_rect(r.left, r.top, 0, 0);
-            return;
-        }
-        if radius <= 0 {
-            self.clip_rect(r.left, r.top, w, h);
-            return;
-        }
-        unsafe {
-            let mut path = null_mut();
-            GdipCreatePath(FillModeAlternate, &mut path);
-            if !path.is_null() {
-                add_round(path, r, radius);
-                GdipSetClipPath(self.g, path, CombineModeIntersect);
-                GdipDeletePath(path);
-            }
-            let mut pts = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
-            let _ = LPtoDP(self.dc, &mut pts);
-            let (x1, x2) = (pts[0].x.min(pts[1].x), pts[0].x.max(pts[1].x));
-            let (y1, y2) = (pts[0].y.min(pts[1].y), pts[0].y.max(pts[1].y));
-            let d = (radius * 2).min(x2 - x1).min(y2 - y1).max(0);
-            let rgn = CreateRoundRectRgn(x1, y1, x2, y2, d, d);
-            if !rgn.is_invalid() {
-                ExtSelectClipRgn(self.dc, Some(rgn), RGN_AND);
-                let _ = DeleteObject(rgn.into());
-            }
-        }
-    }
-
-    pub fn concat_transform(&self, m: &[f32; 6]) {
-        let xf = XFORM {
-            eM11: m[0],
-            eM12: m[1],
-            eM21: m[2],
-            eM22: m[3],
-            eDx: m[4],
-            eDy: m[5],
-        };
-        unsafe {
-            let _ = SetGraphicsMode(self.dc, GM_ADVANCED);
-            let _ = ModifyWorldTransform(self.dc, Some(&xf), MWT_LEFTMULTIPLY);
-            let mut mat = null_mut();
-            if GdipCreateMatrix2(m[0], m[1], m[2], m[3], m[4], m[5], &mut mat) == Status(0)
-                && !mat.is_null()
-            {
-                GdipMultiplyWorldTransform(self.g, mat, MatrixOrderPrepend);
-                GdipDeleteMatrix(mat);
-            }
-        }
-    }
-
-    pub fn copy_backdrop_to(&self, dst: &Surface, sx: i32, sy: i32, w: i32, h: i32) {
-        unsafe {
-            let _ = BitBlt(dst.dc, 0, 0, w, h, Some(self.dc), sx, sy, SRCCOPY);
-        }
-    }
-
-    pub fn alpha_blend_surface(&self, src: &Surface, dx: i32, dy: i32, w: i32, h: i32, alpha: u8) {
-        let bf = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: alpha,
-            AlphaFormat: 0,
-        };
-        unsafe {
-            let _ = GdiAlphaBlend(self.dc, dx, dy, w, h, src.dc, 0, 0, w, h, bf);
-        }
-    }
-
-    pub fn blit_bgra(
-        &self,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        src_w: u32,
-        src_h: u32,
-        pixels: &[u32],
-    ) {
-        if w <= 0
-            || h <= 0
-            || src_w == 0
-            || src_h == 0
-            || pixels.len() != (src_w as usize).saturating_mul(src_h as usize)
-        {
-            return;
-        }
-        let src = Surface::from_pixels(self.dc, pixels, src_w as i32, src_h as i32);
-        let bf = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        unsafe {
-            let _ = GdiAlphaBlend(
-                self.dc,
-                x,
-                y,
-                w,
-                h,
-                src.dc,
-                0,
-                0,
-                src_w as i32,
-                src_h as i32,
-                bf,
-            );
         }
     }
 
@@ -757,7 +808,7 @@ fn decode_wic_bgra_inner(raw: &[u8], max_dim: u32) -> Option<(u32, u32, Vec<u8>)
 fn u32_bgra_to_bytes(pixels: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(pixels.len() * 4);
     for &px in pixels {
-        out.extend_from_slice(&px.to_ne_bytes());
+        out.extend_from_slice(&px.to_le_bytes());
     }
     out
 }
@@ -803,8 +854,12 @@ pub fn from_svg_scaled(raw: &[u8], scale: f32) -> Option<Image> {
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let rw = (w as f32 * s).round().clamp(1.0, 4096.0) as u32;
     let rh = (h as f32 * s).round().clamp(1.0, 4096.0) as u32;
-    let png = crate::web::os_d2d::rasterize_svg_to_png(&xml, rw, rh)?;
-    Image::from_bytes(&png)
+    let (out_w, out_h, pixels) = crate::web::os_d2d::rasterize_svg(&xml, rw, rh)?;
+    let expected = usize::try_from(u64::from(out_w).checked_mul(u64::from(out_h))?).ok()?;
+    if pixels.len() != expected {
+        return None;
+    }
+    Image::from_pbgra_owned(out_w, out_h, u32_bgra_to_bytes(&pixels))
 }
 
 #[allow(dead_code)]
@@ -1049,7 +1104,9 @@ mod tests {
         assert_eq!(img.size(), (200, 120));
         assert!(!img.is_black());
         let mut px = 0u32;
-        unsafe { GdipBitmapGetPixel(img.0, 100, 60, &mut px) };
+        let bmp = img.gp_bitmap();
+        assert!(!bmp.is_null());
+        unsafe { GdipBitmapGetPixel(bmp, 100, 60, &mut px) };
         assert_eq!(px, 0xFFFF_0000);
 
         let (sw, sh, scaled) = decode_wic_bgra(&webp, 100).expect("wic scaled webp");
@@ -1093,5 +1150,133 @@ mod tests {
         let svg_img = Image::from_pbgra(decoded_svg.w, decoded_svg.h, &decoded_svg.pbgra)
             .expect("svg from_pbgra");
         assert_eq!(svg_img.size(), (120, 80));
+    }
+
+    fn make_rgba_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                }
+            }
+            !crc
+        }
+        fn adler32(data: &[u8]) -> u32 {
+            let (mut s1, mut s2) = (1u32, 0u32);
+            for &b in data {
+                s1 = (s1 + u32::from(b)) % 65521;
+                s2 = (s2 + s1) % 65521;
+            }
+            (s2 << 16) | s1
+        }
+        fn push_chunk(out: &mut Vec<u8>, typ: &[u8; 4], body: &[u8]) {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(typ);
+            out.extend_from_slice(body);
+            let crc = crc32(&out[start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+        let mut raw = Vec::with_capacity((h as usize) * (1 + (w as usize) * 4));
+        let row_len = (w as usize) * 4;
+        for row in 0..(h as usize) {
+            raw.push(0);
+            raw.extend_from_slice(&rgba[row * row_len..(row + 1) * row_len]);
+        }
+        let mut zlib = Vec::with_capacity(raw.len() + 11);
+        zlib.extend_from_slice(&[0x78, 0x01, 0x01]);
+        let len = raw.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw);
+        zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        push_chunk(&mut out, b"IHDR", &ihdr);
+        push_chunk(&mut out, b"IDAT", &zlib);
+        push_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn image_pbgra_owned_lazy_gp_and_extraction_round_trip() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<PbgraImage>();
+        startup();
+
+        let (w, h) = (4u32, 3u32);
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let b = (x * 40 + 10) as u8;
+                let g = (y * 60 + 20) as u8;
+                let r = (200 - x * 20) as u8;
+                pixels.extend_from_slice(&[b, g, r, 0xFF]);
+            }
+        }
+        let expected_pixels = pixels.clone();
+        let img = Image::from_pbgra_owned(w, h, pixels).expect("from_pbgra_owned");
+        assert!(img.gp.get().is_null(), "gp bitmap must remain lazy until requested");
+        assert_eq!(img.size(), (4, 3));
+        assert!(!img.is_black());
+        assert!(img.id() > 0);
+        assert!(img.gp.get().is_null(), "size() must not allocate gp bitmap");
+
+        let data = img.pbgra_data().expect("pbgra_data");
+        assert_eq!(data.id, img.id());
+        assert_eq!((data.w, data.h), (4, 3));
+        assert_eq!(data.pixels, expected_pixels);
+        assert!(img.gp.get().is_null(), "pbgra_data() must not allocate gp bitmap");
+
+        let bmp = img.gp_bitmap();
+        assert!(!bmp.is_null(), "gp_bitmap() should materialize GpBitmap lazily");
+        assert_eq!(img.gp.get(), bmp);
+        assert_eq!(img.gp_bitmap(), bmp, "subsequent gp_bitmap() must reuse cached handle");
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let expected_argb = (u32::from(expected_pixels[off + 3]) << 24)
+                    | (u32::from(expected_pixels[off + 2]) << 16)
+                    | (u32::from(expected_pixels[off + 1]) << 8)
+                    | u32::from(expected_pixels[off]);
+                let mut px = 0u32;
+                unsafe { GdipBitmapGetPixel(bmp, x as i32, y as i32, &mut px) };
+                assert_eq!(px, expected_argb, "mismatch at ({x}, {y})");
+            }
+        }
+
+        let dark_pixels = [10u8, 12, 15, 255].repeat(16 * 16);
+        let dark_img = Image::from_pbgra_owned(16, 16, dark_pixels).expect("dark icon");
+        assert!(dark_img.is_black());
+        assert!(dark_img.id() > img.id());
+
+        let rgba = [
+            0x12, 0x34, 0x56, 0xFF, 0xAA, 0xBB, 0xCC, 0xFF,
+            0xFF, 0x00, 0x80, 0xFF, 0x10, 0x20, 0x30, 0xFF,
+        ];
+        let png = make_rgba_png(2, 2, &rgba);
+        let png_img = Image::from_bytes(&png).expect("png from_bytes");
+        assert!(!png_img.gp.get().is_null());
+        assert!(png_img.pbgra.get().is_none(), "pbgra cache must be lazy for from_bytes");
+        assert_eq!(png_img.size(), (2, 2));
+        assert!(png_img.id() > dark_img.id());
+
+        let extracted = png_img.pbgra_data().expect("lazy extract pbgra from png");
+        assert_eq!(extracted.id, png_img.id());
+        assert_eq!((extracted.w, extracted.h), (2, 2));
+        let expected_png_pbgra = vec![
+            0x56, 0x34, 0x12, 0xFF, 0xCC, 0xBB, 0xAA, 0xFF,
+            0x80, 0x00, 0xFF, 0xFF, 0x30, 0x20, 0x10, 0xFF,
+        ];
+        assert_eq!(extracted.pixels, expected_png_pbgra);
+        let extracted_again = png_img.pbgra_data().expect("cached pbgra");
+        assert!(Arc::ptr_eq(&extracted, &extracted_again));
     }
 }

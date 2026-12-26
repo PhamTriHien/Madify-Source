@@ -1,6 +1,4 @@
-use crate::web::layout::TextMetrics;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Once, OnceLock};
@@ -18,12 +16,6 @@ use windows_core::GUID;
 const DWRITE_FACTORY_TYPE_SHARED: u32 = 0;
 const DWRITE_CONTAINER_TYPE_WOFF: u32 = 1;
 const DWRITE_CONTAINER_TYPE_WOFF2: u32 = 2;
-const DWRITE_FONT_WEIGHT_NORMAL: u32 = 400;
-const DWRITE_FONT_WEIGHT_BOLD: u32 = 700;
-const DWRITE_FONT_STYLE_NORMAL: u32 = 0;
-const DWRITE_FONT_STYLE_ITALIC: u32 = 2;
-const DWRITE_FONT_STRETCH_NORMAL: u32 = 5;
-const DWRITE_WORD_WRAPPING_NO_WRAP: u32 = 1;
 
 const D3D_DRIVER_TYPE_HARDWARE: u32 = 1;
 const D3D_DRIVER_TYPE_WARP: u32 = 5;
@@ -38,15 +30,12 @@ const D2D1_BITMAP_OPTIONS_TARGET: u32 = 0x0000_0001;
 const D2D1_BITMAP_OPTIONS_CANNOT_DRAW: u32 = 0x0000_0002;
 const D2D1_BITMAP_OPTIONS_CPU_READ: u32 = 0x0000_0004;
 const D2D1_MAP_OPTIONS_READ: u32 = 1;
-const D2D1_GAMMA_2_2: u32 = 0;
-const D2D1_EXTEND_MODE_CLAMP: u32 = 0;
 const D2DERR_RECREATE_TARGET: i32 = 0x8899_000Cu32 as i32;
 const PIXEL_FORMAT_32BPP_PARGB: i32 = 11 | (32 << 8) | 0x0004_0000 | 0x0008_0000 | 0x0002_0000;
 
 const MAX_WOFF_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SFNT_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RASTER_DIM: u32 = 2048;
-const MAX_DWRITE_FORMATS: usize = 256;
 
 const IID_IDWRITE_FACTORY: GUID = GUID::from_u128(0xb859ee5a_d838_4b5b_a2e8_1adc7d93db48);
 const IID_IDWRITE_FACTORY5: GUID = GUID::from_u128(0x958db99a_be2a_4f09_af7d_65189803d1d3);
@@ -58,25 +47,14 @@ const CLSID_PNG_ENCODER: GUID = GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f8
 const SLOT_QUERY_INTERFACE: usize = 0;
 const SLOT_RELEASE: usize = 2;
 
-const SLOT_FACTORY_CREATE_TEXT_FORMAT: usize = 15;
-const SLOT_FACTORY_CREATE_TEXT_LAYOUT: usize = 18;
 const SLOT_FACTORY5_ANALYZE_CONTAINER_TYPE: usize = 46;
 const SLOT_FACTORY5_UNPACK_FONT_FILE: usize = 47;
-const SLOT_TEXT_FORMAT_SET_WORD_WRAPPING: usize = 5;
-const SLOT_TEXT_LAYOUT_GET_METRICS: usize = 60;
 const SLOT_STREAM_READ_FILE_FRAGMENT: usize = 3;
 const SLOT_STREAM_RELEASE_FILE_FRAGMENT: usize = 4;
 const SLOT_STREAM_GET_FILE_SIZE: usize = 5;
 
 const SLOT_D2D_FACTORY1_CREATE_DEVICE: usize = 17;
 const SLOT_D2D_DEVICE_CREATE_DEVICE_CONTEXT: usize = 4;
-const SLOT_D2D_RT_CREATE_SOLID_COLOR_BRUSH: usize = 8;
-const SLOT_D2D_RT_CREATE_GRADIENT_STOP_COLLECTION: usize = 9;
-const SLOT_D2D_RT_CREATE_LINEAR_GRADIENT_BRUSH: usize = 10;
-const SLOT_D2D_RT_CREATE_RADIAL_GRADIENT_BRUSH: usize = 11;
-const SLOT_D2D_RT_FILL_RECTANGLE: usize = 17;
-const SLOT_D2D_RT_DRAW_ROUNDED_RECTANGLE: usize = 18;
-const SLOT_D2D_RT_FILL_ROUNDED_RECTANGLE: usize = 19;
 const SLOT_D2D_RT_CLEAR: usize = 47;
 const SLOT_D2D_RT_BEGIN_DRAW: usize = 48;
 const SLOT_D2D_RT_END_DRAW: usize = 49;
@@ -87,20 +65,6 @@ const SLOT_D2D_DC5_DRAW_SVG_DOCUMENT: usize = 116;
 const SLOT_D2D_BITMAP_COPY_FROM_BITMAP: usize = 8;
 const SLOT_D2D_BITMAP1_MAP: usize = 14;
 const SLOT_D2D_BITMAP1_UNMAP: usize = 15;
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct DWriteTextMetrics {
-    left: f32,
-    top: f32,
-    width: f32,
-    width_including_trailing_whitespace: f32,
-    height: f32,
-    layout_width: f32,
-    layout_height: f32,
-    max_bidi_reordering_depth: u32,
-    line_count: u32,
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -114,30 +78,6 @@ struct D2D1SizeF {
 struct D2D1SizeU {
     width: u32,
     height: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct D2D1Point2F {
-    x: f32,
-    y: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct D2D1RectF {
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct D2D1RoundedRect {
-    rect: D2D1RectF,
-    radius_x: f32,
-    radius_y: f32,
 }
 
 #[repr(C)]
@@ -171,27 +111,6 @@ struct D2D1MappedRect {
     bits: *mut u8,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct D2D1GradientStop {
-    position: f32,
-    color: D2D1ColorF,
-}
-
-#[repr(C)]
-struct D2D1LinearGradientBrushProperties {
-    start: D2D1Point2F,
-    end: D2D1Point2F,
-}
-
-#[repr(C)]
-struct D2D1RadialGradientBrushProperties {
-    center: D2D1Point2F,
-    offset: D2D1Point2F,
-    radius_x: f32,
-    radius_y: f32,
-}
-
 type DWriteCreateFactoryFn =
     unsafe extern "system" fn(factory_type: u32, iid: *const GUID, factory: *mut *mut c_void) -> i32;
 type D3D11CreateDeviceFn = unsafe extern "system" fn(
@@ -215,29 +134,6 @@ type D2D1CreateFactoryFn = unsafe extern "system" fn(
 type QueryInterfaceFn =
     unsafe extern "system" fn(this: *mut c_void, riid: *const GUID, ppv: *mut *mut c_void) -> i32;
 type ReleaseFn = unsafe extern "system" fn(this: *mut c_void) -> u32;
-type CreateTextFormatFn = unsafe extern "system" fn(
-    this: *mut c_void,
-    family: *const u16,
-    font_collection: *mut c_void,
-    weight: u32,
-    style: u32,
-    stretch: u32,
-    font_size: f32,
-    locale: *const u16,
-    out: *mut *mut c_void,
-) -> i32;
-type CreateTextLayoutFn = unsafe extern "system" fn(
-    this: *mut c_void,
-    text: *const u16,
-    text_len: u32,
-    format: *mut c_void,
-    max_w: f32,
-    max_h: f32,
-    out: *mut *mut c_void,
-) -> i32;
-type SetWordWrappingFn = unsafe extern "system" fn(this: *mut c_void, wrapping: u32) -> i32;
-type GetTextMetricsFn =
-    unsafe extern "system" fn(this: *mut c_void, out: *mut DWriteTextMetrics) -> i32;
 type AnalyzeContainerTypeFn =
     unsafe extern "system" fn(this: *mut c_void, file_data: *const c_void, file_data_size: u32) -> u32;
 type UnpackFontFileFn = unsafe extern "system" fn(
@@ -294,48 +190,6 @@ type D2DCopyFromBitmapFn = unsafe extern "system" fn(
 type D2DMapBitmapFn =
     unsafe extern "system" fn(this: *mut c_void, options: u32, out: *mut D2D1MappedRect) -> i32;
 type D2DUnmapBitmapFn = unsafe extern "system" fn(this: *mut c_void) -> i32;
-type D2DCreateSolidColorBrushFn = unsafe extern "system" fn(
-    this: *mut c_void,
-    color: *const D2D1ColorF,
-    brush_props: *const c_void,
-    out: *mut *mut c_void,
-) -> i32;
-type D2DCreateGradientStopCollectionFn = unsafe extern "system" fn(
-    this: *mut c_void,
-    stops: *const D2D1GradientStop,
-    count: u32,
-    gamma: u32,
-    extend_mode: u32,
-    out: *mut *mut c_void,
-) -> i32;
-type D2DCreateLinearGradientBrushFn = unsafe extern "system" fn(
-    this: *mut c_void,
-    props: *const D2D1LinearGradientBrushProperties,
-    brush_props: *const c_void,
-    stops: *mut c_void,
-    out: *mut *mut c_void,
-) -> i32;
-type D2DCreateRadialGradientBrushFn = unsafe extern "system" fn(
-    this: *mut c_void,
-    props: *const D2D1RadialGradientBrushProperties,
-    brush_props: *const c_void,
-    stops: *mut c_void,
-    out: *mut *mut c_void,
-) -> i32;
-type D2DFillRectangleFn =
-    unsafe extern "system" fn(this: *mut c_void, rect: *const D2D1RectF, brush: *mut c_void);
-type D2DDrawRoundedRectangleFn = unsafe extern "system" fn(
-    this: *mut c_void,
-    rect: *const D2D1RoundedRect,
-    brush: *mut c_void,
-    stroke_width: f32,
-    stroke_style: *mut c_void,
-);
-type D2DFillRoundedRectangleFn = unsafe extern "system" fn(
-    this: *mut c_void,
-    rect: *const D2D1RoundedRect,
-    brush: *mut c_void,
-);
 
 unsafe fn com_vtable(ptr: *mut c_void) -> *const *const c_void {
     *(ptr as *const *const *const c_void)
@@ -506,205 +360,6 @@ pub fn unpack_woff_to_sfnt(raw: &[u8]) -> Result<Vec<u8>, String> {
             .map_err(|_| "failed to allocate buffer for unpacked SFNT".to_string())?;
         out.extend_from_slice(std::slice::from_raw_parts(frag_start as *const u8, len));
         Ok(out)
-    }
-}
-
-fn resolve_dwrite_family(families: &[String], mono: bool) -> String {
-    for fam in families {
-        let trimmed = fam.trim();
-        let low = trimmed.to_ascii_lowercase();
-        match low.as_str() {
-            ""
-            | "-apple-system"
-            | "blinkmacsystemfont"
-            | "system-ui"
-            | "ui-sans-serif"
-            | "ui-serif"
-            | "ui-monospace"
-            | "sf pro"
-            | "sf pro text"
-            | "sf pro display"
-            | "sf mono"
-            | "helvetica neue" => {}
-            "sans-serif" => return "Segoe UI".into(),
-            "serif" => return "Georgia".into(),
-            "monospace" => return "Consolas".into(),
-            _ => return trimmed.to_string(),
-        }
-    }
-    if mono {
-        "Consolas".into()
-    } else {
-        "Segoe UI".into()
-    }
-}
-
-fn create_base_dwrite_factory() -> Result<SharedFactory, String> {
-    unsafe {
-        let module = LoadLibraryW(w!("dwrite.dll"))
-            .map_err(|e| format!("failed to load dwrite.dll: {e}"))?;
-        let proc = GetProcAddress(module, s!("DWriteCreateFactory"))
-            .ok_or_else(|| "DWriteCreateFactory export not found".to_string())?;
-        let create: DWriteCreateFactoryFn =
-            std::mem::transmute::<unsafe extern "system" fn() -> isize, DWriteCreateFactoryFn>(
-                proc,
-            );
-        let mut ptr_out: *mut c_void = ptr::null_mut();
-        let hr = create(DWRITE_FACTORY_TYPE_SHARED, &IID_IDWRITE_FACTORY, &mut ptr_out);
-        if hr < 0 || ptr_out.is_null() {
-            return Err(format!("DWriteCreateFactory failed: 0x{:08x}", hr as u32));
-        }
-        Ok(SharedFactory(ptr_out))
-    }
-}
-
-fn dwrite_factory() -> Result<*mut c_void, String> {
-    if let Ok(f) = factory5() {
-        return Ok(f);
-    }
-    static BASE: OnceLock<Result<SharedFactory, String>> = OnceLock::new();
-    match BASE.get_or_init(create_base_dwrite_factory) {
-        Ok(f) => Ok(f.0),
-        Err(e) => Err(e.clone()),
-    }
-}
-
-pub struct DWriteTextMeasurer {
-    factory: *mut c_void,
-    formats: RefCell<HashMap<(String, u32, bool, bool), ComPtr>>,
-}
-
-impl DWriteTextMeasurer {
-    pub fn new() -> Option<Self> {
-        let factory = dwrite_factory().ok()?;
-        Some(Self {
-            factory,
-            formats: RefCell::new(HashMap::new()),
-        })
-    }
-
-    pub fn clear_cache(&mut self) {
-        self.formats.get_mut().clear();
-    }
-
-    fn get_or_create_format(
-        &self,
-        family: &str,
-        size_px: f32,
-        bold: bool,
-        italic: bool,
-    ) -> Option<*mut c_void> {
-        let clamped = size_px.clamp(8.0, 96.0);
-        let key = (family.to_string(), (clamped * 10.0).round() as u32, bold, italic);
-        if let Some(existing) = self.formats.borrow().get(&key) {
-            return Some(existing.as_ptr());
-        }
-        let fam_w: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
-        let weight = if bold {
-            DWRITE_FONT_WEIGHT_BOLD
-        } else {
-            DWRITE_FONT_WEIGHT_NORMAL
-        };
-        let style = if italic {
-            DWRITE_FONT_STYLE_ITALIC
-        } else {
-            DWRITE_FONT_STYLE_NORMAL
-        };
-        let fmt = unsafe {
-            let f_vtbl = com_vtable(self.factory);
-            let create_fmt: CreateTextFormatFn =
-                std::mem::transmute(*f_vtbl.add(SLOT_FACTORY_CREATE_TEXT_FORMAT));
-            let mut fmt_ptr: *mut c_void = ptr::null_mut();
-            let hr = create_fmt(
-                self.factory,
-                fam_w.as_ptr(),
-                ptr::null_mut(),
-                weight,
-                style,
-                DWRITE_FONT_STRETCH_NORMAL,
-                clamped,
-                w!("").as_ptr(),
-                &mut fmt_ptr,
-            );
-            if hr < 0 {
-                return None;
-            }
-            let fmt = ComPtr::from_raw(fmt_ptr)?;
-            let fmt_vtbl = com_vtable(fmt.as_ptr());
-            let set_wrap: SetWordWrappingFn =
-                std::mem::transmute(*fmt_vtbl.add(SLOT_TEXT_FORMAT_SET_WORD_WRAPPING));
-            let _ = set_wrap(fmt.as_ptr(), DWRITE_WORD_WRAPPING_NO_WRAP);
-            fmt
-        };
-        let raw = fmt.as_ptr();
-        let mut formats = self.formats.borrow_mut();
-        if formats.len() >= MAX_DWRITE_FORMATS {
-            formats.clear();
-        }
-        formats.insert(key, fmt);
-        Some(raw)
-    }
-}
-
-impl TextMetrics for DWriteTextMeasurer {
-    fn measure(
-        &self,
-        text: &str,
-        font_px: f32,
-        bold: bool,
-        italic: bool,
-        mono: bool,
-        families: &[String],
-    ) -> (f32, f32) {
-        if text.is_empty() {
-            return (0.0, font_px * 1.2);
-        }
-        let family = resolve_dwrite_family(families, mono);
-        let Some(fmt) = self
-            .get_or_create_format(&family, font_px, bold, italic)
-            .or_else(|| self.get_or_create_format("Segoe UI", font_px, bold, italic))
-        else {
-            return (0.0, font_px.max(1.0));
-        };
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        let Ok(len) = u32::try_from(utf16.len()) else {
-            return (0.0, font_px.max(1.0));
-        };
-        unsafe {
-            let f_vtbl = com_vtable(self.factory);
-            let create_layout: CreateTextLayoutFn =
-                std::mem::transmute(*f_vtbl.add(SLOT_FACTORY_CREATE_TEXT_LAYOUT));
-            let mut layout_ptr: *mut c_void = ptr::null_mut();
-            let hr = create_layout(
-                self.factory,
-                utf16.as_ptr(),
-                len,
-                fmt,
-                1_000_000.0,
-                1_000_000.0,
-                &mut layout_ptr,
-            );
-            if hr < 0 {
-                return (0.0, font_px.max(1.0));
-            }
-            let Some(layout) = ComPtr::from_raw(layout_ptr) else {
-                return (0.0, font_px.max(1.0));
-            };
-            let l_vtbl = com_vtable(layout.as_ptr());
-            let get_metrics: GetTextMetricsFn =
-                std::mem::transmute(*l_vtbl.add(SLOT_TEXT_LAYOUT_GET_METRICS));
-            let mut metrics = DWriteTextMetrics::default();
-            if get_metrics(layout.as_ptr(), &mut metrics) < 0 {
-                return (0.0, font_px.max(1.0));
-            }
-            let w = metrics
-                .width_including_trailing_whitespace
-                .max(metrics.width)
-                .max(0.0)
-                .ceil();
-            let h = metrics.height.max(font_px).ceil();
-            (w, h)
-        }
     }
 }
 
@@ -1261,327 +916,11 @@ pub fn rasterize_svg_to_png(xml: &str, width: u32, height: u32) -> Option<Vec<u8
     }
 }
 
-fn color_from_rgb_alpha(rgb: u32, alpha: u8) -> D2D1ColorF {
-    D2D1ColorF {
-        r: ((rgb >> 16) & 0xff) as f32 / 255.0,
-        g: ((rgb >> 8) & 0xff) as f32 / 255.0,
-        b: (rgb & 0xff) as f32 / 255.0,
-        a: alpha as f32 / 255.0,
-    }
-}
-
-fn build_gradient_stops(stops: &[(f32, u32, u8)]) -> Vec<D2D1GradientStop> {
-    let mut out: Vec<D2D1GradientStop> = stops
-        .iter()
-        .map(|&(pos, rgb, alpha)| D2D1GradientStop {
-            position: pos.clamp(0.0, 1.0),
-            color: color_from_rgb_alpha(rgb, alpha),
-        })
-        .collect();
-    if out.len() == 1 {
-        let mut end = out[0];
-        out[0].position = 0.0;
-        end.position = 1.0;
-        out.push(end);
-    }
-    out
-}
-
-unsafe fn fill_rect_or_rounded(dc: *mut c_void, w: f32, h: f32, radius: f32, brush: *mut c_void) {
-    let vtbl = com_vtable(dc);
-    let rect = D2D1RectF {
-        left: 0.0,
-        top: 0.0,
-        right: w,
-        bottom: h,
-    };
-    if radius > 0.0 {
-        let r = radius.min(w * 0.5).min(h * 0.5);
-        let rr = D2D1RoundedRect {
-            rect,
-            radius_x: r,
-            radius_y: r,
-        };
-        let fill_rr: D2DFillRoundedRectangleFn =
-            std::mem::transmute(*vtbl.add(SLOT_D2D_RT_FILL_ROUNDED_RECTANGLE));
-        fill_rr(dc, &rr, brush);
-    } else {
-        let fill_r: D2DFillRectangleFn = std::mem::transmute(*vtbl.add(SLOT_D2D_RT_FILL_RECTANGLE));
-        fill_r(dc, &rect, brush);
-    }
-}
-
-pub fn draw_linear_gradient_bgra(
-    w: u32,
-    h: u32,
-    angle_deg: f32,
-    radius: f32,
-    stops: &[(f32, u32, u8)],
-) -> Option<Vec<u32>> {
-    if w == 0 || h == 0 || stops.is_empty() {
-        return None;
-    }
-    let width = w.clamp(1, MAX_RASTER_DIM);
-    let height = h.clamp(1, MAX_RASTER_DIM);
-    let wf = width as f32;
-    let hf = height as f32;
-    let rad = angle_deg.to_radians();
-    let dx = rad.sin();
-    let dy = -rad.cos();
-    let half_len = (dx.abs() * wf + dy.abs() * hf) * 0.5;
-    let cx = wf * 0.5;
-    let cy = hf * 0.5;
-    let lg_props = D2D1LinearGradientBrushProperties {
-        start: D2D1Point2F {
-            x: cx - dx * half_len,
-            y: cy - dy * half_len,
-        },
-        end: D2D1Point2F {
-            x: cx + dx * half_len,
-            y: cy + dy * half_len,
-        },
-    };
-    let d2d_stops = build_gradient_stops(stops);
-
-    with_d2d_gpu(width, height, |dc| unsafe {
-        let vtbl = com_vtable(dc);
-        let create_stops: D2DCreateGradientStopCollectionFn =
-            std::mem::transmute(*vtbl.add(SLOT_D2D_RT_CREATE_GRADIENT_STOP_COLLECTION));
-        let create_brush: D2DCreateLinearGradientBrushFn =
-            std::mem::transmute(*vtbl.add(SLOT_D2D_RT_CREATE_LINEAR_GRADIENT_BRUSH));
-        let mut coll_ptr: *mut c_void = ptr::null_mut();
-        if create_stops(
-            dc,
-            d2d_stops.as_ptr(),
-            d2d_stops.len() as u32,
-            D2D1_GAMMA_2_2,
-            D2D1_EXTEND_MODE_CLAMP,
-            &mut coll_ptr,
-        ) < 0
-        {
-            return false;
-        }
-        let Some(coll) = ComPtr::from_raw(coll_ptr) else {
-            return false;
-        };
-        let mut brush_ptr: *mut c_void = ptr::null_mut();
-        if create_brush(dc, &lg_props, ptr::null(), coll.as_ptr(), &mut brush_ptr) < 0 {
-            return false;
-        }
-        let Some(brush) = ComPtr::from_raw(brush_ptr) else {
-            return false;
-        };
-        fill_rect_or_rounded(dc, wf, hf, radius, brush.as_ptr());
-        true
-    })
-}
-
-pub fn draw_radial_gradient_bgra(
-    w: u32,
-    h: u32,
-    radius: f32,
-    stops: &[(f32, u32, u8)],
-) -> Option<Vec<u32>> {
-    if w == 0 || h == 0 || stops.is_empty() {
-        return None;
-    }
-    let width = w.clamp(1, MAX_RASTER_DIM);
-    let height = h.clamp(1, MAX_RASTER_DIM);
-    let wf = width as f32;
-    let hf = height as f32;
-    let rg_props = D2D1RadialGradientBrushProperties {
-        center: D2D1Point2F {
-            x: wf * 0.5,
-            y: hf * 0.5,
-        },
-        offset: D2D1Point2F { x: 0.0, y: 0.0 },
-        radius_x: wf * 0.5,
-        radius_y: hf * 0.5,
-    };
-    let d2d_stops = build_gradient_stops(stops);
-
-    with_d2d_gpu(width, height, |dc| unsafe {
-        let vtbl = com_vtable(dc);
-        let create_stops: D2DCreateGradientStopCollectionFn =
-            std::mem::transmute(*vtbl.add(SLOT_D2D_RT_CREATE_GRADIENT_STOP_COLLECTION));
-        let create_brush: D2DCreateRadialGradientBrushFn =
-            std::mem::transmute(*vtbl.add(SLOT_D2D_RT_CREATE_RADIAL_GRADIENT_BRUSH));
-        let mut coll_ptr: *mut c_void = ptr::null_mut();
-        if create_stops(
-            dc,
-            d2d_stops.as_ptr(),
-            d2d_stops.len() as u32,
-            D2D1_GAMMA_2_2,
-            D2D1_EXTEND_MODE_CLAMP,
-            &mut coll_ptr,
-        ) < 0
-        {
-            return false;
-        }
-        let Some(coll) = ComPtr::from_raw(coll_ptr) else {
-            return false;
-        };
-        let mut brush_ptr: *mut c_void = ptr::null_mut();
-        if create_brush(dc, &rg_props, ptr::null(), coll.as_ptr(), &mut brush_ptr) < 0 {
-            return false;
-        }
-        let Some(brush) = ComPtr::from_raw(brush_ptr) else {
-            return false;
-        };
-        fill_rect_or_rounded(dc, wf, hf, radius, brush.as_ptr());
-        true
-    })
-}
-
-pub fn draw_rounded_shadow_bgra(
-    box_w: u32,
-    box_h: u32,
-    radius: f32,
-    blur: f32,
-    spread: f32,
-    rgb: u32,
-    alpha: u8,
-    inset: bool,
-) -> Option<(u32, u32, Vec<u32>)> {
-    if box_w == 0 || box_h == 0 || alpha == 0 {
-        return None;
-    }
-    let blur = blur.max(0.0);
-    let target_alpha = alpha as f32 / 255.0;
-    let r = ((rgb >> 16) & 0xff) as f32 / 255.0;
-    let g = ((rgb >> 8) & 0xff) as f32 / 255.0;
-    let b = (rgb & 0xff) as f32 / 255.0;
-
-    if inset {
-        let w = box_w.clamp(1, MAX_RASTER_DIM);
-        let h = box_h.clamp(1, MAX_RASTER_DIM);
-        let wf = w as f32;
-        let hf = h as f32;
-        let max_depth = (blur * 1.5 + spread.max(0.0)).max(1.0).min(wf.min(hf) * 0.5);
-        let steps = if blur <= 0.5 {
-            1
-        } else {
-            (blur * 1.5).round().clamp(6.0, 24.0) as usize
-        };
-        let pixels = with_d2d_gpu(w, h, |dc| unsafe {
-            let vtbl = com_vtable(dc);
-            let create_solid: D2DCreateSolidColorBrushFn =
-                std::mem::transmute(*vtbl.add(SLOT_D2D_RT_CREATE_SOLID_COLOR_BRUSH));
-            let draw_rr: D2DDrawRoundedRectangleFn =
-                std::mem::transmute(*vtbl.add(SLOT_D2D_RT_DRAW_ROUNDED_RECTANGLE));
-            let mut acc = 0.0f32;
-            for i in 0..steps {
-                let d = (i + 1) as f32 / steps as f32;
-                let tgt = if steps == 1 {
-                    target_alpha
-                } else {
-                    target_alpha * d * d * (3.0 - 2.0 * d)
-                };
-                if tgt <= acc || acc >= 0.999 {
-                    continue;
-                }
-                let step_a = ((tgt - acc) / (1.0 - acc)).clamp(0.0, 1.0);
-                acc = tgt;
-                let stroke = if steps == 1 {
-                    spread.max(1.0).min(wf.min(hf) * 0.5)
-                } else {
-                    spread.max(0.0) + max_depth * (1.0 - (i as f32 / steps as f32))
-                };
-                let inset_half = stroke * 0.5;
-                let rr_rad = (radius - inset_half).max(0.0);
-                let rr = D2D1RoundedRect {
-                    rect: D2D1RectF {
-                        left: inset_half,
-                        top: inset_half,
-                        right: (wf - inset_half).max(inset_half),
-                        bottom: (hf - inset_half).max(inset_half),
-                    },
-                    radius_x: rr_rad,
-                    radius_y: rr_rad,
-                };
-                let color = D2D1ColorF { r, g, b, a: step_a };
-                let mut brush_ptr: *mut c_void = ptr::null_mut();
-                if create_solid(dc, &color, ptr::null(), &mut brush_ptr) < 0 {
-                    return false;
-                }
-                if let Some(brush) = ComPtr::from_raw(brush_ptr) {
-                    draw_rr(dc, &rr, brush.as_ptr(), stroke, ptr::null_mut());
-                }
-            }
-            true
-        })?;
-        return Some((w, h, pixels));
-    }
-
-    let pad = (blur * 1.5).ceil() as f32;
-    let base_w = (box_w as f32 + spread * 2.0).max(1.0);
-    let base_h = (box_h as f32 + spread * 2.0).max(1.0);
-    let out_w = (base_w + pad * 2.0).ceil().clamp(1.0, MAX_RASTER_DIM as f32) as u32;
-    let out_h = (base_h + pad * 2.0).ceil().clamp(1.0, MAX_RASTER_DIM as f32) as u32;
-    let ow = out_w as f32;
-    let oh = out_h as f32;
-    let left0 = (ow - base_w) * 0.5;
-    let top0 = (oh - base_h) * 0.5;
-    let steps = if blur <= 0.5 {
-        1
-    } else {
-        (blur * 1.5).round().clamp(6.0, 24.0) as usize
-    };
-    let pixels = with_d2d_gpu(out_w, out_h, |dc| unsafe {
-        let vtbl = com_vtable(dc);
-        let create_solid: D2DCreateSolidColorBrushFn =
-            std::mem::transmute(*vtbl.add(SLOT_D2D_RT_CREATE_SOLID_COLOR_BRUSH));
-        let fill_rr: D2DFillRoundedRectangleFn =
-            std::mem::transmute(*vtbl.add(SLOT_D2D_RT_FILL_ROUNDED_RECTANGLE));
-        let mut acc = 0.0f32;
-        for i in 0..steps {
-            let d = (i + 1) as f32 / steps as f32;
-            let tgt = if steps == 1 {
-                target_alpha
-            } else {
-                target_alpha * d * d * (3.0 - 2.0 * d)
-            };
-            if tgt <= acc || acc >= 0.999 {
-                continue;
-            }
-            let step_a = ((tgt - acc) / (1.0 - acc)).clamp(0.0, 1.0);
-            acc = tgt;
-            let expand = if steps == 1 {
-                0.0
-            } else {
-                pad * (1.0 - (i as f32 / steps as f32))
-            };
-            let rx = (radius + spread + expand)
-                .max(0.0)
-                .min((base_w + expand * 2.0) * 0.5)
-                .min((base_h + expand * 2.0) * 0.5);
-            let rr = D2D1RoundedRect {
-                rect: D2D1RectF {
-                    left: left0 - expand,
-                    top: top0 - expand,
-                    right: left0 + base_w + expand,
-                    bottom: top0 + base_h + expand,
-                },
-                radius_x: rx,
-                radius_y: rx,
-            };
-            let color = D2D1ColorF { r, g, b, a: step_a };
-            let mut brush_ptr: *mut c_void = ptr::null_mut();
-            if create_solid(dc, &color, ptr::null(), &mut brush_ptr) < 0 {
-                return false;
-            }
-            if let Some(brush) = ComPtr::from_raw(brush_ptr) {
-                fill_rr(dc, &rr, brush.as_ptr());
-            }
-        }
-        true
-    })?;
-    Some((out_w, out_h, pixels))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::web::display_list::{DisplayRecorder, TextFontSpec};
+    use crate::web::gpu;
 
     #[test]
     fn dwrite_factory5_initializes() {
@@ -1595,8 +934,18 @@ mod tests {
 
     #[test]
     fn dwrite_measures_hello_world() {
-        let measurer = DWriteTextMeasurer::new().expect("DWriteTextMeasurer::new");
-        let (w, h) = measurer.measure("Hello World", 16.0, false, false, false, &[]);
+        let font = TextFontSpec {
+            family: "Segoe UI".into(),
+            fallbacks: Vec::new(),
+            size: 16.0,
+            weight: 400,
+            italic: false,
+            mono: false,
+            underline: false,
+            line_through: false,
+        };
+        let (w, h) = gpu::measure_text_dwrite("Hello World", &font, None, None)
+            .expect("gpu::measure_text_dwrite");
         assert!(w > 0.0, "expected positive width, got {w}");
         assert!(h > 0.0, "expected positive height, got {h}");
     }
@@ -1650,24 +999,28 @@ mod tests {
 
     #[test]
     fn linear_gradient_differs_left_to_right() {
-        let px = draw_linear_gradient_bgra(64, 16, 90.0, 0.0, &[(0.0, 0xff0000, 255), (1.0, 0x0000ff, 255)])
-            .expect("draw_linear_gradient_bgra");
-        let left = px[8 * 64 + 1];
-        let right = px[8 * 64 + 62];
-        assert_eq!(left >> 24, 255);
-        assert_eq!(right >> 24, 255);
+        let mut rec = DisplayRecorder::new(64, 16, 0x0000_0000);
+        rec.linear_gradient(0.0, 0.0, 64.0, 16.0, 0.0, 90.0, vec![(0.0, 0xffff_0000), (1.0, 0xff00_00ff)]);
+        let (w, _, px) = gpu::render_display_list_to_pbgra(&rec.finish(), None).expect("gpu linear gradient");
+        let left = &px[(8 * w as usize + 1) * 4..][..4];
+        let right = &px[(8 * w as usize + 62) * 4..][..4];
+        assert_eq!(left[3], 255);
+        assert_eq!(right[3], 255);
         assert_ne!(left, right);
     }
 
     #[test]
     fn radial_gradient_and_shadow_render() {
-        let rg = draw_radial_gradient_bgra(32, 32, 0.0, &[(0.0, 0xffffff, 255), (1.0, 0x000000, 255)])
-            .expect("draw_radial_gradient_bgra");
-        assert_ne!(rg[16 * 32 + 16], rg[0]);
-        let (sw, sh, spx) = draw_rounded_shadow_bgra(24, 24, 4.0, 6.0, 0.0, 0x000000, 180, false)
-            .expect("draw_rounded_shadow_bgra");
-        assert!(sw > 24 && sh > 24);
-        assert!((spx[(sh as usize / 2) * sw as usize + sw as usize / 2] >> 24) > 100);
+        let mut rg_rec = DisplayRecorder::new(32, 32, 0x0000_0000);
+        rg_rec.radial_gradient(0.0, 0.0, 32.0, 32.0, 0.0, vec![(0.0, 0xffff_ffff), (1.0, 0xff00_0000)]);
+        let (rw, _, rg) = gpu::render_display_list_to_pbgra(&rg_rec.finish(), None).expect("gpu radial gradient");
+        assert_ne!(&rg[(16 * rw as usize + 16) * 4..][..4], &rg[0..4]);
+
+        let mut sh_rec = DisplayRecorder::new(48, 48, 0x0000_0000);
+        sh_rec.box_shadow(12.0, 12.0, 24.0, 24.0, 4.0, 0.0, 0.0, 6.0, 0.0, 0xb400_0000, false);
+        let (sw, sh, spx) = gpu::render_display_list_to_pbgra(&sh_rec.finish(), None).expect("gpu shadow");
+        let center_a = spx[((sh as usize / 2) * sw as usize + sw as usize / 2) * 4 + 3];
+        assert!(center_a > 100, "expected shadow alpha > 100, got {center_a}");
     }
 
     #[test]

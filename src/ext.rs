@@ -479,7 +479,7 @@ impl App {
         let (w, h) = (self.s(360), self.s(420));
         unsafe {
             let _ = ClientToScreen(self.hwnd, &mut p);
-            let Ok(hwnd) = CreateWindowExW(WS_EX_TOOLWINDOW, crate::EXTWIN, None, WS_POPUP, p.x - w, p.y, w, h, Some(self.hwnd), None, None, None) else { return };
+            let Ok(hwnd) = CreateWindowExW(WS_EX_TOOLWINDOW, crate::EXTWIN, None, WS_POPUP | WS_CLIPCHILDREN, p.x - w, p.y, w, h, Some(self.hwnd), None, None, None) else { return };
             let round = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const _, 4);
             self.ext_pop = Some(ExtPop { hwnd, url, view: None, right: p.x, top: p.y });

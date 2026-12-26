@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Gdi::{AddFontMemResourceEx, RemoveFontMemResourceEx};
 
@@ -899,6 +900,10 @@ fn sample_probe_chars(sample_text: &str) -> Vec<u32> {
 pub struct WebFontRegistry {
     handles: Vec<HANDLE>,
     faces: HashMap<String, Vec<RegisteredFace>>,
+    #[allow(dead_code)]
+    sfnt_blobs: Vec<Arc<[u8]>>,
+    #[allow(dead_code)]
+    generation: u64,
 }
 
 impl WebFontRegistry {
@@ -958,8 +963,15 @@ impl WebFontRegistry {
             return Err("AddFontMemResourceEx rejected font data".into());
         }
         self.handles.push(handle);
+        self.sfnt_blobs.push(Arc::<[u8]>::from(font_bytes.into_boxed_slice()));
+        self.generation = self.generation.wrapping_add(1);
         self.insert_face(family, weight, italic, unicode_range, gdi_face.clone());
         Ok(gdi_face)
+    }
+
+    #[allow(dead_code)]
+    pub fn sfnt_blobs(&self) -> (u64, &[Arc<[u8]>]) {
+        (self.generation, &self.sfnt_blobs)
     }
 
     pub fn resolve_ext(
@@ -1013,6 +1025,10 @@ impl WebFontRegistry {
             }
         }
         self.faces.clear();
+        if !self.sfnt_blobs.is_empty() {
+            self.sfnt_blobs.clear();
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 }
 
@@ -1431,5 +1447,52 @@ mod tests {
         assert!(validate_sfnt(&oversized).is_err());
         assert!(decode_to_sfnt(&oversized).is_err());
         assert!(rewrite_sfnt_family_name(&oversized, "MDF_BIG").is_none());
+    }
+
+    #[test]
+    fn sfnt_blobs_tracks_generation_and_retains_registered_bytes() {
+        let mut reg = WebFontRegistry::default();
+        assert_eq!(reg.sfnt_blobs().0, 0);
+        assert!(reg.sfnt_blobs().1.is_empty());
+        reg.clear();
+        assert_eq!(reg.sfnt_blobs().0, 0);
+        assert!(reg.sfnt_blobs().1.is_empty());
+
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let fonts_dir = std::path::Path::new(&root).join("Fonts");
+        let font_data = ["arial.ttf", "segoeui.ttf", "tahoma.ttf", "consola.ttf"]
+            .iter()
+            .find_map(|name| std::fs::read(fonts_dir.join(name)).ok());
+        if let Some(ttf) = font_data {
+            let f1 = reg
+                .register_ext("TestGpuFont", 400, false, Some("U+0000-00FF"), &ttf)
+                .expect("register first face");
+            let (gen1, blobs1) = reg.sfnt_blobs();
+            assert_eq!(gen1, 1);
+            assert_eq!(blobs1.len(), 1);
+            assert_eq!(parse_sfnt_family(&blobs1[0]).as_deref(), Some(f1.as_str()));
+            assert!(validate_sfnt(&blobs1[0]).is_ok());
+
+            let f2 = reg
+                .register_ext("TestGpuFont", 700, false, Some("U+0100-024F"), &ttf)
+                .expect("register second face");
+            assert_ne!(f1, f2);
+            let (gen2, blobs2) = reg.sfnt_blobs();
+            assert_eq!(gen2, 2);
+            assert_eq!(blobs2.len(), 2);
+            assert_eq!(parse_sfnt_family(&blobs2[1]).as_deref(), Some(f2.as_str()));
+
+            assert!(reg.register_ext("BadFont", 400, false, None, b"invalid").is_err());
+            assert_eq!(reg.sfnt_blobs().0, 2);
+            assert_eq!(reg.sfnt_blobs().1.len(), 2);
+
+            reg.clear();
+            let (gen3, blobs3) = reg.sfnt_blobs();
+            assert_eq!(gen3, 3);
+            assert!(blobs3.is_empty());
+
+            reg.clear();
+            assert_eq!(reg.sfnt_blobs().0, 3);
+        }
     }
 }
