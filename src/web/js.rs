@@ -20835,6 +20835,7 @@ fn suspend_async_task(ctx: &mut JsCtx, task: &mut AsyncTask, val: JsVal) -> Step
 
 fn pump_async_gen(ctx: &mut JsCtx, state: &Rc<RefCell<AsyncGenState>>) {
     loop {
+        if check_budget(ctx).is_err() { return; }
         if state.borrow().executing { return; }
         let Some(req) = state.borrow_mut().queue.pop_front() else { return };
         if let AsyncGenReqKind::Return(ref rv) = req.kind {
@@ -21069,7 +21070,6 @@ fn run_async_gen_step(ctx: &mut JsCtx, state: &Rc<RefCell<AsyncGenState>>, mut t
                 let res = make_gen_result(ctx, v, false);
                 ctx.resolve_promise(&p, res);
             }
-            pump_async_gen(ctx, state);
         }
         StepOutcome::Returned(v) => {
             if is_thenable(ctx, &v) {
@@ -21127,7 +21127,6 @@ fn run_async_gen_step(ctx: &mut JsCtx, state: &Rc<RefCell<AsyncGenState>>, mut t
                     let res = make_gen_result(ctx, v, true);
                     ctx.resolve_promise(&p, res);
                 }
-                pump_async_gen(ctx, state);
             }
         }
         StepOutcome::Threw(e) => {
@@ -21141,7 +21140,6 @@ fn run_async_gen_step(ctx: &mut JsCtx, state: &Rc<RefCell<AsyncGenState>>, mut t
             if let Some(p) = ap {
                 ctx.reject_promise(&p, e);
             }
-            pump_async_gen(ctx, state);
         }
     }
 }
@@ -21410,6 +21408,7 @@ enum StepOutcome {
 fn step_async(ctx: &mut JsCtx, mut task: AsyncTask, resume: Option<(JsVal, bool)>) {
     if let Some(ag) = task.async_gen.clone() {
         run_async_gen_step(ctx, &ag, task, resume);
+        pump_async_gen(ctx, &ag);
         return;
     }
     match step_async_inner(ctx, &mut task, resume) {
@@ -30619,5 +30618,63 @@ mod tests {
         assert!(lcc > 0 && lcc <= MAX_DEPTH);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pass12_p0_async_gen_pump_iterative_no_stack_overflow() {
+        let mut js = JsEngine::new(None, "https://example.com/", None, None);
+
+        js.eval(
+            r#"
+            let bufLast = 0;
+            let bufCount = 0;
+            async function* buffered() {
+                await 0;
+                let n = 0;
+                while (true) {
+                    yield ++n;
+                }
+            }
+            const bit = buffered();
+            for (let i = 0; i < 10000; i++) {
+                const p = bit.next();
+                if (i === 9999) {
+                    p.then(r => { bufLast = r.value; bufCount = r.done ? -1 : 1; });
+                }
+            }
+            "#,
+        ).unwrap();
+        assert_eq!(js.eval("bufLast + ':' + bufCount").unwrap().to_str_val(), "10000:1");
+
+        js.eval(
+            r#"
+            let syncSteps = 0;
+            async function* selfEnqueue() {
+                while (syncSteps < 5000) {
+                    syncSteps++;
+                    sit.next();
+                    yield syncSteps;
+                }
+                return "done";
+            }
+            const sit = selfEnqueue();
+            sit.next();
+            "#,
+        ).unwrap();
+        assert_eq!(js.eval("syncSteps").unwrap().to_num(), 5000.0);
+
+        let mut js_inf = JsEngine::new(None, "https://example.com/", None, None);
+        let _ = js_inf.eval(
+            r#"
+            async function* infGen() {
+                while (true) {
+                    iit.next();
+                    yield 1;
+                }
+            }
+            const iit = infGen();
+            iit.next();
+            "#,
+        );
     }
 }
