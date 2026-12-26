@@ -20836,8 +20836,13 @@ fn suspend_async_task(ctx: &mut JsCtx, task: &mut AsyncTask, val: JsVal) -> Step
 fn pump_async_gen(ctx: &mut JsCtx, state: &Rc<RefCell<AsyncGenState>>) {
     loop {
         if check_budget(ctx).is_err() { return; }
-        if state.borrow().executing { return; }
-        let Some(req) = state.borrow_mut().queue.pop_front() else { return };
+        let req = {
+            let mut st = state.borrow_mut();
+            if st.executing { return; }
+            let Some(req) = st.queue.pop_front() else { return };
+            st.executing = true;
+            req
+        };
         if let AsyncGenReqKind::Return(ref rv) = req.kind {
             if is_thenable(ctx, rv) {
                 let vp = match rv.clone() {
@@ -20848,7 +20853,6 @@ fn pump_async_gen(ctx: &mut JsCtx, state: &Rc<RefCell<AsyncGenState>>) {
                         p
                     }
                 };
-                state.borrow_mut().executing = true;
                 let st_ok = state.clone();
                 let rp_ok = req.promise.clone();
                 let st_err = state.clone();
@@ -20882,6 +20886,7 @@ fn pump_async_gen(ctx: &mut JsCtx, state: &Rc<RefCell<AsyncGenState>>) {
             }
         }
         if state.borrow().done {
+            state.borrow_mut().executing = false;
             match req.kind {
                 AsyncGenReqKind::Next(_) => {
                     let res = make_gen_result(ctx, JsVal::Undef, true);
@@ -20903,7 +20908,11 @@ fn pump_async_gen(ctx: &mut JsCtx, state: &Rc<RefCell<AsyncGenState>>) {
             (st.task.take(), first)
         };
         let Some(mut task) = task_opt else {
-            state.borrow_mut().done = true;
+            {
+                let mut st = state.borrow_mut();
+                st.done = true;
+                st.executing = false;
+            }
             match req.kind {
                 AsyncGenReqKind::Throw(ev) => ctx.reject_promise(&req.promise, ev),
                 AsyncGenReqKind::Return(rv) => {
@@ -20922,7 +20931,6 @@ fn pump_async_gen(ctx: &mut JsCtx, state: &Rc<RefCell<AsyncGenState>>) {
                 {
                     let mut st = state.borrow_mut();
                     st.started = true;
-                    st.executing = true;
                     st.active_promise = Some(req.promise);
                 }
                 let resume = if first { None } else { Some((send_val, false)) };
@@ -20930,20 +20938,24 @@ fn pump_async_gen(ctx: &mut JsCtx, state: &Rc<RefCell<AsyncGenState>>) {
             }
             AsyncGenReqKind::Throw(ev) => {
                 if first {
-                    state.borrow_mut().done = true;
+                    {
+                        let mut st = state.borrow_mut();
+                        st.done = true;
+                        st.executing = false;
+                    }
                     ctx.reject_promise(&req.promise, ev);
                     continue;
                 }
-                {
-                    let mut st = state.borrow_mut();
-                    st.executing = true;
-                    st.active_promise = Some(req.promise);
-                }
+                state.borrow_mut().active_promise = Some(req.promise);
                 run_async_gen_step(ctx, state, task, Some((ev, true)));
             }
             AsyncGenReqKind::Return(rv) => {
                 if first {
-                    state.borrow_mut().done = true;
+                    {
+                        let mut st = state.borrow_mut();
+                        st.done = true;
+                        st.executing = false;
+                    }
                     let res = make_gen_result(ctx, rv, true);
                     ctx.resolve_promise(&req.promise, res);
                     continue;
@@ -20959,11 +20971,7 @@ fn pump_async_gen(ctx: &mut JsCtx, state: &Rc<RefCell<AsyncGenState>>) {
                                         *awaiting = true;
                                         *returning = true;
                                     }
-                                    {
-                                        let mut st = state.borrow_mut();
-                                        st.executing = true;
-                                        st.active_promise = Some(req.promise);
-                                    }
+                                    state.borrow_mut().active_promise = Some(req.promise);
                                     let _ = suspend_async_task(ctx, &mut task, JsVal::Promise(p));
                                     continue;
                                 }
@@ -20973,14 +20981,14 @@ fn pump_async_gen(ctx: &mut JsCtx, state: &Rc<RefCell<AsyncGenState>>) {
                                     if !is_done {
                                         if is_thenable(ctx, &sv) {
                                             task.frames.push(AsyncFrame::YieldAwait);
-                                            {
-                                                let mut st = state.borrow_mut();
-                                                st.executing = true;
-                                                st.active_promise = Some(req.promise);
-                                            }
+                                            state.borrow_mut().active_promise = Some(req.promise);
                                             let _ = suspend_async_task(ctx, &mut task, sv);
                                         } else {
-                                            state.borrow_mut().task = Some(task);
+                                            {
+                                                let mut st = state.borrow_mut();
+                                                st.task = Some(task);
+                                                st.executing = false;
+                                            }
                                             let res = make_gen_result(ctx, sv, false);
                                             ctx.resolve_promise(&req.promise, res);
                                         }
@@ -20991,11 +20999,7 @@ fn pump_async_gen(ctx: &mut JsCtx, state: &Rc<RefCell<AsyncGenState>>) {
                                 }
                                 Err(e) => {
                                     task.frames.pop();
-                                    {
-                                        let mut st = state.borrow_mut();
-                                        st.executing = true;
-                                        st.active_promise = Some(req.promise);
-                                    }
+                                    state.borrow_mut().active_promise = Some(req.promise);
                                     let ev = e.to_js_with_proto(&ctx.protos.error_proto);
                                     run_async_gen_step(ctx, state, task, Some((ev, true)));
                                     continue;
@@ -21007,11 +21011,7 @@ fn pump_async_gen(ctx: &mut JsCtx, state: &Rc<RefCell<AsyncGenState>>) {
                         }
                         Err(e) => {
                             task.frames.pop();
-                            {
-                                let mut st = state.borrow_mut();
-                                st.executing = true;
-                                st.active_promise = Some(req.promise);
-                            }
+                            state.borrow_mut().active_promise = Some(req.promise);
                             let ev = e.to_js_with_proto(&ctx.protos.error_proto);
                             run_async_gen_step(ctx, state, task, Some((ev, true)));
                             continue;
@@ -21020,34 +21020,35 @@ fn pump_async_gen(ctx: &mut JsCtx, state: &Rc<RefCell<AsyncGenState>>) {
                 }
                 match unwind_async(ctx, &mut task, PendingUnwind::Return(ret_val.clone())) {
                     UnwindResult::Resumed => {
-                        {
-                            let mut st = state.borrow_mut();
-                            st.executing = true;
-                            st.active_promise = Some(req.promise);
-                        }
+                        state.borrow_mut().active_promise = Some(req.promise);
                         run_async_gen_step(ctx, state, task, None);
                     }
                     UnwindResult::Suspend(v) => {
-                        {
-                            let mut st = state.borrow_mut();
-                            st.executing = true;
-                            st.active_promise = Some(req.promise);
-                        }
+                        state.borrow_mut().active_promise = Some(req.promise);
                         let _ = suspend_async_task(ctx, &mut task, v);
                     }
                     UnwindResult::Finished => {
                         if is_thenable(ctx, &ret_val) {
                             let mut st = state.borrow_mut();
                             st.done = true;
+                            st.executing = false;
                             st.queue.push_front(AsyncGenReq { kind: AsyncGenReqKind::Return(ret_val), promise: req.promise });
                         } else {
-                            state.borrow_mut().done = true;
+                            {
+                                let mut st = state.borrow_mut();
+                                st.done = true;
+                                st.executing = false;
+                            }
                             let res = make_gen_result(ctx, ret_val, true);
                             ctx.resolve_promise(&req.promise, res);
                         }
                     }
                     UnwindResult::UnhandledThrow(e) => {
-                        state.borrow_mut().done = true;
+                        {
+                            let mut st = state.borrow_mut();
+                            st.done = true;
+                            st.executing = false;
+                        }
                         ctx.reject_promise(&req.promise, e);
                     }
                 }
@@ -30675,6 +30676,75 @@ mod tests {
             const iit = infGen();
             iit.next();
             "#,
+        );
+    }
+
+    #[test]
+    fn pass13_p1_async_gen_return_reentrant_single_flight_fifo() {
+        let mut js = JsEngine::new(None, "https://example.com/", None, None);
+
+        js.eval(
+            r#"
+            let p2, afterYield = false, out1 = "";
+            async function* gen1() {
+                try {
+                    for await (const x of {
+                        [Symbol.asyncIterator]() {
+                            return {
+                                next() { return Promise.resolve({ value: 1, done: false }); },
+                                return() {
+                                    p2 = g1.next();
+                                    return { value: undefined, done: true };
+                                }
+                            };
+                        }
+                    }) {
+                        yield x;
+                    }
+                } finally {
+                    yield "finally-val";
+                    afterYield = true;
+                }
+            }
+            const g1 = gen1();
+            (async () => {
+                const r1 = await g1.next();
+                const r2 = await g1.return(99);
+                const r3 = await p2;
+                out1 = `${r1.value}:${r1.done}|${r2.value}:${r2.done}|${r3.value}:${r3.done}|${afterYield}`;
+            })();
+            "#,
+        ).unwrap();
+        assert_eq!(
+            js.eval("out1").unwrap().to_str_val(),
+            "1:false|finally-val:false|99:true|true"
+        );
+
+        js.eval(
+            r#"
+            let p3, out2 = "";
+            async function* gen2() {
+                yield 1;
+                yield 2;
+            }
+            const g2 = gen2();
+            (async () => {
+                const r1 = await g2.next();
+                const rv = {
+                    get then() {
+                        if (!p3) p3 = g2.next();
+                        return (resolve) => resolve(99);
+                    }
+                };
+                const r2 = await g2.return(rv);
+                const r3 = await p3;
+                out2 = `${r1.value}|${r2.value}:${r2.done}|${r3.value}:${r3.done}`;
+            })();
+            "#,
+        ).unwrap();
+        assert_eq!(
+            js.eval("out2").unwrap().to_str_val(),
+            "1|99:true|undefined:true"
         );
     }
 }
