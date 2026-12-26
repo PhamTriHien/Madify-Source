@@ -1,3 +1,12 @@
+pub mod bytecode;
+pub mod compiler;
+pub mod gc;
+pub mod ic;
+pub mod intl_win;
+pub mod shape;
+pub mod value;
+pub mod vm;
+
 use crate::web::css::{self, ComputedStyle};
 use crate::web::dom::{CanvasBuffer, Document, DomMutation, FormFieldValue, NodeId, NodeKind, StyleInval};
 use crate::web::ext_runtime::{ExtRuntime, HostCmd};
@@ -282,35 +291,300 @@ fn js_arr_empty() -> JsVal {
     JsVal::Arr(JsArray::from_vec(Vec::new()))
 }
 
+#[inline]
+fn normalize_zero_key(v: JsVal) -> JsVal {
+    match v {
+        JsVal::Num(n) if n == 0.0 => JsVal::Num(0.0),
+        other => other,
+    }
+}
+
+fn same_value_zero_hash(v: &JsVal) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    match v {
+        JsVal::Undef => 0u8.hash(&mut h),
+        JsVal::Null => 1u8.hash(&mut h),
+        JsVal::Bool(b) => {
+            2u8.hash(&mut h);
+            b.hash(&mut h);
+        }
+        JsVal::Num(n) => {
+            3u8.hash(&mut h);
+            let bits = if n.is_nan() {
+                f64::NAN.to_bits()
+            } else if *n == 0.0 {
+                0.0f64.to_bits()
+            } else {
+                n.to_bits()
+            };
+            bits.hash(&mut h);
+        }
+        JsVal::BigInt(bi) => {
+            4u8.hash(&mut h);
+            bi.hash(&mut h);
+        }
+        JsVal::Str(s) => {
+            5u8.hash(&mut h);
+            s.hash(&mut h);
+        }
+        JsVal::Symbol(id, _) => {
+            6u8.hash(&mut h);
+            id.hash(&mut h);
+        }
+        JsVal::Arr(rc) => {
+            7u8.hash(&mut h);
+            (Rc::as_ptr(rc) as usize).hash(&mut h);
+        }
+        JsVal::Obj(rc) => {
+            if let Some((doc, nid)) = &rc.borrow().extra_doc {
+                17u8.hash(&mut h);
+                (Rc::as_ptr(doc) as usize).hash(&mut h);
+                nid.0.hash(&mut h);
+            } else {
+                8u8.hash(&mut h);
+                (Rc::as_ptr(rc) as usize).hash(&mut h);
+            }
+        }
+        JsVal::Func(rc) => {
+            9u8.hash(&mut h);
+            (Rc::as_ptr(rc) as usize).hash(&mut h);
+        }
+        JsVal::Class(rc) => {
+            10u8.hash(&mut h);
+            (Rc::as_ptr(rc) as usize).hash(&mut h);
+        }
+        JsVal::Promise(p) => {
+            11u8.hash(&mut h);
+            (Rc::as_ptr(&p.0) as usize).hash(&mut h);
+        }
+        JsVal::RegExp(rc) => {
+            12u8.hash(&mut h);
+            (Rc::as_ptr(rc) as usize).hash(&mut h);
+        }
+        JsVal::Map(rc) => {
+            13u8.hash(&mut h);
+            (Rc::as_ptr(rc) as usize).hash(&mut h);
+        }
+        JsVal::Set(rc) => {
+            14u8.hash(&mut h);
+            (Rc::as_ptr(rc) as usize).hash(&mut h);
+        }
+        JsVal::Proxy(rc) => {
+            15u8.hash(&mut h);
+            (Rc::as_ptr(rc) as usize).hash(&mut h);
+        }
+        JsVal::Node(nid) => {
+            16u8.hash(&mut h);
+            nid.0.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
 #[derive(Default)]
-pub struct JsMap(pub Vec<(JsVal, JsVal)>);
-
-impl std::ops::Deref for JsMap {
-    type Target = Vec<(JsVal, JsVal)>;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
+pub struct JsMap {
+    entries: Vec<Option<(JsVal, JsVal)>>,
+    index: HashMap<u64, Vec<usize>>,
+    live_len: usize,
 }
 
-impl std::ops::DerefMut for JsMap {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+impl JsMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.live_len
+    }
+
+    fn find_slot(&self, key: &JsVal, hash: u64) -> Option<usize> {
+        let bucket = self.index.get(&hash)?;
+        bucket.iter().copied().find(|&idx| {
+            matches!(&self.entries[idx], Some((ek, _)) if same_value_zero(ek, key))
+        })
+    }
+
+    pub fn get(&self, key: &JsVal) -> Option<&JsVal> {
+        let h = same_value_zero_hash(key);
+        let idx = self.find_slot(key, h)?;
+        self.entries[idx].as_ref().map(|(_, v)| v)
+    }
+
+    pub fn has(&self, key: &JsVal) -> bool {
+        let h = same_value_zero_hash(key);
+        self.find_slot(key, h).is_some()
+    }
+
+    pub fn set(&mut self, key: JsVal, val: JsVal) {
+        let key = normalize_zero_key(key);
+        let h = same_value_zero_hash(&key);
+        if let Some(idx) = self.find_slot(&key, h) {
+            if let Some((_, slot)) = &mut self.entries[idx] {
+                *slot = val;
+            }
+            return;
+        }
+        let idx = self.entries.len();
+        self.entries.push(Some((key, val)));
+        self.index.entry(h).or_default().push(idx);
+        self.live_len += 1;
+    }
+
+    pub fn delete(&mut self, key: &JsVal) -> bool {
+        let h = same_value_zero_hash(key);
+        let Some(idx) = self.find_slot(key, h) else {
+            return false;
+        };
+        self.entries[idx] = None;
+        if let Some(bucket) = self.index.get_mut(&h) {
+            if let Some(pos) = bucket.iter().position(|&i| i == idx) {
+                bucket.swap_remove(pos);
+            }
+            if bucket.is_empty() {
+                self.index.remove(&h);
+            }
+        }
+        self.live_len -= 1;
+        if self.live_len == 0 {
+            self.entries.clear();
+            self.index.clear();
+        } else if self.entries.len() >= 64 && self.live_len * 2 <= self.entries.len() {
+            self.compact();
+        }
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+        self.live_len = 0;
+    }
+
+    fn compact(&mut self) {
+        let mut new_entries = Vec::with_capacity(self.live_len);
+        self.index.clear();
+        for entry in self.entries.drain(..) {
+            if let Some((k, v)) = entry {
+                let h = same_value_zero_hash(&k);
+                let idx = new_entries.len();
+                new_entries.push(Some((k, v)));
+                self.index.entry(h).or_default().push(idx);
+            }
+        }
+        self.entries = new_entries;
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&JsVal, &JsVal)> {
+        self.entries.iter().filter_map(|e| e.as_ref().map(|(k, v)| (k, v)))
+    }
+
+    pub fn snapshot(&self) -> Vec<(JsVal, JsVal)> {
+        let mut out = Vec::with_capacity(self.live_len);
+        for (k, v) in self.iter() {
+            out.push((k.clone(), v.clone()));
+        }
+        out
     }
 }
 
 #[derive(Default)]
-pub struct JsSet(pub Vec<JsVal>);
-
-impl std::ops::Deref for JsSet {
-    type Target = Vec<JsVal>;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
+pub struct JsSet {
+    items: Vec<Option<JsVal>>,
+    index: HashMap<u64, Vec<usize>>,
+    live_len: usize,
 }
 
-impl std::ops::DerefMut for JsSet {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+impl JsSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.live_len
+    }
+
+    fn find_slot(&self, val: &JsVal, hash: u64) -> Option<usize> {
+        let bucket = self.index.get(&hash)?;
+        bucket.iter().copied().find(|&idx| {
+            matches!(&self.items[idx], Some(ev) if same_value_zero(ev, val))
+        })
+    }
+
+    pub fn has(&self, val: &JsVal) -> bool {
+        let h = same_value_zero_hash(val);
+        self.find_slot(val, h).is_some()
+    }
+
+    pub fn add(&mut self, val: JsVal) {
+        let val = normalize_zero_key(val);
+        let h = same_value_zero_hash(&val);
+        if self.find_slot(&val, h).is_some() {
+            return;
+        }
+        let idx = self.items.len();
+        self.items.push(Some(val));
+        self.index.entry(h).or_default().push(idx);
+        self.live_len += 1;
+    }
+
+    pub fn delete(&mut self, val: &JsVal) -> bool {
+        let h = same_value_zero_hash(val);
+        let Some(idx) = self.find_slot(val, h) else {
+            return false;
+        };
+        self.items[idx] = None;
+        if let Some(bucket) = self.index.get_mut(&h) {
+            if let Some(pos) = bucket.iter().position(|&i| i == idx) {
+                bucket.swap_remove(pos);
+            }
+            if bucket.is_empty() {
+                self.index.remove(&h);
+            }
+        }
+        self.live_len -= 1;
+        if self.live_len == 0 {
+            self.items.clear();
+            self.index.clear();
+        } else if self.items.len() >= 64 && self.live_len * 2 <= self.items.len() {
+            self.compact();
+        }
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.index.clear();
+        self.live_len = 0;
+    }
+
+    fn compact(&mut self) {
+        let mut new_items = Vec::with_capacity(self.live_len);
+        self.index.clear();
+        for item in self.items.drain(..) {
+            if let Some(v) = item {
+                let h = same_value_zero_hash(&v);
+                let idx = new_items.len();
+                new_items.push(Some(v));
+                self.index.entry(h).or_default().push(idx);
+            }
+        }
+        self.items = new_items;
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &JsVal> {
+        self.items.iter().filter_map(Option::as_ref)
+    }
+
+    pub fn snapshot(&self) -> Vec<JsVal> {
+        let mut out = Vec::with_capacity(self.live_len);
+        for v in self.iter() {
+            out.push(v.clone());
+        }
+        out
     }
 }
 
@@ -646,13 +920,17 @@ impl Drop for JsProxy {
 
 impl Drop for JsMap {
     fn drop(&mut self) {
-        if self.0.is_empty() {
+        self.index.clear();
+        self.live_len = 0;
+        if self.entries.is_empty() {
             return;
         }
         let mut items = Vec::new();
-        for (k, v) in self.0.drain(..) {
-            push_val_if_nested(&mut items, k);
-            push_val_if_nested(&mut items, v);
+        for entry in self.entries.drain(..) {
+            if let Some((k, v)) = entry {
+                push_val_if_nested(&mut items, k);
+                push_val_if_nested(&mut items, v);
+            }
         }
         enqueue_drop_items(items);
     }
@@ -660,12 +938,16 @@ impl Drop for JsMap {
 
 impl Drop for JsSet {
     fn drop(&mut self) {
-        if self.0.is_empty() {
+        self.index.clear();
+        self.live_len = 0;
+        if self.items.is_empty() {
             return;
         }
         let mut items = Vec::new();
-        for el in self.0.drain(..) {
-            push_val_if_nested(&mut items, el);
+        for el in self.items.drain(..) {
+            if let Some(el) = el {
+                push_val_if_nested(&mut items, el);
+            }
         }
         enqueue_drop_items(items);
     }
@@ -1364,6 +1646,7 @@ pub enum JsFunc {
         source: String,
         own: RefCell<Option<Rc<RefCell<JsObject>>>>,
         prototype: RefCell<Option<Rc<RefCell<JsObject>>>>,
+        bc_chunk: Cell<Option<u32>>,
     },
     Native(Rc<dyn Fn(&mut JsCtx, JsVal, Vec<JsVal>) -> Result<JsVal, JsErr>>),
     Bound {
@@ -2082,6 +2365,931 @@ enum Microtask {
     ResumeAsync { task: AsyncTask, val: JsVal, rejected: bool },
 }
 
+const VM_CF_LOAD_GLOBAL: u16 = 1 << 0;
+const VM_CF_HOST_SOURCE: u16 = 1 << 1;
+const VM_CF_HOST_CALL: u16 = 1 << 2;
+const VM_CF_TYPEOF: u16 = 1 << 3;
+const VM_CF_TYPEOF_GLOBAL: u16 = 1 << 4;
+const VM_CF_DELETE: u16 = 1 << 5;
+const VM_CF_IN: u16 = 1 << 6;
+const VM_CF_ELEM_OP: u16 = 1 << 7;
+const VM_CF_PERMANENT_BAILOUT: u16 = 1 << 8;
+
+struct VmBridge {
+    host_vals: Vec<JsVal>,
+    bridge_cache: HashMap<(u8, usize), (u32, value::GcRef)>,
+    closure_wrappers: HashMap<value::GcRef, Weak<JsFunc>>,
+    closure_backmap: HashMap<usize, (Weak<JsFunc>, value::GcRef)>,
+    rooted_closures: HashSet<value::GcRef>,
+    symbol_descs: HashMap<u32, Option<String>>,
+}
+
+impl VmBridge {
+    fn new() -> Self {
+        Self {
+            host_vals: Vec::new(),
+            bridge_cache: HashMap::new(),
+            closure_wrappers: HashMap::new(),
+            closure_backmap: HashMap::new(),
+            rooted_closures: HashSet::new(),
+            symbol_descs: HashMap::new(),
+        }
+    }
+
+    fn is_wrapped_closure(&self, val: &JsVal) -> bool {
+        let JsVal::Func(rc) = val else {
+            return false;
+        };
+        let ptr = Rc::as_ptr(rc) as usize;
+        self.closure_backmap
+            .get(&ptr)
+            .is_some_and(|(w, _)| w.upgrade().is_some_and(|u| Rc::ptr_eq(&u, rc)))
+    }
+
+    fn alloc_host_bridge(&mut self, heap: &mut gc::GcHeap, val: &JsVal) -> value::Value {
+        if let Some(key) = jsval_bridge_key(val) {
+            if let Some(&(idx, cached_ref)) = self.bridge_cache.get(&key) {
+                if matches!(heap.get(cached_ref), Some(gc::GcKind::HostBridge(i)) if *i == idx) {
+                    return value::Value::from_gc(cached_ref);
+                }
+                let r = heap.alloc(gc::GcKind::HostBridge(idx));
+                self.bridge_cache.insert(key, (idx, r));
+                return value::Value::from_gc(r);
+            }
+            let idx = self.host_vals.len() as u32;
+            self.host_vals.push(val.clone());
+            let r = heap.alloc(gc::GcKind::HostBridge(idx));
+            self.bridge_cache.insert(key, (idx, r));
+            return value::Value::from_gc(r);
+        }
+        let idx = self.host_vals.len() as u32;
+        self.host_vals.push(val.clone());
+        value::Value::from_gc(heap.alloc(gc::GcKind::HostBridge(idx)))
+    }
+
+    fn to_vm(&mut self, heap: &mut gc::GcHeap, val: &JsVal) -> value::Value {
+        match val {
+            JsVal::Undef => value::Value::UNDEFINED,
+            JsVal::Null => value::Value::NULL,
+            JsVal::Bool(b) => value::Value::from_bool(*b),
+            JsVal::Num(n) => value::Value::from_number(*n),
+            JsVal::Str(s) => {
+                if s.len() <= 64 {
+                    value::Value::from_atom(heap.interner.intern(s))
+                } else {
+                    value::Value::from_gc(heap.alloc_string(s))
+                }
+            }
+            JsVal::Node(nid) => {
+                if let Ok(id32) = u32::try_from(nid.0) {
+                    value::Value::from_node(id32)
+                } else {
+                    self.alloc_host_bridge(heap, val)
+                }
+            }
+            JsVal::Symbol(id, desc) => {
+                if let Ok(id32) = u32::try_from(*id) {
+                    self.symbol_descs.entry(id32).or_insert_with(|| desc.clone());
+                    value::Value::from_symbol(id32)
+                } else {
+                    self.alloc_host_bridge(heap, val)
+                }
+            }
+            JsVal::Func(rc) => {
+                let ptr = Rc::as_ptr(rc) as usize;
+                if let Some((weak, cl_ref)) = self.closure_backmap.get(&ptr) {
+                    if weak.upgrade().is_some_and(|u| Rc::ptr_eq(&u, rc))
+                        && matches!(heap.get(*cl_ref), Some(gc::GcKind::Closure(_)))
+                    {
+                        return value::Value::from_gc(*cl_ref);
+                    }
+                }
+                self.alloc_host_bridge(heap, val)
+            }
+            _ => self.alloc_host_bridge(heap, val),
+        }
+    }
+
+    fn to_js(&mut self, heap: &mut gc::GcHeap, val: value::Value, ctx: &JsCtx) -> JsVal {
+        let mut seen = HashMap::new();
+        self.to_js_with_seen(heap, val, ctx, &mut seen)
+    }
+
+    fn to_js_with_seen(
+        &mut self,
+        heap: &mut gc::GcHeap,
+        val: value::Value,
+        ctx: &JsCtx,
+        seen: &mut HashMap<value::GcRef, JsVal>,
+    ) -> JsVal {
+        if val.is_undefined() || val.is_hole() {
+            return JsVal::Undef;
+        }
+        if val.is_null() {
+            return JsVal::Null;
+        }
+        if let Some(b) = val.as_bool() {
+            return JsVal::Bool(b);
+        }
+        if let Some(n) = val.as_f64() {
+            return JsVal::Num(n);
+        }
+        if let Some(atom) = val.as_atom() {
+            return JsVal::Str(heap.interner.get(atom).to_owned());
+        }
+        if let Some(nid) = val.as_node() {
+            return JsVal::Node(NodeId(nid as usize));
+        }
+        if let Some(sid) = val.as_symbol() {
+            let desc = self.symbol_descs.get(&sid).cloned().flatten();
+            return JsVal::Symbol(sid as u64, desc);
+        }
+        let Some(r) = val.as_gc() else {
+            return JsVal::Undef;
+        };
+        if let Some(existing) = seen.get(&r) {
+            return existing.clone();
+        }
+        enum Snapshot {
+            Str(String),
+            Host(u32),
+            Obj {
+                proto: Option<value::GcRef>,
+                props: Vec<(String, value::Value, u8)>,
+                elems: Vec<(usize, value::Value)>,
+            },
+            Arr(Vec<value::Value>),
+            Closure,
+            Map(Vec<(value::Value, value::Value)>),
+            Set(Vec<value::Value>),
+            Other,
+        }
+        let snap = match heap.get(r) {
+            Some(gc::GcKind::String(s)) => Snapshot::Str(s.to_string()),
+            Some(gc::GcKind::HostBridge(idx)) => Snapshot::Host(*idx),
+            Some(gc::GcKind::Object(obj)) => {
+                let mut props = Vec::new();
+                if let Some(ref dict) = obj.dict {
+                    for (atom, v, attrs) in dict.iter_live() {
+                        props.push((heap.interner.get(atom).to_owned(), v, attrs));
+                    }
+                } else {
+                    for (atom, slot) in heap.shapes.keys_in_order(obj.shape) {
+                        let v = obj
+                            .slots
+                            .get(slot.offset as usize)
+                            .copied()
+                            .unwrap_or(value::Value::UNDEFINED);
+                        props.push((heap.interner.get(atom).to_owned(), v, slot.attrs));
+                    }
+                }
+                let mut elems = Vec::new();
+                for (i, &el) in obj.elements.iter().enumerate() {
+                    if !el.is_hole() {
+                        elems.push((i, el));
+                    }
+                }
+                Snapshot::Obj {
+                    proto: obj.proto,
+                    props,
+                    elems,
+                }
+            }
+            Some(gc::GcKind::Array(elems)) => Snapshot::Arr(elems.clone()),
+            Some(gc::GcKind::Closure(_)) => Snapshot::Closure,
+            Some(gc::GcKind::Map(m)) => Snapshot::Map(m.iter().collect()),
+            Some(gc::GcKind::Set(s)) => Snapshot::Set(s.iter().collect()),
+            Some(gc::GcKind::WeakMap(_)) | Some(gc::GcKind::Upvalue(_)) | None => Snapshot::Other,
+        };
+        match snap {
+            Snapshot::Str(s) => JsVal::Str(s),
+            Snapshot::Host(idx) => self.host_vals.get(idx as usize).cloned().unwrap_or(JsVal::Undef),
+            Snapshot::Obj { proto, props, elems } => {
+                let out = JsObject::with_proto(ctx.protos.object_proto.clone());
+                let js_out = JsVal::Obj(out.clone());
+                seen.insert(r, js_out.clone());
+                if let Some(proto_ref) = proto {
+                    if let JsVal::Obj(proto_obj) = self.to_js_with_seen(
+                        heap,
+                        value::Value::from_gc(proto_ref),
+                        ctx,
+                        seen,
+                    ) {
+                        out.borrow_mut().proto = Some(proto_obj);
+                    }
+                }
+                for (k, v, attrs) in props {
+                    let jv = self.to_js_with_seen(heap, v, ctx, seen);
+                    let mut og = out.borrow_mut();
+                    if (attrs & shape::PROP_ENUMERABLE) == 0 {
+                        og.non_enum.insert(k.clone());
+                    }
+                    og.props.insert(k, jv);
+                }
+                for (idx, el) in elems {
+                    let jv = self.to_js_with_seen(heap, el, ctx, seen);
+                    out.borrow_mut().props.insert(idx.to_string(), jv);
+                }
+                js_out
+            }
+            Snapshot::Arr(elems) => {
+                let out = JsArray::from_vec(Vec::with_capacity(elems.len()));
+                let js_out = JsVal::Arr(out.clone());
+                seen.insert(r, js_out.clone());
+                for el in elems {
+                    let jv = if el.is_hole() {
+                        JsVal::Undef
+                    } else {
+                        self.to_js_with_seen(heap, el, ctx, seen)
+                    };
+                    out.borrow_mut().elems.push(jv);
+                }
+                js_out
+            }
+            Snapshot::Closure => {
+                if let Some(existing) = self.closure_wrappers.get(&r).and_then(Weak::upgrade) {
+                    let js_fn = JsVal::Func(existing);
+                    seen.insert(r, js_fn.clone());
+                    return js_fn;
+                }
+                if self.rooted_closures.insert(r) {
+                    heap.add_root(r);
+                }
+                let closure_ref = r;
+                let func_rc: Rc<JsFunc> = Rc::new(JsFunc::Native(Rc::new(
+                    move |c, this_v, call_args| run_vm_closure(c, closure_ref, this_v, call_args),
+                )));
+                let weak = Rc::downgrade(&func_rc);
+                self.closure_wrappers.insert(r, weak.clone());
+                self.closure_backmap
+                    .insert(Rc::as_ptr(&func_rc) as usize, (weak, r));
+                let js_fn = JsVal::Func(func_rc);
+                seen.insert(r, js_fn.clone());
+                js_fn
+            }
+            Snapshot::Map(entries) => {
+                let out = Rc::new(RefCell::new(JsMap::new()));
+                let js_out = JsVal::Map(out.clone());
+                seen.insert(r, js_out.clone());
+                for (k, v) in entries {
+                    let jk = self.to_js_with_seen(heap, k, ctx, seen);
+                    let jv = self.to_js_with_seen(heap, v, ctx, seen);
+                    out.borrow_mut().set(jk, jv);
+                }
+                js_out
+            }
+            Snapshot::Set(items) => {
+                let out = Rc::new(RefCell::new(JsSet::new()));
+                let js_out = JsVal::Set(out.clone());
+                seen.insert(r, js_out.clone());
+                for item in items {
+                    let jv = self.to_js_with_seen(heap, item, ctx, seen);
+                    out.borrow_mut().add(jv);
+                }
+                js_out
+            }
+            Snapshot::Other => JsVal::Undef,
+        }
+    }
+
+    fn jserr_to_vm_err(&mut self, heap: &mut gc::GcHeap, err: JsErr) -> vm::VmError {
+        match err {
+            JsErr::Throw(v) => vm::VmError::Throw(self.to_vm(heap, &v)),
+            JsErr::Internal(msg) => {
+                if msg.contains("limit exceeded") {
+                    vm::VmError::BudgetExceeded(msg)
+                } else {
+                    vm::VmError::Internal(msg)
+                }
+            }
+        }
+    }
+
+    fn vm_err_to_jserr(&mut self, heap: &mut gc::GcHeap, err: vm::VmError, ctx: &JsCtx) -> JsErr {
+        match err {
+            vm::VmError::Throw(v) => JsErr::Throw(self.to_js(heap, v, ctx)),
+            vm::VmError::RangeError(m) => JsErr::Throw(make_error_obj_with_proto(
+                ctx.protos.error_proto.clone(),
+                "RangeError",
+                &m,
+            )),
+            vm::VmError::TypeError(m) => JsErr::Throw(make_error_obj_with_proto(
+                ctx.protos.error_proto.clone(),
+                "TypeError",
+                &m,
+            )),
+            vm::VmError::ReferenceError(m) => JsErr::Throw(make_error_obj_with_proto(
+                ctx.protos.error_proto.clone(),
+                "ReferenceError",
+                &m,
+            )),
+            vm::VmError::BudgetExceeded(m) | vm::VmError::Internal(m) => JsErr::Internal(m),
+        }
+    }
+}
+
+struct VmRuntime {
+    heap: gc::GcHeap,
+    pool: bytecode::ChunkPool,
+    vm: vm::Vm,
+    bridge: VmBridge,
+    chunk_flags: HashMap<u32, u16>,
+}
+
+impl VmRuntime {
+    fn new() -> Self {
+        Self {
+            heap: gc::GcHeap::new(),
+            pool: bytecode::ChunkPool::new(),
+            vm: vm::Vm::new(),
+            bridge: VmBridge::new(),
+            chunk_flags: HashMap::new(),
+        }
+    }
+}
+
+struct VmRuntimeGuard<'a> {
+    ctx: &'a mut JsCtx,
+    rt: Option<Box<VmRuntime>>,
+}
+
+impl Drop for VmRuntimeGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            self.ctx.vm_runtime = Some(rt);
+        }
+    }
+}
+
+struct JsCtxVmHost<'a> {
+    ctx: &'a mut JsCtx,
+    bridge: &'a mut VmBridge,
+}
+
+fn jsval_bridge_key(val: &JsVal) -> Option<(u8, usize)> {
+    match val {
+        JsVal::Arr(rc) => Some((1, Rc::as_ptr(rc) as usize)),
+        JsVal::Obj(rc) => Some((2, Rc::as_ptr(rc) as usize)),
+        JsVal::Func(rc) => Some((3, Rc::as_ptr(rc) as usize)),
+        JsVal::Class(rc) => Some((4, Rc::as_ptr(rc) as usize)),
+        JsVal::Promise(p) => Some((5, Rc::as_ptr(&p.0) as usize)),
+        JsVal::RegExp(rc) => Some((6, Rc::as_ptr(rc) as usize)),
+        JsVal::Map(rc) => Some((7, Rc::as_ptr(rc) as usize)),
+        JsVal::Set(rc) => Some((8, Rc::as_ptr(rc) as usize)),
+        JsVal::Proxy(rc) => Some((9, Rc::as_ptr(rc) as usize)),
+        _ => None,
+    }
+}
+
+fn has_global_binding(ctx: &JsCtx, name: &str) -> bool {
+    {
+        let g = ctx.global.borrow();
+        if g.lexical_vars.contains(name) || g.vars.contains_key(name) {
+            return true;
+        }
+    }
+    if let Some(ref win) = ctx.win_obj {
+        let wg = win.borrow();
+        if wg.props.contains_key(name)
+            || wg.getters.contains_key(name)
+            || wg.setters.contains_key(name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_vm_special_host_val(v: &JsVal) -> bool {
+    matches!(
+        v,
+        JsVal::Func(_) | JsVal::Class(_) | JsVal::BigInt(_) | JsVal::Proxy(_)
+    )
+}
+
+fn is_vm_complex_host_val(v: &JsVal) -> bool {
+    matches!(
+        v,
+        JsVal::Arr(_)
+            | JsVal::Obj(_)
+            | JsVal::Func(_)
+            | JsVal::Class(_)
+            | JsVal::Promise(_)
+            | JsVal::RegExp(_)
+            | JsVal::Map(_)
+            | JsVal::Set(_)
+            | JsVal::Proxy(_)
+            | JsVal::BigInt(_)
+    )
+}
+
+fn global_val_is_special(ctx: &JsCtx, name: &str) -> bool {
+    if let Some(v) = ctx.global.borrow().vars.get(name) {
+        return is_vm_special_host_val(v);
+    }
+    if let Some(ref win) = ctx.win_obj {
+        let wg = win.borrow();
+        if wg.getters.contains_key(name) {
+            return true;
+        }
+        if let Some(v) = wg.props.get(name) {
+            return is_vm_special_host_val(v);
+        }
+    }
+    false
+}
+
+fn compute_chunk_flags(pool: &bytecode::ChunkPool, root_id: u32) -> u16 {
+    let mut flags = 0u16;
+    let mut visited = Vec::new();
+    let mut stack = vec![root_id];
+    while let Some(cid) = stack.pop() {
+        if visited.contains(&cid) {
+            continue;
+        }
+        visited.push(cid);
+        let Some(chunk) = pool.get(cid) else {
+            return VM_CF_PERMANENT_BAILOUT;
+        };
+        let mut local_create_closure = false;
+        let mut local_load_global = false;
+        let mut local_plain_call = false;
+        let mut local_method_or_this_call = false;
+        for op in &chunk.code {
+            match *op {
+                bytecode::Op::CreateClosure(child_id) => {
+                    local_create_closure = true;
+                    if !visited.contains(&child_id) {
+                        stack.push(child_id);
+                    }
+                }
+                bytecode::Op::LoadGlobal(_) => {
+                    local_load_global = true;
+                    flags |= VM_CF_LOAD_GLOBAL | VM_CF_HOST_SOURCE;
+                }
+                bytecode::Op::GetPropIC(..) | bytecode::Op::GetPropOptIC(..) => {
+                    flags |= VM_CF_HOST_SOURCE;
+                }
+                bytecode::Op::GetElem => {
+                    flags |= VM_CF_HOST_SOURCE | VM_CF_ELEM_OP;
+                }
+                bytecode::Op::SetElem => {
+                    flags |= VM_CF_ELEM_OP;
+                }
+                bytecode::Op::Call(_) => {
+                    local_plain_call = true;
+                    flags |= VM_CF_HOST_SOURCE;
+                }
+                bytecode::Op::CallMethodIC(..) | bytecode::Op::CallWithThis(_) => {
+                    local_method_or_this_call = true;
+                    flags |= VM_CF_HOST_SOURCE | VM_CF_HOST_CALL;
+                }
+                bytecode::Op::TypeOf => flags |= VM_CF_TYPEOF,
+                bytecode::Op::TypeOfGlobal(_) => flags |= VM_CF_TYPEOF_GLOBAL,
+                bytecode::Op::DeleteProp(_) | bytecode::Op::DeleteElem => {
+                    flags |= VM_CF_DELETE;
+                }
+                bytecode::Op::In => flags |= VM_CF_IN,
+                _ => {}
+            }
+        }
+        if local_load_global && local_plain_call {
+            flags |= VM_CF_HOST_CALL;
+        }
+        if local_create_closure
+            && (local_method_or_this_call || (local_load_global && local_plain_call))
+        {
+            flags |= VM_CF_PERMANENT_BAILOUT;
+        }
+    }
+    flags
+}
+
+fn chunk_has_special_typeof_global(rt: &VmRuntime, ctx: &JsCtx, root_id: u32) -> bool {
+    let mut visited = Vec::new();
+    let mut stack = vec![root_id];
+    while let Some(cid) = stack.pop() {
+        if visited.contains(&cid) {
+            continue;
+        }
+        visited.push(cid);
+        if let Some(chunk) = rt.pool.get(cid) {
+            for op in &chunk.code {
+                match *op {
+                    bytecode::Op::CreateClosure(child_id) => {
+                        if !visited.contains(&child_id) {
+                            stack.push(child_id);
+                        }
+                    }
+                    bytecode::Op::TypeOfGlobal(atom_raw) => {
+                        let name = rt.heap.interner.get(value::AtomId(atom_raw));
+                        if global_val_is_special(ctx, name) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+fn call_needs_ast_fallback(
+    rt: &VmRuntime,
+    ctx: &JsCtx,
+    chunk_id: u32,
+    flags: u16,
+    this_val: &JsVal,
+    args: &[JsVal],
+) -> bool {
+    if matches!(this_val, JsVal::BigInt(_))
+        || args.iter().any(|a| matches!(a, JsVal::BigInt(_)))
+    {
+        return true;
+    }
+    const GUARDED_MASK: u16 = VM_CF_TYPEOF
+        | VM_CF_TYPEOF_GLOBAL
+        | VM_CF_DELETE
+        | VM_CF_IN
+        | VM_CF_ELEM_OP
+        | VM_CF_HOST_CALL;
+    if (flags & GUARDED_MASK) == 0 {
+        return false;
+    }
+    if (flags & VM_CF_TYPEOF) != 0 {
+        let has_special_arg =
+            is_vm_special_host_val(this_val) || args.iter().any(is_vm_special_host_val);
+        if has_special_arg || (flags & VM_CF_HOST_SOURCE) != 0 {
+            return true;
+        }
+    }
+    if (flags & VM_CF_TYPEOF_GLOBAL) != 0 && chunk_has_special_typeof_global(rt, ctx, chunk_id) {
+        return true;
+    }
+    if (flags & (VM_CF_DELETE | VM_CF_IN)) != 0 {
+        let has_complex_arg =
+            is_vm_complex_host_val(this_val) || args.iter().any(is_vm_complex_host_val);
+        if has_complex_arg || (flags & VM_CF_LOAD_GLOBAL) != 0 {
+            return true;
+        }
+    }
+    if (flags & VM_CF_ELEM_OP) != 0
+        && (matches!(this_val, JsVal::Symbol(_, _))
+            || args.iter().any(|a| matches!(a, JsVal::Symbol(_, _))))
+    {
+        return true;
+    }
+    if (flags & VM_CF_HOST_CALL) != 0
+        && (rt.bridge.is_wrapped_closure(this_val)
+            || args.iter().any(|a| rt.bridge.is_wrapped_closure(a)))
+    {
+        return true;
+    }
+    false
+}
+
+fn sync_mutated_vm_arrays(
+    bridge: &mut VmBridge,
+    heap: &mut gc::GcHeap,
+    tracked: &[(value::GcRef, Rc<RefCell<JsArray>>, Vec<JsVal>)],
+    seen: &HashMap<value::GcRef, JsVal>,
+) {
+    for (arr_ref, arr_rc, orig_elems) in tracked {
+        let changed = {
+            let cur = &arr_rc.borrow().elems;
+            cur.len() != orig_elems.len()
+                || cur
+                    .iter()
+                    .zip(orig_elems.iter())
+                    .any(|(a, b)| !same_value_zero(a, b))
+        };
+        if !changed {
+            continue;
+        }
+        let cur_elems = arr_rc.borrow().elems.clone();
+        let mut new_vals = Vec::with_capacity(cur_elems.len());
+        for el in &cur_elems {
+            let reused = jsval_bridge_key(el).and_then(|ek| {
+                seen.iter().find_map(|(&gc_ref, orig_js)| {
+                    if jsval_bridge_key(orig_js) == Some(ek) {
+                        Some(value::Value::from_gc(gc_ref))
+                    } else {
+                        None
+                    }
+                })
+            });
+            new_vals.push(reused.unwrap_or_else(|| bridge.to_vm(heap, el)));
+        }
+        if let Some(gc::GcKind::Array(gc_elems)) = heap.get_mut(*arr_ref) {
+            *gc_elems = new_vals;
+        }
+    }
+}
+
+impl vm::VmHost for JsCtxVmHost<'_> {
+    fn has_global(&self, heap: &gc::GcHeap, name: value::AtomId) -> bool {
+        if !name.is_valid() {
+            return false;
+        }
+        has_global_binding(self.ctx, heap.interner.get(name))
+    }
+
+    fn get_global(
+        &mut self,
+        heap: &mut gc::GcHeap,
+        name: value::AtomId,
+    ) -> Result<value::Value, vm::VmError> {
+        let name_str = heap.interner.get(name).to_owned();
+        let with_obj = self.ctx.global.borrow().with_obj.clone();
+        let exists = if let Some(ref wo) = with_obj {
+            with_has_binding(self.ctx, wo, &name_str)
+                .map_err(|e| self.bridge.jserr_to_vm_err(heap, e))?
+                || has_global_binding(self.ctx, &name_str)
+        } else {
+            has_global_binding(self.ctx, &name_str)
+        };
+        if !exists {
+            return Err(vm::VmError::ReferenceError(format!(
+                "{name_str} is not defined"
+            )));
+        }
+        let global = self.ctx.global.clone();
+        let (val, _) = read_ident_with_receiver(self.ctx, &global, &name_str)
+            .map_err(|e| self.bridge.jserr_to_vm_err(heap, e))?;
+        Ok(self.bridge.to_vm(heap, &val))
+    }
+
+    fn set_global(
+        &mut self,
+        heap: &mut gc::GcHeap,
+        name: value::AtomId,
+        val: value::Value,
+    ) -> Result<(), vm::VmError> {
+        let name_str = heap.interner.get(name).to_owned();
+        let js_val = self.bridge.to_js(heap, val, self.ctx);
+        let global = self.ctx.global.clone();
+        write_ident(self.ctx, &global, &name_str, js_val)
+            .map_err(|e| self.bridge.jserr_to_vm_err(heap, e))
+    }
+
+    fn call_host(
+        &mut self,
+        heap: &mut gc::GcHeap,
+        callee: value::Value,
+        this_val: value::Value,
+        args: &[value::Value],
+    ) -> Result<value::Value, vm::VmError> {
+        let has_vm_array = this_val
+            .as_gc()
+            .is_some_and(|r| matches!(heap.get(r), Some(gc::GcKind::Array(_))))
+            || args.iter().any(|a| {
+                a.as_gc()
+                    .is_some_and(|r| matches!(heap.get(r), Some(gc::GcKind::Array(_))))
+            });
+        let callee_js = self.bridge.to_js(heap, callee, self.ctx);
+        if !has_vm_array {
+            let this_js = self.bridge.to_js(heap, this_val, self.ctx);
+            let mut args_js = Vec::with_capacity(args.len());
+            for &a in args {
+                args_js.push(self.bridge.to_js(heap, a, self.ctx));
+            }
+            let res = call_val(self.ctx, &callee_js, this_js, args_js)
+                .map_err(|e| self.bridge.jserr_to_vm_err(heap, e))?;
+            return Ok(self.bridge.to_vm(heap, &res));
+        }
+
+        let mut seen = HashMap::new();
+        let this_js = self.bridge.to_js_with_seen(heap, this_val, self.ctx, &mut seen);
+        let mut args_js = Vec::with_capacity(args.len());
+        for &a in args {
+            args_js.push(self.bridge.to_js_with_seen(heap, a, self.ctx, &mut seen));
+        }
+        let mut tracked: Vec<(value::GcRef, Rc<RefCell<JsArray>>, Vec<JsVal>)> = Vec::new();
+        if let (Some(r), JsVal::Arr(arr_rc)) = (this_val.as_gc(), &this_js) {
+            if matches!(heap.get(r), Some(gc::GcKind::Array(_))) {
+                tracked.push((r, arr_rc.clone(), arr_rc.borrow().elems.clone()));
+            }
+        }
+        for (&arg_v, arg_js) in args.iter().zip(args_js.iter()) {
+            if let (Some(r), JsVal::Arr(arr_rc)) = (arg_v.as_gc(), arg_js) {
+                if matches!(heap.get(r), Some(gc::GcKind::Array(_)))
+                    && !tracked.iter().any(|(tr, _, _)| *tr == r)
+                {
+                    tracked.push((r, arr_rc.clone(), arr_rc.borrow().elems.clone()));
+                }
+            }
+        }
+        let res = call_val(self.ctx, &callee_js, this_js, args_js)
+            .map_err(|e| self.bridge.jserr_to_vm_err(heap, e))?;
+        sync_mutated_vm_arrays(self.bridge, heap, &tracked, &seen);
+        Ok(self.bridge.to_vm(heap, &res))
+    }
+
+    fn get_host_prop(
+        &mut self,
+        heap: &mut gc::GcHeap,
+        obj: value::Value,
+        key: value::AtomId,
+    ) -> Result<value::Value, vm::VmError> {
+        let key_str = heap.interner.get(key).to_owned();
+        if let Some(r) = obj.as_gc() {
+            if matches!(heap.get(r), Some(gc::GcKind::Object(o)) if o.proto.is_none())
+                && key_str != "__proto__"
+            {
+                let op = self.ctx.protos.object_proto.borrow();
+                if !op.props.contains_key(&key_str) && !op.getters.contains_key(&key_str) {
+                    return Ok(value::Value::UNDEFINED);
+                }
+            }
+        }
+        let js_obj = self.bridge.to_js(heap, obj, self.ctx);
+        let val = get_prop(self.ctx, &js_obj, &key_str)
+            .map_err(|e| self.bridge.jserr_to_vm_err(heap, e))?;
+        Ok(self.bridge.to_vm(heap, &val))
+    }
+
+    fn set_host_prop(
+        &mut self,
+        heap: &mut gc::GcHeap,
+        obj: value::Value,
+        key: value::AtomId,
+        val: value::Value,
+    ) -> Result<(), vm::VmError> {
+        let key_str = heap.interner.get(key).to_owned();
+        let js_obj = self.bridge.to_js(heap, obj, self.ctx);
+        let js_val = self.bridge.to_js(heap, val, self.ctx);
+        set_prop(self.ctx, &js_obj, &key_str, js_val)
+            .map_err(|e| self.bridge.jserr_to_vm_err(heap, e))
+    }
+
+    fn instance_of(
+        &mut self,
+        heap: &mut gc::GcHeap,
+        lhs: value::Value,
+        rhs: value::Value,
+    ) -> Result<bool, vm::VmError> {
+        let lhs_js = self.bridge.to_js(heap, lhs, self.ctx);
+        let rhs_js = self.bridge.to_js(heap, rhs, self.ctx);
+        check_instanceof(self.ctx, &lhs_js, &rhs_js)
+            .map_err(|e| self.bridge.jserr_to_vm_err(heap, e))
+    }
+
+    fn check_budget(&mut self, step_inc: usize) -> Result<(), vm::VmError> {
+        self.ctx.steps = self.ctx.steps.saturating_add(step_inc);
+        if self.ctx.steps > MAX_STEPS {
+            return Err(vm::VmError::BudgetExceeded(
+                "script step limit exceeded".into(),
+            ));
+        }
+        if self.ctx.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(vm::VmError::BudgetExceeded(
+                "script time limit exceeded".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_run_user_fn_in_vm(
+    ctx: &mut JsCtx,
+    name: &str,
+    params: &[Param],
+    body: &[Stmt],
+    env: &EnvRef,
+    is_arrow: bool,
+    bc_chunk: &Cell<Option<u32>>,
+    this_val: &JsVal,
+    args: &[JsVal],
+) -> Option<Result<JsVal, JsErr>> {
+    if bc_chunk.get() == Some(u32::MAX) {
+        return None;
+    }
+    if matches!(this_val, JsVal::BigInt(_)) || args.iter().any(|a| matches!(a, JsVal::BigInt(_))) {
+        return None;
+    }
+    let rt = ctx.vm_runtime.take()?;
+    let mut guard = VmRuntimeGuard { ctx, rt: Some(rt) };
+    let rt = guard.rt.as_deref_mut()?;
+    let ctx = &mut *guard.ctx;
+
+    let (chunk_id, flags) = match bc_chunk.get() {
+        Some(u32::MAX) => return None,
+        Some(id) if rt.pool.get(id).is_some() => {
+            let flags = *rt
+                .chunk_flags
+                .entry(id)
+                .or_insert_with(|| compute_chunk_flags(&rt.pool, id));
+            (id, flags)
+        }
+        Some(_) => return None,
+        None => {
+            let saved_len = rt.pool.len();
+            match compiler::try_compile_function(
+                &mut rt.heap,
+                &mut rt.pool,
+                name,
+                params,
+                body,
+                is_arrow,
+            ) {
+                Some(id) => {
+                    let flags = compute_chunk_flags(&rt.pool, id);
+                    if (flags & VM_CF_PERMANENT_BAILOUT) != 0 {
+                        rt.pool.truncate(saved_len);
+                        bc_chunk.set(Some(u32::MAX));
+                        return None;
+                    }
+                    rt.chunk_flags.insert(id, flags);
+                    bc_chunk.set(Some(id));
+                    (id, flags)
+                }
+                None => {
+                    bc_chunk.set(Some(u32::MAX));
+                    return None;
+                }
+            }
+        }
+    };
+
+    if call_needs_ast_fallback(rt, ctx, chunk_id, flags, this_val, args) {
+        return None;
+    }
+
+    let effective_this = if is_arrow {
+        env.borrow().get("this").unwrap_or_else(|| this_val.clone())
+    } else {
+        this_val.clone()
+    };
+    let VmRuntime {
+        heap,
+        pool,
+        vm,
+        bridge,
+        ..
+    } = rt;
+    let vm_this = bridge.to_vm(heap, &effective_this);
+    let mut vm_args = Vec::with_capacity(args.len());
+    for a in args {
+        vm_args.push(bridge.to_vm(heap, a));
+    }
+    ctx.vm_compiled_calls = ctx.vm_compiled_calls.saturating_add(1);
+    let mut host = JsCtxVmHost {
+        ctx: &mut *ctx,
+        bridge: &mut *bridge,
+    };
+    let exec_res = vm.execute_chunk(heap, pool, &mut host, chunk_id, vm_this, &vm_args);
+    drop(host);
+    let res = match exec_res {
+        Ok(v) => Ok(bridge.to_js(heap, v, ctx)),
+        Err(e) => Err(bridge.vm_err_to_jserr(heap, e, ctx)),
+    };
+    Some(res)
+}
+
+fn run_vm_closure(
+    ctx: &mut JsCtx,
+    closure_ref: value::GcRef,
+    this_val: JsVal,
+    args: Vec<JsVal>,
+) -> Result<JsVal, JsErr> {
+    let Some(rt) = ctx.vm_runtime.take() else {
+        return Err(JsErr::Internal(
+            "VM closure cannot execute re-entrantly while VM is active".into(),
+        ));
+    };
+    let mut guard = VmRuntimeGuard { ctx, rt: Some(rt) };
+    let rt = guard
+        .rt
+        .as_deref_mut()
+        .ok_or_else(|| JsErr::Internal("VM runtime unavailable".into()))?;
+    let ctx = &mut *guard.ctx;
+    let VmRuntime {
+        heap,
+        pool,
+        vm,
+        bridge,
+        ..
+    } = rt;
+    let vm_this = bridge.to_vm(heap, &this_val);
+    let mut vm_args = Vec::with_capacity(args.len());
+    for a in &args {
+        vm_args.push(bridge.to_vm(heap, a));
+    }
+    ctx.vm_compiled_calls = ctx.vm_compiled_calls.saturating_add(1);
+    let mut host = JsCtxVmHost {
+        ctx: &mut *ctx,
+        bridge: &mut *bridge,
+    };
+    let exec_res = vm.call_closure(heap, pool, &mut host, closure_ref, vm_this, &vm_args);
+    drop(host);
+    match exec_res {
+        Ok(v) => Ok(bridge.to_js(heap, v, ctx)),
+        Err(e) => Err(bridge.vm_err_to_jserr(heap, e, ctx)),
+    }
+}
+
 pub struct JsCtx {
     pub doc: Option<Rc<RefCell<Document>>>,
     pub page_url: String,
@@ -2164,6 +3372,8 @@ pub struct JsCtx {
     console_timers: HashMap<String, Instant>,
     console_counts: HashMap<String, u64>,
     active_event_paths: Vec<(usize, Vec<NodeId>, NodeId)>,
+    vm_runtime: Option<Box<VmRuntime>>,
+    pub vm_compiled_calls: u64,
 }
 
 impl JsCtx {
@@ -2204,6 +3414,7 @@ impl JsCtx {
         self.blob_urls.clear();
         self.history_stack.clear();
         self.eval_fn = None;
+        self.vm_runtime = None;
     }
     fn new_promise(&self) -> PromiseHandle {
         PromiseHandle(Rc::new(RefCell::new(PromiseInner { state: PromiseState::Pending(Vec::new()), handled: false })))
@@ -2485,6 +3696,8 @@ impl JsEngine {
             console_timers: HashMap::new(),
             console_counts: HashMap::new(),
             active_event_paths: Vec::new(),
+            vm_runtime: Some(Box::new(VmRuntime::new())),
+            vm_compiled_calls: 0,
         };
         install_builtins(&global, &mut ctx);
         if let (Some(rt), Some(eid)) = (ext_rt, ext_id.as_deref()) {
@@ -8089,6 +9302,7 @@ fn compile_function_ctor(ctx: &mut JsCtx, args: Vec<JsVal>) -> Result<JsVal, JsE
                     source: std::mem::take(source),
                     own: RefCell::new(None),
                     prototype: RefCell::new(None),
+                    bc_chunk: Cell::new(None),
                 })))
             }
             _ => Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "SyntaxError", "Invalid Function constructor"))),
@@ -8750,12 +9964,31 @@ fn install_core_protos(protos: &Intrinsics) {
         set_non_enum(sp, "localeCompare", nf(|_, this, a| {
             let s = this.to_str_val();
             let other = a.first().map(JsVal::to_str_val).unwrap_or_default();
-            let ord = match natural_cmp(&s, &other, false) {
+            let opt_args = if a.len() > 1 { &a[1..] } else { &[] };
+            let locale = intl_locale_arg(opt_args);
+            let sensitivity = intl_opt_str(opt_args, "sensitivity").unwrap_or_else(|| "variant".into());
+            let numeric = intl_opt_bool(opt_args, "numeric").unwrap_or(false);
+            if let Some(cmp) = intl_win::compare_strings(
+                &intl_win::CollatorOpts { locale: &locale, sensitivity: &sensitivity, numeric },
+                &s,
+                &other,
+            ) {
+                return Ok(JsVal::Num(cmp as f64));
+            }
+            let ci = sensitivity == "base" || sensitivity == "accent";
+            let ord = if numeric {
+                natural_cmp(&s, &other, ci)
+            } else if ci {
+                s.to_lowercase().cmp(&other.to_lowercase())
+            } else {
+                natural_cmp(&s, &other, false)
+            };
+            let num = match ord {
                 std::cmp::Ordering::Less => -1.0,
                 std::cmp::Ordering::Equal => 0.0,
                 std::cmp::Ordering::Greater => 1.0,
             };
-            Ok(JsVal::Num(ord))
+            Ok(JsVal::Num(num))
         }));
         set_non_enum(sp, "matchAll", nf(|c, this, a| {
             let owned = this.to_str_val();
@@ -9127,33 +10360,27 @@ fn install_core_protos(protos: &Intrinsics) {
         set_non_enum(mp, "get", nf(|_, this, a| {
             let JsVal::Map(mc) = this else { return Ok(JsVal::Undef) };
             let k = a.first().unwrap_or(&JsVal::Undef);
-            let res = mc.borrow().iter().find(|(ek, _)| same_value_zero(ek, k)).map(|(_, v)| v.clone()).unwrap_or(JsVal::Undef);
+            let res = mc.borrow().get(k).cloned().unwrap_or(JsVal::Undef);
             Ok(res)
         }));
         set_non_enum(mp, "has", nf(|_, this, a| {
             let JsVal::Map(mc) = this else { return Ok(JsVal::Bool(false)) };
             let k = a.first().unwrap_or(&JsVal::Undef);
-            let found = mc.borrow().iter().any(|(ek, _)| same_value_zero(ek, k));
+            let found = mc.borrow().has(k);
             Ok(JsVal::Bool(found))
         }));
         set_non_enum(mp, "set", nf(|_, this, a| {
             if let JsVal::Map(mc) = &this {
                 let k = a.first().cloned().unwrap_or(JsVal::Undef);
                 let v = a.get(1).cloned().unwrap_or(JsVal::Undef);
-                let mut g = mc.borrow_mut();
-                if let Some((_, slot)) = g.iter_mut().find(|(ek, _)| same_value_zero(ek, &k)) { *slot = v; } else { g.push((k, v)); }
+                mc.borrow_mut().set(k, v);
             }
             Ok(this)
         }));
         set_non_enum(mp, "delete", nf(|_, this, a| {
             let JsVal::Map(mc) = this else { return Ok(JsVal::Bool(false)) };
             let k = a.first().unwrap_or(&JsVal::Undef);
-            let removed = {
-                let mut g = mc.borrow_mut();
-                let before = g.len();
-                g.retain(|(ek, _)| !same_value_zero(ek, k));
-                g.len() != before
-            };
+            let removed = mc.borrow_mut().delete(k);
             Ok(JsVal::Bool(removed))
         }));
         set_non_enum(mp, "clear", nf(|_, this, _| {
@@ -9178,8 +10405,9 @@ fn install_core_protos(protos: &Intrinsics) {
         set_non_enum(mp, "forEach", nf(|c, this, a| {
             let JsVal::Map(mc) = &this else { return Ok(JsVal::Undef) };
             let Some(cb) = a.first() else { return Ok(JsVal::Undef) };
-            let snap = mc.borrow().0.clone();
-            for (k, v) in snap { call_val(c, cb, JsVal::Undef, vec![v, k, this.clone()])?; }
+            let this_arg = a.get(1).cloned().unwrap_or(JsVal::Undef);
+            let snap = mc.borrow().snapshot();
+            for (k, v) in snap { call_val(c, cb, this_arg.clone(), vec![v, k, this.clone()])?; }
             Ok(JsVal::Undef)
         }));
         set_non_enum_sym(mp, SYM_ITERATOR, nf(|c, this, _| {
@@ -9196,26 +10424,20 @@ fn install_core_protos(protos: &Intrinsics) {
         set_non_enum(sp, "add", nf(|_, this, a| {
             if let JsVal::Set(sc) = &this {
                 let v = a.into_iter().next().unwrap_or(JsVal::Undef);
-                let mut g = sc.borrow_mut();
-                if !g.iter().any(|x| same_value_zero(x, &v)) { g.push(v); }
+                sc.borrow_mut().add(v);
             }
             Ok(this)
         }));
         set_non_enum(sp, "has", nf(|_, this, a| {
             let JsVal::Set(sc) = this else { return Ok(JsVal::Bool(false)) };
             let v = a.first().unwrap_or(&JsVal::Undef);
-            let found = sc.borrow().iter().any(|x| same_value_zero(x, v));
+            let found = sc.borrow().has(v);
             Ok(JsVal::Bool(found))
         }));
         set_non_enum(sp, "delete", nf(|_, this, a| {
             let JsVal::Set(sc) = this else { return Ok(JsVal::Bool(false)) };
             let v = a.first().unwrap_or(&JsVal::Undef);
-            let removed = {
-                let mut g = sc.borrow_mut();
-                let b = g.len();
-                g.retain(|x| !same_value_zero(x, v));
-                g.len() != b
-            };
+            let removed = sc.borrow_mut().delete(v);
             Ok(JsVal::Bool(removed))
         }));
         set_non_enum(sp, "clear", nf(|_, this, _| {
@@ -9224,12 +10446,12 @@ fn install_core_protos(protos: &Intrinsics) {
         }));
         set_non_enum(sp, "values", nf(|c, this, _| {
             let JsVal::Set(sc) = this else { return Ok(make_array_iterator(c, Vec::new())) };
-            let out = sc.borrow().0.clone();
+            let out = sc.borrow().snapshot();
             Ok(make_array_iterator(c, out))
         }));
         set_non_enum(sp, "keys", nf(|c, this, _| {
             let JsVal::Set(sc) = this else { return Ok(make_array_iterator(c, Vec::new())) };
-            let out = sc.borrow().0.clone();
+            let out = sc.borrow().snapshot();
             Ok(make_array_iterator(c, out))
         }));
         set_non_enum(sp, "entries", nf(|c, this, _| {
@@ -9240,13 +10462,14 @@ fn install_core_protos(protos: &Intrinsics) {
         set_non_enum(sp, "forEach", nf(|c, this, a| {
             let JsVal::Set(sc) = &this else { return Ok(JsVal::Undef) };
             let Some(cb) = a.first() else { return Ok(JsVal::Undef) };
-            let snap = sc.borrow().0.clone();
-            for v in snap { call_val(c, cb, JsVal::Undef, vec![v.clone(), v, this.clone()])?; }
+            let this_arg = a.get(1).cloned().unwrap_or(JsVal::Undef);
+            let snap = sc.borrow().snapshot();
+            for v in snap { call_val(c, cb, this_arg.clone(), vec![v.clone(), v, this.clone()])?; }
             Ok(JsVal::Undef)
         }));
         set_non_enum_sym(sp, SYM_ITERATOR, nf(|c, this, _| {
             let JsVal::Set(sc) = this else { return Ok(make_array_iterator(c, Vec::new())) };
-            let snap = sc.borrow().0.clone();
+            let snap = sc.borrow().snapshot();
             Ok(make_array_iterator(c, snap))
         }));
     }
@@ -11328,25 +12551,25 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     global.borrow_mut().define("RegExp".into(), JsVal::Class(regex_cls), false);
 
     let map_cls = make_native_class(Some("Map"), protos.map_proto.clone(), fn_proto, |c, _, a| {
-        let mut entries = Vec::new();
+        let mut map = JsMap::new();
         if let Some(src) = a.first().filter(|v| !matches!(v, JsVal::Undef | JsVal::Null)) {
             for it in iter_to_vec_ctx(c, src)? {
                 let p = iter_to_vec_ctx(c, &it)?;
-                entries.push((p.first().cloned().unwrap_or(JsVal::Undef), p.get(1).cloned().unwrap_or(JsVal::Undef)));
+                map.set(p.first().cloned().unwrap_or(JsVal::Undef), p.get(1).cloned().unwrap_or(JsVal::Undef));
             }
         }
-        Ok(JsVal::Map(Rc::new(RefCell::new(JsMap(entries)))))
+        Ok(JsVal::Map(Rc::new(RefCell::new(map))))
     });
     global.borrow_mut().define("Map".into(), JsVal::Class(map_cls), false);
 
     let set_cls = make_native_class(Some("Set"), protos.set_proto.clone(), fn_proto, |c, _, a| {
-        let mut items = Vec::new();
+        let mut set = JsSet::new();
         if let Some(init) = a.first().filter(|v| !matches!(v, JsVal::Undef | JsVal::Null)) {
             for v in iter_to_vec_ctx(c, init)? {
-                if !items.iter().any(|x| same_value_zero(x, &v)) { items.push(v); }
+                set.add(v);
             }
         }
-        Ok(JsVal::Set(Rc::new(RefCell::new(JsSet(items)))))
+        Ok(JsVal::Set(Rc::new(RefCell::new(set))))
     });
     global.borrow_mut().define("Set".into(), JsVal::Class(set_cls), false);
 
@@ -14633,14 +15856,14 @@ fn structured_clone_val(
             if let Some(existing) = seen.get(&ptr) {
                 return Ok(existing.clone());
             }
-            let out = Rc::new(RefCell::new(JsMap(Vec::new())));
+            let out = Rc::new(RefCell::new(JsMap::new()));
             let out_val = JsVal::Map(out.clone());
             seen.insert(ptr, out_val.clone());
-            let entries = m.borrow().0.clone();
+            let entries = m.borrow().snapshot();
             for (k, v) in &entries {
                 let ck = structured_clone_val(ctx, k, seen, bufs, depth + 1)?;
                 let cv = structured_clone_val(ctx, v, seen, bufs, depth + 1)?;
-                out.borrow_mut().push((ck, cv));
+                out.borrow_mut().set(ck, cv);
             }
             Ok(out_val)
         }
@@ -14649,13 +15872,13 @@ fn structured_clone_val(
             if let Some(existing) = seen.get(&ptr) {
                 return Ok(existing.clone());
             }
-            let out = Rc::new(RefCell::new(JsSet(Vec::new())));
+            let out = Rc::new(RefCell::new(JsSet::new()));
             let out_val = JsVal::Set(out.clone());
             seen.insert(ptr, out_val.clone());
-            let items = s.borrow().0.clone();
+            let items = s.borrow().snapshot();
             for item in &items {
                 let ci = structured_clone_val(ctx, item, seen, bufs, depth + 1)?;
-                out.borrow_mut().push(ci);
+                out.borrow_mut().add(ci);
             }
             Ok(out_val)
         }
@@ -18794,6 +20017,123 @@ fn intl_format_number(locale: &str, style: &str, currency: &str, min_frac: usize
     if neg { format!("-{num_str}") } else { num_str }
 }
 
+fn intl_segment_fallback(granularity: &str, input: &str) -> Vec<intl_win::SegmentItem> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    match granularity {
+        "word" => {
+            let mut chars = input.char_indices().peekable();
+            let mut u16_pos: usize = 0;
+            while let Some(&(start_b, ch)) = chars.peek() {
+                let start_u16 = u16_pos;
+                if ch.is_alphanumeric() || ch == '_' {
+                    let mut end_b = start_b;
+                    while let Some(&(b, c)) = chars.peek() {
+                        if c.is_alphanumeric() || c == '_' {
+                            u16_pos += c.len_utf16();
+                            end_b = b + c.len_utf8();
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push(intl_win::SegmentItem {
+                        segment: input[start_b..end_b].to_string(),
+                        index: start_u16,
+                        is_word_like: Some(true),
+                    });
+                } else if ch.is_whitespace() {
+                    let mut end_b = start_b;
+                    while let Some(&(b, c)) = chars.peek() {
+                        if c.is_whitespace() {
+                            u16_pos += c.len_utf16();
+                            end_b = b + c.len_utf8();
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push(intl_win::SegmentItem {
+                        segment: input[start_b..end_b].to_string(),
+                        index: start_u16,
+                        is_word_like: Some(false),
+                    });
+                } else {
+                    chars.next();
+                    u16_pos += ch.len_utf16();
+                    out.push(intl_win::SegmentItem {
+                        segment: ch.to_string(),
+                        index: start_u16,
+                        is_word_like: Some(false),
+                    });
+                }
+            }
+        }
+        "sentence" => {
+            let mut start_b = 0usize;
+            let mut start_u16 = 0usize;
+            let mut u16_pos = 0usize;
+            let mut chars = input.char_indices().peekable();
+            while let Some((b, ch)) = chars.next() {
+                u16_pos += ch.len_utf16();
+                if matches!(ch, '.' | '!' | '?') {
+                    let mut end_b = b + ch.len_utf8();
+                    while let Some(&(wb, wc)) = chars.peek() {
+                        if wc.is_whitespace() {
+                            u16_pos += wc.len_utf16();
+                            end_b = wb + wc.len_utf8();
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push(intl_win::SegmentItem {
+                        segment: input[start_b..end_b].to_string(),
+                        index: start_u16,
+                        is_word_like: None,
+                    });
+                    start_b = end_b;
+                    start_u16 = u16_pos;
+                }
+            }
+            if start_b < input.len() {
+                out.push(intl_win::SegmentItem {
+                    segment: input[start_b..].to_string(),
+                    index: start_u16,
+                    is_word_like: None,
+                });
+            }
+        }
+        _ => {
+            let mut u16_pos = 0usize;
+            for ch in input.chars() {
+                out.push(intl_win::SegmentItem {
+                    segment: ch.to_string(),
+                    index: u16_pos,
+                    is_word_like: None,
+                });
+                u16_pos += ch.len_utf16();
+            }
+        }
+    }
+    out
+}
+
+fn make_segment_data_obj(ctx: &JsCtx, item: &intl_win::SegmentItem, input: &str) -> JsVal {
+    let obj = make_obj_ctx(ctx);
+    let mut g = obj.borrow_mut();
+    g.props.insert("segment".into(), JsVal::Str(item.segment.clone()));
+    g.props.insert("index".into(), JsVal::Num(item.index as f64));
+    g.props.insert("input".into(), JsVal::Str(input.to_string()));
+    if let Some(word_like) = item.is_word_like {
+        g.props.insert("isWordLike".into(), JsVal::Bool(word_like));
+    }
+    drop(g);
+    JsVal::Obj(obj)
+}
+
 fn install_intl(global: &EnvRef, protos: &Intrinsics) {
     let intl = JsObject::with_proto(protos.object_proto.clone());
     let fn_proto = &protos.function_proto;
@@ -18807,13 +20147,29 @@ fn install_intl(global: &EnvRef, protos: &Intrinsics) {
         let default_max = if style == "currency" {
             if matches!(currency.as_str(), "JPY" | "VND") { 0 } else { 2 }
         } else if style == "percent" { 0 } else { 3 };
-        let min_f = intl_opt_num(&a, "minimumFractionDigits").map(|n| n.max(0.0).min(20.0) as usize).unwrap_or(default_min);
-        let max_f = intl_opt_num(&a, "maximumFractionDigits").map(|n| n.max(0.0).min(20.0) as usize).unwrap_or(default_max.max(min_f)).max(min_f);
+        let min_int_opt = intl_opt_num(&a, "minimumIntegerDigits").map(|n| n.clamp(1.0, 21.0) as i32);
+        let explicit_min_f = intl_opt_num(&a, "minimumFractionDigits").map(|n| n.clamp(0.0, 20.0) as i32);
+        let explicit_max_f = intl_opt_num(&a, "maximumFractionDigits").map(|n| n.clamp(0.0, 20.0) as i32);
+        let min_int = min_int_opt.unwrap_or(1);
+        let min_f = explicit_min_f.map(|n| n as usize).unwrap_or(default_min);
+        let max_f = explicit_max_f.map(|n| n as usize).unwrap_or(default_max.max(min_f)).max(min_f);
         let grouping = intl_opt_bool(&a, "useGrouping").unwrap_or(true);
         let o = make_obj_ctx(c);
         let (l1, s1, c1) = (locale.clone(), style.clone(), currency.clone());
         o.borrow_mut().props.insert("format".into(), nf(move |_, _, fa| {
             let v = fa.first().map_or(f64::NAN, JsVal::to_num);
+            let opts = intl_win::NumberFormatOpts {
+                locale: &l1,
+                style: &s1,
+                currency: if s1 == "currency" { Some(c1.as_str()) } else { None },
+                use_grouping: grouping,
+                min_int: min_int_opt,
+                min_frac: explicit_min_f,
+                max_frac: explicit_max_f,
+            };
+            if let Some(formatted) = intl_win::format_number(&opts, v) {
+                return Ok(JsVal::Str(formatted));
+            }
             Ok(JsVal::Str(intl_format_number(&l1, &s1, &c1, min_f, max_f, grouping, v)))
         }));
         o.borrow_mut().props.insert("resolvedOptions".into(), nf(move |c2, _, _| {
@@ -18822,6 +20178,7 @@ fn install_intl(global: &EnvRef, protos: &Intrinsics) {
             g.props.insert("locale".into(), JsVal::Str(locale.clone()));
             g.props.insert("style".into(), JsVal::Str(style.clone()));
             if style == "currency" { g.props.insert("currency".into(), JsVal::Str(currency.clone())); }
+            g.props.insert("minimumIntegerDigits".into(), JsVal::Num(min_int as f64));
             g.props.insert("minimumFractionDigits".into(), JsVal::Num(min_f as f64));
             g.props.insert("maximumFractionDigits".into(), JsVal::Num(max_f as f64));
             g.props.insert("useGrouping".into(), JsVal::Bool(grouping));
@@ -18837,11 +20194,23 @@ fn install_intl(global: &EnvRef, protos: &Intrinsics) {
         let locale = intl_locale_arg(&a);
         let date_style = intl_opt_str(&a, "dateStyle");
         let time_style = intl_opt_str(&a, "timeStyle");
-        let hour12 = intl_opt_bool(&a, "hour12").unwrap_or_else(|| locale.to_ascii_lowercase().starts_with("en-us"));
-        let tz = intl_opt_str(&a, "timeZone").unwrap_or_else(|| "UTC".into());
-        let month_fmt = intl_opt_str(&a, "month");
+        let year = intl_opt_str(&a, "year");
+        let month = intl_opt_str(&a, "month");
+        let day = intl_opt_str(&a, "day");
+        let weekday = intl_opt_str(&a, "weekday");
+        let hour = intl_opt_str(&a, "hour");
+        let minute = intl_opt_str(&a, "minute");
+        let second = intl_opt_str(&a, "second");
+        let hour12_opt = intl_opt_bool(&a, "hour12");
+        let hour12 = hour12_opt.unwrap_or_else(|| locale.to_ascii_lowercase().starts_with("en-us"));
+        let tz_opt = intl_opt_str(&a, "timeZone");
+        let tz = tz_opt.clone().unwrap_or_else(|| "UTC".into());
         let o = make_obj_ctx(c);
-        let (l1, ds1, ts1, mf1) = (locale.clone(), date_style.clone(), time_style.clone(), month_fmt.clone());
+        let (l1, ds1, ts1, tz1) = (locale.clone(), date_style.clone(), time_style.clone(), tz_opt.clone());
+        let (yr1, mf1, dy1, wd1, hr1, mn1, sc1) = (
+            year.clone(), month.clone(), day.clone(), weekday.clone(),
+            hour.clone(), minute.clone(), second.clone(),
+        );
         o.borrow_mut().props.insert("format".into(), nf(move |_, _, fa| {
             let ms = match fa.first() {
                 None | Some(JsVal::Undef) => now_ms() as f64,
@@ -18849,6 +20218,23 @@ fn install_intl(global: &EnvRef, protos: &Intrinsics) {
                 Some(v) => v.to_num(),
             };
             if !ms.is_finite() { return Ok(JsVal::Str("Invalid Date".into())); }
+            let opts = intl_win::DateTimeFormatOpts {
+                locale: &l1,
+                time_zone: tz1.as_deref(),
+                date_style: ds1.as_deref(),
+                time_style: ts1.as_deref(),
+                year: yr1.as_deref(),
+                month: mf1.as_deref(),
+                day: dy1.as_deref(),
+                weekday: wd1.as_deref(),
+                hour: hr1.as_deref(),
+                minute: mn1.as_deref(),
+                second: sc1.as_deref(),
+                hour12: hour12_opt,
+            };
+            if let Some(formatted) = intl_win::format_datetime(&opts, ms) {
+                return Ok(JsVal::Str(formatted));
+            }
             let ms_i = ms.trunc() as i64;
             let days = ms_i.div_euclid(86_400_000);
             let tod = ms_i.rem_euclid(86_400_000);
@@ -18885,6 +20271,13 @@ fn install_intl(global: &EnvRef, protos: &Intrinsics) {
             g.props.insert("hour12".into(), JsVal::Bool(hour12));
             if let Some(ref ds) = date_style { g.props.insert("dateStyle".into(), JsVal::Str(ds.clone())); }
             if let Some(ref ts) = time_style { g.props.insert("timeStyle".into(), JsVal::Str(ts.clone())); }
+            if let Some(ref v) = year { g.props.insert("year".into(), JsVal::Str(v.clone())); }
+            if let Some(ref v) = month { g.props.insert("month".into(), JsVal::Str(v.clone())); }
+            if let Some(ref v) = day { g.props.insert("day".into(), JsVal::Str(v.clone())); }
+            if let Some(ref v) = weekday { g.props.insert("weekday".into(), JsVal::Str(v.clone())); }
+            if let Some(ref v) = hour { g.props.insert("hour".into(), JsVal::Str(v.clone())); }
+            if let Some(ref v) = minute { g.props.insert("minute".into(), JsVal::Str(v.clone())); }
+            if let Some(ref v) = second { g.props.insert("second".into(), JsVal::Str(v.clone())); }
             drop(g);
             Ok(JsVal::Obj(ro))
         }));
@@ -18898,10 +20291,17 @@ fn install_intl(global: &EnvRef, protos: &Intrinsics) {
         let sensitivity = intl_opt_str(&a, "sensitivity").unwrap_or_else(|| "variant".into());
         let numeric = intl_opt_bool(&a, "numeric").unwrap_or(false);
         let o = make_obj_ctx(c);
-        let s1 = sensitivity.clone();
+        let (l1, s1) = (locale.clone(), sensitivity.clone());
         o.borrow_mut().props.insert("compare".into(), nf(move |_, _, ca| {
             let sa = ca.first().map(JsVal::to_str_val).unwrap_or_default();
             let sb = ca.get(1).map(JsVal::to_str_val).unwrap_or_default();
+            if let Some(cmp) = intl_win::compare_strings(
+                &intl_win::CollatorOpts { locale: &l1, sensitivity: &s1, numeric },
+                &sa,
+                &sb,
+            ) {
+                return Ok(JsVal::Num(cmp as f64));
+            }
             let ord = if numeric {
                 natural_cmp(&sa, &sb, s1 == "base" || s1 == "accent")
             } else if s1 == "base" || s1 == "accent" {
@@ -18932,6 +20332,9 @@ fn install_intl(global: &EnvRef, protos: &Intrinsics) {
         let (l1, t1) = (locale.clone(), ptype.clone());
         o.borrow_mut().props.insert("select".into(), nf(move |_, _, pa| {
             let n = pa.first().map_or(0.0, JsVal::to_num);
+            if let Some(cat) = intl_win::select_plural(&l1, &t1, n) {
+                return Ok(JsVal::Str(cat));
+            }
             let lang = l1.split(['-', '_']).next().unwrap_or("en").to_ascii_lowercase();
             let cat = if t1 == "ordinal" {
                 let i = n.abs().trunc() as i64;
@@ -18969,10 +20372,13 @@ fn install_intl(global: &EnvRef, protos: &Intrinsics) {
         let numeric = intl_opt_str(&a, "numeric").unwrap_or_else(|| "always".into());
         let style = intl_opt_str(&a, "style").unwrap_or_else(|| "long".into());
         let o = make_obj_ctx(c);
-        let (n1, s1) = (numeric.clone(), style.clone());
+        let (l1, n1, s1) = (locale.clone(), numeric.clone(), style.clone());
         o.borrow_mut().props.insert("format".into(), nf(move |_, _, ra| {
             let val = ra.first().map_or(0.0, JsVal::to_num);
             let raw_unit = ra.get(1).map(JsVal::to_str_val).unwrap_or_else(|| "day".into());
+            if let Some(formatted) = intl_win::format_relative_time(&l1, &s1, &n1, val, &raw_unit) {
+                return Ok(JsVal::Str(formatted));
+            }
             let unit = raw_unit.trim_end_matches('s');
             if n1 == "auto" && val.fract() == 0.0 {
                 let iv = val as i64;
@@ -19026,12 +20432,15 @@ fn install_intl(global: &EnvRef, protos: &Intrinsics) {
         let ltype = intl_opt_str(&a, "type").unwrap_or_else(|| "conjunction".into());
         let style = intl_opt_str(&a, "style").unwrap_or_else(|| "long".into());
         let o = make_obj_ctx(c);
-        let (t1, s1) = (ltype.clone(), style.clone());
+        let (l1, t1, s1) = (locale.clone(), ltype.clone(), style.clone());
         o.borrow_mut().props.insert("format".into(), nf(move |c2, _, la| {
             let items: Vec<String> = match la.first() {
                 Some(v) => iter_to_vec_ctx(c2, v)?.into_iter().map(|x| x.to_str_val()).collect(),
                 None => Vec::new(),
             };
+            if let Some(formatted) = intl_win::format_list(&l1, &t1, &s1, &items) {
+                return Ok(JsVal::Str(formatted));
+            }
             let joiner = match (t1.as_str(), s1.as_str()) {
                 ("disjunction", _) => "or",
                 ("unit", _) => "",
@@ -19058,6 +20467,72 @@ fn install_intl(global: &EnvRef, protos: &Intrinsics) {
         Ok(JsVal::Obj(o))
     });
     intl.borrow_mut().props.insert("ListFormat".into(), JsVal::Class(lf_cls));
+
+    // Intl.Segmenter
+    let seg_cls = make_native_class(None, JsObject::with_proto(protos.object_proto.clone()), fn_proto, |c, _, a| {
+        let locale = intl_locale_arg(&a);
+        let granularity = intl_opt_str(&a, "granularity").unwrap_or_else(|| "grapheme".into());
+        if !matches!(granularity.as_str(), "grapheme" | "word" | "sentence") {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "RangeError",
+                &format!("Value {granularity} out of range for Intl.Segmenter options property granularity"),
+            )));
+        }
+        let o = make_obj_ctx(c);
+        let (l1, g1) = (locale.clone(), granularity.clone());
+        o.borrow_mut().props.insert("segment".into(), nf(move |c2, _, sa| {
+            let input = sa.first().map(JsVal::to_str_val).unwrap_or_default();
+            let items = Rc::new(
+                intl_win::segment_text(&l1, &g1, &input)
+                    .unwrap_or_else(|| intl_segment_fallback(&g1, &input)),
+            );
+            let input_rc = Rc::new(input);
+            let segs = make_obj_ctx(c2);
+            let it_items = items.clone();
+            let it_input = input_rc.clone();
+            set_non_enum_sym(&segs, SYM_ITERATOR, nf(move |c3, _, _| {
+                let vals: Vec<JsVal> = it_items
+                    .iter()
+                    .map(|item| make_segment_data_obj(c3, item, &it_input))
+                    .collect();
+                Ok(make_array_iterator(c3, vals))
+            }));
+            let c_items = items;
+            let c_input = input_rc;
+            set_non_enum(&segs, "containing", nf(move |c3, _, ca| {
+                let raw = ca.first().map_or(0.0, JsVal::to_num);
+                if raw.is_infinite() {
+                    return Ok(JsVal::Undef);
+                }
+                let trunc = if raw.is_nan() { 0.0 } else { raw.trunc() };
+                if trunc < 0.0 {
+                    return Ok(JsVal::Undef);
+                }
+                let idx = trunc as usize;
+                let pos = c_items.partition_point(|item| item.index <= idx);
+                if pos == 0 {
+                    return Ok(JsVal::Undef);
+                }
+                let item = &c_items[pos - 1];
+                let end = item.index + item.segment.encode_utf16().count();
+                if idx < end {
+                    Ok(make_segment_data_obj(c3, item, &c_input))
+                } else {
+                    Ok(JsVal::Undef)
+                }
+            }));
+            Ok(JsVal::Obj(segs))
+        }));
+        o.borrow_mut().props.insert("resolvedOptions".into(), nf(move |c2, _, _| {
+            let ro = make_obj_ctx(c2);
+            ro.borrow_mut().props.insert("locale".into(), JsVal::Str(locale.clone()));
+            ro.borrow_mut().props.insert("granularity".into(), JsVal::Str(granularity.clone()));
+            Ok(JsVal::Obj(ro))
+        }));
+        Ok(JsVal::Obj(o))
+    });
+    intl.borrow_mut().props.insert("Segmenter".into(), JsVal::Class(seg_cls));
 
     global.borrow_mut().define("Intl".into(), JsVal::Obj(intl), false);
 }
@@ -19099,7 +20574,7 @@ fn iter_to_vec_ctx(ctx: &mut JsCtx, v: &JsVal) -> Result<Vec<JsVal>, JsErr> {
             Ok(a.borrow().elems.clone())
         }
         JsVal::Str(s) => Ok(s.chars().map(|c| JsVal::Str(c.to_string())).collect()),
-        JsVal::Set(s) => Ok(s.borrow().0.clone()),
+        JsVal::Set(s) => Ok(s.borrow().snapshot()),
         JsVal::Map(m) => Ok(m.borrow().iter().map(|(k, val)| js_arr(vec![k.clone(), val.clone()])).collect()),
         JsVal::Obj(o) => {
             let iter_fn = get_obj_prop_sym(ctx, o, SYM_ITERATOR, v.clone())?;
@@ -19160,7 +20635,7 @@ fn iter_to_vec(v: &JsVal) -> Vec<JsVal> {
     match v {
         JsVal::Arr(a) => a.borrow().elems.clone(),
         JsVal::Str(s) => s.chars().map(|c| JsVal::Str(c.to_string())).collect(),
-        JsVal::Set(s) => s.borrow().0.clone(),
+        JsVal::Set(s) => s.borrow().snapshot(),
         JsVal::Map(m) => m.borrow().iter().map(|(k, val)| js_arr(vec![k.clone(), val.clone()])).collect(),
         JsVal::Obj(o) => {
             let g = o.borrow();
@@ -23442,7 +24917,7 @@ fn exec_stmt_fn_or_class(
             let f = JsVal::Func(Rc::new(JsFunc::User {
                 name: name.clone(), is_named_expr: false, params: params.clone(), body: body.clone(), env: env.clone(),
                 is_async: *is_async, is_arrow: false, is_gen: *is_gen, bound_super, source: source.clone(),
-                own: RefCell::new(None), prototype: RefCell::new(None),
+                own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
             }));
             env.borrow_mut().define(name.clone(), f, false);
             Ok(Flow::None(JsVal::Undef))
@@ -23632,14 +25107,14 @@ fn hoist_decls(env: &EnvRef, stmts: &[Stmt], bound_super: Option<Rc<JsClass>>) {
             let f = JsVal::Func(Rc::new(JsFunc::User {
                 name: name.clone(), is_named_expr: false, params: params.clone(), body: body.clone(), env: env.clone(),
                 is_async: *is_async, is_arrow: false, is_gen: *is_gen, bound_super: bound_super.clone(), source: source.clone(),
-                own: RefCell::new(None), prototype: RefCell::new(None),
+                own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
             }));
             var_env.borrow_mut().define(name.clone(), f, false);
         } else if let Stmt::ExportDefault(Expr::Fn { name: Some(name), params, body, is_async, is_gen, source, .. }) = s {
             let f = JsVal::Func(Rc::new(JsFunc::User {
                 name: name.clone(), is_named_expr: false, params: params.clone(), body: body.clone(), env: env.clone(),
                 is_async: *is_async, is_arrow: false, is_gen: *is_gen, bound_super: bound_super.clone(), source: source.clone(),
-                own: RefCell::new(None), prototype: RefCell::new(None),
+                own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
             }));
             var_env.borrow_mut().define(name.clone(), f, false);
         }
@@ -23888,7 +25363,7 @@ fn build_class(ctx: &mut JsCtx, env: &EnvRef, name: &str, super_expr: Option<&Ex
         let f = Rc::new(JsFunc::User {
             name: m.name.clone(), is_named_expr: false, params: m.func.0.clone(), body: m.func.1.clone(), env: cls_env.clone(),
             is_async: m.func.2, is_arrow: false, is_gen: m.is_gen, bound_super: super_cls.clone(), source: m.source.clone(),
-            own: RefCell::new(None), prototype: RefCell::new(None),
+            own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
         });
         if m.is_private {
             if m.is_static {
@@ -24072,7 +25547,7 @@ fn call_val_with_target(ctx: &mut JsCtx, callee: &JsVal, this_val: JsVal, args: 
                 all.extend(args);
                 call_val_with_target(ctx, target, this_arg.clone(), all, new_target)
             }
-            JsFunc::User { name, is_named_expr, params, body, env, is_async, is_arrow, is_gen, bound_super, .. } => {
+            JsFunc::User { name, is_named_expr, params, body, env, is_async, is_arrow, is_gen, bound_super, bc_chunk, .. } => {
                 if *is_async && *is_gen {
                     start_async_gen_fn(ctx, params, body, env, this_val, bound_super.clone(), args)
                 } else if *is_gen {
@@ -24080,6 +25555,25 @@ fn call_val_with_target(ctx: &mut JsCtx, callee: &JsVal, this_val: JsVal, args: 
                 } else if *is_async {
                     Ok(start_async_fn(ctx, params, body, env, this_val, bound_super.clone(), args, *is_arrow))
                 } else {
+                    if !*is_named_expr
+                        && bound_super.is_none()
+                        && env.borrow().parent.is_none()
+                        && ctx.vm_runtime.is_some()
+                    {
+                        if let Some(res) = try_run_user_fn_in_vm(
+                            ctx,
+                            name,
+                            params,
+                            body,
+                            env,
+                            *is_arrow,
+                            bc_chunk,
+                            &this_val,
+                            &args,
+                        ) {
+                            return res;
+                        }
+                    }
                     let fenv = Scope::new_fn(env.clone());
                     if *is_named_expr && !name.is_empty() {
                         fenv.borrow_mut().define(name.clone(), callee.clone(), true);
@@ -24228,14 +25722,14 @@ fn eval_expr_obj(ctx: &mut JsCtx, env: &EnvRef, props: &[ObjProp], this_val: JsV
                 o.borrow_mut().getters.insert(k.clone(), Rc::new(JsFunc::User {
                     name: format!("get {k}"), is_named_expr: false, params: params.clone(), body: body.clone(),
                     env: env.clone(), is_async: false, is_arrow: false, is_gen: false, bound_super: bs.clone(), source: source.clone(),
-                    own: RefCell::new(None), prototype: RefCell::new(None),
+                    own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
                 }));
             }
             ObjProp::Setter(k, params, body, source) => {
                 o.borrow_mut().setters.insert(k.clone(), Rc::new(JsFunc::User {
                     name: format!("set {k}"), is_named_expr: false, params: params.clone(), body: body.clone(),
                     env: env.clone(), is_async: false, is_arrow: false, is_gen: false, bound_super: bs.clone(), source: source.clone(),
-                    own: RefCell::new(None), prototype: RefCell::new(None),
+                    own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
                 }));
             }
             ObjProp::ComputedGetter(ke, params, body, source) => {
@@ -24243,7 +25737,7 @@ fn eval_expr_obj(ctx: &mut JsCtx, env: &EnvRef, props: &[ObjProp], this_val: JsV
                 o.borrow_mut().getters.insert(k.clone(), Rc::new(JsFunc::User {
                     name: format!("get {k}"), is_named_expr: false, params: params.clone(), body: body.clone(),
                     env: env.clone(), is_async: false, is_arrow: false, is_gen: false, bound_super: bs.clone(), source: source.clone(),
-                    own: RefCell::new(None), prototype: RefCell::new(None),
+                    own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
                 }));
             }
             ObjProp::ComputedSetter(ke, params, body, source) => {
@@ -24251,7 +25745,7 @@ fn eval_expr_obj(ctx: &mut JsCtx, env: &EnvRef, props: &[ObjProp], this_val: JsV
                 o.borrow_mut().setters.insert(k.clone(), Rc::new(JsFunc::User {
                     name: format!("set {k}"), is_named_expr: false, params: params.clone(), body: body.clone(),
                     env: env.clone(), is_async: false, is_arrow: false, is_gen: false, bound_super: bs.clone(), source: source.clone(),
-                    own: RefCell::new(None), prototype: RefCell::new(None),
+                    own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
                 }));
             }
         }
@@ -24451,7 +25945,7 @@ fn eval_expr_misc(ctx: &mut JsCtx, env: &EnvRef, expr: &Expr, this_val: JsVal, b
         Expr::Fn { name, params, body, is_async, is_arrow, is_gen, source } => Ok(JsVal::Func(Rc::new(JsFunc::User {
             name: name.clone().unwrap_or_default(), is_named_expr: name.is_some(), params: params.clone(), body: body.clone(), env: env.clone(),
             is_async: *is_async, is_arrow: *is_arrow, is_gen: *is_gen, bound_super: bs, source: source.clone(),
-            own: RefCell::new(None), prototype: RefCell::new(None),
+            own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
         }))),
         Expr::Class { name, super_expr, members } => {
             Ok(JsVal::Class(build_class(ctx, env, name.as_deref().unwrap_or(""), super_expr.as_deref(), members)?))
@@ -27585,7 +29079,7 @@ mod tests {
 
     #[test]
     fn phase2_parses_ekstensi_js() {
-        let src = include_str!("../../assets/ekstensi.js");
+        let src = include_str!("../../../assets/ekstensi.js");
         let tokens = lex(src).expect("ekstensi.js should lex cleanly");
         let stmts = Parser::new(tokens).parse_program().expect("ekstensi.js should parse cleanly");
         assert!(!stmts.is_empty());
@@ -32124,5 +33618,204 @@ mod tests {
             assert_ne!(db.nodes[sel_id.0].dirty & crate::web::dom::DIRTY_STYLE, 0);
             assert_ne!(db.nodes[sel_id.0].dirty & crate::web::dom::DIRTY_LAYOUT, 0);
         }
+    }
+
+    #[test]
+    fn phase3b_intl_icu_segmenter_timezone_collator_and_o1_map_set() {
+        let mut js = JsEngine::new(None, "https://example.com/", None, None);
+        let out = js.eval(
+            r#"
+            const hcm = new Intl.DateTimeFormat("en-US", {
+                timeZone: "Asia/Ho_Chi_Minh",
+                hour: "2-digit",
+                minute: "2-digit",
+                hour12: false
+            }).format(Date.UTC(2026, 0, 1, 0, 0, 0));
+            const nyc = new Intl.DateTimeFormat("en-US", {
+                timeZone: "America/New_York",
+                hour: "2-digit",
+                minute: "2-digit",
+                hour12: false
+            }).format(Date.UTC(2026, 0, 1, 0, 0, 0));
+
+            const wordSeg = new Intl.Segmenter("en", { granularity: "word" });
+            const segs = wordSeg.segment("Hello, world!");
+            const wordTokens = [...segs].filter(s => s.isWordLike).map(s => s.segment + "@" + s.index);
+            const at7 = segs.containing(7);
+            const at0 = segs.containing(0);
+            const atOob = segs.containing(99);
+            const atNeg = segs.containing(-1);
+            const segOpt = wordSeg.resolvedOptions().granularity;
+
+            const numCmp = "file2".localeCompare("file10", "en", { numeric: true }) < 0;
+            const viCmp = "a".localeCompare("ă", "vi") < 0 && "ă".localeCompare("b", "vi") < 0;
+            const collVi = new Intl.Collator("vi").compare("a", "ă") < 0;
+            const nfPad = new Intl.NumberFormat("en-US", {
+                useGrouping: false,
+                minimumIntegerDigits: 4,
+                minimumFractionDigits: 1,
+                maximumFractionDigits: 1
+            }).format(42);
+
+            const m = new Map();
+            const s = new Set();
+            for (let i = 0; i < 2000; i++) {
+                m.set("k" + i, i * 3);
+                s.add(i);
+            }
+            const bulkOk = m.size === 2000 && s.size === 2000
+                && m.get("k0") === 0 && m.get("k1999") === 5997
+                && m.has("k1234") && !m.has("k2000")
+                && s.has(1234) && !s.has(2000);
+            for (let i = 0; i < 1200; i++) {
+                m.delete("k" + i);
+                s.delete(i);
+            }
+            const compactOk = m.size === 800 && s.size === 800
+                && !m.has("k0") && !m.has("k1199") && m.get("k1200") === 3600
+                && !s.has(0) && !s.has(1199) && s.has(1200);
+            m.set("k1200", 9999);
+            m.set("k0", 111);
+            const mKeys = [...m.keys()];
+            const sVals = [...s];
+            const orderOk = mKeys.length === 801
+                && mKeys[0] === "k1200" && m.get("k1200") === 9999
+                && mKeys[1] === "k1201"
+                && mKeys[mKeys.length - 1] === "k0"
+                && sVals.length === 800 && sVals[0] === 1200 && sVals[sVals.length - 1] === 1999;
+
+            const zm = new Map();
+            zm.set(-0, "zero");
+            zm.set(NaN, "nan1");
+            zm.set(NaN, "nan2");
+            const o1 = { id: 1 };
+            const o2 = { id: 1 };
+            zm.set(o1, "obj1");
+            zm.set(o2, "obj2");
+            const zmKeys = [...zm.keys()];
+            const zs = new Set([-0, +0, NaN, NaN, o1, o2, o1]);
+            const svzOk = zm.size === 4
+                && zm.get(+0) === "zero" && zm.get(-0) === "zero"
+                && (1 / zmKeys[0] === Infinity)
+                && zm.get(NaN) === "nan2"
+                && zm.get(o1) === "obj1" && zm.get(o2) === "obj2" && !zm.has({ id: 1 })
+                && zs.size === 4 && zs.has(+0) && zs.has(-0) && zs.has(NaN)
+                && zs.has(o1) && zs.has(o2) && !zs.has({ id: 1 });
+
+            [
+                hcm, nyc,
+                wordTokens.join(","), at7.segment, at7.isWordLike, at7.index, at0.segment,
+                atOob === undefined, atNeg === undefined, segOpt,
+                numCmp, viCmp, collVi, nfPad,
+                bulkOk, compactOk, orderOk, svzOk,
+            ].join("|");
+            "#,
+        ).unwrap();
+        assert_eq!(
+            out.to_str_val(),
+            "07:00|19:00|Hello@0,world@7|world|true|7|Hello|true|true|word|true|true|true|0042.0|true|true|true|true"
+        );
+    }
+
+    #[test]
+    fn phase3b_bytecode_vm_executes_live_through_js_engine_with_closures_ics_and_dom_interop() {
+        let doc = Rc::new(RefCell::new(html::parse_html(
+            r#"<html><body><div id="out"></div></body></html>"#,
+        )));
+        let mut eng = JsEngine::new(Some(doc.clone()), "https://example.com/", None, None);
+        let out = eng
+            .eval(
+                r#"
+                function computeSum(n) {
+                    let total = 0;
+                    for (let i = 0; i < n; i++) {
+                        const p = { x: i, y: i * 2 };
+                        total += p.x + p.y;
+                    }
+                    return total;
+                }
+
+                function makeCounter(start) {
+                    let v = start;
+                    return () => ++v;
+                }
+
+                function writeOut(res) {
+                    document.getElementById("out").textContent = String(res);
+                    return document.getElementById("out").textContent;
+                }
+
+                const s = computeSum(100);
+                const c = makeCounter(10);
+                const c1 = c();
+                const c2 = c();
+                const c3 = c();
+                const domVal = writeOut(s + c3);
+                [s, c1, c2, c3, domVal].join("|");
+                "#,
+            )
+            .unwrap();
+        assert_eq!(out.to_str_val(), "14850|11|12|13|14863");
+        let out_id = doc.borrow().get_element_by_id("out").unwrap();
+        assert_eq!(doc.borrow().text_content(out_id), "14863");
+        assert!(
+            eng.ctx.vm_compiled_calls >= 6,
+            "expected at least 6 live Bytecode VM calls, got {}",
+            eng.ctx.vm_compiled_calls
+        );
+    }
+
+    #[test]
+    fn phase3b_bytecode_vm_benchmark_vs_ast_interpreter() {
+        let mut eng = JsEngine::new(None, "https://example.com/", None, None);
+        eng.set_exec_budget_ms(30_000);
+        eng.eval(
+            r#"
+            function hotVm() {
+                const obj = { x: 0 };
+                let sum = 0;
+                for (let i = 0; i < 40000; i++) {
+                    obj.x = i;
+                    sum += obj.x;
+                }
+                return sum;
+            }
+            function hotAst() {
+                with ({}) {}
+                const obj = { x: 0 };
+                let sum = 0;
+                for (let i = 0; i < 40000; i++) {
+                    obj.x = i;
+                    sum += obj.x;
+                }
+                return sum;
+            }
+            "#,
+        )
+        .unwrap();
+
+        let warm_vm = eng.eval("hotVm()").unwrap();
+        assert_eq!(warm_vm.to_num(), 799_980_000.0);
+        assert_eq!(eng.ctx.vm_compiled_calls, 1);
+
+        let warm_ast = eng.eval("hotAst()").unwrap();
+        assert_eq!(warm_ast.to_num(), 799_980_000.0);
+        assert_eq!(eng.ctx.vm_compiled_calls, 1);
+
+        let t_vm = Instant::now();
+        let res_vm = eng.eval("hotVm()").unwrap();
+        let dt_vm = t_vm.elapsed();
+
+        let t_ast = Instant::now();
+        let res_ast = eng.eval("hotAst()").unwrap();
+        let dt_ast = t_ast.elapsed();
+
+        assert_eq!(res_vm.to_num(), 799_980_000.0);
+        assert_eq!(res_ast.to_num(), 799_980_000.0);
+        assert_eq!(eng.ctx.vm_compiled_calls, 2);
+        assert!(
+            dt_vm < dt_ast,
+            "expected Bytecode VM ({dt_vm:?}) to complete faster than AST interpreter ({dt_ast:?})"
+        );
     }
 }
