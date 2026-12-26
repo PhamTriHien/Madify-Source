@@ -15,7 +15,7 @@ use crate::web::os_d2d::{
 };
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -31,7 +31,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 
 const MAX_D2D_DIM: u32 = 2048;
-const MAX_RASTER_CACHE: usize = 128;
+const MAX_RASTER_CACHE: usize = 256;
+const MAX_RASTER_CACHE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_FONT_PX: f32 = 256.0;
 const MAX_PAINT_DEPTH: usize = 64;
 
@@ -225,15 +226,118 @@ unsafe fn make_font(
     )
 }
 
+type RasterKey = (u64, u32, u32);
+
+trait RasterBytes {
+    fn raster_bytes(&self) -> usize;
+}
+
+impl RasterBytes for Vec<u32> {
+    fn raster_bytes(&self) -> usize {
+        self.len().saturating_mul(std::mem::size_of::<u32>())
+    }
+}
+
+impl RasterBytes for (u32, u32, Vec<u32>) {
+    fn raster_bytes(&self) -> usize {
+        let from_dims = (self.0 as usize)
+            .saturating_mul(self.1 as usize)
+            .saturating_mul(std::mem::size_of::<u32>());
+        let from_vec = self.2.len().saturating_mul(std::mem::size_of::<u32>());
+        from_dims.max(from_vec)
+    }
+}
+
+#[cfg(test)]
+impl RasterBytes for u32 {
+    fn raster_bytes(&self) -> usize {
+        std::mem::size_of::<u32>()
+    }
+}
+
+struct BoundedRasterCache<V> {
+    map: HashMap<RasterKey, (V, usize)>,
+    order: VecDeque<RasterKey>,
+    cap: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+}
+
+impl<V> BoundedRasterCache<V> {
+    fn new(cap: usize, max_bytes: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+            max_bytes,
+            total_bytes: 0,
+        }
+    }
+
+    fn contains_key(&self, key: &RasterKey) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn get(&self, key: &RasterKey) -> Option<&V> {
+        self.map.get(key).map(|(v, _)| v)
+    }
+
+    fn insert(&mut self, key: RasterKey, val: V)
+    where
+        V: RasterBytes,
+    {
+        let entry_bytes = val.raster_bytes();
+        if let Some((_, old_bytes)) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            self.order.retain(|k| k != &key);
+        }
+        if entry_bytes > self.max_bytes {
+            return;
+        }
+        while self.map.len() >= self.cap
+            || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes
+        {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some((_, old_bytes)) = self.map.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+                }
+            } else {
+                self.map.clear();
+                self.total_bytes = 0;
+                break;
+            }
+        }
+        self.map.insert(key, (val, entry_bytes));
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.order.push_back(key);
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
 pub struct FontCache {
     pub webfonts: WebFontRegistry,
     fonts: HashMap<(String, u16, u16, bool, bool, bool), HFONT>,
     measure_fonts: RefCell<HashMap<(String, u16, u16, bool), HFONT>>,
     scratch_dc: HDC,
     dw: Option<DWriteTextMeasurer>,
-    svg_cache: HashMap<(u64, u32, u32), (u32, u32, Vec<u32>)>,
-    grad_cache: HashMap<(u64, u32, u32), Vec<u32>>,
-    shadow_cache: HashMap<(u64, u32, u32), (u32, u32, Vec<u32>)>,
+    svg_cache: BoundedRasterCache<(u32, u32, Vec<u32>)>,
+    grad_cache: BoundedRasterCache<Vec<u32>>,
+    shadow_cache: BoundedRasterCache<(u32, u32, Vec<u32>)>,
 }
 
 impl Default for FontCache {
@@ -244,9 +348,9 @@ impl Default for FontCache {
             measure_fonts: RefCell::new(HashMap::new()),
             scratch_dc: unsafe { CreateCompatibleDC(None) },
             dw: DWriteTextMeasurer::new(),
-            svg_cache: HashMap::new(),
-            grad_cache: HashMap::new(),
-            shadow_cache: HashMap::new(),
+            svg_cache: BoundedRasterCache::new(MAX_RASTER_CACHE, MAX_RASTER_CACHE_BYTES),
+            grad_cache: BoundedRasterCache::new(MAX_RASTER_CACHE, MAX_RASTER_CACHE_BYTES),
+            shadow_cache: BoundedRasterCache::new(MAX_RASTER_CACHE, MAX_RASTER_CACHE_BYTES),
         }
     }
 }
@@ -816,9 +920,6 @@ fn paint_box_shadows(
                 sh.color.a,
                 inset,
             ) {
-                if fonts.shadow_cache.len() >= MAX_RASTER_CACHE {
-                    fonts.shadow_cache.clear();
-                }
                 fonts.shadow_cache.insert(key, entry);
             }
         }
@@ -1070,9 +1171,6 @@ fn paint_background_image(
             let key = (h.finish(), rw, rh);
             if !fonts.grad_cache.contains_key(&key) {
                 if let Some(pixels) = draw_linear_gradient_bgra(rw, rh, *angle_deg, radius, &norm) {
-                    if fonts.grad_cache.len() >= MAX_RASTER_CACHE {
-                        fonts.grad_cache.clear();
-                    }
                     fonts.grad_cache.insert(key, pixels);
                 }
             }
@@ -1099,9 +1197,6 @@ fn paint_background_image(
             let key = (h.finish(), rw, rh);
             if !fonts.grad_cache.contains_key(&key) {
                 if let Some(pixels) = draw_radial_gradient_bgra(rw, rh, radius, &norm) {
-                    if fonts.grad_cache.len() >= MAX_RASTER_CACHE {
-                        fonts.grad_cache.clear();
-                    }
                     fonts.grad_cache.insert(key, pixels);
                 }
             }
@@ -1460,12 +1555,10 @@ fn paint_box_contents(
             BoxKind::Image { src, alt, .. } => {
                 if let Some(img) = env.images.get(src) {
                     draw_image_fitted(c, img, &r, rad, b.style.object_fit);
-                } else {
+                } else if !alt.trim().is_empty() {
                     c.ring(&r, 3, 1, 0xffcc_ccd2, 0xffcc_ccd2);
-                    if !alt.is_empty() {
-                        let font = fonts.get(&[], 12.0, 400, false, false, false, false);
-                        draw_text_raw(c, alt, &RECT { left: r.left + 4, right: r.right - 4, ..r }, font, Color { r: 100, g: 100, b: 110, a: 255 });
-                    }
+                    let font = fonts.get(&[], 12.0, 400, false, false, false, false);
+                    draw_text_raw(c, alt, &RECT { left: r.left + 4, right: r.right - 4, ..r }, font, Color { r: 100, g: 100, b: 110, a: 255 });
                 }
             }
             BoxKind::Svg { xml, .. } => {
@@ -1477,9 +1570,6 @@ fn paint_box_contents(
                     let key = (hash_bytes(xml), rw, rh);
                     if !fonts.svg_cache.contains_key(&key) {
                         if let Some(entry) = rasterize_svg(xml, rw, rh) {
-                            if fonts.svg_cache.len() >= MAX_RASTER_CACHE {
-                                fonts.svg_cache.clear();
-                            }
                             fonts.svg_cache.insert(key, entry);
                         }
                     }
@@ -3036,5 +3126,65 @@ mod tests {
         assert_eq!(norm_single.len(), 2);
         assert_eq!(norm_single[0].0, 0.0);
         assert_eq!(norm_single[1].0, 1.0);
+    }
+
+    #[test]
+    fn wave3a_bounded_raster_cache_fifo_eviction() {
+        assert_eq!(MAX_RASTER_CACHE, 256);
+        let mut cache: BoundedRasterCache<u32> = BoundedRasterCache::new(MAX_RASTER_CACHE, MAX_RASTER_CACHE_BYTES);
+        for i in 0..MAX_RASTER_CACHE as u64 {
+            cache.insert((i, 16, 16), i as u32);
+        }
+        assert_eq!(cache.len(), MAX_RASTER_CACHE);
+        cache.insert((999, 16, 16), 999);
+        assert_eq!(cache.len(), MAX_RASTER_CACHE);
+        assert!(cache.get(&(0, 16, 16)).is_none());
+        assert_eq!(cache.get(&(1, 16, 16)), Some(&1));
+        assert_eq!(cache.get(&(999, 16, 16)), Some(&999));
+        cache.insert((999, 16, 16), 1000);
+        assert_eq!(cache.len(), MAX_RASTER_CACHE);
+        assert_eq!(cache.get(&(999, 16, 16)), Some(&1000));
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn bounded_raster_cache_byte_budget_eviction() {
+        let mut grad: BoundedRasterCache<Vec<u32>> = BoundedRasterCache::new(MAX_RASTER_CACHE, 1024);
+        grad.insert((1, 10, 10), vec![0u32; 100]);
+        grad.insert((2, 10, 10), vec![0u32; 100]);
+        assert_eq!(grad.len(), 2);
+        assert_eq!(grad.total_bytes(), 800);
+
+        grad.insert((3, 10, 10), vec![0u32; 100]);
+        assert!(grad.len() < MAX_RASTER_CACHE);
+        assert_eq!(grad.len(), 2);
+        assert_eq!(grad.total_bytes(), 800);
+        assert!(grad.get(&(1, 10, 10)).is_none());
+        assert!(grad.get(&(2, 10, 10)).is_some());
+        assert!(grad.get(&(3, 10, 10)).is_some());
+
+        grad.insert((4, 30, 10), vec![0u32; 300]);
+        assert!(grad.get(&(4, 30, 10)).is_none());
+        assert_eq!(grad.len(), 2);
+        assert_eq!(grad.total_bytes(), 800);
+
+        grad.clear();
+        assert_eq!(grad.len(), 0);
+        assert_eq!(grad.total_bytes(), 0);
+
+        let mut svg: BoundedRasterCache<(u32, u32, Vec<u32>)> =
+            BoundedRasterCache::new(MAX_RASTER_CACHE, 8192);
+        svg.insert((10, 32, 32), (32, 32, vec![0u32; 1024]));
+        svg.insert((11, 32, 32), (32, 32, vec![0u32; 1024]));
+        assert_eq!(svg.len(), 2);
+        assert_eq!(svg.total_bytes(), 8192);
+        svg.insert((12, 32, 32), (32, 32, vec![0u32; 1024]));
+        assert_eq!(svg.len(), 2);
+        assert_eq!(svg.total_bytes(), 8192);
+        assert!(svg.get(&(10, 32, 32)).is_none());
+        assert!(svg.get(&(11, 32, 32)).is_some());
+        assert!(svg.get(&(12, 32, 32)).is_some());
     }
 }

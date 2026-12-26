@@ -278,11 +278,17 @@ fn find_raw_text_end(bytes: &[u8], start: usize, tag: &str) -> usize {
 }
 
 fn close_tag(doc: &Document, open: &mut Vec<NodeId>, tag: &str) {
-    if let Some(pos) = open
-        .iter()
-        .rposition(|&id| doc.elem(id).is_some_and(|e| e.tag == tag))
-    {
-        open.truncate(pos);
+    for pos in (0..open.len()).rev() {
+        let Some(e) = doc.elem(open[pos]) else {
+            continue;
+        };
+        if e.tag == tag {
+            open.truncate(pos);
+            return;
+        }
+        if matches!(e.tag.as_str(), "template" | "svg" | "math") {
+            return;
+        }
     }
 }
 
@@ -1033,5 +1039,37 @@ mod tests {
         }
         assert!(max_depth <= MAX_DOM_DEPTH);
         assert_eq!(deep_doc.text_content(deep_doc.root), "leaf");
+    }
+
+    #[test]
+    fn wave1a_close_tag_scope_guard_template_svg_math() {
+        let tmpl_doc = parse_html(
+            "<div id='outer'><template id='t'><span></div></template><p id='after'>OK</p></div>",
+        );
+        let outer = tmpl_doc.get_element_by_id("outer").unwrap();
+        let after = tmpl_doc.get_element_by_id("after").unwrap();
+        assert_eq!(tmpl_doc.parent_of(after), Some(outer));
+        assert_eq!(tmpl_doc.text_content(after), "OK");
+
+        let svg_doc = parse_html(
+            "<section id='s'><svg id='g'><g></section></svg><p id='tail'>Tail</p></section>",
+        );
+        let sec = svg_doc.get_element_by_id("s").unwrap();
+        let tail = svg_doc.get_element_by_id("tail").unwrap();
+        assert_eq!(svg_doc.parent_of(tail), Some(sec));
+
+        let math_doc = parse_html(
+            "<article id='a'><math><mrow></article></math><span id='end'>End</span></article>",
+        );
+        let art = math_doc.get_element_by_id("a").unwrap();
+        let end = math_doc.get_element_by_id("end").unwrap();
+        assert_eq!(math_doc.parent_of(end), Some(art));
+
+        let nested = parse_html(
+            "<div id='w'><template><template></div></template></template><b id='b'>B</b></div>",
+        );
+        let w = nested.get_element_by_id("w").unwrap();
+        let b = nested.get_element_by_id("b").unwrap();
+        assert_eq!(nested.parent_of(b), Some(w));
     }
 }

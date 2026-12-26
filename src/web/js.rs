@@ -2142,6 +2142,7 @@ pub struct JsCtx {
     start_instant: Instant,
     rng_state: u64,
     pub deadline: Option<Instant>,
+    pub exec_budget_ms: u64,
     pub protos: Intrinsics,
     sym_registry: HashMap<String, u64>,
     eval_fn: Option<Rc<JsFunc>>,
@@ -2462,6 +2463,7 @@ impl JsEngine {
             start_instant: Instant::now(),
             rng_state: seed_prng(),
             deadline: None,
+            exec_budget_ms: 2500,
             protos,
             sym_registry: HashMap::new(),
             eval_fn: None,
@@ -2513,17 +2515,18 @@ impl JsEngine {
     pub fn take_canvas_dirty(&mut self) -> bool { std::mem::take(&mut self.ctx.canvas_dirty) }
     pub fn resolve_blob_url(&self, url: &str) -> Option<(Vec<u8>, String)> { resolve_blob_url_from_ctx(&self.ctx, url) }
     pub fn set_media_states(&mut self, m: Rc<RefCell<HashMap<NodeId, MediaStateSnapshot>>>) { self.ctx.media_states = m; }
+    pub fn set_exec_budget_ms(&mut self, ms: u64) { self.ctx.exec_budget_ms = ms; }
 
     pub fn eval(&mut self, source: &str) -> Result<JsVal, String> {
         self.ctx.steps = 0;
         self.ctx.depth = 0;
         let prev_dl = self.ctx.deadline;
         if prev_dl.is_none() {
-            self.ctx.deadline = Some(Instant::now() + Duration::from_millis(2500));
+            self.ctx.deadline = Some(Instant::now() + Duration::from_millis(self.ctx.exec_budget_ms.max(10)));
         }
         let run = (|| -> Result<JsVal, String> {
-            let tokens = lex_spanned_at(source, 0)?;
-            let stmts = Parser::with_source(tokens, source).parse_program()?;
+            let tokens = lex_spanned_with_deadline(source, 0, self.ctx.deadline)?;
+            let stmts = Parser::with_source(tokens, source).with_deadline(self.ctx.deadline).parse_program()?;
             hoist_decls(&self.global, &stmts, None);
             let res = exec_block(&mut self.ctx, &self.global, &stmts, None).map(|f| match f {
                 Flow::Return(v) | Flow::None(v) => v,
@@ -2543,11 +2546,11 @@ impl JsEngine {
         let prev_dl = self.ctx.deadline;
         let prev_mod_url = self.ctx.current_module_url.replace(url.to_string());
         if prev_dl.is_none() {
-            self.ctx.deadline = Some(Instant::now() + Duration::from_millis(2500));
+            self.ctx.deadline = Some(Instant::now() + Duration::from_millis(self.ctx.exec_budget_ms.max(10)));
         }
         let run = (|| -> Result<JsVal, String> {
-            let tokens = lex_spanned_at(source, 0)?;
-            let stmts = Parser::with_source(tokens, source).parse_program()?;
+            let tokens = lex_spanned_with_deadline(source, 0, self.ctx.deadline)?;
+            let stmts = Parser::with_source(tokens, source).with_deadline(self.ctx.deadline).parse_program()?;
             let mod_env = Scope::new_fn(self.global.clone());
             mod_env.borrow_mut().define("__madify_import_meta_url".into(), JsVal::Str(url.to_string()), true);
             hoist_decls(&mod_env, &stmts, None);
@@ -3541,19 +3544,851 @@ impl Drop for JsEngine {
     }
 }
 
-pub fn extract_module_imports(source: &str) -> Result<Vec<String>, String> {
-    let tokens = lex(source)?;
-    let stmts = Parser::new(tokens).parse_program()?;
-    let mut out = Vec::new();
-    for s in stmts {
-        match s {
-            Stmt::Import { spec, .. } | Stmt::ExportReexport { spec, .. } => {
-                if !out.contains(&spec) { out.push(spec); }
+fn is_js_line_term_at(bytes: &[u8], i: usize) -> Option<usize> {
+    match bytes.get(i).copied()? {
+        b'\n' | b'\r' => Some(1),
+        0xE2 if i + 2 < bytes.len() && bytes[i + 1] == 0x80 && matches!(bytes[i + 2], 0xA8 | 0xA9) => Some(3),
+        _ => None,
+    }
+}
+
+fn is_js_ws_at(source: &str, bytes: &[u8], i: usize) -> Option<usize> {
+    let b = bytes.get(i).copied()?;
+    if b < 0x80 {
+        if matches!(b, b' ' | b'\t' | b'\x0B' | b'\x0C' | b'\n' | b'\r') {
+            return Some(1);
+        }
+        return None;
+    }
+    let ch = source[i..].chars().next()?;
+    if ch.is_whitespace() || is_line_term(ch) { Some(ch.len_utf8()) } else { None }
+}
+
+fn is_js_ident_start_at(source: &str, bytes: &[u8], i: usize) -> Option<usize> {
+    let b = bytes.get(i).copied()?;
+    if b < 0x80 {
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            return Some(1);
+        }
+        return None;
+    }
+    let ch = source[i..].chars().next()?;
+    if is_ident_start(ch) { Some(ch.len_utf8()) } else { None }
+}
+
+fn is_js_ident_cont_at(source: &str, bytes: &[u8], i: usize) -> Option<usize> {
+    let b = bytes.get(i).copied()?;
+    if b < 0x80 {
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+            return Some(1);
+        }
+        return None;
+    }
+    let ch = source[i..].chars().next()?;
+    if is_ident_cont(ch) { Some(ch.len_utf8()) } else { None }
+}
+
+fn skip_js_unicode_escape_ident(bytes: &[u8], i: &mut usize) -> bool {
+    if bytes.get(*i) != Some(&b'\\') || bytes.get(*i + 1) != Some(&b'u') {
+        return false;
+    }
+    if bytes.get(*i + 2) == Some(&b'{') {
+        let mut j = *i + 3;
+        while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+            j += 1;
+        }
+        if j > *i + 3 && bytes.get(j) == Some(&b'}') {
+            *i = j + 1;
+            return true;
+        }
+        return false;
+    }
+    if *i + 6 <= bytes.len() && bytes[*i + 2..*i + 6].iter().all(|b| b.is_ascii_hexdigit()) {
+        *i += 6;
+        return true;
+    }
+    false
+}
+
+fn scan_js_ident<'a>(source: &'a str, bytes: &[u8], i: &mut usize) -> Option<&'a str> {
+    let start = *i;
+    if let Some(len) = is_js_ident_start_at(source, bytes, *i) {
+        *i += len;
+    } else if !skip_js_unicode_escape_ident(bytes, i) {
+        return None;
+    }
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        if b < 0x80 {
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+                *i += 1;
+            } else if b == b'\\' && skip_js_unicode_escape_ident(bytes, i) {
+                continue;
+            } else {
+                break;
             }
-            _ => {}
+        } else if let Some(len) = is_js_ident_cont_at(source, bytes, *i) {
+            *i += len;
+        } else {
+            break;
+        }
+    }
+    Some(&source[start..*i])
+}
+
+fn skip_js_ws_and_comments(source: &str, bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() {
+        if let Some(len) = is_js_ws_at(source, bytes, *i) {
+            *i += len;
+            continue;
+        }
+        if bytes[*i] == b'/' && bytes.get(*i + 1) == Some(&b'/') {
+            *i += 2;
+            while *i < bytes.len() && is_js_line_term_at(bytes, *i).is_none() {
+                *i += 1;
+            }
+            continue;
+        }
+        if bytes[*i] == b'/' && bytes.get(*i + 1) == Some(&b'*') {
+            *i += 2;
+            while *i + 1 < bytes.len() && !(bytes[*i] == b'*' && bytes[*i + 1] == b'/') {
+                *i += 1;
+            }
+            *i = (*i + 2).min(bytes.len());
+            continue;
+        }
+        break;
+    }
+}
+
+fn unescape_js_str(raw: &str) -> String {
+    let chars: Vec<(usize, char)> = raw.char_indices().collect();
+    let mut j = 0;
+    let mut out = String::with_capacity(raw.len());
+    while j < chars.len() {
+        if chars[j].1 == '\\' && j + 1 < chars.len() {
+            read_escape_into(&chars, &mut j, &mut out);
+        } else {
+            out.push(chars[j].1);
+            j += 1;
+        }
+    }
+    out
+}
+
+fn scan_js_string_literal(source: &str, bytes: &[u8], i: &mut usize) -> Option<String> {
+    let quote = bytes.get(*i).copied()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let saved = *i;
+    *i += 1;
+    let content_start = *i;
+    let mut has_escape = false;
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        if b == quote {
+            let content_end = *i;
+            *i += 1;
+            let raw = &source[content_start..content_end];
+            return Some(if has_escape { unescape_js_str(raw) } else { raw.to_string() });
+        }
+        if b == b'\\' {
+            has_escape = true;
+            *i += 1;
+            if *i < bytes.len() {
+                if bytes[*i] == b'\r' && bytes.get(*i + 1) == Some(&b'\n') {
+                    *i += 2;
+                } else if bytes[*i] < 0x80 {
+                    *i += 1;
+                } else {
+                    *i += source[*i..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            continue;
+        }
+        if b == b'\n' || b == b'\r' {
+            *i = saved;
+            return None;
+        }
+        *i += 1;
+    }
+    *i = saved;
+    None
+}
+
+fn skip_js_string(source: &str, bytes: &[u8], i: &mut usize) {
+    let Some(&quote) = bytes.get(*i) else { return };
+    *i += 1;
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        if b == quote {
+            *i += 1;
+            return;
+        }
+        if b == b'\\' {
+            *i += 1;
+            if *i < bytes.len() {
+                if bytes[*i] == b'\r' && bytes.get(*i + 1) == Some(&b'\n') {
+                    *i += 2;
+                } else if bytes[*i] < 0x80 {
+                    *i += 1;
+                } else {
+                    *i += source[*i..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            continue;
+        }
+        *i += 1;
+    }
+}
+
+fn skip_js_brace_group(source: &str, bytes: &[u8], i: &mut usize) -> bool {
+    if bytes.get(*i) != Some(&b'{') {
+        return false;
+    }
+    *i += 1;
+    while *i < bytes.len() {
+        skip_js_ws_and_comments(source, bytes, i);
+        let Some(&b) = bytes.get(*i) else { return false };
+        match b {
+            b'}' => {
+                *i += 1;
+                return true;
+            }
+            b'"' | b'\'' => skip_js_string(source, bytes, i),
+            b'{' | b';' => return false,
+            _ if b < 0x80 => *i += 1,
+            _ => *i += source[*i..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    false
+}
+
+fn scan_template_chunk(
+    source: &str,
+    bytes: &[u8],
+    i: &mut usize,
+    brace_depth: &mut usize,
+    template_brace_depths: &mut Vec<usize>,
+) -> bool {
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        if b == b'`' {
+            *i += 1;
+            return false;
+        }
+        if b == b'\\' {
+            *i += 1;
+            if *i < bytes.len() {
+                if bytes[*i] < 0x80 {
+                    *i += 1;
+                } else {
+                    *i += source[*i..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            continue;
+        }
+        if b == b'$' && bytes.get(*i + 1) == Some(&b'{') {
+            *i += 2;
+            template_brace_depths.push(*brace_depth);
+            *brace_depth += 1;
+            return true;
+        }
+        *i += 1;
+    }
+    false
+}
+
+fn scan_static_import(source: &str, bytes: &[u8], i: &mut usize) -> Option<String> {
+    let saved = *i;
+    skip_js_ws_and_comments(source, bytes, i);
+    let Some(&b) = bytes.get(*i) else {
+        *i = saved;
+        return None;
+    };
+    if b == b'(' || b == b'.' {
+        *i = saved;
+        return None;
+    }
+    if b == b'"' || b == b'\'' {
+        if let Some(spec) = scan_js_string_literal(source, bytes, i) {
+            return Some(spec);
+        }
+        *i = saved;
+        return None;
+    }
+    if b == b'*' {
+        *i += 1;
+        skip_js_ws_and_comments(source, bytes, i);
+        if scan_js_ident(source, bytes, i) != Some("as") {
+            *i = saved;
+            return None;
+        }
+        skip_js_ws_and_comments(source, bytes, i);
+        if scan_js_ident(source, bytes, i).is_none() {
+            *i = saved;
+            return None;
+        }
+    } else if b == b'{' {
+        if !skip_js_brace_group(source, bytes, i) {
+            *i = saved;
+            return None;
+        }
+    } else if scan_js_ident(source, bytes, i).is_some() {
+        skip_js_ws_and_comments(source, bytes, i);
+        if bytes.get(*i) == Some(&b',') {
+            *i += 1;
+            skip_js_ws_and_comments(source, bytes, i);
+            match bytes.get(*i).copied() {
+                Some(b'*') => {
+                    *i += 1;
+                    skip_js_ws_and_comments(source, bytes, i);
+                    if scan_js_ident(source, bytes, i) != Some("as") {
+                        *i = saved;
+                        return None;
+                    }
+                    skip_js_ws_and_comments(source, bytes, i);
+                    if scan_js_ident(source, bytes, i).is_none() {
+                        *i = saved;
+                        return None;
+                    }
+                }
+                Some(b'{') => {
+                    if !skip_js_brace_group(source, bytes, i) {
+                        *i = saved;
+                        return None;
+                    }
+                }
+                _ => {
+                    *i = saved;
+                    return None;
+                }
+            }
+        }
+    } else {
+        *i = saved;
+        return None;
+    }
+    skip_js_ws_and_comments(source, bytes, i);
+    if scan_js_ident(source, bytes, i) != Some("from") {
+        *i = saved;
+        return None;
+    }
+    skip_js_ws_and_comments(source, bytes, i);
+    if let Some(spec) = scan_js_string_literal(source, bytes, i) {
+        return Some(spec);
+    }
+    *i = saved;
+    None
+}
+
+fn scan_static_export_reexport(source: &str, bytes: &[u8], i: &mut usize) -> Option<String> {
+    let saved = *i;
+    skip_js_ws_and_comments(source, bytes, i);
+    match bytes.get(*i).copied() {
+        Some(b'*') => {
+            *i += 1;
+            skip_js_ws_and_comments(source, bytes, i);
+            let after_star = *i;
+            if scan_js_ident(source, bytes, i) == Some("as") {
+                skip_js_ws_and_comments(source, bytes, i);
+                if matches!(bytes.get(*i), Some(b'"' | b'\'')) {
+                    skip_js_string(source, bytes, i);
+                } else if scan_js_ident(source, bytes, i).is_none() {
+                    *i = saved;
+                    return None;
+                }
+                skip_js_ws_and_comments(source, bytes, i);
+            } else {
+                *i = after_star;
+            }
+        }
+        Some(b'{') => {
+            if !skip_js_brace_group(source, bytes, i) {
+                *i = saved;
+                return None;
+            }
+            skip_js_ws_and_comments(source, bytes, i);
+        }
+        _ => {
+            *i = saved;
+            return None;
+        }
+    }
+    if scan_js_ident(source, bytes, i) != Some("from") {
+        *i = saved;
+        return None;
+    }
+    skip_js_ws_and_comments(source, bytes, i);
+    if let Some(spec) = scan_js_string_literal(source, bytes, i) {
+        return Some(spec);
+    }
+    *i = saved;
+    None
+}
+
+pub fn extract_module_imports(source: &str) -> Result<Vec<String>, String> {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut paren_stack: Vec<bool> = Vec::new();
+    let mut brace_is_block: Vec<bool> = Vec::new();
+    let mut template_brace_depths: Vec<usize> = Vec::new();
+    let mut can_regex = true;
+    let mut at_line_start = true;
+    let mut at_stmt_start = true;
+    let mut next_brace_is_block = false;
+    let mut prev_ident: &str = "";
+    let mut prev_dot = false;
+
+    if bytes.starts_with(b"#!") {
+        i = 2;
+        while i < bytes.len() && is_js_line_term_at(bytes, i).is_none() {
+            i += 1;
+        }
+    }
+
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if let Some(len) = is_js_line_term_at(bytes, i) {
+            at_line_start = true;
+            i += len;
+            continue;
+        }
+        if let Some(len) = is_js_ws_at(source, bytes, i) {
+            i += len;
+            continue;
+        }
+        if ch == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && is_js_line_term_at(bytes, i).is_none() {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if is_js_line_term_at(bytes, i).is_some() {
+                    at_line_start = true;
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if ch == b'<' && i + 3 < bytes.len() && &bytes[i..i + 4] == b"<!--" {
+            i += 4;
+            while i < bytes.len() && is_js_line_term_at(bytes, i).is_none() {
+                i += 1;
+            }
+            continue;
+        }
+        if at_line_start && ch == b'-' && i + 2 < bytes.len() && &bytes[i..i + 3] == b"-->" {
+            i += 3;
+            while i < bytes.len() && is_js_line_term_at(bytes, i).is_none() {
+                i += 1;
+            }
+            continue;
+        }
+        at_line_start = false;
+
+        if ch == b'/' && can_regex {
+            i += 1;
+            let mut in_cls = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\\' {
+                    i += 1;
+                    if i < bytes.len() && is_js_line_term_at(bytes, i).is_none() {
+                        if bytes[i] < 0x80 {
+                            i += 1;
+                        } else {
+                            i += source[i..].chars().next().map_or(1, char::len_utf8);
+                        }
+                    }
+                    continue;
+                }
+                if is_js_line_term_at(bytes, i).is_some() {
+                    break;
+                }
+                if c == b'[' {
+                    in_cls = true;
+                } else if c == b']' {
+                    in_cls = false;
+                } else if c == b'/' && !in_cls {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            can_regex = false;
+            at_stmt_start = false;
+            next_brace_is_block = false;
+            prev_ident = "";
+            prev_dot = false;
+            continue;
+        }
+        if ch == b'`' {
+            i += 1;
+            let entered_expr = scan_template_chunk(source, bytes, &mut i, &mut brace_depth, &mut template_brace_depths);
+            can_regex = entered_expr;
+            at_stmt_start = false;
+            next_brace_is_block = false;
+            prev_ident = "";
+            prev_dot = false;
+            continue;
+        }
+        if ch == b'"' || ch == b'\'' {
+            skip_js_string(source, bytes, &mut i);
+            can_regex = false;
+            at_stmt_start = false;
+            next_brace_is_block = false;
+            prev_ident = "";
+            prev_dot = false;
+            continue;
+        }
+        if ch == b'#' && is_js_ident_start_at(source, bytes, i + 1).is_some() {
+            i += 1;
+            let _ = scan_js_ident(source, bytes, &mut i);
+            can_regex = false;
+            at_stmt_start = false;
+            next_brace_is_block = false;
+            prev_ident = "";
+            prev_dot = false;
+            continue;
+        }
+        if ch.is_ascii_digit() || (ch == b'.' && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit())) {
+            if ch == b'0' && matches!(bytes.get(i + 1), Some(b'x' | b'X' | b'b' | b'B' | b'o' | b'O')) {
+                i += 2;
+                while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if bytes.get(i) == Some(&b'n') {
+                    i += 1;
+                }
+            } else {
+                if ch == b'.' {
+                    i += 1;
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                } else {
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    if bytes.get(i) == Some(&b'.') {
+                        i += 1;
+                        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                    }
+                }
+                if matches!(bytes.get(i), Some(b'e' | b'E')) {
+                    i += 1;
+                    if matches!(bytes.get(i), Some(b'+' | b'-')) {
+                        i += 1;
+                    }
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                }
+                if bytes.get(i) == Some(&b'n') {
+                    i += 1;
+                }
+            }
+            can_regex = false;
+            at_stmt_start = false;
+            next_brace_is_block = false;
+            prev_ident = "";
+            prev_dot = false;
+            continue;
+        }
+        if let Some(word) = scan_js_ident(source, bytes, &mut i) {
+            if brace_depth == 0 && paren_stack.is_empty() && bracket_depth == 0 && !prev_dot {
+                if word == "import" {
+                    if let Some(spec) = scan_static_import(source, bytes, &mut i) {
+                        if seen.insert(spec.clone()) {
+                            out.push(spec);
+                        }
+                        can_regex = false;
+                        at_stmt_start = false;
+                        next_brace_is_block = false;
+                        prev_ident = "";
+                        prev_dot = false;
+                        continue;
+                    }
+                } else if word == "export" {
+                    if let Some(spec) = scan_static_export_reexport(source, bytes, &mut i) {
+                        if seen.insert(spec.clone()) {
+                            out.push(spec);
+                        }
+                        can_regex = false;
+                        at_stmt_start = false;
+                        next_brace_is_block = false;
+                        prev_ident = "";
+                        prev_dot = false;
+                        continue;
+                    }
+                }
+            }
+            can_regex = matches!(
+                word,
+                "return" | "throw" | "case" | "in" | "of" | "new" | "typeof" | "void" | "delete" | "await" | "yield" | "else" | "do" | "instanceof" | "default"
+            );
+            next_brace_is_block = !prev_dot && matches!(word, "else" | "do" | "try" | "finally" | "static");
+            at_stmt_start = !prev_dot && matches!(word, "else" | "do");
+            prev_ident = if prev_dot { "" } else { word };
+            prev_dot = false;
+            continue;
+        }
+        if ch == b'.' && i + 2 < bytes.len() && bytes[i + 1] == b'.' && bytes[i + 2] == b'.' {
+            i += 3;
+            can_regex = true;
+            at_stmt_start = false;
+            next_brace_is_block = false;
+            prev_ident = "";
+            prev_dot = false;
+            continue;
+        }
+        if ch == b'?' && bytes.get(i + 1) == Some(&b'.') && !bytes.get(i + 2).is_some_and(|b| b.is_ascii_digit()) {
+            i += 2;
+            can_regex = true;
+            at_stmt_start = false;
+            next_brace_is_block = false;
+            prev_ident = "";
+            prev_dot = true;
+            continue;
+        }
+        if ch == b'=' && bytes.get(i + 1) == Some(&b'>') {
+            i += 2;
+            can_regex = true;
+            at_stmt_start = false;
+            next_brace_is_block = true;
+            prev_ident = "";
+            prev_dot = false;
+            continue;
+        }
+        if (ch == b'+' && bytes.get(i + 1) == Some(&b'+')) || (ch == b'-' && bytes.get(i + 1) == Some(&b'-')) {
+            i += 2;
+            can_regex = false;
+            at_stmt_start = false;
+            next_brace_is_block = false;
+            prev_ident = "";
+            prev_dot = false;
+            continue;
+        }
+        if ch >= 0x80 {
+            i += source[i..].chars().next().map_or(1, char::len_utf8);
+            can_regex = true;
+            at_stmt_start = false;
+            next_brace_is_block = false;
+            prev_ident = "";
+            prev_dot = false;
+            continue;
+        }
+        i += 1;
+        match ch {
+            b'(' => {
+                let is_hdr = matches!(prev_ident, "if" | "while" | "for" | "with" | "switch" | "catch");
+                paren_stack.push(is_hdr);
+                can_regex = true;
+                at_stmt_start = false;
+                next_brace_is_block = false;
+                prev_dot = false;
+                prev_ident = "";
+            }
+            b')' => {
+                let is_hdr = paren_stack.pop().unwrap_or(false);
+                can_regex = is_hdr;
+                at_stmt_start = is_hdr;
+                next_brace_is_block = is_hdr;
+                prev_dot = false;
+                prev_ident = "";
+            }
+            b'{' => {
+                let is_blk = next_brace_is_block || at_stmt_start;
+                brace_is_block.push(is_blk);
+                brace_depth += 1;
+                can_regex = true;
+                at_stmt_start = is_blk;
+                next_brace_is_block = false;
+                prev_dot = false;
+                prev_ident = "";
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if template_brace_depths.last() == Some(&brace_depth) {
+                    template_brace_depths.pop();
+                    let entered_expr = scan_template_chunk(source, bytes, &mut i, &mut brace_depth, &mut template_brace_depths);
+                    can_regex = entered_expr;
+                    at_stmt_start = false;
+                } else {
+                    let is_blk = brace_is_block.pop().unwrap_or(true);
+                    can_regex = is_blk;
+                    at_stmt_start = is_blk;
+                }
+                next_brace_is_block = false;
+                prev_dot = false;
+                prev_ident = "";
+            }
+            b'[' => {
+                bracket_depth += 1;
+                can_regex = true;
+                at_stmt_start = false;
+                next_brace_is_block = false;
+                prev_dot = false;
+                prev_ident = "";
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                can_regex = false;
+                at_stmt_start = false;
+                next_brace_is_block = false;
+                prev_dot = false;
+                prev_ident = "";
+            }
+            b';' => {
+                can_regex = true;
+                at_stmt_start = true;
+                next_brace_is_block = false;
+                prev_dot = false;
+                prev_ident = "";
+            }
+            b'.' => {
+                can_regex = true;
+                at_stmt_start = false;
+                next_brace_is_block = false;
+                prev_dot = true;
+                prev_ident = "";
+            }
+            _ => {
+                can_regex = true;
+                at_stmt_start = false;
+                next_brace_is_block = false;
+                prev_dot = false;
+                prev_ident = "";
+            }
         }
     }
     Ok(out)
+}
+
+pub fn parse_import_map(json_src: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(val) = serde_json::from_str::<Value>(json_src) else {
+        return map;
+    };
+    let Some(imports) = val.get("imports").and_then(Value::as_object) else {
+        return map;
+    };
+    for (k, v) in imports {
+        if k.is_empty() {
+            continue;
+        }
+        let Some(addr) = v.as_str() else {
+            continue;
+        };
+        if addr.is_empty() {
+            continue;
+        }
+        if k.ends_with('/') && !addr.ends_with('/') {
+            continue;
+        }
+        map.insert(k.clone(), addr.to_string());
+    }
+    map
+}
+
+fn is_url_like_specifier(s: &str) -> bool {
+    s.starts_with('/') || s.starts_with("./") || s.starts_with("../")
+}
+
+fn resolve_url_like(s: &str, base: Option<&ParsedUrl>) -> Option<ParsedUrl> {
+    if is_url_like_specifier(s) {
+        base.and_then(|b| b.resolve(s))
+    } else {
+        ParsedUrl::parse(s)
+    }
+}
+
+fn resolve_map_target(target: &str, base: Option<&ParsedUrl>) -> Option<ParsedUrl> {
+    let t = target.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(b) = base {
+        b.resolve(t)
+    } else {
+        ParsedUrl::parse(t)
+    }
+}
+
+pub fn resolve_import_specifier(spec: &str, import_map: &HashMap<String, String>, base_url: &str) -> Option<String> {
+    if spec.is_empty() {
+        return None;
+    }
+    let base = ParsedUrl::parse(base_url);
+    let as_url = resolve_url_like(spec, base.as_ref()).map(|u| u.raw);
+
+    if let Some(target) = import_map.get(spec) {
+        return resolve_map_target(target, base.as_ref()).map(|u| u.raw);
+    }
+    if let Some(ref norm_spec) = as_url {
+        if let Some(target) = import_map.get(norm_spec.as_str()) {
+            return resolve_map_target(target, base.as_ref()).map(|u| u.raw);
+        }
+        for (k, target) in import_map {
+            if k.ends_with('/') || !is_url_like_specifier(k) {
+                continue;
+            }
+            if resolve_url_like(k, base.as_ref()).is_some_and(|u| u.raw == *norm_spec) {
+                return resolve_map_target(target, base.as_ref()).map(|u| u.raw);
+            }
+        }
+    }
+
+    let mut best: Option<(usize, &str, String)> = None;
+    for (k, target) in import_map {
+        if !k.ends_with('/') || !target.ends_with('/') {
+            continue;
+        }
+        let matched = if let Some(norm_k) = resolve_url_like(k, base.as_ref()).map(|u| u.raw) {
+            as_url
+                .as_deref()
+                .and_then(|ns| ns.strip_prefix(norm_k.as_str()))
+                .map(|rest| (norm_k.len(), rest.to_string()))
+        } else {
+            spec.strip_prefix(k.as_str()).map(|rest| (k.len(), rest.to_string()))
+        };
+        if let Some((prefix_len, after_prefix)) = matched {
+            if best.as_ref().map_or(true, |(best_len, _, _)| prefix_len > *best_len) {
+                best = Some((prefix_len, target.as_str(), after_prefix));
+            }
+        }
+    }
+
+    if let Some((_, target, after_prefix)) = best {
+        let resolved_prefix = resolve_map_target(target, base.as_ref())?;
+        if !resolved_prefix.raw.ends_with('/') {
+            return None;
+        }
+        let combined = format!("{}{}", resolved_prefix.raw, after_prefix);
+        let resolved = ParsedUrl::parse(&combined)?;
+        if !resolved.raw.starts_with(&resolved_prefix.raw) {
+            return None;
+        }
+        return Some(resolved.raw);
+    }
+
+    as_url
 }
 
 fn drain_microtasks_ctx(ctx: &mut JsCtx) {
@@ -4725,8 +5560,8 @@ fn invoke_inline_handler(
         let code = ctx.doc.as_ref().and_then(|d| d.borrow().get_attr(nid, on_prop).map(String::from));
         code.filter(|s| !s.trim().is_empty()).and_then(|src| {
             let wrapped = format!("(function(event){{\n{src}\n}})");
-            let toks = lex_spanned_at(&wrapped, 0).ok()?;
-            let stmts = Parser::with_source(toks, &wrapped).parse_program().ok()?;
+            let toks = lex_spanned_with_deadline(&wrapped, 0, ctx.deadline).ok()?;
+            let stmts = Parser::with_source(toks, &wrapped).with_deadline(ctx.deadline).parse_program().ok()?;
             let g_env = ctx.global.clone();
             match exec_block(ctx, &g_env, &stmts, None).ok()? {
                 Flow::Return(v) | Flow::None(v) => Some(v),
@@ -5426,6 +6261,7 @@ fn computed_style_to_obj(st: &ComputedStyle, obj_proto: &Rc<RefCell<JsObject>>, 
         css::Display::TableRow => "table-row",
         css::Display::TableCell => "table-cell",
         css::Display::ListItem => "list-item",
+        css::Display::Contents => "contents",
         css::Display::None => "none",
     };
     let position = match st.position {
@@ -7217,6 +8053,14 @@ fn parse_bigint_str(s: &str) -> Result<i128, String> {
     }
 }
 
+fn parse_err_to_js_err(ctx: &JsCtx, e: String) -> JsErr {
+    if e == "script time limit exceeded" {
+        JsErr::Internal(e)
+    } else {
+        JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "SyntaxError", &e))
+    }
+}
+
 fn compile_function_ctor(ctx: &mut JsCtx, args: Vec<JsVal>) -> Result<JsVal, JsErr> {
     let (params_src, body_src) = if args.is_empty() {
         (String::new(), String::new())
@@ -7226,8 +8070,8 @@ fn compile_function_ctor(ctx: &mut JsCtx, args: Vec<JsVal>) -> Result<JsVal, JsE
         (params, body)
     };
     let wrapped = format!("(function({params_src}){{{body_src}\n}})");
-    let toks = lex_spanned_at(&wrapped, 0).map_err(|e| JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "SyntaxError", &e)))?;
-    let stmts = Parser::with_source(toks, &wrapped).parse_program().map_err(|e| JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "SyntaxError", &e)))?;
+    let toks = lex_spanned_with_deadline(&wrapped, 0, ctx.deadline).map_err(|e| parse_err_to_js_err(ctx, e))?;
+    let stmts = Parser::with_source(toks, &wrapped).with_deadline(ctx.deadline).parse_program().map_err(|e| parse_err_to_js_err(ctx, e))?;
     let global = ctx.global.clone();
     match stmts.into_iter().next() {
         Some(Stmt::Expr(mut expr)) => match &mut expr {
@@ -7254,9 +8098,9 @@ fn compile_function_ctor(ctx: &mut JsCtx, args: Vec<JsVal>) -> Result<JsVal, JsE
 }
 
 #[inline(never)]
-fn parse_eval_stmts(src: &str) -> Result<Vec<Stmt>, String> {
-    let tokens = lex_spanned_at(src, 0)?;
-    Parser::with_source(tokens, src).parse_program()
+fn parse_eval_stmts(src: &str, deadline: Option<Instant>) -> Result<Vec<Stmt>, String> {
+    let tokens = lex_spanned_with_deadline(src, 0, deadline)?;
+    Parser::with_source(tokens, src).with_deadline(deadline).parse_program()
 }
 
 fn eval_code_in(ctx: &mut JsCtx, code_arg: JsVal, env: &EnvRef, this_val: JsVal, bs: Option<Rc<JsClass>>) -> Result<JsVal, JsErr> {
@@ -7269,8 +8113,8 @@ fn eval_code_in(ctx: &mut JsCtx, code_arg: JsVal, env: &EnvRef, this_val: JsVal,
         )));
     }
     with_ctx_depth(ctx, |ctx| {
-        let stmts = parse_eval_stmts(&src)
-            .map_err(|e| JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "SyntaxError", &e)))?;
+        let stmts = parse_eval_stmts(&src, ctx.deadline)
+            .map_err(|e| parse_err_to_js_err(ctx, e))?;
         let eval_env = Scope::new(Some(env.clone()));
         hoist_decls(&eval_env, &stmts, bs.clone());
         match exec_block_with_this(ctx, &eval_env, &stmts, this_val, bs)? {
@@ -12598,19 +13442,27 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                     &format!("importScripts: invalid UTF-8 in '{decoded}'"),
                 ))
             })?;
-            let toks = lex_spanned_at(&code, 0).map_err(|e| {
-                JsErr::Throw(make_error_obj_with_proto(
-                    c.protos.error_proto.clone(),
-                    "SyntaxError",
-                    &format!("importScripts('{decoded}'): {e}"),
-                ))
+            let toks = lex_spanned_with_deadline(&code, 0, c.deadline).map_err(|e| {
+                if e == "script time limit exceeded" {
+                    JsErr::Internal(e)
+                } else {
+                    JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "SyntaxError",
+                        &format!("importScripts('{decoded}'): {e}"),
+                    ))
+                }
             })?;
-            let stmts = Parser::with_source(toks, &code).parse_program().map_err(|e| {
-                JsErr::Throw(make_error_obj_with_proto(
-                    c.protos.error_proto.clone(),
-                    "SyntaxError",
-                    &format!("importScripts('{decoded}'): {e}"),
-                ))
+            let stmts = Parser::with_source(toks, &code).with_deadline(c.deadline).parse_program().map_err(|e| {
+                if e == "script time limit exceeded" {
+                    JsErr::Internal(e)
+                } else {
+                    JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "SyntaxError",
+                        &format!("importScripts('{decoded}'): {e}"),
+                    ))
+                }
             })?;
             hoist_decls(&g_env, &stmts, None);
             exec_block(c, &g_env, &stmts, None)?;
@@ -18351,6 +19203,7 @@ fn is_line_term(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
+#[cfg(test)]
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
     Ok(lex_spanned_at(src, 0)?.into_iter().map(|s| s.tok).collect())
 }
@@ -18407,14 +19260,23 @@ fn parse_radix_f64(digits: &str, radix: u32) -> f64 {
 
 const MAX_TEMPLATE_DEPTH: usize = 32;
 
+#[cfg(test)]
 fn lex_spanned_at(src: &str, base: usize) -> Result<Vec<SpannedTok>, String> {
-    lex_spanned_at_depth(src, base, 0)
+    lex_spanned_at_depth(src, base, 0, None)
 }
 
-fn lex_spanned_at_depth(src: &str, base: usize, template_depth: usize) -> Result<Vec<SpannedTok>, String> {
+fn lex_spanned_with_deadline(src: &str, base: usize, deadline: Option<Instant>) -> Result<Vec<SpannedTok>, String> {
+    lex_spanned_at_depth(src, base, 0, deadline)
+}
+
+fn lex_spanned_at_depth(src: &str, base: usize, template_depth: usize, deadline: Option<Instant>) -> Result<Vec<SpannedTok>, String> {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err("script time limit exceeded".into());
+    }
     let chars: Vec<(usize, char)> = src.char_indices().collect();
     let byte_at = |idx: usize| -> usize { chars.get(idx).map_or(src.len(), |&(b, _)| b) };
     let mut i = 0usize;
+    let mut ops = 0usize;
     let mut out = Vec::new();
     let mut can_regex = true;
     let mut saw_nl = false;
@@ -18426,6 +19288,10 @@ fn lex_spanned_at_depth(src: &str, base: usize, template_depth: usize) -> Result
     let mut paren_stack: Vec<bool> = Vec::new();
     let mut brace_is_block: Vec<bool> = Vec::new();
     while i < chars.len() {
+        if (ops & 0xFFF) == 0 && deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err("script time limit exceeded".into());
+        }
+        ops = ops.wrapping_add(1);
         let ch = chars[i].1;
         if ch.is_whitespace() || is_line_term(ch) {
             if is_line_term(ch) { saw_nl = true; at_line_start = true; }
@@ -18482,7 +19348,7 @@ fn lex_spanned_at_depth(src: &str, base: usize, template_depth: usize) -> Result
             continue;
         }
         if ch == '`' {
-            let tmpl = lex_template(src, &chars, &mut i, base, template_depth + 1)?;
+            let tmpl = lex_template(src, &chars, &mut i, base, template_depth + 1, deadline)?;
             out.push(SpannedTok { tok: Tok::Template(tmpl), start: base + byte_at(tok_start), end: base + byte_at(i), newline_before: nl });
             can_regex = false;
             at_stmt_start = false;
@@ -18814,7 +19680,7 @@ fn skip_template(chars: &[(usize, char)], i: &mut usize, template_depth: usize) 
     Ok(())
 }
 
-fn lex_template(src: &str, chars: &[(usize, char)], i: &mut usize, base: usize, template_depth: usize) -> Result<TemplateLit, String> {
+fn lex_template(src: &str, chars: &[(usize, char)], i: &mut usize, base: usize, template_depth: usize, deadline: Option<Instant>) -> Result<TemplateLit, String> {
     if template_depth > MAX_TEMPLATE_DEPTH {
         return Err("SyntaxError: Maximum template literal nesting depth exceeded".into());
     }
@@ -18824,7 +19690,12 @@ fn lex_template(src: &str, chars: &[(usize, char)], i: &mut usize, base: usize, 
     let mut exprs = Vec::new();
     let mut cur_cooked = String::new();
     let mut cur_raw = String::new();
+    let mut ops = 0usize;
     while *i < chars.len() {
+        if (ops & 0xFFF) == 0 && deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err("script time limit exceeded".into());
+        }
+        ops = ops.wrapping_add(1);
         let ch = chars[*i].1;
         if ch == '`' { *i += 1; break; }
         if ch == '\\' && *i + 1 < chars.len() {
@@ -18881,7 +19752,7 @@ fn lex_template(src: &str, chars: &[(usize, char)], i: &mut usize, base: usize, 
             }
             let expr_end = chars.get(*i).map_or(src.len(), |&(b, _)| b);
             if *i < chars.len() { *i += 1; }
-            exprs.push(lex_spanned_at_depth(&src[expr_start..expr_end], base + expr_start, template_depth)?);
+            exprs.push(lex_spanned_at_depth(&src[expr_start..expr_end], base + expr_start, template_depth, deadline)?);
             continue;
         }
         cur_cooked.push(ch);
@@ -19245,6 +20116,7 @@ pub enum CallArg { Val(Expr), Spread(Expr) }
 
 const MAX_PARSE_DEPTH: usize = 64;
 const MAX_EXPR_CHAIN: usize = 2_048;
+const PARSE_DEADLINE_STRIDE: usize = 4_096;
 
 struct Parser<'a> {
     tokens: Vec<Tok>,
@@ -19253,12 +20125,15 @@ struct Parser<'a> {
     src: &'a str,
     pos: usize,
     depth: usize,
+    deadline: Option<Instant>,
+    ops: usize,
 }
 
+#[cfg(test)]
 impl Parser<'static> {
     fn new(tokens: Vec<Tok>) -> Self {
         let len = tokens.len();
-        Self { tokens, spans: Vec::new(), newlines: vec![false; len], src: "", pos: 0, depth: 0 }
+        Self { tokens, spans: Vec::new(), newlines: vec![false; len], src: "", pos: 0, depth: 0, deadline: None, ops: PARSE_DEADLINE_STRIDE }
     }
 }
 
@@ -19275,7 +20150,24 @@ impl<'a> Parser<'a> {
             spans.push((s.start, s.end));
             newlines.push(s.newline_before);
         }
-        Self { tokens, spans, newlines, src, pos: 0, depth }
+        Self { tokens, spans, newlines, src, pos: 0, depth, deadline: None, ops: PARSE_DEADLINE_STRIDE }
+    }
+    fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.deadline = deadline;
+        self
+    }
+    #[inline]
+    fn check_deadline(&mut self) -> Result<(), String> {
+        if let Some(d) = self.deadline {
+            if self.ops >= PARSE_DEADLINE_STRIDE {
+                self.ops = 0;
+                if Instant::now() >= d {
+                    return Err("script time limit exceeded".into());
+                }
+            }
+            self.ops = self.ops.saturating_add(1);
+        }
+        Ok(())
     }
     fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
         if self.depth >= MAX_PARSE_DEPTH {
@@ -19304,29 +20196,52 @@ impl<'a> Parser<'a> {
     fn peek(&self) -> &Tok { self.tokens.get(self.pos).unwrap_or(&Tok::Eof) }
     fn next(&mut self) -> Tok {
         let t = self.peek().clone();
-        if self.pos < self.tokens.len() { self.pos += 1; }
+        if self.pos < self.tokens.len() {
+            self.pos += 1;
+            self.ops = self.ops.saturating_add(1);
+        }
         t
     }
     fn eat_punct(&mut self, c: char) -> bool {
-        if self.peek() == &Tok::Punct(c) { self.pos += 1; true } else { false }
+        if self.peek() == &Tok::Punct(c) {
+            self.pos += 1;
+            self.ops = self.ops.saturating_add(1);
+            true
+        } else {
+            false
+        }
     }
     fn eat_ident(&mut self, s: &str) -> bool {
-        if matches!(self.peek(), Tok::Ident(w) if w == s) { self.pos += 1; true } else { false }
+        if matches!(self.peek(), Tok::Ident(w) if w == s) {
+            self.pos += 1;
+            self.ops = self.ops.saturating_add(1);
+            true
+        } else {
+            false
+        }
     }
     fn eat_op(&mut self, s: &str) -> bool {
-        if matches!(self.peek(), Tok::Op(w) if w == s) { self.pos += 1; true } else { false }
+        if matches!(self.peek(), Tok::Op(w) if w == s) {
+            self.pos += 1;
+            self.ops = self.ops.saturating_add(1);
+            true
+        } else {
+            false
+        }
     }
     fn expect_ident(&mut self) -> Result<String, String> {
         match self.next() { Tok::Ident(s) => Ok(s), o => Err(format!("expected ident, got {o:?}")) }
     }
 
     fn parse_program(&mut self) -> Result<Vec<Stmt>, String> {
+        self.check_deadline()?;
         let mut stmts = Vec::new();
         while !matches!(self.peek(), Tok::Eof) { stmts.push(self.parse_stmt()?); }
         Ok(stmts)
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        self.check_deadline()?;
         self.with_depth(|this| this.parse_stmt_inner())
     }
 
@@ -19590,6 +20505,7 @@ impl<'a> Parser<'a> {
             items.push(ImportItem::Namespace(self.expect_ident()?));
         } else if self.eat_punct('{') {
             while !self.eat_punct('}') && !matches!(self.peek(), Tok::Eof) {
+                self.check_deadline()?;
                 let imp = self.expect_ident()?;
                 let loc = if self.eat_ident("as") { self.expect_ident()? } else { imp.clone() };
                 items.push(ImportItem::Named(imp, loc));
@@ -19617,6 +20533,7 @@ impl<'a> Parser<'a> {
         if self.eat_punct('{') {
             let mut names = Vec::new();
             while !self.eat_punct('}') && !matches!(self.peek(), Tok::Eof) {
+                self.check_deadline()?;
                 let loc = self.expect_ident()?;
                 let exp = if self.eat_ident("as") { self.expect_ident()? } else { loc.clone() };
                 names.push((loc, exp));
@@ -19634,6 +20551,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_pattern(&mut self) -> Result<Pattern, String> {
+        self.check_deadline()?;
         self.with_depth(|this| this.parse_pattern_inner())
     }
 
@@ -19704,6 +20622,7 @@ impl<'a> Parser<'a> {
         self.eat_punct('{');
         let mut members = Vec::new();
         while !self.eat_punct('}') && !matches!(self.peek(), Tok::Eof) {
+            self.check_deadline()?;
             if self.eat_punct(';') { continue; }
             if matches!(self.peek(), Tok::Ident(w) if w == "static") && matches!(self.tokens.get(self.pos + 1), Some(Tok::Punct('{'))) {
                 self.pos += 1;
@@ -19772,16 +20691,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
+        self.check_deadline()?;
         let first = self.parse_assign()?;
         if self.peek() != &Tok::Punct(',') { return Ok(first); }
         let mut exprs = vec![first];
         while self.eat_punct(',') {
+            self.check_deadline()?;
             exprs.push(self.parse_assign()?);
         }
         Ok(Expr::Seq(exprs))
     }
 
     fn parse_assign(&mut self) -> Result<Expr, String> {
+        self.check_deadline()?;
         let left = self.parse_cond()?;
         if let Tok::Op(op) = self.peek().clone() {
             if matches!(op.as_str(), "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | ">>>=" | "&&=" | "||=" | "??=") {
@@ -19913,6 +20835,7 @@ impl<'a> Parser<'a> {
     fn parse_postfix_tail(&mut self, mut expr: Expr) -> Result<Expr, String> {
         let mut chain_len = 0usize;
         loop {
+            self.check_deadline()?;
             chain_len += 1;
             if chain_len > MAX_EXPR_CHAIN {
                 return Err("SyntaxError: Maximum postfix chain length exceeded".into());
@@ -19950,7 +20873,7 @@ impl<'a> Parser<'a> {
                     let expr_asts = self.with_depth(|this| {
                         let mut out = Vec::with_capacity(tmpl.exprs.len());
                         for toks in tmpl.exprs {
-                            out.push(Parser::with_source_depth(toks, this.src, this.depth).parse_expr()?);
+                            out.push(Parser::with_source_depth(toks, this.src, this.depth).with_deadline(this.deadline).parse_expr()?);
                         }
                         Ok(out)
                     })?;
@@ -19976,6 +20899,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Result<Expr, String> {
+        self.check_deadline()?;
         if let Tok::Ident(w) = self.peek().clone() {
             if w == "async" && self.is_arrow_ahead_at(self.pos + 1) {
                 return self.with_depth(|this| {
@@ -20032,7 +20956,7 @@ impl<'a> Parser<'a> {
                 let expr_asts = self.with_depth(|this| {
                     let mut out = Vec::with_capacity(tmpl.exprs.len());
                     for toks in tmpl.exprs {
-                        out.push(Parser::with_source_depth(toks, this.src, this.depth).parse_expr()?);
+                        out.push(Parser::with_source_depth(toks, this.src, this.depth).with_deadline(this.deadline).parse_expr()?);
                     }
                     Ok(out)
                 })?;
@@ -20080,6 +21004,7 @@ impl<'a> Parser<'a> {
             Tok::Punct('[') => self.with_depth(|this| {
                 let mut elems = Vec::new();
                 while !this.eat_punct(']') && !matches!(this.peek(), Tok::Eof) {
+                    this.check_deadline()?;
                     if this.eat_punct(',') { elems.push(ArrElem::Hole); continue; }
                     if this.eat_op("...") { elems.push(ArrElem::Spread(this.parse_assign()?)); }
                     else { elems.push(ArrElem::Val(this.parse_assign()?)); }
@@ -20090,6 +21015,7 @@ impl<'a> Parser<'a> {
             Tok::Punct('{') => self.with_depth(|this| {
                 let mut props = Vec::new();
                 while !this.eat_punct('}') && !matches!(this.peek(), Tok::Eof) {
+                    this.check_deadline()?;
                     if this.eat_op("...") { props.push(ObjProp::Spread(this.parse_assign()?)); let _ = this.eat_punct(','); continue; }
                     let is_gen = this.eat_op("*");
                     if this.eat_punct('[') {
@@ -30746,5 +31672,135 @@ mod tests {
             js.eval("out2").unwrap().to_str_val(),
             "1|99:true|undefined:true"
         );
+    }
+
+    #[test]
+    fn wave1c_fast_module_imports_and_import_map_resolution() {
+        let src = r#"
+            // import "./ignored-line-comment.js";
+            /* export * from "./ignored-block-comment.js"; */
+            const s1 = "import './ignored-dq.js'";
+            const s2 = 'export { a } from "./ignored-sq.js"';
+            const t1 = `import "./ignored-tmpl.js" ${(() => { return `import "./ignored-nested.js"`; })()} export * from "./ignored-after-interp.js"`;
+            const re = /import "ignored-regex.js"/g;
+            const ratio = 10 / 2;
+            const dyn = import("./ignored-dynamic.js");
+            const meta = import.meta.url;
+            const prop = obj.import;
+            const optProp = obj?.export;
+            function inner() {
+                import "./ignored-in-fn.js";
+                export * from "./ignored-in-fn2.js";
+            }
+            {
+                import "./ignored-in-block.js";
+            }
+            import "./side-effect.js";
+            import foo from "./default.js";
+            import * as ns from "./ns.js";
+            import { a, b as c } from "./named.js";
+            import def, { a as a2 } from "./def-named.js";
+            import def2, * as ns2 from "./def-ns.js";
+            export { a, b } from "./reexport-named.js";
+            export * from "./reexport-all.js";
+            export * as rens from "./reexport-ns.js";
+            export { foo, ns };
+            import"./min-side.js";import{x}from"./min-named.js";export*as m from"./min-ns.js";
+            import "./default.js";
+            export * from "./reexport-all.js";
+        "#;
+        let imports = extract_module_imports(src).unwrap();
+        assert_eq!(
+            imports,
+            vec![
+                "./side-effect.js",
+                "./default.js",
+                "./ns.js",
+                "./named.js",
+                "./def-named.js",
+                "./def-ns.js",
+                "./reexport-named.js",
+                "./reexport-all.js",
+                "./reexport-ns.js",
+                "./min-side.js",
+                "./min-named.js",
+                "./min-ns.js",
+            ]
+        );
+
+        let import_map = parse_import_map(
+            r#"{
+                "imports": {
+                    "foo": "https://cdn.example/foo.js",
+                    "app": "./vendor/app.js",
+                    "pkg/": "https://cdn.example/pkg/",
+                    "pkg/sub/": "/local/sub/",
+                    "pkg/special.js": "https://cdn.example/override.js",
+                    "invalid-prefix/": "/missing-trailing-slash",
+                    "bad-num": 42
+                }
+            }"#,
+        );
+        assert!(!import_map.contains_key("invalid-prefix/"));
+        assert!(!import_map.contains_key("bad-num"));
+        assert!(parse_import_map("{not valid json").is_empty());
+
+        let base = "https://example.com/sub/index.html";
+        assert_eq!(
+            resolve_import_specifier("foo", &import_map, base),
+            Some("https://cdn.example/foo.js".into())
+        );
+        assert_eq!(
+            resolve_import_specifier("app", &import_map, base),
+            Some("https://example.com/sub/vendor/app.js".into())
+        );
+        assert_eq!(
+            resolve_import_specifier("pkg/util.js", &import_map, base),
+            Some("https://cdn.example/pkg/util.js".into())
+        );
+        assert_eq!(
+            resolve_import_specifier("pkg/sub/mod.js", &import_map, base),
+            Some("https://example.com/local/sub/mod.js".into())
+        );
+        assert_eq!(
+            resolve_import_specifier("pkg/special.js", &import_map, base),
+            Some("https://cdn.example/override.js".into())
+        );
+        assert_eq!(resolve_import_specifier("pkg/../escape.js", &import_map, base), None);
+        assert_eq!(
+            resolve_import_specifier("./local.js", &import_map, base),
+            Some("https://example.com/sub/local.js".into())
+        );
+        assert_eq!(resolve_import_specifier("unmapped-bare", &import_map, base), None);
+
+        let mut js = JsEngine::new(None, base, None, None);
+        assert_eq!(js.ctx.exec_budget_ms, 2500);
+        js.set_exec_budget_ms(150);
+        assert_eq!(js.ctx.exec_budget_ms, 150);
+
+        let expired = Some(Instant::now().checked_sub(Duration::from_millis(1)).unwrap_or_else(Instant::now));
+        let lex_err = lex_spanned_with_deadline("let x = 1 + 2;", 0, expired).unwrap_err();
+        assert_eq!(lex_err, "script time limit exceeded");
+
+        let toks = lex_spanned_with_deadline("let x = 1 + 2;", 0, None).unwrap();
+        let parse_err = Parser::with_source(toks, "let x = 1 + 2;").with_deadline(expired).parse_program().unwrap_err();
+        assert_eq!(parse_err, "script time limit exceeded");
+
+        let eval_stmts_err = parse_eval_stmts("1 + 2", expired).unwrap_err();
+        assert_eq!(eval_stmts_err, "script time limit exceeded");
+
+        js.ctx.deadline = expired;
+        let eval_err = js.eval("let a = 1;").unwrap_err();
+        assert_eq!(eval_err, "script time limit exceeded");
+        let mod_err = js.eval_module(base, "export const a = 1;", &HashMap::new()).unwrap_err();
+        assert_eq!(mod_err, "script time limit exceeded");
+        assert_eq!(js.ctx.deadline, expired);
+
+        js.ctx.deadline = None;
+        js.set_exec_budget_ms(20);
+        let t0 = Instant::now();
+        let loop_err = js.eval("while (true) {}").unwrap_err();
+        assert_eq!(loop_err, "script time limit exceeded");
+        assert!(t0.elapsed() < Duration::from_millis(500));
     }
 }

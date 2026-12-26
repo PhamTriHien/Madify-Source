@@ -1,12 +1,42 @@
 //! Pembungkus tipis GDI/GDI+ untuk menggambar antarmuka tanpa HTML.
 use crate::lang::rtl;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{COLORREF, POINT, RECT};
+use windows::Win32::Foundation::{COLORREF, POINT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus::*;
-use windows::Win32::System::Com::IStream;
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
+    WICBitmapInterpolationModeFant, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, IStream, CLSCTX_INPROC_SERVER,
+    COINIT_MULTITHREADED,
+};
 use windows::Win32::UI::Shell::SHCreateMemStream;
+
+const MAX_WEB_IMG_DIM: u32 = 2048;
+const MAX_DECODE_PIXELS: u64 = 16_777_216;
+const MAX_SOURCE_PIXELS: u64 = 268_435_456;
+const PIXEL_FORMAT_32BPP_PARGB: i32 =
+    11 | (32 << 8) | PixelFormatAlpha as i32 | PixelFormatPAlpha as i32 | PixelFormatGDI as i32;
+
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub struct DecodedWebImage {
+    pub w: u32,
+    pub h: u32,
+    pub pbgra: Vec<u8>,
+}
 
 pub fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
     RECT { left: x, top: y, right: x + w, bottom: y + h }
@@ -40,13 +70,88 @@ impl Image {
     pub fn from_bytes(raw: &[u8]) -> Option<Self> {
         Self::from_stream(&unsafe { SHCreateMemStream(Some(raw)) }?)
     }
+    pub fn from_pbgra(w: u32, h: u32, pbgra: &[u8]) -> Option<Self> {
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let pixels = u64::from(w).checked_mul(u64::from(h))?;
+        if pixels > MAX_DECODE_PIXELS {
+            return None;
+        }
+        let expected_len = usize::try_from(pixels.checked_mul(4)?).ok()?;
+        if pbgra.len() != expected_len {
+            return None;
+        }
+        let iw = i32::try_from(w).ok()?;
+        let ih = i32::try_from(h).ok()?;
+        let row_bytes = (w as usize).checked_mul(4)?;
+        let mut bmp: *mut GpBitmap = null_mut();
+        unsafe {
+            let st = GdipCreateBitmapFromScan0(
+                iw,
+                ih,
+                0,
+                PIXEL_FORMAT_32BPP_PARGB,
+                None,
+                &mut bmp,
+            );
+            if st != Status(0) || bmp.is_null() {
+                if !bmp.is_null() {
+                    GdipDisposeImage(bmp as _);
+                }
+                return None;
+            }
+            let lock_rect = Rect { X: 0, Y: 0, Width: iw, Height: ih };
+            let mut data = BitmapData::default();
+            let lock_st = GdipBitmapLockBits(
+                bmp,
+                &lock_rect,
+                ImageLockModeWrite.0 as u32,
+                PIXEL_FORMAT_32BPP_PARGB,
+                &mut data,
+            );
+            if lock_st != Status(0) || data.Scan0.is_null() {
+                if lock_st == Status(0) {
+                    GdipBitmapUnlockBits(bmp, &mut data);
+                }
+                GdipDisposeImage(bmp as _);
+                return None;
+            }
+            let copied = if data.Stride.unsigned_abs() as usize >= row_bytes {
+                let mut ok = true;
+                for row in 0..(h as usize) {
+                    let Some(row_off) = isize::try_from(row)
+                        .ok()
+                        .and_then(|r| r.checked_mul(data.Stride as isize))
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    let src = pbgra.as_ptr().add(row * row_bytes);
+                    let dst = (data.Scan0 as *mut u8).offset(row_off);
+                    std::ptr::copy_nonoverlapping(src, dst, row_bytes);
+                }
+                ok
+            } else {
+                false
+            };
+            let unlock_st = GdipBitmapUnlockBits(bmp, &mut data);
+            if !copied || unlock_st != Status(0) {
+                GdipDisposeImage(bmp as _);
+                return None;
+            }
+            Some(Self(bmp, black(bmp)))
+        }
+    }
     #[allow(dead_code)]
     pub fn from_web_bytes(raw: &[u8], content_type: &str) -> Option<Self> {
         if is_svg_payload(raw, content_type) {
             return from_svg_scaled(raw, 1.0);
         }
-        Self::from_bytes(raw)
-            .or_else(|| crate::icon::to_png(raw).and_then(|png| Self::from_bytes(&png)))
+        Self::from_bytes(raw).or_else(|| {
+            let (w, h, pbgra) = decode_wic_bgra(raw, MAX_WEB_IMG_DIM)?;
+            Self::from_pbgra(w, h, &pbgra)
+        })
     }
     pub fn is_black(&self) -> bool {
         self.1
@@ -583,6 +688,102 @@ impl Drop for Canvas {
     }
 }
 
+pub fn decode_wic_bgra(raw: &[u8], max_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
+    if raw.is_empty() || u32::try_from(raw.len()).is_err() {
+        return None;
+    }
+    let cap = if max_dim == 0 { MAX_WEB_IMG_DIM } else { max_dim };
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _com = if hr == S_OK || hr == S_FALSE {
+        ComGuard(true)
+    } else if hr == RPC_E_CHANGED_MODE {
+        ComGuard(false)
+    } else {
+        return None;
+    };
+    decode_wic_bgra_inner(raw, cap)
+}
+
+fn decode_wic_bgra_inner(raw: &[u8], max_dim: u32) -> Option<(u32, u32, Vec<u8>)> {
+    unsafe {
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(raw).ok()?;
+        let dec = wic
+            .CreateDecoderFromStream(&stream, null(), WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = dec.GetFrame(0).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let src_pixels = u64::from(w).checked_mul(u64::from(h))?;
+        if src_pixels > MAX_SOURCE_PIXELS {
+            return None;
+        }
+        let (nw, nh) = if w > max_dim || h > max_dim {
+            let big = u64::from(w.max(h));
+            let c = u64::from(max_dim);
+            let sw = ((u64::from(w) * c + big / 2) / big).max(1) as u32;
+            let sh = ((u64::from(h) * c + big / 2) / big).max(1) as u32;
+            (sw.min(max_dim), sh.min(max_dim))
+        } else {
+            (w, h)
+        };
+        let out_pixels = u64::from(nw).checked_mul(u64::from(nh))?;
+        if nw == 0 || nh == 0 || out_pixels > MAX_DECODE_PIXELS {
+            return None;
+        }
+        let stride = nw.checked_mul(4)?;
+        let byte_len = usize::try_from(u64::from(stride).checked_mul(u64::from(nh))?).ok()?;
+        let mut src: IWICBitmapSource =
+            WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame).ok()?;
+        if nw != w || nh != h {
+            let scaler = wic.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(&src, nw, nh, WICBitmapInterpolationModeFant)
+                .ok()?;
+            src = scaler.into();
+        }
+        let mut buf = vec![0u8; byte_len];
+        src.CopyPixels(null(), stride, &mut buf).ok()?;
+        Some((nw, nh, buf))
+    }
+}
+
+#[allow(dead_code)]
+fn u32_bgra_to_bytes(pixels: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pixels.len() * 4);
+    for &px in pixels {
+        out.extend_from_slice(&px.to_ne_bytes());
+    }
+    out
+}
+
+pub fn decode_web_bytes_bg(raw: &[u8]) -> Option<DecodedWebImage> {
+    if raw.is_empty() {
+        return None;
+    }
+    if is_svg_payload(raw, "") {
+        let xml = String::from_utf8_lossy(raw);
+        let (w, h) = parse_svg_intrinsic_size(&xml);
+        let (rw, rh, pixels) = crate::web::os_d2d::rasterize_svg(&xml, w, h)?;
+        let expected = usize::try_from(u64::from(rw).checked_mul(u64::from(rh))?).ok()?;
+        if pixels.len() != expected {
+            return None;
+        }
+        return Some(DecodedWebImage {
+            w: rw,
+            h: rh,
+            pbgra: u32_bgra_to_bytes(&pixels),
+        });
+    }
+    let (w, h, pbgra) = decode_wic_bgra(raw, MAX_WEB_IMG_DIM)?;
+    Some(DecodedWebImage { w, h, pbgra })
+}
+
 pub fn is_svg_payload(raw: &[u8], content_type: &str) -> bool {
     if content_type.to_ascii_lowercase().contains("svg") {
         return true;
@@ -789,5 +990,108 @@ mod tests {
         let svg = r##"<svg width="あ" height="10"><rect width="10" height="10" fill="red"/></svg>"##;
         assert_eq!(parse_svg_intrinsic_size(svg), (16, 16));
         let _ = Image::from_web_bytes(svg.as_bytes(), "image/svg+xml");
+    }
+
+    fn make_solid_vp8l_webp(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(16);
+        payload.push(0x2F);
+        let alpha_bit = u32::from(a < 255);
+        let hdr = (w - 1) | ((h - 1) << 14) | (alpha_bit << 28);
+        payload.extend_from_slice(&hdr.to_le_bytes());
+        let mut bits: u64 = 0;
+        let mut nbits: u32 = 0;
+        let mut put = |val: u64, n: u32, out: &mut Vec<u8>| {
+            bits |= val << nbits;
+            nbits += n;
+            while nbits >= 8 {
+                out.push((bits & 0xFF) as u8);
+                bits >>= 8;
+                nbits -= 8;
+            }
+        };
+        put(0, 3, &mut payload);
+        for ch in [g, r, b, a] {
+            put(0b101, 3, &mut payload);
+            put(u64::from(ch), 8, &mut payload);
+        }
+        put(0b0001, 4, &mut payload);
+        if nbits > 0 {
+            payload.push((bits & 0xFF) as u8);
+        }
+        let chunk_size = payload.len() as u32;
+        let pad = chunk_size & 1;
+        let riff_size = 4 + 8 + chunk_size + pad;
+        let mut out = Vec::with_capacity((8 + riff_size) as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(b"VP8L");
+        out.extend_from_slice(&chunk_size.to_le_bytes());
+        out.extend_from_slice(&payload);
+        if pad == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    #[test]
+    fn wic_webp_full_resolution_and_from_pbgra_round_trip() {
+        startup();
+        let webp = make_solid_vp8l_webp(200, 120, 0xFF, 0x00, 0x00, 0xFF);
+        let (w, h, pbgra) = decode_wic_bgra(&webp, 2048).expect("wic decoded webp");
+        assert_eq!((w, h), (200, 120));
+        assert_eq!(pbgra.len(), 200 * 120 * 4);
+        let center = (60 * 200 + 100) * 4;
+        assert_eq!(&pbgra[center..center + 4], &[0x00, 0x00, 0xFF, 0xFF]);
+
+        let img = Image::from_pbgra(w, h, &pbgra).expect("from_pbgra created bitmap");
+        drop(pbgra);
+        assert_eq!(img.size(), (200, 120));
+        assert!(!img.is_black());
+        let mut px = 0u32;
+        unsafe { GdipBitmapGetPixel(img.0, 100, 60, &mut px) };
+        assert_eq!(px, 0xFFFF_0000);
+
+        let (sw, sh, scaled) = decode_wic_bgra(&webp, 100).expect("wic scaled webp");
+        assert_eq!((sw, sh), (100, 60));
+        assert_eq!(scaled.len(), 100 * 60 * 4);
+
+        let web_img = Image::from_web_bytes(&webp, "image/webp").expect("webp via from_web_bytes");
+        assert_eq!(web_img.size(), (200, 120));
+
+        assert!(decode_wic_bgra(b"", 2048).is_none());
+        assert!(decode_wic_bgra(b"not an image", 2048).is_none());
+        assert!(Image::from_pbgra(0, 10, &[]).is_none());
+        assert!(Image::from_pbgra(10, 10, &[0u8; 4]).is_none());
+        assert!(Image::from_pbgra(5000, 5000, &[]).is_none());
+    }
+
+    #[test]
+    fn decode_web_bytes_bg_worker_thread_webp_and_svg() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<DecodedWebImage>();
+        startup();
+
+        let webp = make_solid_vp8l_webp(200, 120, 0x80, 0x40, 0x20, 0x80);
+        let decoded_webp = std::thread::spawn(move || decode_web_bytes_bg(&webp))
+            .join()
+            .expect("worker join")
+            .expect("bg decoded webp");
+        assert_eq!((decoded_webp.w, decoded_webp.h), (200, 120));
+        let center = (60 * 200 + 100) * 4;
+        assert_eq!(&decoded_webp.pbgra[center..center + 4], &[0x10, 0x20, 0x40, 0x80]);
+        let webp_img = Image::from_pbgra(decoded_webp.w, decoded_webp.h, &decoded_webp.pbgra)
+            .expect("webp from_pbgra");
+        assert_eq!(webp_img.size(), (200, 120));
+
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80"><rect width="120" height="80" fill="#00ff00"/></svg>"##.to_vec();
+        let decoded_svg = std::thread::spawn(move || decode_web_bytes_bg(&svg))
+            .join()
+            .expect("worker join")
+            .expect("bg decoded svg");
+        assert_eq!((decoded_svg.w, decoded_svg.h), (120, 80));
+        let svg_img = Image::from_pbgra(decoded_svg.w, decoded_svg.h, &decoded_svg.pbgra)
+            .expect("svg from_pbgra");
+        assert_eq!(svg_img.size(), (120, 80));
     }
 }

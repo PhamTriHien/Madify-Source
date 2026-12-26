@@ -1,12 +1,13 @@
 use crate::app::{key_to_cmd, main_hwnd_raw, post, post_cross, CrossEv, Ev, ExtEv, WM_ENGINE};
-use crate::gfx::{Canvas, Image, Surface};
+use crate::gfx::{decode_web_bytes_bg, Canvas, DecodedWebImage, Image, Surface};
 use crate::web::css::{self, BackgroundImage, CssSheet, CursorKind, FontFaceRule};
 use crate::web::dom::{Document, NodeId, SelectedFile};
 use crate::web::ext_runtime::{format_context_menu_title, BgLoadSpec, ExtRuntime, FrameSnap, HostCmd};
 use crate::web::html;
 use crate::web::js::{
-    extract_module_imports, JsEngine, JsVal, LayoutBridge, MediaStateSnapshot, MouseEvInit,
-    OriginStorage, OutAction, OutExtMsg, OutMediaCmd, OutWsCmd, PromiseHandle, RuntimeMsgResult,
+    extract_module_imports, parse_import_map, resolve_import_specifier, JsEngine, JsVal,
+    LayoutBridge, MediaStateSnapshot, MouseEvInit, OriginStorage, OutAction, OutExtMsg,
+    OutMediaCmd, OutWsCmd, PromiseHandle, RuntimeMsgResult,
 };
 use crate::web::layout::{
     self, extract_selected_text_2d_scrolled, find_scrollable_at, find_text_matches_ext, hit_test,
@@ -91,6 +92,11 @@ pub use crate::web::net::DlOp;
 pub const TIMER_LOOP_ID: usize = 6;
 const TIMER_MEASURE_BASE: usize = 100;
 const TIMER_MEASURE_SLOTS: usize = 16;
+const TICK_ENGINE_BUDGET_MS: u64 = 24;
+const PAGE_JS_EXEC_BUDGET_MS: u64 = 150;
+const MAX_PAGE_STYLESHEETS: usize = 64;
+const MAX_SUBFRAME_STYLESHEETS: usize = 24;
+const MAX_PAGE_MODULES: usize = 96;
 
 thread_local! {
     pub static ADBLOCK: Cell<bool> = const { Cell::new(true) };
@@ -289,6 +295,7 @@ pub struct EngineEnv {
     next_reply_id: Cell<u64>,
     port_owners: RefCell<HashMap<u64, ((String, String), Option<u64>, bool)>>,
     port_initiators: RefCell<HashMap<u64, ((String, String), Option<u64>, bool)>>,
+    pending_net_events: RefCell<VecDeque<NetEvent>>,
     net_rx: RefCell<mpsc::Receiver<NetEvent>>,
     net_tx: mpsc::Sender<NetEvent>,
 }
@@ -307,7 +314,15 @@ enum JsTarget {
 
 enum NetEvent {
     PageLoaded { tab_id: u64, seq: u64, url: String, result: Result<HttpResponse, net::NetErr> },
-    CssLoaded { tab_id: u64, seq: u64, req_url: String, base_url: String, css: String, ok: bool },
+    CssLoaded {
+        tab_id: u64,
+        seq: u64,
+        req_url: String,
+        base_url: String,
+        sheet: Option<Box<CssSheet>>,
+        byte_len: usize,
+        ok: bool,
+    },
     FontLoaded {
         tab_id: u64,
         seq: u64,
@@ -318,12 +333,43 @@ enum NetEvent {
         bytes: Vec<u8>,
         fallback_urls: Vec<String>,
     },
-    ImgLoaded { tab_id: u64, seq: u64, src: String, ct: String, bytes: Vec<u8>, ok: bool },
+    ImgLoaded {
+        tab_id: u64,
+        seq: u64,
+        src: String,
+        ct: String,
+        decoded: Option<DecodedWebImage>,
+        bytes: Vec<u8>,
+        byte_len: usize,
+        ok: bool,
+    },
     ScriptLoaded { tab_id: u64, seq: u64, url: String, code: String, is_module: bool, ok: bool },
-    ModuleDepLoaded { tab_id: u64, seq: u64, url: String, code: Result<String, String> },
+    ModuleDepLoaded {
+        tab_id: u64,
+        seq: u64,
+        url: String,
+        code: Result<String, String>,
+        imports: Vec<String>,
+    },
     IframeLoaded { tab_id: u64, seq: u64, node: NodeId, url: String, html: String, ok: bool },
-    IframeCssLoaded { tab_id: u64, seq: u64, node: NodeId, base_url: String, css: String, ok: bool },
-    IframeImgLoaded { tab_id: u64, seq: u64, node: NodeId, src: String, resolved: String, ct: String, bytes: Vec<u8>, ok: bool },
+    IframeCssLoaded {
+        tab_id: u64,
+        seq: u64,
+        node: NodeId,
+        sheet: Option<Box<CssSheet>>,
+        ok: bool,
+    },
+    IframeImgLoaded {
+        tab_id: u64,
+        seq: u64,
+        node: NodeId,
+        src: String,
+        resolved: String,
+        ct: String,
+        decoded: Option<DecodedWebImage>,
+        bytes: Vec<u8>,
+        ok: bool,
+    },
     IframeScriptLoaded { tab_id: u64, seq: u64, node: NodeId, code: String, ok: bool },
     JsFetchDone { target: JsTarget, seq: u64, fetch_id: u64, result: Result<HttpResponse, net::NetErr> },
     SubresourceMedia { tab_id: u64, seq: u64, resp: HttpResponse },
@@ -343,41 +389,181 @@ enum NetEvent {
     WebRequestBlocking { event: String, details: Value, reply_tx: mpsc::SyncSender<Option<Value>> },
 }
 
+struct EvalSlice {
+    deadline: Instant,
+    done: usize,
+    max_evals: usize,
+    yielded: bool,
+}
+
+fn is_url_like_module_spec(s: &str) -> bool {
+    s.starts_with('/') || s.starts_with("./") || s.starts_with("../")
+}
+
+fn mark_unique_hwnd(list: &mut Vec<isize>, hwnd_raw: isize) {
+    if !list.contains(&hwnd_raw) {
+        list.push(hwnd_raw);
+    }
+}
+
+fn collect_doc_import_maps(doc: &Document, base_url: Option<&str>, modules: &mut ModuleGraph) {
+    for id in doc.iter_elements(doc.root) {
+        let Some(e) = doc.elem(id) else { continue };
+        if e.tag != "script" || e.get_attr("src").is_some() {
+            continue;
+        }
+        if e.get_attr("type").unwrap_or("").trim().eq_ignore_ascii_case("importmap") {
+            let json_src = doc.text_content(id);
+            if !json_src.trim().is_empty() {
+                modules.add_import_map_json(&json_src, base_url);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct ModuleGraph {
     entries: Vec<String>,
     sources: HashMap<String, String>,
+    loaded: HashSet<String>,
+    imports: HashMap<String, Vec<String>>,
+    import_map: HashMap<String, String>,
     requested: HashSet<String>,
+    in_flight: HashSet<String>,
     failed: HashSet<String>,
     namespaces: HashMap<String, JsVal>,
     dyn_waiters: HashMap<String, Vec<crate::web::js::PromiseHandle>>,
+    has_deferred_evals: bool,
 }
 
 impl ModuleGraph {
+    fn add_import_map_json(&mut self, json_src: &str, doc_base_url: Option<&str>) {
+        let parsed = parse_import_map(json_src);
+        let base = doc_base_url.and_then(ParsedUrl::parse);
+        for (spec, target) in parsed {
+            let norm_spec = if is_url_like_module_spec(&spec) {
+                base.as_ref().and_then(|b| b.resolve(&spec)).map(|u| u.raw).unwrap_or(spec)
+            } else {
+                spec
+            };
+            let resolved_target = if let Some(ref b) = base {
+                b.resolve(&target).map(|u| u.raw).unwrap_or(target)
+            } else {
+                target
+            };
+            if norm_spec.ends_with('/') && !resolved_target.ends_with('/') {
+                continue;
+            }
+            self.import_map.entry(norm_spec).or_insert(resolved_target);
+        }
+    }
+
+    fn resolve_specifier(&self, spec: &str, base_url: &str) -> Option<String> {
+        resolve_import_specifier(spec, &self.import_map, base_url)
+    }
+
     fn register_source(&mut self, url: String, code: String) -> Vec<String> {
+        let imports = extract_module_imports(&code).unwrap_or_default();
+        self.register_source_with_imports(url, code, imports)
+    }
+
+    fn has_url(&self, url: &str) -> bool {
+        self.loaded.contains(url) || self.sources.contains_key(url) || self.namespaces.contains_key(url)
+    }
+
+    fn known_count(&self) -> usize {
+        self.in_flight.len()
+            + self.loaded.len()
+            + self.failed.iter().filter(|u| !self.loaded.contains(*u)).count()
+    }
+
+    fn try_start_fetch(&mut self, url: &str, max_modules: usize) -> bool {
+        if self.has_url(url) || self.failed.contains(url) || self.in_flight.contains(url) {
+            return false;
+        }
+        self.requested.insert(url.to_string());
+        if self.known_count() >= max_modules {
+            self.failed.insert(url.to_string());
+            return false;
+        }
+        self.in_flight.insert(url.to_string());
+        true
+    }
+
+    fn mark_failed(&mut self, url: String) {
+        self.in_flight.remove(&url);
+        self.sources.remove(&url);
+        self.imports.remove(&url);
+        self.failed.insert(url);
+    }
+
+    fn register_source_with_imports(&mut self, url: String, code: String, imports: Vec<String>) -> Vec<String> {
+        self.in_flight.remove(&url);
+        self.loaded.insert(url.clone());
         let mut to_fetch = Vec::new();
-        if let Ok(imports) = extract_module_imports(&code) {
-            let base = ParsedUrl::parse(&url);
-            for spec in imports {
-                let resolved = base.as_ref().and_then(|b| b.resolve(&spec)).map(|u| u.raw).unwrap_or(spec);
-                if !self.sources.contains_key(&resolved) && self.requested.insert(resolved.clone()) {
+        for spec in &imports {
+            if let Some(resolved) = self.resolve_specifier(spec, &url) {
+                if !self.has_url(&resolved) && !self.failed.contains(&resolved) && self.requested.insert(resolved.clone()) {
                     to_fetch.push(resolved);
                 }
             }
         }
-        self.sources.insert(url, code);
+        if !self.namespaces.contains_key(&url) && !self.failed.contains(&url) {
+            self.imports.insert(url.clone(), imports);
+            self.sources.insert(url, code);
+        }
         to_fetch
     }
 
+    fn build_eval_deps(&self, url: &str) -> HashMap<String, JsVal> {
+        let mut deps = HashMap::new();
+        let base = ParsedUrl::parse(url);
+        if let Some(imports) = self.imports.get(url) {
+            for spec in imports {
+                if let Some(mapped) = self.resolve_specifier(spec, url) {
+                    if let Some(ns) = self.namespaces.get(&mapped) {
+                        deps.insert(mapped, ns.clone());
+                        deps.insert(spec.clone(), ns.clone());
+                        if let Some(naive) = base.as_ref().and_then(|b| b.resolve(spec)).map(|u| u.raw) {
+                            deps.insert(naive, ns.clone());
+                        }
+                    }
+                }
+            }
+        }
+        deps
+    }
+
     fn eval_ready(&mut self, js: &mut JsEngine) {
+        let _ = self.eval_ready_inner(js, None);
+    }
+
+    fn eval_ready_sliced(&mut self, js: &mut JsEngine, budget: Duration, max_evals: usize) -> bool {
+        let slice = EvalSlice {
+            deadline: Instant::now() + budget,
+            done: 0,
+            max_evals: max_evals.max(1),
+            yielded: false,
+        };
+        self.eval_ready_inner(js, Some(slice))
+    }
+
+    fn eval_ready_inner(&mut self, js: &mut JsEngine, mut slice: Option<EvalSlice>) -> bool {
+        self.has_deferred_evals = false;
         let entries = self.entries.clone();
         let mut visiting = HashSet::new();
         for e in entries {
-            self.eval_one(&e, js, &mut visiting);
+            if slice.as_ref().is_some_and(|sl| sl.yielded) {
+                break;
+            }
+            self.eval_one_budgeted(&e, js, &mut visiting, &mut slice);
         }
         let waiters: Vec<String> = self.dyn_waiters.keys().cloned().collect();
         for url in waiters {
-            if self.eval_one(&url, js, &mut visiting) {
+            if slice.as_ref().is_some_and(|sl| sl.yielded) {
+                break;
+            }
+            if self.eval_one_budgeted(&url, js, &mut visiting, &mut slice) {
                 if let (Some(list), Some(ns)) = (self.dyn_waiters.remove(&url), self.namespaces.get(&url).cloned()) {
                     for p in list { js.resolve_module_import(p, Ok(ns.clone())); }
                 }
@@ -387,26 +573,75 @@ impl ModuleGraph {
                 }
             }
         }
+        let yielded = slice.is_some_and(|sl| sl.yielded);
+        self.has_deferred_evals = yielded;
+        yielded
     }
 
-    fn eval_one(&mut self, url: &str, js: &mut JsEngine, visiting: &mut HashSet<String>) -> bool {
+    fn eval_one_budgeted(
+        &mut self,
+        url: &str,
+        js: &mut JsEngine,
+        visiting: &mut HashSet<String>,
+        budget: &mut Option<EvalSlice>,
+    ) -> bool {
         if self.namespaces.contains_key(url) { return true; }
         if self.failed.contains(url) { return false; }
         if visiting.contains(url) { return true; }
-        let Some(code) = self.sources.get(url).cloned() else { return false };
-        visiting.insert(url.to_string());
-        let deps_ok = if let Ok(imports) = extract_module_imports(&code) {
-            let base = ParsedUrl::parse(url);
-            let mut all_ok = true;
-            for spec in imports {
-                let resolved = base.as_ref().and_then(|b| b.resolve(&spec)).map(|u| u.raw).unwrap_or(spec);
-                if !self.eval_one(&resolved, js, visiting) { all_ok = false; }
+        if !self.sources.contains_key(url) { return false; }
+        if let Some(sl) = budget.as_mut() {
+            if sl.done > 0 && (sl.done >= sl.max_evals || Instant::now() >= sl.deadline) {
+                sl.yielded = true;
+                return false;
             }
-            all_ok
-        } else { true };
+        }
+        visiting.insert(url.to_string());
+        let mut all_ok = true;
+        let mut perm_failed = false;
+        if let Some(imports) = self.imports.get(url).cloned() {
+            for spec in &imports {
+                let Some(resolved) = self.resolve_specifier(spec, url) else {
+                    all_ok = false;
+                    perm_failed = true;
+                    continue;
+                };
+                if !self.eval_one_budgeted(&resolved, js, visiting, budget) {
+                    all_ok = false;
+                    if self.failed.contains(&resolved) {
+                        perm_failed = true;
+                    }
+                    if budget.as_ref().is_some_and(|sl| sl.yielded) {
+                        break;
+                    }
+                }
+            }
+        }
         visiting.remove(url);
-        if !deps_ok { return false; }
-        if let Ok(ns) = js.eval_module(url, &code, &self.namespaces) {
+        if !all_ok {
+            if perm_failed {
+                self.mark_failed(url.to_string());
+            }
+            return false;
+        }
+        if let Some(sl) = budget.as_mut() {
+            if sl.done > 0 && (sl.done >= sl.max_evals || Instant::now() >= sl.deadline) {
+                sl.yielded = true;
+                return false;
+            }
+        }
+        let Some(code) = self.sources.remove(url) else { return false };
+        let eval_res = if self.import_map.is_empty() {
+            js.eval_module(url, &code, &self.namespaces)
+        } else {
+            let deps = self.build_eval_deps(url);
+            js.eval_module(url, &code, &deps)
+        };
+        drop(code);
+        self.imports.remove(url);
+        if let Some(sl) = budget.as_mut() {
+            sl.done += 1;
+        }
+        if let Ok(ns) = eval_res {
             self.namespaces.insert(url.to_string(), ns);
             true
         } else {
@@ -416,13 +651,15 @@ impl ModuleGraph {
     }
 
     fn all_settled(&self) -> bool {
-        self.entries
-            .iter()
-            .all(|u| self.sources.contains_key(u) || self.failed.contains(u))
+        !self.has_deferred_evals
+            && self
+                .entries
+                .iter()
+                .all(|u| self.has_url(u) || self.failed.contains(u))
             && self
                 .requested
                 .iter()
-                .all(|u| self.sources.contains_key(u) || self.failed.contains(u))
+                .all(|u| self.has_url(u) || self.failed.contains(u))
     }
 }
 
@@ -1508,6 +1745,7 @@ pub fn create_env(dir: &Path, dns: &str, _grab: &str, _lean: bool, private: bool
         next_reply_id: Cell::new(1),
         port_owners: RefCell::new(HashMap::new()),
         port_initiators: RefCell::new(HashMap::new()),
+        pending_net_events: RefCell::new(VecDeque::new()),
         net_rx: RefCell::new(net_rx),
         net_tx,
     });
@@ -1647,9 +1885,9 @@ struct PageState {
     ws_txs: HashMap<u64, mpsc::Sender<WsOut>>,
     doc: Rc<RefCell<Document>>,
     raw_html: String,
-    sheets: Vec<(Option<(String, String)>, CssSheet)>,
-    loaded_css: HashMap<String, CssSheet>,
-    inline_sheet_cache: HashMap<(NodeId, u64), CssSheet>,
+    sheets: Vec<(Option<(String, String)>, Rc<CssSheet>)>,
+    loaded_css: HashMap<String, Rc<CssSheet>>,
+    inline_sheet_cache: HashMap<(NodeId, u64), Rc<CssSheet>>,
     last_style_sig: u64,
     layout: Option<LayoutBox>,
     total_w: f32,
@@ -2036,28 +2274,28 @@ impl PageState {
             return;
         }
         self.last_style_sig = sig;
-        let ext_sheets: Vec<(Option<(String, String)>, CssSheet)> = self
+        let ext_sheets: Vec<(Option<(String, String)>, Rc<CssSheet>)> = self
             .sheets
             .drain(..)
             .filter(|(owner, _)| matches!(owner, Some((o, _)) if o != "__page__"))
             .collect();
-        let mut ordered: Vec<(Option<(String, String)>, CssSheet)> = Vec::new();
+        let mut ordered: Vec<(Option<(String, String)>, Rc<CssSheet>)> = Vec::new();
         let mut active_inline_keys: HashSet<(NodeId, u64)> = HashSet::new();
         let mut visited_urls: HashSet<String> = HashSet::new();
-        let mut to_queue: Vec<CssSheet> = Vec::new();
+        let mut to_queue: Vec<Rc<CssSheet>> = Vec::new();
         for entry in entries {
             match entry {
                 StyleEntry::Inline(nid, th, css_txt) => {
                     active_inline_keys.insert((nid, th));
-                    let sheet = self
-                        .inline_sheet_cache
-                        .entry((nid, th))
-                        .or_insert_with(|| {
-                            let sh = css::parse_css_with_base(&css_txt, Some(base_str.clone()));
-                            to_queue.push(sh.clone());
-                            sh
-                        })
-                        .clone();
+                    let sheet = Rc::clone(
+                        self.inline_sheet_cache
+                            .entry((nid, th))
+                            .or_insert_with(|| {
+                                let sh = Rc::new(css::parse_css_with_base(&css_txt, Some(base_str.clone())));
+                                to_queue.push(Rc::clone(&sh));
+                                sh
+                            }),
+                    );
                     if !sheet.imports.is_empty() {
                         let imp_base = sheet.base_url.as_deref().unwrap_or(&base_str);
                         if let Some(ib) = ParsedUrl::parse(imp_base) {
@@ -2085,8 +2323,8 @@ impl PageState {
         self.sheets = ordered;
         let seq = self.nav_seq;
         for sh in &to_queue {
-            self.queue_sheet_imports(seq, sh);
-            self.queue_sheet_fonts(seq, sh);
+            self.queue_sheet_imports(seq, sh.as_ref());
+            self.queue_sheet_fonts(seq, sh.as_ref());
         }
     }
 
@@ -2095,10 +2333,11 @@ impl PageState {
         self.sync_dynamic_inline_styles();
         let base_str = self.base_url_override.clone().unwrap_or_else(|| self.url.clone());
         let base = ParsedUrl::parse(&base_str);
-        let (title, css_urls, new_scripts) = {
+        let (title, css_urls, new_import_maps, new_scripts) = {
             let d = self.doc.borrow();
             let t = d.title();
             let css = base.as_ref().map(|b| d.stylesheet_urls(b)).unwrap_or_default();
+            let mut import_maps = Vec::new();
             let mut scripts = Vec::new();
             for id in d.iter_elements(d.root) {
                 let Some(e) = d.elem(id) else { continue };
@@ -2106,6 +2345,15 @@ impl PageState {
                     continue;
                 }
                 let kind = e.get_attr("type").unwrap_or("").trim().to_ascii_lowercase();
+                if kind == "importmap" {
+                    if e.get_attr("src").is_none() {
+                        let json_src = d.text_content(id);
+                        if !json_src.trim().is_empty() {
+                            import_maps.push((id, json_src));
+                        }
+                    }
+                    continue;
+                }
                 if !kind.is_empty() && kind != "module" && !matches!(kind.as_str(), "text/javascript" | "application/javascript") {
                     continue;
                 }
@@ -2119,7 +2367,7 @@ impl PageState {
                     }
                 }
             }
-            (t, css, scripts)
+            (t, css, import_maps, scripts)
         };
         if !title.is_empty() && title != self.last_title {
             self.last_title = title.clone();
@@ -2132,12 +2380,19 @@ impl PageState {
         }
         self.queue_doc_images(seq);
         self.sync_iframes(seq);
+        for (id, json_src) in new_import_maps {
+            self.seen_scripts.insert(id);
+            self.modules.add_import_map_json(&json_src, Some(&base_str));
+        }
         for (id, src_opt, code, is_module) in new_scripts {
             self.seen_scripts.insert(id);
             if let Some(remote_url) = src_opt {
                 if is_module {
                     self.modules.entries.push(remote_url.clone());
-                    if self.modules.requested.insert(remote_url.clone()) {
+                    if !self.modules.has_url(&remote_url)
+                        && !self.modules.failed.contains(&remote_url)
+                        && self.modules.requested.insert(remote_url.clone())
+                    {
                         self.spawn_module_fetch(seq, remote_url);
                     }
                 } else {
@@ -2148,8 +2403,13 @@ impl PageState {
                 self.modules.entries.push(mod_url.clone());
                 let deps = self.modules.register_source(mod_url, code);
                 for dep in deps { self.spawn_module_fetch(seq, dep); }
-                let s = &mut *self;
-                s.modules.eval_ready(&mut s.js);
+                let more_mods = {
+                    let s = &mut *self;
+                    s.modules.eval_ready_sliced(&mut s.js, Duration::from_millis(TICK_ENGINE_BUDGET_MS), 2)
+                };
+                if more_mods {
+                    wake_engine();
+                }
             } else {
                 let _ = self.js.eval(&code);
             }
@@ -2418,7 +2678,15 @@ impl PageState {
             Some(sf_ss.clone()),
             false,
         );
-        configure_js(&mut js, sf_jar.clone(), sf_ls.clone(), None, None, ADBLOCK.get());
+        configure_js(
+            &mut js,
+            sf_jar.clone(),
+            sf_ls.clone(),
+            None,
+            None,
+            ADBLOCK.get(),
+            Some(PAGE_JS_EXEC_BUDGET_MS),
+        );
         js.set_caller_tab_id(Some(self.tab_id));
         js.set_subframe(true);
         if sandbox.opaque_origin() {
@@ -2623,24 +2891,33 @@ impl PageState {
             );
             let ev = match res {
                 Ok(resp) if resp.status < 400 => match kind {
-                    "stylesheet" => NetEvent::IframeCssLoaded {
-                        tab_id,
-                        seq,
-                        node,
-                        base_url: resp.final_url.clone(),
-                        css: resp.text(),
-                        ok: true,
-                    },
-                    "image" => NetEvent::IframeImgLoaded {
-                        tab_id,
-                        seq,
-                        node,
-                        src: orig_key,
-                        resolved: resp.final_url,
-                        ct: resp.content_type.to_ascii_lowercase(),
-                        bytes: resp.body,
-                        ok: true,
-                    },
+                    "stylesheet" => {
+                        let css_text = resp.text();
+                        let sheet = (!css_text.is_empty())
+                            .then(|| Box::new(css::parse_css_with_base(&css_text, Some(resp.final_url))));
+                        NetEvent::IframeCssLoaded {
+                            tab_id,
+                            seq,
+                            node,
+                            sheet,
+                            ok: true,
+                        }
+                    }
+                    "image" => {
+                        let decoded = decode_web_bytes_bg(&resp.body);
+                        let bytes = if decoded.is_some() { Vec::new() } else { resp.body };
+                        NetEvent::IframeImgLoaded {
+                            tab_id,
+                            seq,
+                            node,
+                            src: orig_key,
+                            resolved: resp.final_url,
+                            ct: resp.content_type.to_ascii_lowercase(),
+                            decoded,
+                            bytes,
+                            ok: true,
+                        }
+                    }
                     "script" => NetEvent::IframeScriptLoaded {
                         tab_id,
                         seq,
@@ -2651,8 +2928,18 @@ impl PageState {
                     _ => return,
                 },
                 _ => match kind {
-                    "stylesheet" => NetEvent::IframeCssLoaded { tab_id, seq, node, base_url: url, css: String::new(), ok: false },
-                    "image" => NetEvent::IframeImgLoaded { tab_id, seq, node, src: orig_key, resolved: url, ct: String::new(), bytes: Vec::new(), ok: false },
+                    "stylesheet" => NetEvent::IframeCssLoaded { tab_id, seq, node, sheet: None, ok: false },
+                    "image" => NetEvent::IframeImgLoaded {
+                        tab_id,
+                        seq,
+                        node,
+                        src: orig_key,
+                        resolved: url,
+                        ct: String::new(),
+                        decoded: None,
+                        bytes: Vec::new(),
+                        ok: false,
+                    },
                     "script" => NetEvent::IframeScriptLoaded { tab_id, seq, node, code: String::new(), ok: false },
                     _ => return,
                 },
@@ -2697,7 +2984,7 @@ impl PageState {
                 }
                 (c, imgs, scripts)
             };
-            for u in css_urls.into_iter().take(8) {
+            for u in css_urls.into_iter().take(MAX_SUBFRAME_STYLESHEETS) {
                 if sf.requested_css.insert(u.clone()) {
                     css_list.push(u);
                 }
@@ -2823,7 +3110,7 @@ impl PageState {
                     false,
                 )
             };
-            configure_js(&mut e, jar, ls, None, None, adblock);
+            configure_js(&mut e, jar, ls, None, None, adblock, Some(PAGE_JS_EXEC_BUDGET_MS));
             e.set_caller_tab_id(Some(tab_id));
             e.set_subframe(true);
             if opaque {
@@ -3399,7 +3686,7 @@ impl PageState {
                     false,
                 )
             };
-            configure_js(&mut eng, jar, ls, Some(lb), Some(ms_rc), adblock);
+            configure_js(&mut eng, jar, ls, Some(lb), Some(ms_rc), adblock, Some(PAGE_JS_EXEC_BUDGET_MS));
             eng.set_shared_mutation_pump(true);
             eng.set_caller_tab_id(Some(tab_id));
             eng.set_ready_state(ready_state);
@@ -3882,68 +4169,80 @@ impl PageState {
         let inv_scale = 1.0 / scale;
         let eff_vw = (self.vw.max(1) as f32 * inv_scale).max(1.0);
         let eff_vh = (self.vh.max(1) as f32 * inv_scale).max(1.0);
-        let plain_sheets: Vec<CssSheet> = self.sheets.iter().map(|(_, s)| s.clone()).collect();
+        drop(self.layout.take());
+        {
+            let mut lb = self.layout_bridge.borrow_mut();
+            lb.styles = Vec::new();
+            lb.pseudo_before = HashMap::new();
+            lb.pseudo_after = HashMap::new();
+            lb.node_rects = HashMap::new();
+            lb.box_scrolls = HashMap::new();
+        }
         let doc_ref = self.doc.borrow();
         let layout_ver = doc_ref.mutation_ver;
-        let styles = css::compute_styles_ext(
-            &doc_ref,
-            &plain_sheets,
-            self.dark,
-            eff_vw,
-            eff_vh,
-            self.hovered,
-            self.focused,
-            self.active,
-        );
-        let pseudos = css::compute_pseudo_styles_ext(
-            &doc_ref,
-            &plain_sheets,
-            self.dark,
-            eff_vw,
-            eff_vh,
-            self.hovered,
-            self.focused,
-            self.active,
-            &styles,
-        );
-        let mut img_sizes: HashMap<String, (u32, u32)> = self
-            .images
-            .iter()
-            .map(|(k, img)| {
-                let (w, h) = img.size();
-                let svg_s = self.svg_scales.get(k).copied().filter(|s| *s > 1.0);
-                let (lw, lh) = if let Some(s) = svg_s {
-                    ((w.max(1) as f32 / s).round().max(1.0) as u32, (h.max(1) as f32 / s).round().max(1.0) as u32)
-                } else {
-                    (w.max(1) as u32, h.max(1) as u32)
-                };
-                (k.clone(), (lw, lh))
-            })
-            .collect();
-        if scale > 1.0 {
-            for id in doc_ref.iter_elements(doc_ref.root) {
-                let Some(e) = doc_ref.elem(id) else { continue };
-                if e.tag != "img" { continue; }
-                let Some((src_hi, d_hi)) = doc_ref.effective_img_src_with_density(id, scale) else { continue };
-                let Some((src_1, d_1)) = doc_ref.effective_img_src_with_density(id, 1.0) else { continue };
-                if src_hi != src_1 && d_hi > d_1.max(1.0) {
-                    if let (Some(img_hi), Some(img_1)) = (self.images.get(&src_hi), self.images.get(&src_1)) {
-                        if Rc::ptr_eq(img_hi, img_1) {
-                            let (w, h) = img_hi.size();
-                            let ratio = d_1.max(1.0) / d_hi;
-                            img_sizes.insert(
-                                src_1,
-                                (
-                                    (w.max(1) as f32 * ratio).round().max(1.0) as u32,
-                                    (h.max(1) as f32 * ratio).round().max(1.0) as u32,
-                                ),
-                            );
+        let (styles, pseudos) = {
+            let sheet_refs: Vec<&CssSheet> = self.sheets.iter().map(|(_, s)| s.as_ref()).collect();
+            let styles = css::compute_styles_refs(
+                &doc_ref,
+                &sheet_refs,
+                self.dark,
+                eff_vw,
+                eff_vh,
+                self.hovered,
+                self.focused,
+                self.active,
+            );
+            let pseudos = css::compute_pseudo_styles_refs(
+                &doc_ref,
+                &sheet_refs,
+                self.dark,
+                eff_vw,
+                eff_vh,
+                self.hovered,
+                self.focused,
+                self.active,
+                &styles,
+            );
+            (styles, pseudos)
+        };
+        let (root, total_h) = {
+            let mut img_sizes: HashMap<String, (u32, u32)> = self
+                .images
+                .iter()
+                .map(|(k, img)| {
+                    let (w, h) = img.size();
+                    let svg_s = self.svg_scales.get(k).copied().filter(|s| *s > 1.0);
+                    let (lw, lh) = if let Some(s) = svg_s {
+                        ((w.max(1) as f32 / s).round().max(1.0) as u32, (h.max(1) as f32 / s).round().max(1.0) as u32)
+                    } else {
+                        (w.max(1) as u32, h.max(1) as u32)
+                    };
+                    (k.clone(), (lw, lh))
+                })
+                .collect();
+            if scale > 1.0 {
+                for id in doc_ref.iter_elements(doc_ref.root) {
+                    let Some(e) = doc_ref.elem(id) else { continue };
+                    if e.tag != "img" { continue; }
+                    let Some((src_hi, d_hi)) = doc_ref.effective_img_src_with_density(id, scale) else { continue };
+                    let Some((src_1, d_1)) = doc_ref.effective_img_src_with_density(id, 1.0) else { continue };
+                    if src_hi != src_1 && d_hi > d_1.max(1.0) {
+                        if let (Some(img_hi), Some(img_1)) = (self.images.get(&src_hi), self.images.get(&src_1)) {
+                            if Rc::ptr_eq(img_hi, img_1) {
+                                let (w, h) = img_hi.size();
+                                let ratio = d_1.max(1.0) / d_hi;
+                                img_sizes.insert(
+                                    src_1,
+                                    (
+                                        (w.max(1) as f32 * ratio).round().max(1.0) as u32,
+                                        (h.max(1) as f32 * ratio).round().max(1.0) as u32,
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
             }
-        }
-        let (root, total_h) = {
             let metrics = self.fonts.metrics();
             layout::build_layout_ext(
                 &doc_ref,
@@ -4019,6 +4318,7 @@ impl PageState {
         self.sync_bridge_scroll();
         self.sync_media_bounds();
         self.queue_bg_image_urls(self.nav_seq, &bg_urls);
+        drop(bg_urls);
         self.flush_observers_and_outputs();
         if self.doc.borrow().mutation_ver != layout_ver && !self.in_observer_flush {
             self.in_observer_flush = true;
@@ -4215,13 +4515,25 @@ impl PageState {
             }
             for (spec, prom) in out.dyn_imps {
                 let base_str = self.base_url_override.as_deref().unwrap_or(&self.url);
-                let resolved = ParsedUrl::parse(base_str).and_then(|b| b.resolve(&spec)).map(|u| u.raw).unwrap_or(spec);
-                self.modules.dyn_waiters.entry(resolved.clone()).or_default().push(prom);
-                if !self.modules.sources.contains_key(&resolved) && self.modules.requested.insert(resolved.clone()) {
-                    self.spawn_module_fetch(seq, resolved);
+                if let Some(resolved) = self.modules.resolve_specifier(&spec, base_str) {
+                    self.modules.dyn_waiters.entry(resolved.clone()).or_default().push(prom);
+                    if !self.modules.has_url(&resolved)
+                        && !self.modules.failed.contains(&resolved)
+                        && self.modules.requested.insert(resolved.clone())
+                    {
+                        self.spawn_module_fetch(seq, resolved);
+                    }
+                } else {
+                    self.js.resolve_module_import(prom, Err(format!("Failed to resolve module specifier '{spec}'")));
                 }
             }
-            { let s = &mut *self; s.modules.eval_ready(&mut s.js); }
+            let more_mods = {
+                let s = &mut *self;
+                s.modules.eval_ready_sliced(&mut s.js, Duration::from_millis(TICK_ENGINE_BUDGET_MS), 2)
+            };
+            if more_mods {
+                wake_engine();
+            }
             actions.extend(out.actions);
             if nav_req.is_none() { nav_req = out.nav; }
 
@@ -4241,7 +4553,7 @@ impl PageState {
                         for (spec, prom) in wo.dyn_imps {
                             let resolved = ext_base.as_ref().and_then(|b| b.resolve(&spec)).map(|u| u.raw).unwrap_or(spec);
                             mg.dyn_waiters.entry(resolved.clone()).or_default().push(prom);
-                            if !mg.sources.contains_key(&resolved) && mg.requested.insert(resolved.clone()) {
+                            if !mg.has_url(&resolved) && !mg.failed.contains(&resolved) && mg.requested.insert(resolved.clone()) {
                                 let mut q = vec![resolved];
                                 while let Some(dep_url) = q.pop() {
                                     let loaded = ParsedUrl::parse(&dep_url)
@@ -4579,7 +4891,7 @@ impl PageState {
         self.sheets.retain(|(owner, _)| !matches!(owner, Some((o, k)) if o == "__madify__" && k == "__adclean__"));
         if ADBLOCK.get() {
             let host = ParsedUrl::parse(&self.url).map(|u| u.host).unwrap_or_default();
-            let sheet = css::parse_css(&adclean_css(&host));
+            let sheet = Rc::new(css::parse_css(&adclean_css(&host)));
             self.sheets.push((Some(("__madify__".into(), "__adclean__".into())), sheet));
         }
     }
@@ -4669,11 +4981,12 @@ impl PageState {
         }
         let base_str = self.base_url_override.as_deref().unwrap_or(&self.url);
         let base = ParsedUrl::parse(base_str);
-        if let Some(res) = base.as_ref().and_then(|b| b.resolve(raw_key)).map(|u| u.raw) {
+        let resolved_key = base.as_ref().and_then(|b| b.resolve(raw_key)).map(|u| u.raw);
+        if let Some(ref res) = resolved_key {
             if let Some(s) = svg_scale {
                 self.svg_scales.entry(res.clone()).or_insert(s);
             }
-            self.images.entry(res).or_insert_with(|| rc_img.clone());
+            self.images.entry(res.clone()).or_insert_with(|| rc_img.clone());
         }
         let matched = self.matching_img_nodes(raw_key);
         let aliases: Vec<String> = {
@@ -4692,11 +5005,28 @@ impl PageState {
             }
             out
         };
-        for alias in aliases {
+        for alias in &aliases {
             if let Some(s) = svg_scale {
                 self.svg_scales.entry(alias.clone()).or_insert(s);
             }
-            self.images.entry(alias).or_insert_with(|| rc_img.clone());
+            self.images.entry(alias.clone()).or_insert_with(|| rc_img.clone());
+        }
+        let (iw, ih) = rc_img.size();
+        let (lw, lh) = if let Some(s) = svg_scale.filter(|&s| s > 1.0) {
+            ((iw.max(0) as f32 / s).round() as i32, (ih.max(0) as f32 / s).round() as i32)
+        } else {
+            (iw.max(0), ih.max(0))
+        };
+        let mut lb = self.layout_bridge.borrow_mut();
+        lb.image_sizes.insert(raw_key.to_string(), (lw, lh));
+        lb.image_bitmaps.insert(raw_key.to_string(), Rc::clone(&rc_img));
+        if let Some(ref res) = resolved_key {
+            lb.image_sizes.entry(res.clone()).or_insert((lw, lh));
+            lb.image_bitmaps.entry(res.clone()).or_insert_with(|| Rc::clone(&rc_img));
+        }
+        for alias in aliases {
+            lb.image_sizes.entry(alias.clone()).or_insert((lw, lh));
+            lb.image_bitmaps.entry(alias).or_insert_with(|| Rc::clone(&rc_img));
         }
         matched
     }
@@ -5070,8 +5400,8 @@ impl PageState {
         let matched = self.env.ext.scripts_for_url(&self.url, phase);
         for ms in matched {
             for c in ms.css {
-                let sheet = css::parse_css_with_base(&c, Some(format!("chrome-extension://{}/", ms.ext_id)));
-                self.queue_sheet_fonts(self.nav_seq, &sheet);
+                let sheet = Rc::new(css::parse_css_with_base(&c, Some(format!("chrome-extension://{}/", ms.ext_id))));
+                self.queue_sheet_fonts(self.nav_seq, sheet.as_ref());
                 self.sheets.push((Some((ms.ext_id.clone(), "__manifest__".into())), sheet));
             }
             if ms.js.is_empty() { continue; }
@@ -5084,7 +5414,10 @@ impl PageState {
         }
     }
 
-    fn spawn_module_fetch(&self, seq: u64, url: String) {
+    fn spawn_module_fetch(&mut self, seq: u64, url: String) {
+        if !self.modules.try_start_fetch(&url, MAX_PAGE_MODULES) {
+            return;
+        }
         let tx = self.env.net_tx.clone();
         let jar = self.jar.clone();
         let ext = if self.private { None } else { Some(self.env.ext.clone()) };
@@ -5109,7 +5442,14 @@ impl PageState {
             )
             .map(|r| if r.status < 400 { Ok(r.text()) } else { Err(format!("HTTP {}", r.status)) })
             .unwrap_or_else(|e| Err(format!("net error {}", e.code)));
-            let _ = tx.send(NetEvent::ModuleDepLoaded { tab_id, seq, url, code: res });
+            let (code, imports) = match res {
+                Ok(src) => {
+                    let imps = extract_module_imports(&src).unwrap_or_default();
+                    (Ok(src), imps)
+                }
+                Err(e) => (Err(e), Vec::new()),
+            };
+            let _ = tx.send(NetEvent::ModuleDepLoaded { tab_id, seq, url, code, imports });
             wake_engine();
         });
     }
@@ -5347,6 +5687,10 @@ impl PageState {
         self.requested_fonts.clear();
         self.ext_worlds.clear();
         self.modules = ModuleGraph::default();
+        {
+            let doc_base = self.base_url_override.as_deref().unwrap_or(&self.url);
+            collect_doc_import_maps(&self.doc.borrow(), Some(doc_base), &mut self.modules);
+        }
         self.pending_scripts.clear();
         self.waiting_script = None;
         self.defer_scripts.clear();
@@ -5377,6 +5721,7 @@ impl PageState {
             Some(self.layout_bridge.clone()),
             Some(self.media_states.clone()),
             ADBLOCK.get(),
+            Some(PAGE_JS_EXEC_BUDGET_MS),
         );
         js.set_shared_mutation_pump(true);
         js.set_caller_tab_id(Some(self.tab_id));
@@ -5397,7 +5742,10 @@ impl PageState {
             if tag.is_module {
                 if let Some(remote_url) = tag.src {
                     self.modules.entries.push(remote_url.clone());
-                    if self.modules.requested.insert(remote_url.clone()) {
+                    if !self.modules.has_url(&remote_url)
+                        && !self.modules.failed.contains(&remote_url)
+                        && self.modules.requested.insert(remote_url.clone())
+                    {
                         self.spawn_module_fetch(seq, remote_url);
                     }
                 } else {
@@ -5420,7 +5768,9 @@ impl PageState {
             }
         }
         let _ = self.pump_scripts();
-        self.modules.eval_ready(&mut self.js);
+        if self.modules.eval_ready_sliced(&mut self.js, Duration::from_millis(TICK_ENGINE_BUDGET_MS), 2) {
+            wake_engine();
+        }
         self.maybe_finish_document_ready();
         self.flush_js_all();
         if is_chrome_web_store(&self.url) {
@@ -5440,7 +5790,7 @@ impl PageState {
         self.scroll_to_hash(&cur_url);
         post(Ev::Loaded(self.tab_id, true, 0));
 
-        for css_url in ext_css.into_iter().take(12) {
+        for css_url in ext_css.into_iter().take(MAX_PAGE_STYLESHEETS) {
             if self.requested_css.insert(css_url.clone()) {
                 self.spawn_subresource(seq, css_url, "stylesheet", String::new());
             }
@@ -5495,8 +5845,25 @@ impl PageState {
             let Ok(resp) = res else {
                 let fail_ev = match kind {
                     "script" => Some(NetEvent::ScriptLoaded { tab_id, seq, url, code: String::new(), is_module: false, ok: false }),
-                    "image" => Some(NetEvent::ImgLoaded { tab_id, seq, src: orig_key, ct: String::new(), bytes: Vec::new(), ok: false }),
-                    "stylesheet" => Some(NetEvent::CssLoaded { tab_id, seq, req_url: url.clone(), base_url: url, css: String::new(), ok: false }),
+                    "image" => Some(NetEvent::ImgLoaded {
+                        tab_id,
+                        seq,
+                        src: orig_key,
+                        ct: String::new(),
+                        decoded: None,
+                        bytes: Vec::new(),
+                        byte_len: 0,
+                        ok: false,
+                    }),
+                    "stylesheet" => Some(NetEvent::CssLoaded {
+                        tab_id,
+                        seq,
+                        req_url: url.clone(),
+                        base_url: url,
+                        sheet: None,
+                        byte_len: 0,
+                        ok: false,
+                    }),
                     "favicon" => Some(NetEvent::FaviconLoaded { tab_id, seq, url, bytes: Vec::new(), ct: String::new() }),
                     _ => None,
                 };
@@ -5509,8 +5876,25 @@ impl PageState {
             if resp.status >= 400 {
                 let fail_ev = match kind {
                     "script" => Some(NetEvent::ScriptLoaded { tab_id, seq, url, code: String::new(), is_module: false, ok: false }),
-                    "image" => Some(NetEvent::ImgLoaded { tab_id, seq, src: orig_key, ct: String::new(), bytes: Vec::new(), ok: false }),
-                    "stylesheet" => Some(NetEvent::CssLoaded { tab_id, seq, req_url: url.clone(), base_url: resp.final_url, css: String::new(), ok: false }),
+                    "image" => Some(NetEvent::ImgLoaded {
+                        tab_id,
+                        seq,
+                        src: orig_key,
+                        ct: String::new(),
+                        decoded: None,
+                        bytes: Vec::new(),
+                        byte_len: 0,
+                        ok: false,
+                    }),
+                    "stylesheet" => Some(NetEvent::CssLoaded {
+                        tab_id,
+                        seq,
+                        req_url: url.clone(),
+                        base_url: resp.final_url,
+                        sheet: None,
+                        byte_len: 0,
+                        ok: false,
+                    }),
                     "favicon" => Some(NetEvent::FaviconLoaded { tab_id, seq, url: resp.final_url, bytes: Vec::new(), ct: String::new() }),
                     _ => None,
                 };
@@ -5529,9 +5913,34 @@ impl PageState {
             let ev = match kind {
                 "stylesheet" => {
                     let u = resp.final_url.clone();
-                    NetEvent::CssLoaded { tab_id, seq, req_url: url, base_url: u, css: resp.text(), ok: true }
+                    let css_text = resp.text();
+                    let byte_len = css_text.len();
+                    let parsed_sheet = css::parse_css_with_base(&css_text, Some(u.clone()));
+                    NetEvent::CssLoaded {
+                        tab_id,
+                        seq,
+                        req_url: url,
+                        base_url: u,
+                        sheet: Some(Box::new(parsed_sheet)),
+                        byte_len,
+                        ok: true,
+                    }
                 }
-                "image" => NetEvent::ImgLoaded { tab_id, seq, src: orig_key, ct, bytes: resp.body, ok: true },
+                "image" => {
+                    let byte_len = resp.body.len();
+                    let decoded = decode_web_bytes_bg(&resp.body);
+                    let bytes = if decoded.is_some() { Vec::new() } else { resp.body };
+                    NetEvent::ImgLoaded {
+                        tab_id,
+                        seq,
+                        src: orig_key,
+                        ct,
+                        decoded,
+                        bytes,
+                        byte_len,
+                        ok: true,
+                    }
+                }
                 "script" => NetEvent::ScriptLoaded { tab_id, seq, url, code: resp.text(), is_module: false, ok: true },
                 "favicon" => NetEvent::FaviconLoaded { tab_id, seq, url: resp.final_url, bytes: resp.body, ct },
                 _ => return,
@@ -5739,9 +6148,9 @@ impl PageState {
 
 fn push_css_with_imports(
     url: &str,
-    loaded: &HashMap<String, CssSheet>,
+    loaded: &HashMap<String, Rc<CssSheet>>,
     visited: &mut HashSet<String>,
-    out: &mut Vec<(Option<(String, String)>, CssSheet)>,
+    out: &mut Vec<(Option<(String, String)>, Rc<CssSheet>)>,
 ) {
     if !visited.insert(url.to_string()) {
         return;
@@ -5757,7 +6166,7 @@ fn push_css_with_imports(
             }
         }
     }
-    out.push((Some(("__page__".into(), "__link__".into())), sheet.clone()));
+    out.push((Some(("__page__".into(), "__link__".into())), Rc::clone(sheet)));
 }
 
 fn pick_font_urls(ff: &FontFaceRule, base: &ParsedUrl) -> Vec<String> {
@@ -5822,11 +6231,13 @@ fn configure_js(
     lb: Option<Rc<RefCell<LayoutBridge>>>,
     media_states: Option<Rc<RefCell<HashMap<NodeId, MediaStateSnapshot>>>>,
     adblock: bool,
+    exec_budget_ms: Option<u64>,
 ) {
     eng.set_cookie_jar(jar);
     eng.set_local_storage(ls);
     if let Some(b) = lb { eng.set_layout_bridge(b); }
     if let Some(m) = media_states { eng.set_media_states(m); }
+    if let Some(ms) = exec_budget_ms { eng.set_exec_budget_ms(ms); }
     eng.ctx.adblock = adblock;
 }
 
@@ -6191,7 +6602,7 @@ fn flush_bg_outputs(env: &Env, eid: &str, out: EngineOutputs) {
                 for (spec, prom) in out.dyn_imps {
                     let resolved = base.as_ref().and_then(|b| b.resolve(&spec)).map(|u| u.raw).unwrap_or(spec);
                     mg.dyn_waiters.entry(resolved.clone()).or_default().push(prom);
-                    if !mg.sources.contains_key(&resolved) && mg.requested.insert(resolved.clone()) {
+                    if !mg.has_url(&resolved) && !mg.failed.contains(&resolved) && mg.requested.insert(resolved.clone()) {
                         let mut queue = vec![resolved];
                         while let Some(dep_url) = queue.pop() {
                             let loaded = ParsedUrl::parse(&dep_url)
@@ -6268,7 +6679,7 @@ fn flush_offscreen_outputs(env: &Env, eid: &str, out: EngineOutputs) {
                 for (spec, prom) in out.dyn_imps {
                     let resolved = base.as_ref().and_then(|b| b.resolve(&spec)).map(|u| u.raw).unwrap_or(spec);
                     mg.dyn_waiters.entry(resolved.clone()).or_default().push(prom);
-                    if !mg.sources.contains_key(&resolved) && mg.requested.insert(resolved.clone()) {
+                    if !mg.has_url(&resolved) && !mg.failed.contains(&resolved) && mg.requested.insert(resolved.clone()) {
                         let mut queue = vec![resolved];
                         while let Some(dep_url) = queue.pop() {
                             let loaded = ParsedUrl::parse(&dep_url)
@@ -6377,6 +6788,7 @@ pub fn create_offscreen_env(env: &Env, ext_id: String, url: String, reply_id: u6
         None,
         None,
         GLOBAL_ADBLOCK.load(Ordering::Relaxed),
+        None,
     );
     eng.set_ready_state("loading");
     let mut mg = ModuleGraph::default();
@@ -8741,6 +9153,7 @@ fn start_bg_worker(
         None,
         None,
         GLOBAL_ADBLOCK.load(Ordering::Relaxed),
+        None,
     );
     let mut mg = ModuleGraph::default();
     let mut used_modules = false;
@@ -8844,6 +9257,7 @@ pub fn shutdown() {
             env.pending_async_replies.borrow_mut().clear();
             env.port_owners.borrow_mut().clear();
             env.port_initiators.borrow_mut().clear();
+            env.pending_net_events.borrow_mut().clear();
         }
         *e.borrow_mut() = None;
     });
@@ -8920,194 +9334,280 @@ pub fn tick_engine() {
         }
     }
     let Some(env) = ACTIVE_ENV.with(|e| e.borrow().clone()) else { return };
-    let events: Vec<NetEvent> = {
-        let rx = env.net_rx.borrow();
-        let mut list = Vec::new();
-        while let Ok(ev) = rx.try_recv() { list.push(ev); }
-        list
-    };
-    if !events.is_empty() {
-        let pages: Vec<Rc<RefCell<PageState>>> = PAGES.with(|map| map.borrow().values().cloned().collect());
-        for ev in events {
-            match ev {
-                NetEvent::PageLoaded { tab_id, seq, url, result } => {
-                    if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
-                        if let Ok(mut st) = p.try_borrow_mut() {
-                            st.on_page_loaded(seq, url, result);
-                        }
+    let tick_start = Instant::now();
+    let tick_budget = Duration::from_millis(TICK_ENGINE_BUDGET_MS);
+    let mut processed_events = 0usize;
+    let mut has_more_work = false;
+    let mut dirty_relayout_hwnds: Vec<isize> = Vec::new();
+    let mut dirty_hash_hwnds: Vec<isize> = Vec::new();
+    let mut pages_cache: Option<Vec<Rc<RefCell<PageState>>>> = None;
+
+    loop {
+        let next_ev = {
+            let from_pending = env.pending_net_events.borrow_mut().pop_front();
+            from_pending.or_else(|| env.net_rx.borrow().try_recv().ok())
+        };
+        let Some(ev) = next_ev else { break };
+        if processed_events > 0 && tick_start.elapsed() >= tick_budget {
+            env.pending_net_events.borrow_mut().push_front(ev);
+            has_more_work = true;
+            break;
+        }
+        processed_events += 1;
+        let pages = pages_cache.get_or_insert_with(|| {
+            PAGES.with(|map| map.borrow().values().cloned().collect())
+        });
+        match ev {
+            NetEvent::PageLoaded { tab_id, seq, url, result } => {
+                if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                    if let Ok(mut st) = p.try_borrow_mut() {
+                        st.on_page_loaded(seq, url, result);
+                        let h = st.hwnd.0 as isize;
+                        dirty_relayout_hwnds.retain(|&x| x != h);
+                        dirty_hash_hwnds.retain(|&x| x != h);
                     }
                 }
-                NetEvent::CssLoaded { tab_id, seq, req_url, base_url, css, ok } => {
-                    if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
-                        if let Ok(mut st) = p.try_borrow_mut() {
-                            if st.nav_seq == seq {
-                                st.record_net_log(if ok { 200 } else { 0 }, &base_url, css.len());
-                                if ok {
-                                    let sheet = css::parse_css_with_base(&css, Some(base_url.clone()));
-                                    st.queue_sheet_imports(seq, &sheet);
-                                    st.queue_sheet_fonts(seq, &sheet);
-                                    st.loaded_css.insert(req_url.clone(), sheet.clone());
+            }
+            NetEvent::CssLoaded { tab_id, seq, req_url, base_url, sheet, byte_len, ok } => {
+                if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                    if let Ok(mut st) = p.try_borrow_mut() {
+                        if st.nav_seq == seq {
+                            st.record_net_log(if ok { 200 } else { 0 }, &base_url, byte_len);
+                            if ok {
+                                if let Some(boxed_sheet) = sheet {
+                                    let sheet = Rc::new(*boxed_sheet);
+                                    st.queue_sheet_imports(seq, sheet.as_ref());
+                                    st.queue_sheet_fonts(seq, sheet.as_ref());
                                     if base_url != req_url {
+                                        st.loaded_css.insert(req_url.clone(), Rc::clone(&sheet));
                                         st.loaded_css.insert(base_url, sheet);
+                                    } else {
+                                        st.loaded_css.insert(req_url.clone(), sheet);
                                     }
                                     st.last_style_sig = 0;
-                                    st.relayout();
-                                    if let Some(frag) = st.pending_hash.clone() {
-                                        let hash_url = format!("#{frag}");
-                                        st.scroll_to_hash(&hash_url);
+                                    mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
+                                    if st.pending_hash.is_some() {
+                                        mark_unique_hwnd(&mut dirty_hash_hwnds, st.hwnd.0 as isize);
                                     }
                                 }
-                                st.dispatch_subresource_ev("link", "href", &req_url, if ok { "load" } else { "error" });
+                            }
+                            st.dispatch_subresource_ev("link", "href", &req_url, if ok { "load" } else { "error" });
+                            st.flush_js_all();
+                            if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                                mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
+                            }
+                        }
+                    }
+                }
+            }
+            NetEvent::FontLoaded { tab_id, seq, family, weight, italic, unicode_range, bytes, fallback_urls } => {
+                if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                    if let Ok(mut st) = p.try_borrow_mut() {
+                        if st.nav_seq == seq {
+                            if st.fonts.webfonts.register_ext(&family, weight, italic, unicode_range.as_deref(), &bytes).is_ok() {
+                                st.fonts.clear_hfonts();
+                                mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
+                            } else if !fallback_urls.is_empty() {
+                                st.spawn_font_fetch(seq, family, weight, italic, unicode_range, fallback_urls);
+                            }
+                        }
+                    }
+                }
+            }
+            NetEvent::ImgLoaded { tab_id, seq, src, ct, decoded, bytes, byte_len, ok } => {
+                if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                    if let Ok(mut st) = p.try_borrow_mut() {
+                        if st.nav_seq == seq {
+                            st.record_net_log(if ok { 200 } else { 0 }, &src, byte_len);
+                            let (img_opt, svg_s) = if let Some(d) = decoded {
+                                (Image::from_pbgra(d.w, d.h, &d.pbgra), None)
+                            } else if ok && !bytes.is_empty() {
+                                let scale = st.effective_scale();
+                                decode_web_image(&bytes, &ct, scale)
+                            } else {
+                                (None, None)
+                            };
+                            if let Some(img) = img_opt {
+                                let matched = st.register_decoded_img_with_svg_scale(&src, img, svg_s);
+                                mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
+                                for nid in matched {
+                                    st.js.dispatch_event(nid, "load");
+                                }
                                 st.flush_js_all();
                                 if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                                    st.relayout();
+                                    mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
                                 }
-                            }
-                        }
-                    }
-                }
-                NetEvent::FontLoaded { tab_id, seq, family, weight, italic, unicode_range, bytes, fallback_urls } => {
-                    if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
-                        if let Ok(mut st) = p.try_borrow_mut() {
-                            if st.nav_seq == seq {
-                                if st.fonts.webfonts.register_ext(&family, weight, italic, unicode_range.as_deref(), &bytes).is_ok() {
-                                    st.fonts.clear_hfonts();
-                                    st.relayout();
-                                } else if !fallback_urls.is_empty() {
-                                    st.spawn_font_fetch(seq, family, weight, italic, unicode_range, fallback_urls);
-                                }
-                            }
-                        }
-                    }
-                }
-                NetEvent::ImgLoaded { tab_id, seq, src, ct, bytes, ok } => {
-                    if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
-                        if let Ok(mut st) = p.try_borrow_mut() {
-                            if st.nav_seq == seq {
-                                st.record_net_log(if ok { 200 } else { 0 }, &src, bytes.len());
-                                let scale = st.effective_scale();
-                                let (decoded, svg_s) = if ok && !bytes.is_empty() {
-                                    decode_web_image(&bytes, &ct, scale)
-                                } else {
-                                    (None, None)
-                                };
-                                if let Some(img) = decoded {
-                                    let matched = st.register_decoded_img_with_svg_scale(&src, img, svg_s);
-                                    st.relayout();
+                            } else {
+                                let matched = st.matching_img_nodes(&src);
+                                if !matched.is_empty() {
                                     for nid in matched {
-                                        st.js.dispatch_event(nid, "load");
+                                        st.js.dispatch_event(nid, "error");
                                     }
                                     st.flush_js_all();
                                     if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                                        st.relayout();
-                                    }
-                                } else {
-                                    let matched = st.matching_img_nodes(&src);
-                                    if !matched.is_empty() {
-                                        for nid in matched {
-                                            st.js.dispatch_event(nid, "error");
-                                        }
-                                        st.flush_js_all();
-                                        if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                                            st.relayout();
-                                        }
+                                        mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
                                     }
                                 }
                             }
                         }
                     }
                 }
-                NetEvent::ScriptLoaded { tab_id, seq, url, code, is_module, ok } => {
-                    if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
-                        if let Ok(mut st) = p.try_borrow_mut() {
-                            if st.nav_seq == seq {
-                                st.record_net_log(if ok { 200 } else { 0 }, &url, code.len());
-                                if is_module {
-                                    let deps = st.modules.register_source(url.clone(), code);
-                                    for dep in deps { st.spawn_module_fetch(seq, dep); }
+            }
+            NetEvent::ScriptLoaded { tab_id, seq, url, code, is_module, ok } => {
+                if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                    if let Ok(mut st) = p.try_borrow_mut() {
+                        if st.nav_seq == seq {
+                            st.record_net_log(if ok { 200 } else { 0 }, &url, code.len());
+                            if is_module {
+                                let deps = st.modules.register_source(url.clone(), code);
+                                for dep in deps { st.spawn_module_fetch(seq, dep); }
+                                if !st.modules.has_deferred_evals {
+                                    let rem = tick_budget.saturating_sub(tick_start.elapsed());
                                     let s = &mut *st;
-                                    s.modules.eval_ready(&mut s.js);
+                                    if s.modules.eval_ready_sliced(&mut s.js, rem.max(Duration::from_millis(1)), 2) {
+                                        has_more_work = true;
+                                    }
                                 } else {
-                                    if ok && !code.is_empty() {
-                                        let _ = st.js.eval(&code);
-                                    }
-                                    if st.waiting_script.as_deref() == Some(url.as_str()) {
-                                        st.waiting_script = None;
-                                        let _ = st.pump_scripts();
-                                    }
+                                    has_more_work = true;
                                 }
-                                st.dispatch_subresource_ev("script", "src", &url, if ok { "load" } else { "error" });
-                                st.maybe_finish_document_ready();
-                                st.flush_js_all();
-                                if is_chrome_web_store(&st.url) {
-                                    scrub_chrome_web_store(&mut st.doc.borrow_mut());
+                            } else {
+                                if ok && !code.is_empty() {
+                                    let _ = st.js.eval(&code);
                                 }
+                                if st.waiting_script.as_deref() == Some(url.as_str()) {
+                                    st.waiting_script = None;
+                                    let _ = st.pump_scripts();
+                                }
+                            }
+                            st.dispatch_subresource_ev("script", "src", &url, if ok { "load" } else { "error" });
+                            st.maybe_finish_document_ready();
+                            st.flush_js_all();
+                            if is_chrome_web_store(&st.url) {
+                                scrub_chrome_web_store(&mut st.doc.borrow_mut());
+                            }
+                            st.emit_media_dom();
+                            mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
+                            st.maybe_translate_dynamic_nodes();
+                        }
+                    }
+                }
+            }
+            NetEvent::ModuleDepLoaded { tab_id, seq, url, code, imports } => {
+                if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                    if let Ok(mut st) = p.try_borrow_mut() {
+                        if st.nav_seq == seq {
+                            let ok = code.is_ok();
+                            match code {
+                                Ok(src) => {
+                                    st.record_net_log(200, &url, src.len());
+                                    let deps = st.modules.register_source_with_imports(url.clone(), src, imports);
+                                    for dep in deps { st.spawn_module_fetch(seq, dep); }
+                                }
+                                Err(_) => {
+                                    st.record_net_log(0, &url, 0);
+                                    st.modules.mark_failed(url.clone());
+                                }
+                            }
+                            if !st.modules.has_deferred_evals {
+                                let rem = tick_budget.saturating_sub(tick_start.elapsed());
+                                let s = &mut *st;
+                                if s.modules.eval_ready_sliced(&mut s.js, rem.max(Duration::from_millis(1)), 2) {
+                                    has_more_work = true;
+                                }
+                            } else {
+                                has_more_work = true;
+                            }
+                            st.dispatch_subresource_ev("script", "src", &url, if ok { "load" } else { "error" });
+                            st.maybe_finish_document_ready();
+                            st.flush_js_all();
+                            if st.doc.borrow().mutation_ver != st.last_dom_ver {
                                 st.emit_media_dom();
-                                st.relayout();
+                                mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
                                 st.maybe_translate_dynamic_nodes();
                             }
                         }
                     }
                 }
-                NetEvent::ModuleDepLoaded { tab_id, seq, url, code } => {
-                    if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
-                        if let Ok(mut st) = p.try_borrow_mut() {
-                            if st.nav_seq == seq {
-                                let ok = code.is_ok();
-                                match code {
-                                    Ok(src) => {
-                                        st.record_net_log(200, &url, src.len());
-                                        let deps = st.modules.register_source(url.clone(), src);
-                                        for dep in deps { st.spawn_module_fetch(seq, dep); }
-                                    }
-                                    Err(_) => {
-                                        st.record_net_log(0, &url, 0);
-                                        st.modules.failed.insert(url.clone());
-                                    }
-                                }
-                                let s = &mut *st;
-                                s.modules.eval_ready(&mut s.js);
-                                st.dispatch_subresource_ev("script", "src", &url, if ok { "load" } else { "error" });
-                                st.maybe_finish_document_ready();
-                                st.flush_js_all();
-                                if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                                    st.emit_media_dom();
-                                    st.relayout();
-                                    st.maybe_translate_dynamic_nodes();
-                                }
+            }
+            NetEvent::IframeLoaded { tab_id, seq, node, url, html, ok } => {
+                if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                    if let Ok(mut st) = p.try_borrow_mut() {
+                        if st.nav_seq == seq && is_node_attached(&st.doc.borrow(), node) {
+                            st.record_net_log(if ok { 200 } else { 0 }, &url, html.len());
+                            if ok {
+                                st.init_subframe(node, url, html);
+                                st.dispatch_event_all(node, "load");
+                            } else {
+                                st.dispatch_event_all(node, "error");
+                            }
+                            st.flush_js_all();
+                            if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                                mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
+                            } else {
+                                unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
                             }
                         }
                     }
                 }
-                NetEvent::IframeLoaded { tab_id, seq, node, url, html, ok } => {
-                    if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
-                        if let Ok(mut st) = p.try_borrow_mut() {
-                            if st.nav_seq == seq && is_node_attached(&st.doc.borrow(), node) {
-                                st.record_net_log(if ok { 200 } else { 0 }, &url, html.len());
-                                if ok {
-                                    st.init_subframe(node, url, html);
-                                    st.dispatch_event_all(node, "load");
-                                } else {
-                                    st.dispatch_event_all(node, "error");
-                                }
-                                st.flush_js_all();
-                                if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                                    st.relayout();
-                                } else {
-                                    unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
-                                }
+            }
+            NetEvent::IframeCssLoaded { tab_id, seq, node, sheet, ok } => {
+                if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                    if let Ok(mut st) = p.try_borrow_mut() {
+                        if st.nav_seq == seq && ok {
+                            if let (Some(boxed_sheet), Some(sf)) = (sheet, st.subframes.get_mut(&node)) {
+                                let sheet = *boxed_sheet;
+                                sf.ext_sheets.push(sheet.clone());
+                                sf.sheets.push(sheet);
+                                sf.dirty = true;
+                                unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
                             }
                         }
                     }
                 }
-                NetEvent::IframeCssLoaded { tab_id, seq, node, base_url, css, ok } => {
-                    if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
-                        if let Ok(mut st) = p.try_borrow_mut() {
-                            if st.nav_seq == seq && ok && !css.is_empty() {
+            }
+            NetEvent::IframeImgLoaded { tab_id, seq, node, src, resolved, ct, decoded, bytes, ok } => {
+                if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                    if let Ok(mut st) = p.try_borrow_mut() {
+                        if st.nav_seq == seq && ok && (decoded.is_some() || !bytes.is_empty()) {
+                            let scale = st.effective_scale();
+                            let (img_opt, svg_s) = if let Some(d) = decoded {
+                                (Image::from_pbgra(d.w, d.h, &d.pbgra), None)
+                            } else {
+                                decode_web_image(&bytes, &ct, scale)
+                            };
+                            if let Some(img) = img_opt {
                                 if let Some(sf) = st.subframes.get_mut(&node) {
-                                    let sheet = css::parse_css_with_base(&css, Some(base_url));
-                                    sf.ext_sheets.push(sheet.clone());
-                                    sf.sheets.push(sheet);
+                                    let rc_img = Rc::new(img);
+                                    if let Some(s) = svg_s {
+                                        sf.svg_scales.insert(src.clone(), s);
+                                    }
+                                    sf.images.insert(src.clone(), rc_img.clone());
+                                    if !resolved.is_empty() {
+                                        if let Some(s) = svg_s {
+                                            sf.svg_scales.entry(resolved.clone()).or_insert(s);
+                                        }
+                                        sf.images.entry(resolved).or_insert_with(|| rc_img.clone());
+                                    }
+                                    let aliases: Vec<String> = {
+                                        let d = sf.doc.borrow();
+                                        let mut out = Vec::new();
+                                        for id in d.iter_elements(d.root) {
+                                            if d.elem(id).is_some_and(|e| e.tag == "img")
+                                                && (d.effective_img_src_with_density(id, scale).map(|(s, _)| s).as_deref() == Some(src.as_str())
+                                                    || d.get_attr(id, "src") == Some(src.as_str()))
+                                            {
+                                                if let Some(s1) = d.effective_img_src(id, 1.0) { out.push(s1); }
+                                                if let Some(a) = d.get_attr(id, "src") { out.push(a.to_string()); }
+                                            }
+                                        }
+                                        out
+                                    };
+                                    for alias in aliases {
+                                        if let Some(s) = svg_s {
+                                            sf.svg_scales.entry(alias.clone()).or_insert(s);
+                                        }
+                                        sf.images.entry(alias).or_insert_with(|| rc_img.clone());
+                                    }
                                     sf.dirty = true;
                                     unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
                                 }
@@ -9115,73 +9615,111 @@ pub fn tick_engine() {
                         }
                     }
                 }
-                NetEvent::IframeImgLoaded { tab_id, seq, node, src, resolved, ct, bytes, ok } => {
-                    if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
-                        if let Ok(mut st) = p.try_borrow_mut() {
-                            if st.nav_seq == seq && ok && !bytes.is_empty() {
-                                let scale = st.effective_scale();
-                                if let (Some(img), svg_s) = decode_web_image(&bytes, &ct, scale) {
-                                    if let Some(sf) = st.subframes.get_mut(&node) {
-                                        let rc_img = Rc::new(img);
-                                        if let Some(s) = svg_s {
-                                            sf.svg_scales.insert(src.clone(), s);
-                                        }
-                                        sf.images.insert(src.clone(), rc_img.clone());
-                                        if !resolved.is_empty() {
-                                            if let Some(s) = svg_s {
-                                                sf.svg_scales.entry(resolved.clone()).or_insert(s);
-                                            }
-                                            sf.images.entry(resolved).or_insert_with(|| rc_img.clone());
-                                        }
-                                        let aliases: Vec<String> = {
-                                            let d = sf.doc.borrow();
-                                            let mut out = Vec::new();
-                                            for id in d.iter_elements(d.root) {
-                                                if d.elem(id).is_some_and(|e| e.tag == "img")
-                                                    && (d.effective_img_src_with_density(id, scale).map(|(s, _)| s).as_deref() == Some(src.as_str())
-                                                        || d.get_attr(id, "src") == Some(src.as_str()))
-                                                {
-                                                    if let Some(s1) = d.effective_img_src(id, 1.0) { out.push(s1); }
-                                                    if let Some(a) = d.get_attr(id, "src") { out.push(a.to_string()); }
-                                                }
-                                            }
-                                            out
-                                        };
-                                        for alias in aliases {
-                                            if let Some(s) = svg_s {
-                                                sf.svg_scales.entry(alias.clone()).or_insert(s);
-                                            }
-                                            sf.images.entry(alias).or_insert_with(|| rc_img.clone());
-                                        }
-                                        sf.dirty = true;
-                                        unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
-                                    }
+            }
+            NetEvent::IframeScriptLoaded { tab_id, seq, node, code, ok } => {
+                if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                    if let Ok(mut st) = p.try_borrow_mut() {
+                        if st.nav_seq == seq && ok && !code.is_empty() {
+                            let ran = if let Some(sf) = st.subframes.get_mut(&node) {
+                                if sf.sandbox.scripts_allowed() {
+                                    let _ = sf.js.eval(&code);
+                                    sf.dirty = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if ran {
+                                st.queue_subframe_resources(seq, node);
+                                st.flush_subframe_messages(node);
+                                st.flush_js_all();
+                                if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                                    mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
+                                } else {
+                                    unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
                                 }
                             }
                         }
                     }
                 }
-                NetEvent::IframeScriptLoaded { tab_id, seq, node, code, ok } => {
+            }
+            NetEvent::JsFetchDone { target, seq, fetch_id, result } => match target {
+                JsTarget::Page(tab_id) => {
                     if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
                         if let Ok(mut st) = p.try_borrow_mut() {
-                            if st.nav_seq == seq && ok && !code.is_empty() {
-                                let ran = if let Some(sf) = st.subframes.get_mut(&node) {
-                                    if sf.sandbox.scripts_allowed() {
-                                        let _ = sf.js.eval(&code);
-                                        sf.dirty = true;
-                                        true
-                                    } else {
-                                        false
+                            if st.nav_seq == seq {
+                                match &result {
+                                    Ok(resp) => {
+                                        st.record_net_log(resp.status, &resp.final_url, resp.body.len());
+                                        classify_and_post_media(tab_id, resp, &st.url, &st.jar);
                                     }
+                                    Err(e) => {
+                                        let label = format!("fetch-err:{}", e.code);
+                                        st.record_net_log(0, &label, 0);
+                                    }
+                                }
+                                st.js.resolve_fetch(fetch_id, result);
+                                st.flush_js_all();
+                                if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                                    if is_chrome_web_store(&st.url) {
+                                        scrub_chrome_web_store(&mut st.doc.borrow_mut());
+                                    }
+                                    st.emit_media_dom();
+                                    mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
+                                    st.maybe_translate_dynamic_nodes();
+                                }
+                            }
+                        }
+                    }
+                }
+                JsTarget::ContentScript(tab_id, wk) => {
+                    if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                        if let Ok(mut st) = p.try_borrow_mut() {
+                            if st.nav_seq == seq {
+                                if let Ok(ref resp) = result {
+                                    classify_and_post_media(tab_id, resp, &st.url, &st.jar);
+                                }
+                                if let Some(w) = st.ext_worlds.get_mut(&wk) { w.resolve_fetch(fetch_id, result); }
+                                st.flush_js_all();
+                                if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                                    if is_chrome_web_store(&st.url) {
+                                        scrub_chrome_web_store(&mut st.doc.borrow_mut());
+                                    }
+                                    st.emit_media_dom();
+                                    mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
+                                    st.maybe_translate_dynamic_nodes();
+                                }
+                            }
+                        }
+                    }
+                }
+                JsTarget::SubFrame(tab_id, sf_node) => {
+                    if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                        if let Ok(mut st) = p.try_borrow_mut() {
+                            if st.nav_seq == seq {
+                                if let Ok(ref resp) = result {
+                                    if let Some(sf) = st.subframes.get(&sf_node) {
+                                        classify_and_post_media(tab_id, resp, &sf.url, &sf.jar);
+                                    }
+                                }
+                                let resolved = if let Some(sf) = st.subframes.get_mut(&sf_node) {
+                                    let before_v = sf.doc.borrow().mutation_ver;
+                                    sf.js.resolve_fetch(fetch_id, result);
+                                    if sf.doc.borrow().mutation_ver != before_v {
+                                        sf.dirty = true;
+                                    }
+                                    true
                                 } else {
                                     false
                                 };
-                                if ran {
-                                    st.queue_subframe_resources(seq, node);
-                                    st.flush_subframe_messages(node);
+                                if resolved {
+                                    st.queue_subframe_resources(seq, sf_node);
+                                    st.flush_subframe_messages(sf_node);
                                     st.flush_js_all();
                                     if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                                        st.relayout();
+                                        mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
                                     } else {
                                         unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
                                     }
@@ -9190,30 +9728,131 @@ pub fn tick_engine() {
                         }
                     }
                 }
-                NetEvent::JsFetchDone { target, seq, fetch_id, result } => match target {
+                JsTarget::SubFrameWorld(tab_id, sf_node, wk) => {
+                    if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                        if let Ok(mut st) = p.try_borrow_mut() {
+                            if st.nav_seq == seq {
+                                if let Ok(ref resp) = result {
+                                    if let Some(sf) = st.subframes.get(&sf_node) {
+                                        classify_and_post_media(tab_id, resp, &sf.url, &sf.jar);
+                                    }
+                                }
+                                let resolved = if let Some(sf) = st.subframes.get_mut(&sf_node) {
+                                    let before_v = sf.doc.borrow().mutation_ver;
+                                    if let Some(w) = sf.ext_worlds.get_mut(&wk) {
+                                        w.resolve_fetch(fetch_id, result);
+                                    }
+                                    if sf.doc.borrow().mutation_ver != before_v {
+                                        sf.dirty = true;
+                                    }
+                                    true
+                                } else {
+                                    false
+                                };
+                                if resolved {
+                                    st.queue_subframe_resources(seq, sf_node);
+                                    st.flush_subframe_messages(sf_node);
+                                    st.flush_js_all();
+                                    if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                                        mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
+                                    } else {
+                                        unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                JsTarget::Background(eid) => {
+                    let _ = with_bg(&env, &eid, |bg| bg.resolve_fetch(fetch_id, result));
+                }
+                JsTarget::Offscreen(eid) => {
+                    let _ = with_offscreen(&env, &eid, |eng| eng.resolve_fetch(fetch_id, result));
+                }
+            },
+            NetEvent::SubresourceMedia { tab_id, seq, resp } => {
+                if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                    if let Ok(st) = p.try_borrow() {
+                        if st.nav_seq == seq {
+                            classify_and_post_media(tab_id, &resp, &st.url, &st.jar);
+                        }
+                    }
+                }
+            }
+            NetEvent::MediaFetched { tab_id, seq, node, is_video, autoplay, ext_hint, bytes } => {
+                if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                    if let Ok(mut st) = p.try_borrow_mut() {
+                        if st.nav_seq == seq {
+                            if bytes.is_empty() {
+                                st.mark_media_error(node);
+                            } else if let Some(player) = os_media::MediaPlayer::open_bytes(st.hwnd, &bytes, &ext_hint, is_video, autoplay) {
+                                if let Some(mut old) = st.media_players.remove(&node) {
+                                    old.shutdown();
+                                }
+                                st.attach_media_player(node, player, autoplay);
+                            } else {
+                                st.mark_media_error(node);
+                            }
+                        }
+                    }
+                }
+            }
+            NetEvent::FaviconLoaded { tab_id, seq, url: fav_url, bytes, ct } => {
+                let mut decoded_ok = false;
+                if !bytes.is_empty() {
+                    let png = crate::icon::to_png(&bytes).or_else(|| {
+                        let is_svg = ct.contains("svg") || {
+                            let s: Vec<u8> = bytes.iter().copied().skip_while(|b| b.is_ascii_whitespace()).take(8).collect();
+                            let head = String::from_utf8_lossy(&s).to_ascii_lowercase();
+                            head.starts_with("<svg") || head.starts_with("<?xml")
+                        };
+                        if is_svg {
+                            os_d2d::rasterize_svg_to_png(&String::from_utf8_lossy(&bytes), 64, 64)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(png_bytes) = png {
+                        if let Some(img) = Image::from_bytes(&png_bytes) {
+                            let same_seq = pages
+                                .iter()
+                                .find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id))
+                                .is_none_or(|p| p.try_borrow().is_ok_and(|s| s.nav_seq == seq));
+                            if same_seq {
+                                post(Ev::Favicon(tab_id, Some(img), png_bytes));
+                                if !fav_url.is_empty() {
+                                    post(Ev::FaviconUrl(tab_id, fav_url));
+                                }
+                            }
+                            decoded_ok = true;
+                        }
+                    }
+                }
+                if !decoded_ok {
+                    if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+                        if let Ok(mut st) = p.try_borrow_mut() {
+                            if st.nav_seq == seq {
+                                if let Some(next_fav) = st.favicon_queue.pop_front() {
+                                    st.spawn_subresource(seq, next_fav, "favicon", String::new());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            NetEvent::WsEvent { target, seq, ws_id, ev: wsev } => {
+                let is_close = matches!(wsev, WsEvent::Close(..));
+                match target {
                     JsTarget::Page(tab_id) => {
                         if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
                             if let Ok(mut st) = p.try_borrow_mut() {
                                 if st.nav_seq == seq {
-                                    match &result {
-                                        Ok(resp) => {
-                                            st.record_net_log(resp.status, &resp.final_url, resp.body.len());
-                                            classify_and_post_media(tab_id, resp, &st.url, &st.jar);
-                                        }
-                                        Err(e) => {
-                                            let label = format!("fetch-err:{}", e.code);
-                                            st.record_net_log(0, &label, 0);
-                                        }
-                                    }
-                                    st.js.resolve_fetch(fetch_id, result);
+                                    if is_close { st.ws_txs.remove(&ws_id); }
+                                    st.js.on_ws_event(ws_id, wsev);
                                     st.flush_js_all();
                                     if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                                        if is_chrome_web_store(&st.url) {
-                                            scrub_chrome_web_store(&mut st.doc.borrow_mut());
-                                        }
                                         st.emit_media_dom();
-                                        st.relayout();
-                                        st.maybe_translate_dynamic_nodes();
+                                        mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
                                     }
                                 }
                             }
@@ -9223,527 +9862,388 @@ pub fn tick_engine() {
                         if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
                             if let Ok(mut st) = p.try_borrow_mut() {
                                 if st.nav_seq == seq {
-                                    if let Ok(ref resp) = result {
-                                        classify_and_post_media(tab_id, resp, &st.url, &st.jar);
-                                    }
-                                    if let Some(w) = st.ext_worlds.get_mut(&wk) { w.resolve_fetch(fetch_id, result); }
+                                    if is_close { st.ws_txs.remove(&ws_id); }
+                                    if let Some(w) = st.ext_worlds.get_mut(&wk) { w.on_ws_event(ws_id, wsev); }
                                     st.flush_js_all();
                                     if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                                        if is_chrome_web_store(&st.url) {
-                                            scrub_chrome_web_store(&mut st.doc.borrow_mut());
-                                        }
                                         st.emit_media_dom();
-                                        st.relayout();
-                                        st.maybe_translate_dynamic_nodes();
+                                        mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
                                     }
                                 }
                             }
                         }
                     }
-                    JsTarget::SubFrame(tab_id, sf_node) => {
-                        if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
-                            if let Ok(mut st) = p.try_borrow_mut() {
-                                if st.nav_seq == seq {
-                                    if let Ok(ref resp) = result {
-                                        if let Some(sf) = st.subframes.get(&sf_node) {
-                                            classify_and_post_media(tab_id, resp, &sf.url, &sf.jar);
-                                        }
-                                    }
-                                    let resolved = if let Some(sf) = st.subframes.get_mut(&sf_node) {
-                                        let before_v = sf.doc.borrow().mutation_ver;
-                                        sf.js.resolve_fetch(fetch_id, result);
-                                        if sf.doc.borrow().mutation_ver != before_v {
-                                            sf.dirty = true;
-                                        }
-                                        true
-                                    } else {
-                                        false
-                                    };
-                                    if resolved {
-                                        st.queue_subframe_resources(seq, sf_node);
-                                        st.flush_subframe_messages(sf_node);
-                                        st.flush_js_all();
-                                        if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                                            st.relayout();
-                                        } else {
-                                            unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    JsTarget::SubFrameWorld(tab_id, sf_node, wk) => {
-                        if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
-                            if let Ok(mut st) = p.try_borrow_mut() {
-                                if st.nav_seq == seq {
-                                    if let Ok(ref resp) = result {
-                                        if let Some(sf) = st.subframes.get(&sf_node) {
-                                            classify_and_post_media(tab_id, resp, &sf.url, &sf.jar);
-                                        }
-                                    }
-                                    let resolved = if let Some(sf) = st.subframes.get_mut(&sf_node) {
-                                        let before_v = sf.doc.borrow().mutation_ver;
-                                        if let Some(w) = sf.ext_worlds.get_mut(&wk) {
-                                            w.resolve_fetch(fetch_id, result);
-                                        }
-                                        if sf.doc.borrow().mutation_ver != before_v {
-                                            sf.dirty = true;
-                                        }
-                                        true
-                                    } else {
-                                        false
-                                    };
-                                    if resolved {
-                                        st.queue_subframe_resources(seq, sf_node);
-                                        st.flush_subframe_messages(sf_node);
-                                        st.flush_js_all();
-                                        if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                                            st.relayout();
-                                        } else {
-                                            unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    JsTarget::SubFrame(_, _) | JsTarget::SubFrameWorld(_, _, _) => {}
                     JsTarget::Background(eid) => {
-                        let _ = with_bg(&env, &eid, |bg| bg.resolve_fetch(fetch_id, result));
+                        if is_close { env.bg_ws_txs.borrow_mut().remove(&(eid.clone(), ws_id)); }
+                        let _ = with_bg(&env, &eid, |bg| bg.on_ws_event(ws_id, wsev));
                     }
                     JsTarget::Offscreen(eid) => {
-                        let _ = with_offscreen(&env, &eid, |eng| eng.resolve_fetch(fetch_id, result));
-                    }
-                },
-                NetEvent::SubresourceMedia { tab_id, seq, resp } => {
-                    if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
-                        if let Ok(st) = p.try_borrow() {
-                            if st.nav_seq == seq {
-                                classify_and_post_media(tab_id, &resp, &st.url, &st.jar);
-                            }
-                        }
+                        if is_close { env.offscreen_ws_txs.borrow_mut().remove(&(eid.clone(), ws_id)); }
+                        let _ = with_offscreen(&env, &eid, |eng| eng.on_ws_event(ws_id, wsev));
                     }
                 }
-                NetEvent::MediaFetched { tab_id, seq, node, is_video, autoplay, ext_hint, bytes } => {
-                    if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
+            }
+            NetEvent::CookieChanged(info) => {
+                broadcast_bg_event(&env, "cookies.onChanged", vec![info]);
+            }
+            NetEvent::WebRequest { event, details } => {
+                let url = details.get("url").and_then(Value::as_str).unwrap_or("");
+                let rtype = details.get("type").and_then(Value::as_str).unwrap_or("");
+                let tab_id = details.get("tabId").and_then(Value::as_u64);
+                let has_blocking_phase = matches!(
+                    event.as_str(),
+                    "onBeforeRequest" | "onBeforeSendHeaders" | "onHeadersReceived"
+                );
+                let listeners = env.ext.matching_web_request_listeners(&event, url, rtype, tab_id);
+                for (eid, lid, blocking) in listeners {
+                    if blocking && has_blocking_phase {
+                        continue;
+                    }
+                    let _ = with_bg(&env, &eid, |bg| bg.dispatch_web_request_listener(lid, &details));
+                    let ext_prefix = format!("chrome-extension://{eid}/");
+                    for p in pages.iter() {
                         if let Ok(mut st) = p.try_borrow_mut() {
-                            if st.nav_seq == seq {
-                                if bytes.is_empty() {
-                                    st.mark_media_error(node);
-                                } else if let Some(player) = os_media::MediaPlayer::open_bytes(st.hwnd, &bytes, &ext_hint, is_video, autoplay) {
-                                    if let Some(mut old) = st.media_players.remove(&node) {
-                                        old.shutdown();
-                                    }
-                                    st.attach_media_player(node, player, autoplay);
-                                } else {
-                                    st.mark_media_error(node);
+                            if st.url.starts_with(&ext_prefix) {
+                                let _ = st.js.dispatch_web_request_listener(lid, &details);
+                                st.flush_js_all();
+                                if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                                    mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
                                 }
                             }
                         }
                     }
                 }
-                NetEvent::FaviconLoaded { tab_id, seq, url: fav_url, bytes, ct } => {
-                    let mut decoded_ok = false;
-                    if !bytes.is_empty() {
-                        let png = crate::icon::to_png(&bytes).or_else(|| {
-                            let is_svg = ct.contains("svg") || {
-                                let s: Vec<u8> = bytes.iter().copied().skip_while(|b| b.is_ascii_whitespace()).take(8).collect();
-                                let head = String::from_utf8_lossy(&s).to_ascii_lowercase();
-                                head.starts_with("<svg") || head.starts_with("<?xml")
-                            };
-                            if is_svg {
-                                os_d2d::rasterize_svg_to_png(&String::from_utf8_lossy(&bytes), 64, 64)
-                            } else {
-                                None
-                            }
-                        });
-                        if let Some(png_bytes) = png {
-                            if let Some(img) = Image::from_bytes(&png_bytes) {
-                                let same_seq = pages
-                                    .iter()
-                                    .find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id))
-                                    .is_none_or(|p| p.try_borrow().is_ok_and(|s| s.nav_seq == seq));
-                                if same_seq {
-                                    post(Ev::Favicon(tab_id, Some(img), png_bytes));
-                                    if !fav_url.is_empty() {
-                                        post(Ev::FaviconUrl(tab_id, fav_url));
-                                    }
-                                }
-                                decoded_ok = true;
-                            }
-                        }
+            }
+            NetEvent::WebRequestBlocking { event, mut details, reply_tx } => {
+                let url = details.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+                let rtype = details.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+                let tab_id = details.get("tabId").and_then(Value::as_u64);
+                let listeners = env.ext.matching_web_request_listeners(&event, &url, &rtype, tab_id);
+                let mut final_action: Option<Value> = None;
+                for (eid, lid, blocking) in listeners {
+                    if !blocking {
+                        continue;
                     }
-                    if !decoded_ok {
-                        if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
-                            if let Ok(mut st) = p.try_borrow_mut() {
-                                if st.nav_seq == seq {
-                                    if let Some(next_fav) = st.favicon_queue.pop_front() {
-                                        st.spawn_subresource(seq, next_fav, "favicon", String::new());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                NetEvent::WsEvent { target, seq, ws_id, ev: wsev } => {
-                    let is_close = matches!(wsev, WsEvent::Close(..));
-                    match target {
-                        JsTarget::Page(tab_id) => {
-                            if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
-                                if let Ok(mut st) = p.try_borrow_mut() {
-                                    if st.nav_seq == seq {
-                                        if is_close { st.ws_txs.remove(&ws_id); }
-                                        st.js.on_ws_event(ws_id, wsev);
-                                        st.flush_js_all();
-                                        if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                                            st.emit_media_dom();
-                                            st.relayout();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        JsTarget::ContentScript(tab_id, wk) => {
-                            if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
-                                if let Ok(mut st) = p.try_borrow_mut() {
-                                    if st.nav_seq == seq {
-                                        if is_close { st.ws_txs.remove(&ws_id); }
-                                        if let Some(w) = st.ext_worlds.get_mut(&wk) { w.on_ws_event(ws_id, wsev); }
-                                        st.flush_js_all();
-                                        if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                                            st.emit_media_dom();
-                                            st.relayout();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        JsTarget::SubFrame(_, _) | JsTarget::SubFrameWorld(_, _, _) => {}
-                        JsTarget::Background(eid) => {
-                            if is_close { env.bg_ws_txs.borrow_mut().remove(&(eid.clone(), ws_id)); }
-                            let _ = with_bg(&env, &eid, |bg| bg.on_ws_event(ws_id, wsev));
-                        }
-                        JsTarget::Offscreen(eid) => {
-                            if is_close { env.offscreen_ws_txs.borrow_mut().remove(&(eid.clone(), ws_id)); }
-                            let _ = with_offscreen(&env, &eid, |eng| eng.on_ws_event(ws_id, wsev));
-                        }
-                    }
-                }
-                NetEvent::CookieChanged(info) => {
-                    broadcast_bg_event(&env, "cookies.onChanged", vec![info]);
-                }
-                NetEvent::WebRequest { event, details } => {
-                    let url = details.get("url").and_then(Value::as_str).unwrap_or("");
-                    let rtype = details.get("type").and_then(Value::as_str).unwrap_or("");
-                    let tab_id = details.get("tabId").and_then(Value::as_u64);
-                    let has_blocking_phase = matches!(
-                        event.as_str(),
-                        "onBeforeRequest" | "onBeforeSendHeaders" | "onHeadersReceived"
-                    );
-                    let listeners = env.ext.matching_web_request_listeners(&event, url, rtype, tab_id);
-                    for (eid, lid, blocking) in listeners {
-                        if blocking && has_blocking_phase {
-                            continue;
-                        }
-                        let _ = with_bg(&env, &eid, |bg| bg.dispatch_web_request_listener(lid, &details));
+                    let mut act = with_bg(&env, &eid, |bg| bg.dispatch_web_request_listener(lid, &details)).flatten();
+                    if act.is_none() {
                         let ext_prefix = format!("chrome-extension://{eid}/");
-                        for p in &pages {
+                        for p in pages.iter() {
                             if let Ok(mut st) = p.try_borrow_mut() {
                                 if st.url.starts_with(&ext_prefix) {
-                                    let _ = st.js.dispatch_web_request_listener(lid, &details);
+                                    act = st.js.dispatch_web_request_listener(lid, &details);
                                     st.flush_js_all();
                                     if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                                        st.relayout();
+                                        mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
+                                    }
+                                    if act.is_some() {
+                                        break;
                                     }
                                 }
                             }
                         }
                     }
-                }
-                NetEvent::WebRequestBlocking { event, mut details, reply_tx } => {
-                    let url = details.get("url").and_then(Value::as_str).unwrap_or("").to_string();
-                    let rtype = details.get("type").and_then(Value::as_str).unwrap_or("").to_string();
-                    let tab_id = details.get("tabId").and_then(Value::as_u64);
-                    let listeners = env.ext.matching_web_request_listeners(&event, &url, &rtype, tab_id);
-                    let mut final_action: Option<Value> = None;
-                    for (eid, lid, blocking) in listeners {
-                        if !blocking {
-                            continue;
+                    if let Some(a) = act {
+                        if a.get("cancel").and_then(Value::as_bool) == Some(true) {
+                            final_action = Some(a);
+                            break;
                         }
-                        let mut act = with_bg(&env, &eid, |bg| bg.dispatch_web_request_listener(lid, &details)).flatten();
-                        if act.is_none() {
-                            let ext_prefix = format!("chrome-extension://{eid}/");
-                            for p in &pages {
-                                if let Ok(mut st) = p.try_borrow_mut() {
-                                    if st.url.starts_with(&ext_prefix) {
-                                        act = st.js.dispatch_web_request_listener(lid, &details);
-                                        st.flush_js_all();
-                                        if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                                            st.relayout();
-                                        }
-                                        if act.is_some() {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
+                        if a.get("redirectUrl").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+                            final_action = Some(a);
+                            break;
                         }
-                        if let Some(a) = act {
-                            if a.get("cancel").and_then(Value::as_bool) == Some(true) {
-                                final_action = Some(a);
-                                break;
+                        if let Some(rh) = a.get("requestHeaders").cloned() {
+                            if let Some(obj) = details.as_object_mut() {
+                                obj.insert("requestHeaders".into(), rh);
                             }
-                            if a.get("redirectUrl").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
-                                final_action = Some(a);
-                                break;
+                            final_action = Some(a);
+                        } else if let Some(rh) = a.get("responseHeaders").cloned() {
+                            if let Some(obj) = details.as_object_mut() {
+                                obj.insert("responseHeaders".into(), rh);
                             }
-                            if let Some(rh) = a.get("requestHeaders").cloned() {
-                                if let Some(obj) = details.as_object_mut() {
-                                    obj.insert("requestHeaders".into(), rh);
-                                }
-                                final_action = Some(a);
-                            } else if let Some(rh) = a.get("responseHeaders").cloned() {
-                                if let Some(obj) = details.as_object_mut() {
-                                    obj.insert("responseHeaders".into(), rh);
-                                }
-                                final_action = Some(a);
-                            }
+                            final_action = Some(a);
                         }
                     }
-                    let _ = reply_tx.try_send(final_action);
                 }
+                let _ = reply_tx.try_send(final_action);
             }
         }
     }
     drain_deferred_ext_msgs_global(&env);
 
-    let now = Instant::now();
-    let pages: Vec<Rc<RefCell<PageState>>> = PAGES.with(|map| map.borrow().values().cloned().collect());
-    for p in pages {
-        let Ok(mut st) = p.try_borrow_mut() else { continue };
-        if st.suspended { continue; }
-        let due_refresh = st
-            .meta_refresh
-            .as_ref()
-            .is_some_and(|(due, _, _)| now >= *due)
-            .then(|| st.meta_refresh.take().map(|(_, u, rep)| (u, rep)))
-            .flatten();
-        if let Some((target_url, replace)) = due_refresh {
-            if target_url == st.url {
-                st.start_http_nav(&target_url, false, replace);
-            } else {
-                st.navigate_opt(&target_url, !replace, replace);
-            }
-            continue;
-        }
-        let mut ticked = st.js.tick_timers(now);
-        for w in st.ext_worlds.values_mut() {
-            if w.tick_timers(now) { ticked = true; }
-        }
-        let sf_nodes: Vec<NodeId> = st.subframes.keys().copied().collect();
-        let mut any_sf_dirty = false;
-        for sf_nid in sf_nodes {
-            let sf_ticked = st
-                .subframes
-                .get_mut(&sf_nid)
-                .is_some_and(|sf| {
-                    let before_v = sf.doc.borrow().mutation_ver;
-                    let mut t = sf.js.tick_timers(now);
-                    for w in sf.ext_worlds.values_mut() {
-                        if w.tick_timers(now) {
-                            t = true;
-                        }
-                    }
-                    if t && sf.doc.borrow().mutation_ver != before_v {
-                        sf.dirty = true;
-                    }
-                    t
-                });
-            if sf_ticked {
-                st.flush_subframe_messages(sf_nid);
-                any_sf_dirty = true;
-                ticked = true;
-            }
-        }
-        let mut ext_dirty = false;
-        for w in st.ext_worlds.values_mut() {
-            ext_dirty |= w.take_canvas_dirty();
-        }
-        let canvas_dirty = st.js.take_canvas_dirty() || ext_dirty;
-        if ticked {
-            st.flush_js_all();
-            if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                if is_chrome_web_store(&st.url) {
-                    scrub_chrome_web_store(&mut st.doc.borrow_mut());
+    if !has_more_work {
+        let now = Instant::now();
+        let pages: Vec<Rc<RefCell<PageState>>> = PAGES.with(|map| map.borrow().values().cloned().collect());
+        for p in pages {
+            let Ok(mut st) = p.try_borrow_mut() else { continue };
+            if st.suspended { continue; }
+            if st.modules.has_deferred_evals {
+                let rem = tick_budget.saturating_sub(tick_start.elapsed());
+                let prev_ns = st.modules.namespaces.len();
+                let prev_fail = st.modules.failed.len();
+                let more = {
+                    let s = &mut *st;
+                    s.modules.eval_ready_sliced(&mut s.js, rem.max(Duration::from_millis(1)), 2)
+                };
+                if more {
+                    has_more_work = true;
                 }
-                st.emit_media_dom();
-                st.relayout();
-            } else if canvas_dirty || any_sf_dirty {
+                if st.modules.namespaces.len() != prev_ns || st.modules.failed.len() != prev_fail {
+                    st.maybe_finish_document_ready();
+                    st.flush_js_all();
+                    if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                        if is_chrome_web_store(&st.url) {
+                            scrub_chrome_web_store(&mut st.doc.borrow_mut());
+                        }
+                        st.emit_media_dom();
+                        mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
+                        st.maybe_translate_dynamic_nodes();
+                    }
+                }
+            }
+            let due_refresh = st
+                .meta_refresh
+                .as_ref()
+                .is_some_and(|(due, _, _)| now >= *due)
+                .then(|| st.meta_refresh.take().map(|(_, u, rep)| (u, rep)))
+                .flatten();
+            if let Some((target_url, replace)) = due_refresh {
+                if target_url == st.url {
+                    st.start_http_nav(&target_url, false, replace);
+                } else {
+                    st.navigate_opt(&target_url, !replace, replace);
+                }
+                continue;
+            }
+            let mut ticked = st.js.tick_timers(now);
+            for w in st.ext_worlds.values_mut() {
+                if w.tick_timers(now) { ticked = true; }
+            }
+            let sf_nodes: Vec<NodeId> = st.subframes.keys().copied().collect();
+            let mut any_sf_dirty = false;
+            for sf_nid in sf_nodes {
+                let sf_ticked = st
+                    .subframes
+                    .get_mut(&sf_nid)
+                    .is_some_and(|sf| {
+                        let before_v = sf.doc.borrow().mutation_ver;
+                        let mut t = sf.js.tick_timers(now);
+                        for w in sf.ext_worlds.values_mut() {
+                            if w.tick_timers(now) {
+                                t = true;
+                            }
+                        }
+                        if t && sf.doc.borrow().mutation_ver != before_v {
+                            sf.dirty = true;
+                        }
+                        t
+                    });
+                if sf_ticked {
+                    st.flush_subframe_messages(sf_nid);
+                    any_sf_dirty = true;
+                    ticked = true;
+                }
+            }
+            let mut ext_dirty = false;
+            for w in st.ext_worlds.values_mut() {
+                ext_dirty |= w.take_canvas_dirty();
+            }
+            let canvas_dirty = st.js.take_canvas_dirty() || ext_dirty;
+            if ticked {
+                st.flush_js_all();
+                if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                    if is_chrome_web_store(&st.url) {
+                        scrub_chrome_web_store(&mut st.doc.borrow_mut());
+                    }
+                    st.emit_media_dom();
+                    mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd.0 as isize);
+                } else if canvas_dirty || any_sf_dirty {
+                    unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
+                }
+            } else if canvas_dirty {
                 unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
             }
-        } else if canvas_dirty {
-            unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
-        }
-        if !st.media_players.is_empty() {
-            let mut dirty = false;
-            let mut meta_changed = false;
-            let mut media_events: Vec<(NodeId, &'static str)> = Vec::new();
-            let mut retry_fetch_nodes: Vec<(NodeId, String, bool, bool)> = Vec::new();
-            let mut closed_pip_nodes: Vec<NodeId> = Vec::new();
-            {
-                let s = &mut *st;
-                let mut ms = s.media_states.borrow_mut();
-                let doc_ref = s.doc.borrow();
-                let base_str = s.base_url_override.as_deref().unwrap_or(&s.url);
-                let tab_muted = s.tab_muted;
-                for (&nid, mp) in &mut s.media_players {
-                    let mut emitted_meta_this_tick = false;
-                    if mp.take_mediaitem_set() {
-                        let desired = ms.entry(nid).or_insert_with(default_media_snapshot);
-                        let want_muted = desired.muted;
-                        let want_vol = if desired.volume.is_finite() && desired.volume >= 0.0 {
-                            desired.volume.clamp(0.0, 1.0)
-                        } else {
-                            1.0
-                        };
-                        let want_rate = if desired.playback_rate.is_finite() && desired.playback_rate > 0.0 {
-                            desired.playback_rate
-                        } else {
-                            1.0
-                        };
-                        mp.set_mute(want_muted || tab_muted);
-                        mp.set_volume(want_vol);
-                        mp.set_rate(want_rate);
-                        media_events.push((nid, "loadedmetadata"));
-                        media_events.push((nid, "loadeddata"));
-                        media_events.push((nid, "canplay"));
-                        if mp.is_playing() || !desired.paused {
-                            media_events.push((nid, "playing"));
+            if !st.media_players.is_empty() {
+                let mut dirty = false;
+                let mut meta_changed = false;
+                let mut media_events: Vec<(NodeId, &'static str)> = Vec::new();
+                let mut retry_fetch_nodes: Vec<(NodeId, String, bool, bool)> = Vec::new();
+                let mut closed_pip_nodes: Vec<NodeId> = Vec::new();
+                {
+                    let s = &mut *st;
+                    let mut ms = s.media_states.borrow_mut();
+                    let doc_ref = s.doc.borrow();
+                    let base_str = s.base_url_override.as_deref().unwrap_or(&s.url);
+                    let tab_muted = s.tab_muted;
+                    for (&nid, mp) in &mut s.media_players {
+                        let mut emitted_meta_this_tick = false;
+                        if mp.take_mediaitem_set() {
+                            let desired = ms.entry(nid).or_insert_with(default_media_snapshot);
+                            let want_muted = desired.muted;
+                            let want_vol = if desired.volume.is_finite() && desired.volume >= 0.0 {
+                                desired.volume.clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            let want_rate = if desired.playback_rate.is_finite() && desired.playback_rate > 0.0 {
+                                desired.playback_rate
+                            } else {
+                                1.0
+                            };
+                            mp.set_mute(want_muted || tab_muted);
+                            mp.set_volume(want_vol);
+                            mp.set_rate(want_rate);
+                            media_events.push((nid, "loadedmetadata"));
+                            media_events.push((nid, "loadeddata"));
+                            media_events.push((nid, "canplay"));
+                            if mp.is_playing() || !desired.paused {
+                                media_events.push((nid, "playing"));
+                            }
+                            emitted_meta_this_tick = true;
+                            meta_changed = true;
+                            dirty = true;
                         }
-                        emitted_meta_this_tick = true;
-                        meta_changed = true;
-                        dirty = true;
-                    }
-                    if mp.poll_pip_closed() {
-                        closed_pip_nodes.push(nid);
-                        dirty = true;
-                    }
-                    if mp.poll_error_event() {
-                        let fallback = if !s.media_fetch_retried.contains(&nid) {
-                            resolve_media_url(&doc_ref, nid).and_then(|(raw, is_v)| {
-                                let full = ParsedUrl::parse(base_str).and_then(|b| b.resolve(&raw)).map(|u| u.raw).unwrap_or(raw);
-                                (full.starts_with("http://") || full.starts_with("https://")).then_some((full, is_v))
-                            })
-                        } else {
-                            None
-                        };
-                        if let Some((full, is_v)) = fallback {
-                            let want_play = !ms.get(&nid).is_some_and(|e| e.paused);
-                            retry_fetch_nodes.push((nid, full, is_v, want_play));
-                        } else {
-                            if let Some(e) = ms.get_mut(&nid) { e.paused = true; }
-                            media_events.push((nid, "error"));
+                        if mp.poll_pip_closed() {
+                            closed_pip_nodes.push(nid);
+                            dirty = true;
                         }
-                        dirty = true;
-                    }
-                    let playing = mp.is_playing();
-                    let paused = mp.is_paused();
-                    let ended = mp.is_ended();
-                    let pos = mp.position_secs();
-                    let dur = mp.duration_secs();
-                    let (nw, nh) = mp.native_size();
-                    let entry = ms.entry(nid).or_insert_with(default_media_snapshot);
-                    let prev_dur = entry.duration;
-                    let prev_pos = entry.current_time;
-                    let prev_ended = entry.ended;
-                    let prev_nw = entry.video_width;
-                    let mut eff_ended = ended;
-                    let mut eff_paused = paused;
-                    if !emitted_meta_this_tick && ((prev_dur == 0.0 && dur > 0.0) || (prev_nw == 0 && nw > 0)) {
-                        media_events.push((nid, "loadedmetadata"));
-                        meta_changed = true;
-                    }
-                    if (prev_pos - pos).abs() > 0.25 && playing {
-                        media_events.push((nid, "timeupdate"));
-                    }
-                    if !prev_ended && ended {
-                        if doc_ref.get_attr(nid, "loop").is_some() {
-                            mp.seek(0.0);
-                            mp.play();
-                            eff_ended = false;
-                            eff_paused = false;
-                        } else {
-                            media_events.push((nid, "ended"));
+                        if mp.poll_error_event() {
+                            let fallback = if !s.media_fetch_retried.contains(&nid) {
+                                resolve_media_url(&doc_ref, nid).and_then(|(raw, is_v)| {
+                                    let full = ParsedUrl::parse(base_str).and_then(|b| b.resolve(&raw)).map(|u| u.raw).unwrap_or(raw);
+                                    (full.starts_with("http://") || full.starts_with("https://")).then_some((full, is_v))
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some((full, is_v)) = fallback {
+                                let want_play = !ms.get(&nid).is_some_and(|e| e.paused);
+                                retry_fetch_nodes.push((nid, full, is_v, want_play));
+                            } else {
+                                if let Some(e) = ms.get_mut(&nid) { e.paused = true; }
+                                media_events.push((nid, "error"));
+                            }
+                            dirty = true;
+                        }
+                        let playing = mp.is_playing();
+                        let paused = mp.is_paused();
+                        let ended = mp.is_ended();
+                        let pos = mp.position_secs();
+                        let dur = mp.duration_secs();
+                        let (nw, nh) = mp.native_size();
+                        let entry = ms.entry(nid).or_insert_with(default_media_snapshot);
+                        let prev_dur = entry.duration;
+                        let prev_pos = entry.current_time;
+                        let prev_ended = entry.ended;
+                        let prev_nw = entry.video_width;
+                        let mut eff_ended = ended;
+                        let mut eff_paused = paused;
+                        if !emitted_meta_this_tick && ((prev_dur == 0.0 && dur > 0.0) || (prev_nw == 0 && nw > 0)) {
+                            media_events.push((nid, "loadedmetadata"));
                             meta_changed = true;
                         }
+                        if (prev_pos - pos).abs() > 0.25 && playing {
+                            media_events.push((nid, "timeupdate"));
+                        }
+                        if !prev_ended && ended {
+                            if doc_ref.get_attr(nid, "loop").is_some() {
+                                mp.seek(0.0);
+                                mp.play();
+                                eff_ended = false;
+                                eff_paused = false;
+                            } else {
+                                media_events.push((nid, "ended"));
+                                meta_changed = true;
+                            }
+                        }
+                        if (prev_pos - pos).abs() > 0.2 || entry.paused != eff_paused || prev_ended != eff_ended || (prev_dur - dur).abs() > 0.1 {
+                            dirty = true;
+                        }
+                        entry.current_time = pos;
+                        entry.duration = dur;
+                        entry.paused = eff_paused;
+                        entry.ended = eff_ended;
+                        entry.video_width = nw;
+                        entry.video_height = nh;
                     }
-                    if (prev_pos - pos).abs() > 0.2 || entry.paused != eff_paused || prev_ended != eff_ended || (prev_dur - dur).abs() > 0.1 {
-                        dirty = true;
+                }
+                for (nid, full, is_v, want_play) in retry_fetch_nodes {
+                    if let Some(mut old) = st.media_players.remove(&nid) {
+                        old.shutdown();
                     }
-                    entry.current_time = pos;
-                    entry.duration = dur;
-                    entry.paused = eff_paused;
-                    entry.ended = eff_ended;
-                    entry.video_width = nw;
-                    entry.video_height = nh;
+                    st.media_fetch_retried.insert(nid);
+                    st.spawn_media_fetch(nid, full, is_v, want_play);
+                }
+                for nid in closed_pip_nodes {
+                    if st.pip_node == Some(nid) {
+                        st.pip_node = None;
+                        post(Ev::Pip(st.tab_id, false, true));
+                    }
+                }
+                if !media_events.is_empty() {
+                    for (nid, ev_name) in media_events {
+                        st.dispatch_media_event_all(nid, ev_name);
+                    }
+                    st.flush_js_all();
+                }
+                if meta_changed {
+                    st.emit_media_dom();
+                }
+                st.update_audio_indicator();
+                if dirty {
+                    st.sync_media_bounds();
+                    unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
                 }
             }
-            for (nid, full, is_v, want_play) in retry_fetch_nodes {
-                if let Some(mut old) = st.media_players.remove(&nid) {
-                    old.shutdown();
+        }
+
+        let bg_ids: Vec<String> = env.bg_engines.borrow().keys().cloned().collect();
+        for eid in bg_ids {
+            let out_opt = {
+                let Ok(mut bm) = env.bg_engines.try_borrow_mut() else { continue };
+                bm.get_mut(&eid).and_then(|bg| bg.tick_timers(now).then(|| drain_engine_outputs(bg)))
+            };
+            if let Some(out) = out_opt {
+                flush_bg_outputs(&env, &eid, out);
+            }
+        }
+        let off_ids: Vec<String> = env.offscreen_engines.borrow().keys().cloned().collect();
+        for eid in off_ids {
+            let out_opt = {
+                let Ok(mut om) = env.offscreen_engines.try_borrow_mut() else { continue };
+                om.get_mut(&eid).and_then(|eng| eng.tick_timers(now).then(|| drain_engine_outputs(eng)))
+            };
+            if let Some(out) = out_opt {
+                flush_offscreen_outputs(&env, &eid, out);
+            }
+        }
+
+        for (eid, alarm) in env.ext.tick_alarms() {
+            dispatch_ext_event_to_ext(&env, &eid, "alarms.onAlarm", vec![alarm]);
+        }
+        drain_deferred_ext_msgs_global(&env);
+    }
+
+    for hwnd_raw in dirty_relayout_hwnds {
+        let page_opt = PAGES.with(|map| map.borrow().get(&hwnd_raw).cloned());
+        if let Some(p) = page_opt {
+            if let Ok(mut st) = p.try_borrow_mut() {
+                if !st.suspended {
+                    st.relayout();
+                    if dirty_hash_hwnds.contains(&hwnd_raw) {
+                        if let Some(frag) = st.pending_hash.clone() {
+                            let hash_url = format!("#{frag}");
+                            st.scroll_to_hash(&hash_url);
+                        }
+                    }
                 }
-                st.media_fetch_retried.insert(nid);
-                st.spawn_media_fetch(nid, full, is_v, want_play);
-            }
-            for nid in closed_pip_nodes {
-                if st.pip_node == Some(nid) {
-                    st.pip_node = None;
-                    post(Ev::Pip(st.tab_id, false, true));
-                }
-            }
-            if !media_events.is_empty() {
-                for (nid, ev_name) in media_events {
-                    st.dispatch_media_event_all(nid, ev_name);
-                }
-                st.flush_js_all();
-            }
-            if meta_changed {
-                st.emit_media_dom();
-            }
-            st.update_audio_indicator();
-            if dirty {
-                st.sync_media_bounds();
-                unsafe { let _ = InvalidateRect(Some(st.hwnd), None, false); }
             }
         }
     }
 
-    let bg_ids: Vec<String> = env.bg_engines.borrow().keys().cloned().collect();
-    for eid in bg_ids {
-        let out_opt = {
-            let Ok(mut bm) = env.bg_engines.try_borrow_mut() else { continue };
-            bm.get_mut(&eid).and_then(|bg| bg.tick_timers(now).then(|| drain_engine_outputs(bg)))
-        };
-        if let Some(out) = out_opt {
-            flush_bg_outputs(&env, &eid, out);
-        }
+    if has_more_work {
+        wake_engine();
     }
-    let off_ids: Vec<String> = env.offscreen_engines.borrow().keys().cloned().collect();
-    for eid in off_ids {
-        let out_opt = {
-            let Ok(mut om) = env.offscreen_engines.try_borrow_mut() else { continue };
-            om.get_mut(&eid).and_then(|eng| eng.tick_timers(now).then(|| drain_engine_outputs(eng)))
-        };
-        if let Some(out) = out_opt {
-            flush_offscreen_outputs(&env, &eid, out);
-        }
-    }
-
-    for (eid, alarm) in env.ext.tick_alarms() {
-        dispatch_ext_event_to_ext(&env, &eid, "alarms.onAlarm", vec![alarm]);
-    }
-    drain_deferred_ext_msgs_global(&env);
-
     rearm_loop_timer(&env);
 }
 
@@ -9786,6 +10286,7 @@ pub fn create_view(env: &Env, parent: HWND, id: u64, burn: bool) -> windows::cor
         Some(layout_bridge.clone()),
         Some(media_states.clone()),
         ADBLOCK.get(),
+        Some(PAGE_JS_EXEC_BUDGET_MS),
     );
     js.set_shared_mutation_pump(true);
     js.set_caller_tab_id(Some(id));
@@ -10209,9 +10710,9 @@ impl View {
 
     pub fn inject_ext_css(&self, ext_id: &str, css: &str, css_key: &str) {
         let mut st = self.handle.state.borrow_mut();
-        let sheet = css::parse_css_with_base(css, Some(format!("chrome-extension://{ext_id}/")));
+        let sheet = Rc::new(css::parse_css_with_base(css, Some(format!("chrome-extension://{ext_id}/"))));
         let seq = st.nav_seq;
-        st.queue_sheet_fonts(seq, &sheet);
+        st.queue_sheet_fonts(seq, sheet.as_ref());
         let key = if css_key.is_empty() {
             "__inject__".to_string()
         } else {
@@ -15177,6 +15678,7 @@ mod tests {
             next_reply_id: Cell::new(1),
             port_owners: RefCell::new(HashMap::new()),
             port_initiators: RefCell::new(HashMap::new()),
+            pending_net_events: RefCell::new(VecDeque::new()),
             net_rx: RefCell::new(net_rx),
             net_tx,
         });
@@ -15343,6 +15845,7 @@ mod tests {
             next_reply_id: Cell::new(1),
             port_owners: RefCell::new(HashMap::new()),
             port_initiators: RefCell::new(HashMap::new()),
+            pending_net_events: RefCell::new(VecDeque::new()),
             net_rx: RefCell::new(net_rx),
             net_tx,
         })
@@ -15379,6 +15882,7 @@ mod tests {
             Some(layout_bridge.clone()),
             Some(media_states.clone()),
             false,
+            Some(PAGE_JS_EXEC_BUDGET_MS),
         );
         js.set_shared_mutation_pump(true);
         js.set_caller_tab_id(Some(tab_id));
@@ -17358,6 +17862,382 @@ mod tests {
             map.remove(&922);
         });
         ACTIVE_ENV.with(|s| *s.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn wave3b_import_map_and_module_graph_cached_imports_and_css_refs() {
+        crate::gfx::startup();
+
+        let doc_html = r#"<!doctype html><html><head>
+            <script type="importmap">{
+                "imports": {
+                    "mylib": "/assets/mylib-v2.js",
+                    "pkg/": "https://cdn.example/pkg/",
+                    "./legacy.js": "/modern.js"
+                }
+            }</script>
+        </head><body></body></html>"#;
+        let doc = html::parse_html(doc_html);
+        let doc_url = "https://app.example/dir/index.html";
+        let mut mg = ModuleGraph::default();
+        collect_doc_import_maps(&doc, Some(doc_url), &mut mg);
+
+        assert_eq!(
+            mg.resolve_specifier("mylib", "https://app.example/dir/sub/entry.js").as_deref(),
+            Some("https://app.example/assets/mylib-v2.js")
+        );
+        assert_eq!(
+            mg.resolve_specifier("pkg/util.js", "https://app.example/dir/entry.js").as_deref(),
+            Some("https://cdn.example/pkg/util.js")
+        );
+        assert_eq!(
+            mg.resolve_specifier("../legacy.js", "https://app.example/dir/sub/entry.js").as_deref(),
+            Some("https://app.example/modern.js")
+        );
+        assert_eq!(
+            mg.resolve_specifier("unmapped-bare", "https://app.example/dir/entry.js"),
+            None
+        );
+
+        let entry_url = "https://app.example/dir/entry.js".to_string();
+        let entry2_url = "https://app.example/dir/entry2.js".to_string();
+        let mylib_url = "https://app.example/assets/mylib-v2.js".to_string();
+        let util_url = "https://cdn.example/pkg/util.js".to_string();
+        let modern_url = "https://app.example/modern.js".to_string();
+
+        let entry_src = r#"
+            import { a } from "mylib";
+            import { b } from "pkg/util.js";
+            import { c } from "./legacy.js";
+            globalThis.modSum = a + b + c;
+            export const total = a + b + c;
+        "#
+        .to_string();
+        let entry2_src = r#"
+            import { total } from "./entry.js";
+            globalThis.modDouble = total * 2;
+        "#
+        .to_string();
+
+        let entry_imports = extract_module_imports(&entry_src).unwrap();
+        assert_eq!(entry_imports, vec!["mylib", "pkg/util.js", "./legacy.js"]);
+
+        mg.entries.push(entry_url.clone());
+        mg.entries.push(entry2_url.clone());
+        let deps = mg.register_source_with_imports(entry_url.clone(), entry_src, entry_imports.clone());
+        assert_eq!(deps, vec![mylib_url.clone(), util_url.clone(), modern_url.clone()]);
+        assert_eq!(mg.imports.get(&entry_url), Some(&entry_imports));
+
+        assert!(mg.register_source_with_imports(mylib_url, "export const a = 10;".into(), Vec::new()).is_empty());
+        assert!(mg.register_source_with_imports(util_url, "export const b = 20;".into(), Vec::new()).is_empty());
+        assert!(mg.register_source_with_imports(modern_url, "export const c = 12;".into(), Vec::new()).is_empty());
+        let deps2 = mg.register_source_with_imports(entry2_url.clone(), entry2_src, vec!["./entry.js".into()]);
+        assert!(deps2.is_empty());
+
+        let mut js = JsEngine::new(None, doc_url, None, None);
+        assert_eq!(js.ctx.exec_budget_ms, 2500);
+
+        let yielded_1 = mg.eval_ready_sliced(&mut js, Duration::from_millis(TICK_ENGINE_BUDGET_MS), 1);
+        assert!(yielded_1);
+        assert!(mg.has_deferred_evals);
+        assert!(!mg.all_settled());
+
+        let mut steps = 0usize;
+        while mg.has_deferred_evals && steps < 10 {
+            let _ = mg.eval_ready_sliced(&mut js, Duration::from_millis(TICK_ENGINE_BUDGET_MS), 2);
+            steps += 1;
+        }
+        assert!(!mg.has_deferred_evals);
+        assert!(mg.all_settled());
+        assert_eq!(js.eval("globalThis.modSum").unwrap().to_str_val(), "42");
+        assert_eq!(js.eval("globalThis.modDouble").unwrap().to_str_val(), "84");
+
+        assert!(MAX_PAGE_STYLESHEETS >= 64);
+        assert!(MAX_SUBFRAME_STYLESHEETS >= 24);
+        let mut links_html = String::from("<!doctype html><html><head>");
+        for i in 1..=20 {
+            links_html.push_str(&format!("<link rel=\"stylesheet\" href=\"/css/s{i}.css\">"));
+        }
+        links_html.push_str("<link rel=\"stylesheet\" href=\"/css/s5.css\">");
+        links_html.push_str("<link rel=\"stylesheet\" href=\"/css/disabled.css\" disabled>");
+        links_html.push_str("<link rel=\"stylesheet\" href=\"/css/print.css\" media=\"print\">");
+        links_html.push_str("</head><body><div id=\"target\" class=\"c20\">hello</div><img id=\"pic\" src=\"/img/logo.svg\"></body></html>");
+
+        let css_doc = html::parse_html(&links_html);
+        let base = ParsedUrl::parse("https://sheets.example/").unwrap();
+        let urls = css_doc.stylesheet_urls(&base);
+        assert_eq!(urls.len(), 20);
+        let queued: Vec<String> = urls.iter().take(MAX_PAGE_STYLESHEETS).cloned().collect();
+        assert_eq!(queued.len(), 20);
+        assert_eq!(queued[19], "https://sheets.example/css/s20.css");
+
+        let parsed_sheets: Vec<(String, CssSheet)> = std::thread::spawn(move || {
+            queued
+                .into_iter()
+                .enumerate()
+                .map(|(idx, u)| {
+                    let n = idx + 1;
+                    let src = if n == 20 {
+                        ".c20 { color: #123456; } .c20::before { content: \"ok\"; }".to_string()
+                    } else {
+                        format!(".c{n} {{ padding: {n}px; }}")
+                    };
+                    let sh = css::parse_css_with_base(&src, Some(u.clone()));
+                    (u, sh)
+                })
+                .collect()
+        })
+        .join()
+        .unwrap();
+
+        let sheet_refs: Vec<&CssSheet> = parsed_sheets.iter().map(|(_, s)| s).collect();
+        let target_id = css_doc.get_element_by_id("target").unwrap();
+        let styles = css::compute_styles_refs(&css_doc, &sheet_refs, false, 800.0, 600.0, None, None, None);
+        let pseudos = css::compute_pseudo_styles_refs(&css_doc, &sheet_refs, false, 800.0, 600.0, None, None, None, &styles);
+        assert_eq!(styles[target_id.0].color, css::Color { r: 0x12, g: 0x34, b: 0x56, a: 255 });
+        assert_eq!(pseudos.before.get(&target_id).and_then(|s| s.content.as_deref()), Some("ok"));
+
+        let tmp_root = std::env::temp_dir().join(format!("madify_wave3b_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+        let env = make_test_env(&tmp_root);
+        ACTIVE_ENV.with(|s| *s.borrow_mut() = Some(env.clone()));
+        let page = make_test_page(&env, 951, 951, "https://sheets.example/", &links_html);
+        {
+            let mut st = page.borrow_mut();
+            assert_eq!(st.js.ctx.exec_budget_ms, PAGE_JS_EXEC_BUDGET_MS);
+            for (u, _) in &parsed_sheets {
+                st.requested_css.insert(u.clone());
+            }
+            st.requested_images.insert("/img/logo.svg".into());
+            st.requested_images.insert("https://sheets.example/img/logo.svg".into());
+        }
+        PAGES.with(|m| { m.borrow_mut().insert(951, page.clone()); });
+        PAGE_META.with(|m| { m.borrow_mut().insert(951, (951, None)); });
+
+        for (u, sh) in parsed_sheets {
+            let _ = env.net_tx.send(NetEvent::CssLoaded {
+                tab_id: 951,
+                seq: 1,
+                req_url: u.clone(),
+                base_url: u,
+                sheet: Some(Box::new(sh)),
+                byte_len: 32,
+                ok: true,
+            });
+        }
+        let svg_raw = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="20" viewBox="0 0 32 20"><rect width="32" height="20" fill="#336699"/></svg>"##;
+        let bg_decoded = std::thread::spawn(move || decode_web_bytes_bg(svg_raw)).join().unwrap();
+        assert!(bg_decoded.is_some());
+        let _ = env.net_tx.send(NetEvent::ImgLoaded {
+            tab_id: 951,
+            seq: 1,
+            src: "/img/logo.svg".into(),
+            ct: "image/svg+xml".into(),
+            decoded: bg_decoded,
+            bytes: Vec::new(),
+            byte_len: svg_raw.len(),
+            ok: true,
+        });
+
+        for _ in 0..8 {
+            tick_engine();
+            if env.pending_net_events.borrow().is_empty()
+                && page.borrow().loaded_css.len() == 20
+                && page.borrow().images.contains_key("/img/logo.svg")
+            {
+                break;
+            }
+        }
+
+        {
+            let st = page.borrow();
+            assert_eq!(st.loaded_css.len(), 20);
+            assert!(st.layout.is_some());
+            let tid = st.doc.borrow().get_element_by_id("target").unwrap();
+            let lb = st.layout_bridge.borrow();
+            assert_eq!(lb.styles[tid.0].color, css::Color { r: 0x12, g: 0x34, b: 0x56, a: 255 });
+            assert_eq!(lb.pseudo_before.get(&tid).and_then(|s| s.content.as_deref()), Some("ok"));
+            assert_eq!(lb.image_sizes.get("/img/logo.svg"), Some(&(32, 20)));
+        }
+
+        PAGES.with(|m| { m.borrow_mut().remove(&951); });
+        PAGE_META.with(|m| { m.borrow_mut().remove(&951); });
+        ACTIVE_ENV.with(|s| *s.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn rc_css_sheet_sharing_across_loaded_css_and_sheets() {
+        crate::gfx::startup();
+        let html_src = r#"<!doctype html><html><head>
+            <style>.in { color: #112233; }</style>
+            <link rel="stylesheet" href="/app.css">
+        </head><body>
+            <div id="inbox" class="in">a</div>
+            <div id="extbox" class="ext">b</div>
+        </body></html>"#;
+        let tmp_root = std::env::temp_dir().join(format!("madify_rc_css_share_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+        let env = make_test_env(&tmp_root);
+        ACTIVE_ENV.with(|s| *s.borrow_mut() = Some(env.clone()));
+        let page = make_test_page(&env, 961, 961, "https://rc.example/", html_src);
+        let req_url = "https://rc.example/app.css".to_string();
+        let base_url = "https://cdn.example/app-v2.css".to_string();
+        page.borrow_mut().requested_css.insert(req_url.clone());
+        PAGES.with(|m| { m.borrow_mut().insert(961, page.clone()); });
+        PAGE_META.with(|m| { m.borrow_mut().insert(961, (961, None)); });
+
+        let parsed = css::parse_css_with_base(".ext { color: #445566; }", Some(base_url.clone()));
+        let _ = env.net_tx.send(NetEvent::CssLoaded {
+            tab_id: 961,
+            seq: 1,
+            req_url: req_url.clone(),
+            base_url: base_url.clone(),
+            sheet: Some(Box::new(parsed)),
+            byte_len: 24,
+            ok: true,
+        });
+        for _ in 0..4 {
+            tick_engine();
+            if env.pending_net_events.borrow().is_empty() && page.borrow().loaded_css.contains_key(&req_url) {
+                break;
+            }
+        }
+
+        {
+            let mut st = page.borrow_mut();
+            let loaded_req = st.loaded_css.get(&req_url).expect("req_url loaded");
+            let loaded_base = st.loaded_css.get(&base_url).expect("base_url loaded");
+            assert!(Rc::ptr_eq(loaded_req, loaded_base));
+            let link_sheet = st
+                .sheets
+                .iter()
+                .find_map(|(owner, s)| matches!(owner, Some((o, k)) if o == "__page__" && k == "__link__").then_some(s))
+                .expect("link sheet present");
+            assert!(Rc::ptr_eq(loaded_req, link_sheet));
+            let inline_sheet = st
+                .sheets
+                .iter()
+                .find_map(|(owner, s)| matches!(owner, Some((o, k)) if o == "__page__" && k == "__dyn_inline__").then_some(s))
+                .expect("inline sheet present");
+            let cached_inline = st.inline_sheet_cache.values().next().expect("inline cached");
+            assert!(Rc::ptr_eq(cached_inline, inline_sheet));
+
+            st.last_style_sig = 0;
+            st.relayout();
+            let loaded_req2 = st.loaded_css.get(&req_url).unwrap();
+            let link_sheet2 = st
+                .sheets
+                .iter()
+                .find_map(|(owner, s)| matches!(owner, Some((o, k)) if o == "__page__" && k == "__link__").then_some(s))
+                .unwrap();
+            assert!(Rc::ptr_eq(loaded_req2, link_sheet2));
+            assert!(st.layout.is_some());
+            let doc = st.doc.borrow();
+            let in_id = doc.get_element_by_id("inbox").unwrap();
+            let ext_id = doc.get_element_by_id("extbox").unwrap();
+            let lb = st.layout_bridge.borrow();
+            assert_eq!(lb.styles[in_id.0].color, css::Color { r: 0x11, g: 0x22, b: 0x33, a: 255 });
+            assert_eq!(lb.styles[ext_id.0].color, css::Color { r: 0x44, g: 0x55, b: 0x66, a: 255 });
+        }
+
+        PAGES.with(|m| { m.borrow_mut().remove(&961); });
+        PAGE_META.with(|m| { m.borrow_mut().remove(&961); });
+        ACTIVE_ENV.with(|s| *s.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn module_graph_releases_evaluated_sources_and_caps_fanout() {
+        crate::gfx::startup();
+        let doc_url = "https://mod.example/index.html";
+        let mut js = JsEngine::new(None, doc_url, None, None);
+        let mut mg = ModuleGraph::default();
+        let dep_url = "https://mod.example/dep.js".to_string();
+        let entry_url = "https://mod.example/entry.js".to_string();
+        let entry2_url = "https://mod.example/entry2.js".to_string();
+
+        mg.entries.push(entry_url.clone());
+        let deps = mg.register_source(
+            entry_url.clone(),
+            "import { v } from './dep.js'; globalThis.modRes = v + 1;".into(),
+        );
+        assert_eq!(deps, vec![dep_url.clone()]);
+        assert!(mg.try_start_fetch(&dep_url, MAX_PAGE_MODULES));
+        assert!(!mg.all_settled());
+        assert!(mg.register_source(dep_url.clone(), "export const v = 98;".into()).is_empty());
+        assert!(mg.sources.contains_key(&entry_url));
+        assert!(mg.sources.contains_key(&dep_url));
+
+        mg.eval_ready(&mut js);
+        assert_eq!(js.eval("globalThis.modRes").unwrap().to_str_val(), "99");
+        assert!(mg.sources.is_empty());
+        assert!(mg.imports.is_empty());
+        assert!(mg.loaded.contains(&entry_url));
+        assert!(mg.loaded.contains(&dep_url));
+        assert!(mg.all_settled());
+        assert!(!mg.try_start_fetch(&dep_url, MAX_PAGE_MODULES));
+        assert!(!mg.failed.contains(&dep_url));
+
+        mg.entries.push(entry2_url.clone());
+        let deps2 = mg.register_source(
+            entry2_url.clone(),
+            "import { v } from './dep.js'; globalThis.modRes2 = v + 2;".into(),
+        );
+        assert!(deps2.is_empty());
+        mg.eval_ready(&mut js);
+        assert_eq!(js.eval("globalThis.modRes2").unwrap().to_str_val(), "100");
+        assert!(mg.sources.is_empty());
+        assert!(mg.all_settled());
+
+        let mut cap_mg = ModuleGraph::default();
+        for i in 0..MAX_PAGE_MODULES {
+            let u = format!("https://cap.example/m{i}.js");
+            cap_mg.entries.push(u.clone());
+            assert!(cap_mg.try_start_fetch(&u, MAX_PAGE_MODULES));
+        }
+        assert_eq!(cap_mg.in_flight.len(), MAX_PAGE_MODULES);
+        assert!(!cap_mg.all_settled());
+        for i in MAX_PAGE_MODULES..(MAX_PAGE_MODULES + 5) {
+            let u = format!("https://cap.example/m{i}.js");
+            cap_mg.entries.push(u.clone());
+            assert!(!cap_mg.try_start_fetch(&u, MAX_PAGE_MODULES));
+            assert!(cap_mg.failed.contains(&u));
+        }
+        assert_eq!(cap_mg.in_flight.len(), MAX_PAGE_MODULES);
+        for i in 0..MAX_PAGE_MODULES {
+            let u = format!("https://cap.example/m{i}.js");
+            assert!(cap_mg.register_source_with_imports(u, format!("export const n = {i};"), Vec::new()).is_empty());
+        }
+        cap_mg.eval_ready(&mut js);
+        assert!(cap_mg.in_flight.is_empty());
+        assert!(cap_mg.sources.is_empty());
+        assert_eq!(cap_mg.loaded.len(), MAX_PAGE_MODULES);
+        assert_eq!(cap_mg.failed.len(), 5);
+        assert!(cap_mg.all_settled());
+
+        let tmp_root = std::env::temp_dir().join(format!("madify_mod_cap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+        let env = make_test_env(&tmp_root);
+        let page = make_test_page(&env, 962, 962, "https://cap.example/", "<!doctype html><html><body></body></html>");
+        {
+            let mut st = page.borrow_mut();
+            for i in 0..MAX_PAGE_MODULES {
+                let u = format!("https://cap.example/p{i}.js");
+                st.modules.entries.push(u.clone());
+                let _ = st.modules.register_source_with_imports(u, format!("export const p = {i};"), Vec::new());
+            }
+            let overflow_url = "https://cap.example/overflow.js".to_string();
+            st.modules.entries.push(overflow_url.clone());
+            st.spawn_module_fetch(1, overflow_url.clone());
+            assert!(st.modules.failed.contains(&overflow_url));
+            assert!(!st.modules.in_flight.contains(&overflow_url));
+            assert!(st.modules.all_settled());
+        }
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

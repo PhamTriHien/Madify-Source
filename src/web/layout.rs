@@ -4,9 +4,13 @@ use crate::web::css::{
     Position, PseudoStyles, SizeVal, TextAlign, TransformOp, WhiteSpace,
 };
 use crate::web::dom::{Document, NodeId, NodeKind};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 const MAX_LAYOUT_DEPTH: usize = 64;
+const MAX_CONTENTS_DEPTH: u8 = 16;
+const MAX_INLINE_SPLIT_DEPTH: u8 = 32;
+const INTRINSIC_UNCLAMPED_KEY: u32 = u32::MAX;
 
 pub trait TextMetrics {
     fn measure(
@@ -218,6 +222,7 @@ struct BuildCtx<'a> {
     img_sizes: &'a HashMap<String, (u32, u32)>,
     box_scrolls: &'a HashMap<NodeId, (f32, f32)>,
     pseudos: Option<&'a PseudoStyles>,
+    intrinsic_w_cache: RefCell<HashMap<(NodeId, u32), f32>>,
 }
 
 impl LayoutBox {
@@ -391,6 +396,7 @@ pub fn build_layout_ext(
         img_sizes,
         box_scrolls,
         pseudos,
+        intrinsic_w_cache: RefCell::new(HashMap::new()),
     };
     let mut root_box = layout_block(
         doc,
@@ -599,6 +605,155 @@ fn effective_children(doc: &Document, id: NodeId) -> Vec<NodeId> {
     let mut out = Vec::with_capacity(raw.len());
     expand_slot_children(doc, raw, host, &mut out, 0);
     out
+}
+
+fn expand_contents_children(
+    doc: &Document,
+    styles: &[ComputedStyle],
+    nodes: &[NodeId],
+    out: &mut Vec<NodeId>,
+    depth: u8,
+) {
+    for &cid in nodes {
+        if matches!(doc.nodes[cid.0].kind, NodeKind::Element(_))
+            && styles.get(cid.0).is_some_and(|s| s.display == Display::Contents)
+        {
+            if depth < MAX_CONTENTS_DEPTH {
+                let sub = effective_children(doc, cid);
+                expand_contents_children(doc, styles, &sub, out, depth + 1);
+            }
+            continue;
+        }
+        out.push(cid);
+    }
+}
+
+fn layout_children(doc: &Document, styles: &[ComputedStyle], id: NodeId) -> Vec<NodeId> {
+    let raw = effective_children(doc, id);
+    if !raw.iter().any(|&c| {
+        matches!(doc.nodes[c.0].kind, NodeKind::Element(_))
+            && styles.get(c.0).is_some_and(|s| s.display == Display::Contents)
+    }) {
+        return raw;
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    expand_contents_children(doc, styles, &raw, &mut out, 0);
+    out
+}
+
+#[inline]
+fn text_node_raw_style<'a>(
+    doc: &Document,
+    styles: &'a [ComputedStyle],
+    text_id: NodeId,
+    fallback: &'a ComputedStyle,
+) -> &'a ComputedStyle {
+    if doc.nodes[text_id.0]
+        .parent
+        .is_some_and(|p| styles.get(p.0).is_some_and(|ps| ps.display == Display::Contents))
+    {
+        &styles[text_id.0]
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn text_node_style(
+    doc: &Document,
+    styles: &[ComputedStyle],
+    text_id: NodeId,
+    fallback: &ComputedStyle,
+) -> ComputedStyle {
+    ComputedStyle::inherit_from(text_node_raw_style(doc, styles, text_id, fallback))
+}
+
+#[inline]
+fn is_replaced_or_control_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "img" | "svg" | "video" | "audio" | "canvas" | "iframe" | "input" | "button" | "textarea" | "select"
+    )
+}
+
+#[inline]
+fn is_block_level_display(d: Display) -> bool {
+    matches!(
+        d,
+        Display::Block
+            | Display::Flex
+            | Display::Grid
+            | Display::Table
+            | Display::TableRow
+            | Display::TableCell
+            | Display::ListItem
+    )
+}
+
+#[inline]
+fn is_splittable_inline(doc: &Document, styles: &[ComputedStyle], id: NodeId) -> bool {
+    let Some(e) = doc.elem(id) else {
+        return false;
+    };
+    styles[id.0].display == Display::Inline
+        && !is_replaced_or_control_tag(e.tag.as_str())
+        && e.tag != "br"
+}
+
+fn inline_contains_block_or_oof(
+    doc: &Document,
+    id: NodeId,
+    styles: &[ComputedStyle],
+    depth: u8,
+) -> bool {
+    if depth >= MAX_INLINE_SPLIT_DEPTH || !is_splittable_inline(doc, styles, id) {
+        return false;
+    }
+    for cid in layout_children(doc, styles, id) {
+        if !matches!(doc.nodes[cid.0].kind, NodeKind::Element(_)) {
+            continue;
+        }
+        let cst = &styles[cid.0];
+        if cst.display == Display::None {
+            continue;
+        }
+        if matches!(cst.position, Position::Absolute | Position::Fixed)
+            || cst.float != Float::None
+            || is_block_level_display(cst.display)
+        {
+            return true;
+        }
+        if cst.display == Display::Inline && inline_contains_block_or_oof(doc, cid, styles, depth + 1) {
+            return true;
+        }
+    }
+    false
+}
+
+fn contents_ancestor_link<'a>(
+    doc: &'a Document,
+    styles: &[ComputedStyle],
+    id: NodeId,
+) -> Option<(&'a str, NodeId)> {
+    let mut cur = doc.nodes[id.0].parent;
+    let mut steps = 0u8;
+    while let Some(pid) = cur {
+        if steps >= MAX_CONTENTS_DEPTH
+            || !styles.get(pid.0).is_some_and(|s| s.display == Display::Contents)
+        {
+            break;
+        }
+        if let Some(href) = doc
+            .elem(pid)
+            .filter(|e| e.tag == "a")
+            .and_then(|e| e.get_attr("href"))
+        {
+            return Some((href, pid));
+        }
+        cur = doc.nodes[pid.0].parent;
+        steps += 1;
+    }
+    None
 }
 
 #[inline]
@@ -1215,7 +1370,7 @@ fn build_pseudo_box(
                 w: tw,
                 h: lh,
             },
-            pst.clone(),
+            ComputedStyle::inherit_from(pst),
             BoxKind::TextRun {
                 text: text.to_string(),
                 link_href: link_href.map(String::from),
@@ -1363,7 +1518,7 @@ fn push_pseudo_in_block(
         inline_run.push(InlineItem::Text {
             node: id,
             text: ptext.to_string(),
-            style: pst.clone(),
+            style: ComputedStyle::inherit_from(pst),
             link_href: cur_href.map(String::from),
             link_node: cur_link,
         });
@@ -1382,39 +1537,345 @@ fn push_pseudo_in_block(
 
 #[inline(never)]
 fn push_list_item_bullet(cbox: &mut LayoutBox, cid: NodeId, cst: &ComputedStyle) {
+    if cst.list_style_none {
+        return;
+    }
     let bullet_y = cbox.rect.y + cst.padding.top;
     cbox.children.insert(
         0,
         LayoutBox::leaf(
             cid,
             RectF { x: cbox.rect.x - 16.0, y: bullet_y, w: 12.0, h: cst.font_size * cst.line_height },
-            cst.clone(),
+            ComputedStyle::inherit_from(cst),
             BoxKind::TextRun { text: "•".into(), link_href: None, link_node: None },
         ),
     );
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn layout_deferred_pseudo_abs(
-    id: NodeId,
-    deferred_pseudo_abs: Vec<(&ComputedStyle, &str)>,
+    deferred_pseudo_abs: Vec<(NodeId, &ComputedStyle, &str, Option<&str>, Option<NodeId>)>,
     resolved_cb: RectF,
     resolved_vp: RectF,
-    cur_href: Option<&str>,
-    cur_link: Option<NodeId>,
     metrics: &dyn TextMetrics,
     children: &mut Vec<LayoutBox>,
 ) {
-    for (pst, ptext) in deferred_pseudo_abs {
-        let oop = layout_pseudo_out_of_flow(id, pst, ptext, resolved_cb, resolved_vp, cur_href, cur_link, metrics);
+    for (host, pst, ptext, phref, plink) in deferred_pseudo_abs {
+        let oop = layout_pseudo_out_of_flow(host, pst, ptext, resolved_cb, resolved_vp, phref, plink, metrics);
         children.push(oop);
     }
 }
 
+#[derive(Clone, Copy)]
+struct BlockFlowCtx<'a, 'b> {
+    inner_x: f32,
+    inner_w: f32,
+    my_avail_h: Option<f32>,
+    text_align: TextAlign,
+    child_cb: RectF,
+    child_vp: RectF,
+    ctx: &'b BuildCtx<'a>,
+}
+
+struct BlockFlowState<'a, 'h> {
+    cur_y: f32,
+    prev_mb: f32,
+    inline_run: Vec<InlineItem>,
+    floats: Vec<FloatRect>,
+    children: Vec<LayoutBox>,
+    deferred_abs: Vec<(NodeId, Option<&'h str>, Option<NodeId>)>,
+    deferred_pseudo_abs: Vec<(NodeId, &'a ComputedStyle, &'a str, Option<&'h str>, Option<NodeId>)>,
+}
+
+fn flush_block_inlines(flow: &BlockFlowCtx<'_, '_>, state: &mut BlockFlowState<'_, '_>) {
+    if state.inline_run.is_empty() {
+        return;
+    }
+    let (lx, lw) = float_span_at(&state.floats, state.cur_y, flow.inner_x, flow.inner_w);
+    let h = wrap_inline_items(
+        &state.inline_run,
+        lx,
+        state.cur_y,
+        lw,
+        flow.text_align,
+        flow.ctx.metrics,
+        &mut state.children,
+    );
+    state.cur_y += h;
+    state.prev_mb = 0.0;
+    state.inline_run.clear();
+}
+
 #[allow(clippy::too_many_arguments)]
-fn layout_block(
-    doc: &Document,
+fn layout_block_flow_children<'a, 'h>(
+    doc: &'h Document,
+    styles: &[ComputedStyle],
+    container_id: NodeId,
+    container_st: &ComputedStyle,
+    cur_href: Option<&'h str>,
+    cur_link: Option<NodeId>,
+    flow: &BlockFlowCtx<'a, '_>,
+    state: &mut BlockFlowState<'a, 'h>,
+    depth: usize,
+    split_depth: u8,
+) {
+    let child_ids = layout_children(doc, styles, container_id);
+    for cid in child_ids {
+        match &doc.nodes[cid.0].kind {
+            NodeKind::Comment(_) | NodeKind::Fragment | NodeKind::ShadowRoot { .. } => continue,
+            NodeKind::Text(txt) => {
+                let tst = text_node_style(doc, styles, cid, container_st);
+                let (thref, tlink) = if let Some((h, n)) = contents_ancestor_link(doc, styles, cid) {
+                    (Some(h), Some(n))
+                } else {
+                    (cur_href, cur_link)
+                };
+                let s = if tst.white_space == WhiteSpace::Pre { txt.clone() } else { collapse_ws(txt) };
+                if !s.is_empty() && !(s == " " && state.inline_run.is_empty()) {
+                    state.inline_run.push(InlineItem::Text {
+                        node: cid,
+                        text: s,
+                        style: tst,
+                        link_href: thref.map(String::from),
+                        link_node: tlink,
+                    });
+                }
+            }
+            NodeKind::Element(e) => {
+                let cst = &styles[cid.0];
+                if cst.display == Display::None {
+                    continue;
+                }
+                if matches!(cst.position, Position::Absolute | Position::Fixed) {
+                    state.deferred_abs.push((cid, cur_href, cur_link));
+                    continue;
+                }
+                if cst.float != Float::None {
+                    flush_block_inlines(flow, state);
+                    let est_w = if cst.width_calc.is_none() && matches!(cst.width, SizeVal::Auto) {
+                        (flow.inner_w * 0.5).max(80.0)
+                    } else {
+                        resolve_width(flow.inner_w, cst)
+                    };
+                    let mut fy = state.cur_y;
+                    let mut fx = flow.inner_x;
+                    for _ in 0..8 {
+                        let (lx, lw) = float_span_at(&state.floats, fy, flow.inner_x, flow.inner_w);
+                        if est_w <= lw + 0.5 || state.floats.is_empty() {
+                            fx = if cst.float == Float::Left { lx } else { lx + lw - est_w };
+                            break;
+                        }
+                        let next_y = state
+                            .floats
+                            .iter()
+                            .filter(|f| f.y + f.h > fy)
+                            .map(|f| f.y + f.h)
+                            .fold(f32::INFINITY, f32::min);
+                        if next_y.is_finite() {
+                            fy = next_y;
+                        } else {
+                            break;
+                        }
+                    }
+                    let fbox = layout_block(
+                        doc, styles, cid, cst, fx, fy, est_w, flow.my_avail_h, flow.child_cb, flow.child_vp,
+                        cur_href, cur_link, flow.ctx, depth + 1,
+                    );
+                    state.floats.push(FloatRect {
+                        x: fbox.rect.x,
+                        y: fbox.rect.y,
+                        w: fbox.rect.w,
+                        h: fbox.rect.h + cst.margin.bottom,
+                        side: cst.float,
+                    });
+                    state.children.push(fbox);
+                    continue;
+                }
+                if cst.clear != Clear::None {
+                    flush_block_inlines(flow, state);
+                    state.cur_y = clear_y(&state.floats, state.cur_y, cst.clear);
+                    state.prev_mb = 0.0;
+                }
+                if e.tag == "br" {
+                    state.inline_run.push(InlineItem::Break { line_h: container_st.font_size * container_st.line_height });
+                    continue;
+                }
+                if depth < MAX_LAYOUT_DEPTH
+                    && split_depth < MAX_INLINE_SPLIT_DEPTH
+                    && is_splittable_inline(doc, styles, cid)
+                    && inline_contains_block_or_oof(doc, cid, styles, 0)
+                {
+                    let own_link = if e.tag == "a" {
+                        e.get_attr("href").map(|h| (h, cid))
+                    } else {
+                        None
+                    }
+                    .or_else(|| contents_ancestor_link(doc, styles, cid));
+                    let sub_href = own_link.map(|(h, _)| h).or(cur_href);
+                    let sub_link = own_link.map(|(_, n)| n).or(cur_link);
+                    let inline_est_cb = cst.position != Position::Static || !cst.transform.is_empty();
+                    let start_y = state.cur_y;
+                    let start_children_len = state.children.len();
+                    let start_abs_len = state.deferred_abs.len();
+                    let start_pabs_len = state.deferred_pseudo_abs.len();
+
+                    let sub_before = flow
+                        .ctx
+                        .pseudos
+                        .and_then(|p| p.before.get(&cid))
+                        .and_then(|pst| pseudo_visible_content(pst).map(|s| (pst, s)))
+                        .and_then(|(pst, s)| {
+                            if matches!(pst.position, Position::Absolute | Position::Fixed) {
+                                state.deferred_pseudo_abs.push((cid, pst, s, sub_href, sub_link));
+                                None
+                            } else {
+                                Some((pst, s))
+                            }
+                        });
+                    let sub_after = flow
+                        .ctx
+                        .pseudos
+                        .and_then(|p| p.after.get(&cid))
+                        .and_then(|pst| pseudo_visible_content(pst).map(|s| (pst, s)))
+                        .and_then(|(pst, s)| {
+                            if matches!(pst.position, Position::Absolute | Position::Fixed) {
+                                state.deferred_pseudo_abs.push((cid, pst, s, sub_href, sub_link));
+                                None
+                            } else {
+                                Some((pst, s))
+                            }
+                        });
+
+                    if let Some((pst, ptext)) = sub_before {
+                        if pseudo_is_box(pst, ptext) && !matches!(pst.display, Display::Inline | Display::InlineBlock) {
+                            flush_block_inlines(flow, state);
+                        }
+                        push_pseudo_in_block(
+                            cid, pst, ptext, flow.inner_x, &mut state.cur_y, Some(&mut state.prev_mb),
+                            flow.inner_w, flow.my_avail_h, sub_href, sub_link, flow.ctx.metrics,
+                            &mut state.inline_run, &mut state.children,
+                        );
+                    }
+
+                    let est_inline_cb = RectF {
+                        x: flow.inner_x,
+                        y: start_y,
+                        w: flow.inner_w,
+                        h: flow.my_avail_h.unwrap_or(0.0),
+                    };
+                    let sub_flow = if inline_est_cb {
+                        BlockFlowCtx {
+                            child_cb: est_inline_cb,
+                            child_vp: if !cst.transform.is_empty() { est_inline_cb } else { flow.child_vp },
+                            ..*flow
+                        }
+                    } else {
+                        *flow
+                    };
+
+                    layout_block_flow_children(
+                        doc, styles, cid, cst, sub_href, sub_link, &sub_flow, state, depth + 1, split_depth + 1,
+                    );
+
+                    if let Some((pst, ptext)) = sub_after {
+                        if pseudo_is_box(pst, ptext) && !matches!(pst.display, Display::Inline | Display::InlineBlock) {
+                            flush_block_inlines(flow, state);
+                        }
+                        push_pseudo_in_block(
+                            cid, pst, ptext, flow.inner_x, &mut state.cur_y, None,
+                            flow.inner_w, flow.my_avail_h, sub_href, sub_link, flow.ctx.metrics,
+                            &mut state.inline_run, &mut state.children,
+                        );
+                    }
+
+                    if inline_est_cb
+                        && (state.deferred_abs.len() > start_abs_len
+                            || state.deferred_pseudo_abs.len() > start_pabs_len)
+                    {
+                        let mut inline_cb = if state.children.len() > start_children_len {
+                            let mut min_x = f32::INFINITY;
+                            let mut min_y = f32::INFINITY;
+                            let mut max_r = f32::NEG_INFINITY;
+                            let mut max_b = f32::NEG_INFINITY;
+                            for ch in &state.children[start_children_len..] {
+                                min_x = min_x.min(ch.rect.x);
+                                min_y = min_y.min(ch.rect.y);
+                                max_r = max_r.max(ch.rect.x + ch.rect.w);
+                                max_b = max_b.max(ch.rect.y + ch.rect.h);
+                            }
+                            RectF {
+                                x: min_x,
+                                y: min_y,
+                                w: (max_r - min_x).max(0.0),
+                                h: (max_b - min_y).max(0.0),
+                            }
+                        } else {
+                            RectF {
+                                x: flow.inner_x,
+                                y: start_y,
+                                w: flow.inner_w,
+                                h: (state.cur_y - start_y).max(cst.font_size * cst.line_height),
+                            }
+                        };
+                        if cst.position == Position::Relative {
+                            let dx = resolve_opt_len_calc(cst.left, cst.left_calc.as_ref(), Some(flow.inner_w))
+                                .or_else(|| resolve_opt_len_calc(cst.right, cst.right_calc.as_ref(), Some(flow.inner_w)).map(|r| -r))
+                                .unwrap_or(0.0);
+                            let dy = resolve_opt_len_calc(cst.top, cst.top_calc.as_ref(), flow.my_avail_h)
+                                .or_else(|| resolve_opt_len_calc(cst.bottom, cst.bottom_calc.as_ref(), flow.my_avail_h).map(|b| -b))
+                                .unwrap_or(0.0);
+                            inline_cb.x += dx;
+                            inline_cb.y += dy;
+                        }
+                        let inline_vp = if !cst.transform.is_empty() { inline_cb } else { flow.child_vp };
+                        let local_pabs: Vec<_> = state.deferred_pseudo_abs.drain(start_pabs_len..).collect();
+                        for (host, pst, ptext, phref, plink) in local_pabs {
+                            let oop = layout_pseudo_out_of_flow(host, pst, ptext, inline_cb, inline_vp, phref, plink, flow.ctx.metrics);
+                            state.children.push(oop);
+                        }
+                        let local_abs: Vec<_> = state.deferred_abs.drain(start_abs_len..).collect();
+                        for (abs_id, ahref, alink) in local_abs {
+                            let ast = &styles[abs_id.0];
+                            let oop = layout_out_of_flow(doc, styles, abs_id, ast, inline_cb, inline_vp, ahref, alink, flow.ctx, depth + 1);
+                            state.children.push(oop);
+                        }
+                    }
+                    continue;
+                }
+                if is_control_or_inline(e.tag.as_str(), cst.display) {
+                    collect_inline_elem(
+                        doc, styles, cid, cst, flow.inner_w, flow.child_cb, flow.child_vp, cur_href, cur_link, flow.ctx, &mut state.inline_run, depth + 1,
+                    );
+                } else {
+                    flush_block_inlines(flow, state);
+                    let combined = if state.prev_mb >= 0.0 && cst.margin.top >= 0.0 {
+                        state.prev_mb.max(cst.margin.top)
+                    } else if state.prev_mb <= 0.0 && cst.margin.top <= 0.0 {
+                        state.prev_mb.min(cst.margin.top)
+                    } else {
+                        state.prev_mb + cst.margin.top
+                    };
+                    state.cur_y += combined - state.prev_mb - cst.margin.top;
+                    let mut cbox = layout_block(
+                        doc, styles, cid, cst, flow.inner_x, state.cur_y, flow.inner_w, flow.my_avail_h, flow.child_cb, flow.child_vp,
+                        cur_href, cur_link, flow.ctx, depth + 1,
+                    );
+                    if cst.display == Display::ListItem && !cst.list_style_none {
+                        push_list_item_bullet(&mut cbox, cid, cst);
+                    }
+                    state.prev_mb = cst.margin.bottom;
+                    state.cur_y = cbox.rect.y + cbox.rect.h + cst.margin.bottom;
+                    state.children.push(cbox);
+                }
+            }
+            NodeKind::Document => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_block<'a, 'h>(
+    doc: &'h Document,
     styles: &[ComputedStyle],
     id: NodeId,
     st: &ComputedStyle,
@@ -1424,9 +1885,9 @@ fn layout_block(
     avail_h: Option<f32>,
     containing_cb: RectF,
     vp: RectF,
-    link_href: Option<&str>,
+    link_href: Option<&'h str>,
     link_node: Option<NodeId>,
-    ctx: &BuildCtx<'_>,
+    ctx: &BuildCtx<'a>,
     depth: usize,
 ) -> LayoutBox {
     if depth > MAX_LAYOUT_DEPTH {
@@ -1497,16 +1958,13 @@ fn layout_block(
     let my_avail_h = explicit_avail_h.or(ar_content_h);
 
     let elem_tag = doc.elem(id).map(|e| e.tag.as_str()).unwrap_or("");
-    let cur_href = doc
+    let own_link = doc
         .elem(id)
         .filter(|e| e.tag == "a")
-        .and_then(|e| e.get_attr("href"))
-        .or(link_href);
-    let cur_link = if doc.elem(id).is_some_and(|e| e.tag == "a" && e.get_attr("href").is_some()) {
-        Some(id)
-    } else {
-        link_node
-    };
+        .and_then(|e| e.get_attr("href").map(|h| (h, id)))
+        .or_else(|| contents_ancestor_link(doc, styles, id));
+    let cur_href = own_link.map(|(h, _)| h).or(link_href);
+    let cur_link = own_link.map(|(_, n)| n).or(link_node);
 
     if elem_tag == "hr" {
         return LayoutBox::leaf(
@@ -1529,8 +1987,8 @@ fn layout_block(
     let child_vp = if !st.transform.is_empty() { est_cb_rect } else { vp };
 
     let mut children = Vec::new();
-    let mut deferred_abs: Vec<NodeId> = Vec::new();
-    let mut deferred_pseudo_abs: Vec<(&ComputedStyle, &str)> = Vec::new();
+    let mut deferred_abs: Vec<(NodeId, Option<&'h str>, Option<NodeId>)> = Vec::new();
+    let mut deferred_pseudo_abs: Vec<(NodeId, &'a ComputedStyle, &'a str, Option<&'h str>, Option<NodeId>)> = Vec::new();
     let mut floats: Vec<FloatRect> = Vec::new();
     let mut cur_y = inner_y;
 
@@ -1540,7 +1998,7 @@ fn layout_block(
         .and_then(|pst| pseudo_visible_content(pst).map(|s| (pst, s)))
         .and_then(|(pst, s)| {
             if matches!(pst.position, Position::Absolute | Position::Fixed) {
-                deferred_pseudo_abs.push((pst, s));
+                deferred_pseudo_abs.push((id, pst, s, cur_href, cur_link));
                 None
             } else {
                 Some((pst, s))
@@ -1552,7 +2010,7 @@ fn layout_block(
         .and_then(|pst| pseudo_visible_content(pst).map(|s| (pst, s)))
         .and_then(|(pst, s)| {
             if matches!(pst.position, Position::Absolute | Position::Fixed) {
-                deferred_pseudo_abs.push((pst, s));
+                deferred_pseudo_abs.push((id, pst, s, cur_href, cur_link));
                 None
             } else {
                 Some((pst, s))
@@ -1560,18 +2018,22 @@ fn layout_block(
         });
 
     if st.display == Display::Flex {
+        let mut fg_abs = Vec::new();
         let h = layout_flex(
             doc, styles, id, st, inner_x, inner_y, inner_w, my_avail_h, child_cb, child_vp,
-            cur_href, cur_link, ctx, before_pseudo, after_pseudo, &mut children, &mut deferred_abs,
+            cur_href, cur_link, ctx, before_pseudo, after_pseudo, &mut children, &mut fg_abs,
             depth + 1,
         );
+        deferred_abs.extend(fg_abs.into_iter().map(|cid| (cid, cur_href, cur_link)));
         cur_y += h;
     } else if st.display == Display::Grid {
+        let mut fg_abs = Vec::new();
         let h = layout_grid(
             doc, styles, id, st, inner_x, inner_y, inner_w, my_avail_h, child_cb, child_vp,
-            cur_href, cur_link, ctx, before_pseudo, after_pseudo, &mut children, &mut deferred_abs,
+            cur_href, cur_link, ctx, before_pseudo, after_pseudo, &mut children, &mut fg_abs,
             depth + 1,
         );
+        deferred_abs.extend(fg_abs.into_iter().map(|cid| (cid, cur_href, cur_link)));
         cur_y += h;
     } else if st.display == Display::Table {
         let h = layout_table(
@@ -1580,141 +2042,50 @@ fn layout_block(
         );
         cur_y += h;
     } else {
-        let child_ids = effective_children(doc, id);
-        let mut inline_run: Vec<InlineItem> = Vec::new();
-        let flush_inlines = |items: &mut Vec<InlineItem>, cy: &mut f32, fl: &[FloatRect], out: &mut Vec<LayoutBox>| {
-            if items.is_empty() {
-                return;
-            }
-            let (lx, lw) = float_span_at(fl, *cy, inner_x, inner_w);
-            let h = wrap_inline_items(items, lx, *cy, lw, st.text_align, ctx.metrics, out);
-            *cy += h;
-            items.clear();
+        let flow = BlockFlowCtx {
+            inner_x,
+            inner_w,
+            my_avail_h,
+            text_align: st.text_align,
+            child_cb,
+            child_vp,
+            ctx,
         };
-        let mut prev_mb = 0.0f32;
+        let mut state = BlockFlowState {
+            cur_y,
+            prev_mb: 0.0,
+            inline_run: Vec::new(),
+            floats,
+            children,
+            deferred_abs,
+            deferred_pseudo_abs,
+        };
 
         if let Some((pst, ptext)) = before_pseudo {
             push_pseudo_in_block(
-                id, pst, ptext, inner_x, &mut cur_y, Some(&mut prev_mb), inner_w, my_avail_h,
-                cur_href, cur_link, ctx.metrics, &mut inline_run, &mut children,
+                id, pst, ptext, inner_x, &mut state.cur_y, Some(&mut state.prev_mb), inner_w, my_avail_h,
+                cur_href, cur_link, ctx.metrics, &mut state.inline_run, &mut state.children,
             );
         }
 
-        for cid in child_ids {
-            match &doc.nodes[cid.0].kind {
-                NodeKind::Comment(_) | NodeKind::Fragment | NodeKind::ShadowRoot { .. } => continue,
-                NodeKind::Text(txt) => {
-                    let s = if st.white_space == WhiteSpace::Pre { txt.clone() } else { collapse_ws(txt) };
-                    if !s.is_empty() && !(s == " " && inline_run.is_empty()) {
-                        inline_run.push(InlineItem::Text {
-                            node: cid,
-                            text: s,
-                            style: st.clone(),
-                            link_href: cur_href.map(String::from),
-                            link_node: cur_link,
-                        });
-                    }
-                }
-                NodeKind::Element(e) => {
-                    let cst = &styles[cid.0];
-                    if cst.display == Display::None {
-                        continue;
-                    }
-                    if matches!(cst.position, Position::Absolute | Position::Fixed) {
-                        deferred_abs.push(cid);
-                        continue;
-                    }
-                    if cst.float != Float::None {
-                        flush_inlines(&mut inline_run, &mut cur_y, &floats, &mut children);
-                        let est_w = if cst.width_calc.is_none() && matches!(cst.width, SizeVal::Auto) {
-                            (inner_w * 0.5).max(80.0)
-                        } else {
-                            resolve_width(inner_w, cst)
-                        };
-                        let mut fy = cur_y;
-                        let mut fx = inner_x;
-                        for _ in 0..8 {
-                            let (lx, lw) = float_span_at(&floats, fy, inner_x, inner_w);
-                            if est_w <= lw + 0.5 || floats.is_empty() {
-                                fx = if cst.float == Float::Left { lx } else { lx + lw - est_w };
-                                break;
-                            }
-                            let next_y = floats
-                                .iter()
-                                .filter(|f| f.y + f.h > fy)
-                                .map(|f| f.y + f.h)
-                                .fold(f32::INFINITY, f32::min);
-                            if next_y.is_finite() {
-                                fy = next_y;
-                            } else {
-                                break;
-                            }
-                        }
-                        let fbox = layout_block(
-                            doc, styles, cid, cst, fx, fy, est_w, my_avail_h, child_cb, child_vp,
-                            cur_href, cur_link, ctx, depth + 1,
-                        );
-                        floats.push(FloatRect {
-                            x: fbox.rect.x,
-                            y: fbox.rect.y,
-                            w: fbox.rect.w,
-                            h: fbox.rect.h + cst.margin.bottom,
-                            side: cst.float,
-                        });
-                        children.push(fbox);
-                        continue;
-                    }
-                    if cst.clear != Clear::None {
-                        flush_inlines(&mut inline_run, &mut cur_y, &floats, &mut children);
-                        cur_y = clear_y(&floats, cur_y, cst.clear);
-                        prev_mb = 0.0;
-                    }
-                    if e.tag == "br" {
-                        inline_run.push(InlineItem::Break { line_h: st.font_size * st.line_height });
-                        continue;
-                    }
-                    if is_control_or_inline(e.tag.as_str(), cst.display) {
-                        collect_inline_elem(
-                            doc, styles, cid, cst, inner_w, child_cb, child_vp, cur_href, cur_link, ctx, &mut inline_run, depth + 1,
-                        );
-                    } else {
-                        flush_inlines(&mut inline_run, &mut cur_y, &floats, &mut children);
-                        let combined = if prev_mb >= 0.0 && cst.margin.top >= 0.0 {
-                            prev_mb.max(cst.margin.top)
-                        } else if prev_mb <= 0.0 && cst.margin.top <= 0.0 {
-                            prev_mb.min(cst.margin.top)
-                        } else {
-                            prev_mb + cst.margin.top
-                        };
-                        cur_y += combined - prev_mb - cst.margin.top;
-                        let mut cbox = layout_block(
-                            doc, styles, cid, cst, inner_x, cur_y, inner_w, my_avail_h, child_cb, child_vp,
-                            cur_href, cur_link, ctx, depth + 1,
-                        );
-                        if cst.display == Display::ListItem {
-                            push_list_item_bullet(&mut cbox, cid, cst);
-                        }
-                        prev_mb = cst.margin.bottom;
-                        cur_y = cbox.rect.y + cbox.rect.h + cst.margin.bottom;
-                        children.push(cbox);
-                    }
-                }
-                NodeKind::Document => {}
-            }
-        }
+        layout_block_flow_children(doc, styles, id, st, cur_href, cur_link, &flow, &mut state, depth, 0);
 
         if let Some((pst, ptext)) = after_pseudo {
             if pseudo_is_box(pst, ptext) && !matches!(pst.display, Display::Inline | Display::InlineBlock) {
-                flush_inlines(&mut inline_run, &mut cur_y, &floats, &mut children);
+                flush_block_inlines(&flow, &mut state);
             }
             push_pseudo_in_block(
-                id, pst, ptext, inner_x, &mut cur_y, None, inner_w, my_avail_h,
-                cur_href, cur_link, ctx.metrics, &mut inline_run, &mut children,
+                id, pst, ptext, inner_x, &mut state.cur_y, None, inner_w, my_avail_h,
+                cur_href, cur_link, ctx.metrics, &mut state.inline_run, &mut state.children,
             );
-            flush_inlines(&mut inline_run, &mut cur_y, &floats, &mut children);
-        } else {
-            flush_inlines(&mut inline_run, &mut cur_y, &floats, &mut children);
         }
+        flush_block_inlines(&flow, &mut state);
+
+        cur_y = state.cur_y;
+        floats = state.floats;
+        children = state.children;
+        deferred_abs = state.deferred_abs;
+        deferred_pseudo_abs = state.deferred_pseudo_abs;
     }
 
     if !floats.is_empty() && (st.clips_overflow() || doc.body() == Some(id)) {
@@ -1752,11 +2123,11 @@ fn layout_block(
 
     let resolved_vp = if !st.transform.is_empty() { resolved_cb } else { vp };
     if !deferred_pseudo_abs.is_empty() {
-        layout_deferred_pseudo_abs(id, deferred_pseudo_abs, resolved_cb, resolved_vp, cur_href, cur_link, ctx.metrics, &mut children);
+        layout_deferred_pseudo_abs(deferred_pseudo_abs, resolved_cb, resolved_vp, ctx.metrics, &mut children);
     }
-    for cid in deferred_abs {
+    for (cid, ahref, alink) in deferred_abs {
         let cst = &styles[cid.0];
-        let oop = layout_out_of_flow(doc, styles, cid, cst, resolved_cb, resolved_vp, cur_href, cur_link, ctx, depth + 1);
+        let oop = layout_out_of_flow(doc, styles, cid, cst, resolved_cb, resolved_vp, ahref, alink, ctx, depth + 1);
         children.push(oop);
     }
 
@@ -1900,105 +2271,118 @@ fn intrinsic_width(
     doc: &Document,
     styles: &[ComputedStyle],
     id: NodeId,
-    metrics: &dyn TextMetrics,
-    img_sizes: &HashMap<String, (u32, u32)>,
+    ctx: &BuildCtx<'_>,
     avail_w: f32,
 ) -> f32 {
-    intrinsic_width_inner(doc, styles, id, metrics, img_sizes, avail_w, 0)
+    intrinsic_width_inner(doc, styles, id, ctx, avail_w, 0).0
 }
 
-#[allow(clippy::too_many_arguments)]
 fn intrinsic_width_inner(
     doc: &Document,
     styles: &[ComputedStyle],
     id: NodeId,
-    metrics: &dyn TextMetrics,
-    img_sizes: &HashMap<String, (u32, u32)>,
+    ctx: &BuildCtx<'_>,
     avail_w: f32,
     depth: usize,
-) -> f32 {
+) -> (f32, bool, bool) {
     if depth > MAX_LAYOUT_DEPTH {
-        return 0.0;
+        return (0.0, true, true);
     }
     let st = &styles[id.0];
     let pad_b = st.padding.left + st.padding.right + st.border_width.left + st.border_width.right;
+    let avail_w_q = (avail_w.max(0.0) as u32).min(INTRINSIC_UNCLAMPED_KEY - 1);
+    {
+        let cache = ctx.intrinsic_w_cache.borrow();
+        if let Some(&raw) = cache.get(&(id, INTRINSIC_UNCLAMPED_KEY)) {
+            let cap = avail_w.max(pad_b);
+            return (raw.min(cap), raw > cap, false);
+        }
+        if let Some(&cached) = cache.get(&(id, avail_w_q)) {
+            return (cached, true, false);
+        }
+    }
     if let Some(e) = doc.elem(id) {
-        match e.tag.as_str() {
+        let leaf_w = match e.tag.as_str() {
             "img" => {
                 let (src, density) = doc
                     .effective_img_src_with_density(id, 1.0)
                     .unwrap_or_else(|| (String::new(), 1.0));
-                return (compute_img_size(st, &src, density, avail_w, None, img_sizes).0 + pad_b).min(avail_w.max(0.0));
+                Some((compute_img_size(st, &src, density, avail_w, None, ctx.img_sizes).0 + pad_b).min(avail_w.max(0.0)))
             }
             "svg" => {
                 let (nw, nh) = svg_intrinsic_size(doc, id, st, avail_w, None);
-                return (compute_replaced_size(st, nw, nh, avail_w, None).0 + pad_b).min(avail_w.max(0.0));
+                Some((compute_replaced_size(st, nw, nh, avail_w, None).0 + pad_b).min(avail_w.max(0.0)))
             }
             "video" => {
                 let nw = e.get_attr("width").and_then(parse_attr_len).unwrap_or(320.0);
                 let nh = e.get_attr("height").and_then(parse_attr_len).unwrap_or(180.0);
-                return (compute_replaced_size(st, nw, nh, avail_w, None).0 + pad_b).min(avail_w.max(0.0));
+                Some((compute_replaced_size(st, nw, nh, avail_w, None).0 + pad_b).min(avail_w.max(0.0)))
             }
             "audio" => {
-                return (compute_replaced_size(st, 300.0, 40.0, avail_w, None).0 + pad_b).min(avail_w.max(0.0));
+                Some((compute_replaced_size(st, 300.0, 40.0, avail_w, None).0 + pad_b).min(avail_w.max(0.0)))
             }
             "canvas" => {
                 let (nw, nh) = canvas_intrinsic_size(doc, id);
-                return (compute_replaced_size(st, nw, nh, avail_w, None).0 + pad_b).min(avail_w.max(0.0));
+                Some((compute_replaced_size(st, nw, nh, avail_w, None).0 + pad_b).min(avail_w.max(0.0)))
             }
             "iframe" => {
                 let nw = e.get_attr("width").and_then(parse_attr_len).unwrap_or(300.0);
                 let nh = e.get_attr("height").and_then(parse_attr_len).unwrap_or(150.0);
-                return (compute_replaced_size(st, nw, nh, avail_w, None).0 + pad_b).min(avail_w.max(0.0));
+                Some((compute_replaced_size(st, nw, nh, avail_w, None).0 + pad_b).min(avail_w.max(0.0)))
             }
             "input" => {
                 let kind = e.get_attr("type").unwrap_or("text").to_ascii_lowercase();
-                if kind == "checkbox" || kind == "radio" {
-                    return 18.0;
-                }
-                if matches!(kind.as_str(), "submit" | "button" | "reset") {
+                let w = if kind == "checkbox" || kind == "radio" {
+                    18.0
+                } else if matches!(kind.as_str(), "submit" | "button" | "reset") {
                     let label = if e.value.is_empty() { "Submit" } else { e.value.as_str() };
-                    let (tw, _) = metrics.measure(label, st.font_size, false, false, false, &st.font_family);
-                    return (tw + 24.0).max(56.0);
-                }
-                if kind == "image" {
+                    let (tw, _) = ctx.metrics.measure(label, st.font_size, false, false, false, &st.font_family);
+                    (tw + 24.0).max(56.0)
+                } else if kind == "image" {
                     if let Some(src) = e.get_attr("src").map(str::trim).filter(|s| !s.is_empty()) {
-                        return (compute_img_size(st, src, 1.0, avail_w, None, img_sizes).0 + pad_b).min(avail_w.max(0.0));
+                        (compute_img_size(st, src, 1.0, avail_w, None, ctx.img_sizes).0 + pad_b).min(avail_w.max(0.0))
+                    } else {
+                        let label = e.get_attr("alt").map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Submit");
+                        let (tw, _) = ctx.metrics.measure(label, st.font_size, false, false, false, &st.font_family);
+                        (tw + 24.0).max(56.0)
                     }
-                    let label = e.get_attr("alt").map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Submit");
-                    let (tw, _) = metrics.measure(label, st.font_size, false, false, false, &st.font_family);
-                    return (tw + 24.0).max(56.0);
-                }
-                if kind == "file" {
-                    return 240.0;
-                }
-                if kind == "color" {
-                    return 44.0;
-                }
-                if kind == "range" {
-                    return 150.0;
-                }
-                return 210.0;
+                } else if kind == "file" {
+                    240.0
+                } else if kind == "color" {
+                    44.0
+                } else if kind == "range" {
+                    150.0
+                } else {
+                    210.0
+                };
+                Some(w)
             }
             "button" if !button_is_container(doc, id, st) => {
                 let label = doc.text_content(id);
-                let (tw, _) = metrics.measure(label.trim(), st.font_size, st.font_bold, false, false, &st.font_family);
+                let (tw, _) = ctx.metrics.measure(label.trim(), st.font_size, st.font_bold, false, false, &st.font_family);
                 let base_w = if let Some(ew) = resolve_opt_len_calc(st.width, st.width_calc.as_ref(), Some(avail_w)) {
                     if st.box_sizing_border { ew.max(pad_b) } else { ew + pad_b }
                 } else {
                     (tw + pad_b).max(52.0)
                 };
-                return clamp_box_width(base_w, avail_w, st);
+                Some(clamp_box_width(base_w, avail_w, st))
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(w) = leaf_w {
+            ctx.intrinsic_w_cache.borrow_mut().insert((id, avail_w_q), w);
+            return (w, true, false);
         }
     }
-    let ch_ids = effective_children(doc, id);
+    let ch_ids = layout_children(doc, styles, id);
     let has_block_child = ch_ids.iter().any(|&c| {
         matches!(doc.nodes[c.0].kind, NodeKind::Element(_))
             && styles[c.0].display != Display::None
+            && !matches!(styles[c.0].position, Position::Absolute | Position::Fixed)
             && !matches!(styles[c.0].display, Display::Inline | Display::InlineBlock)
     });
+    let mut avail_dep = false;
+    let mut depth_hit = false;
     let content_w = if has_block_child {
         if st.display == Display::Flex && st.flex_dir == FlexDirection::Row {
             let mut sum = 0.0f32;
@@ -2013,6 +2397,9 @@ fn intrinsic_width_inner(
                     NodeKind::Element(_) => {
                         let cst = &styles[c.0];
                         let cw = if let Some(expr) = cst.width_calc.as_ref() {
+                            if expr.has_pct() {
+                                avail_dep = true;
+                            }
                             let px = expr.eval(avail_w);
                             if cst.box_sizing_border || expr.has_pct() { px } else { px + cst.padding.left + cst.padding.right + cst.border_width.left + cst.border_width.right }
                         } else {
@@ -2024,16 +2411,22 @@ fn intrinsic_width_inner(
                                         + cst.border_width.right;
                                     if cst.box_sizing_border { px.max(cpb) } else { px + cpb }
                                 }
-                                _ => intrinsic_width_inner(doc, styles, c, metrics, img_sizes, avail_w, depth + 1),
+                                _ => {
+                                    let (w, dep, dh) = intrinsic_width_inner(doc, styles, c, ctx, avail_w, depth + 1);
+                                    avail_dep |= dep;
+                                    depth_hit |= dh;
+                                    w
+                                }
                             }
                         };
                         sum += cw;
                         cnt += 1;
                     }
                     NodeKind::Text(t) => {
+                        let tst = text_node_raw_style(doc, styles, c, st);
                         let s = collapse_ws(t);
                         if !s.trim().is_empty() {
-                            let (tw, _) = metrics.measure(s.trim(), st.font_size, st.font_bold, st.font_italic, st.font_mono, &st.font_family);
+                            let (tw, _) = ctx.metrics.measure(s.trim(), tst.font_size, tst.font_bold, tst.font_italic, tst.font_mono, &tst.font_family);
                             sum += tw;
                             cnt += 1;
                         }
@@ -2043,28 +2436,61 @@ fn intrinsic_width_inner(
             }
             sum + st.col_gap * cnt.saturating_sub(1) as f32
         } else {
-            ch_ids
-                .iter()
-                .filter_map(|&c| {
-                    if !matches!(doc.nodes[c.0].kind, NodeKind::Element(_)) || styles[c.0].display == Display::None {
-                        return None;
+            let mut max_w = 0.0f32;
+            for &c in &ch_ids {
+                if !matches!(doc.nodes[c.0].kind, NodeKind::Element(_))
+                    || styles[c.0].display == Display::None
+                    || matches!(styles[c.0].position, Position::Absolute | Position::Fixed)
+                {
+                    continue;
+                }
+                let cst = &styles[c.0];
+                let w = if let Some(expr) = cst.width_calc.as_ref() {
+                    if expr.has_pct() {
+                        avail_dep = true;
                     }
-                    Some(intrinsic_width_inner(doc, styles, c, metrics, img_sizes, avail_w, depth + 1))
-                })
-                .fold(0.0f32, f32::max)
+                    let px = expr.eval(avail_w);
+                    if cst.box_sizing_border || expr.has_pct() {
+                        px
+                    } else {
+                        px + cst.padding.left + cst.padding.right + cst.border_width.left + cst.border_width.right
+                    }
+                } else {
+                    match cst.width {
+                        SizeVal::Px(px) => {
+                            let cpb = cst.padding.left
+                                + cst.padding.right
+                                + cst.border_width.left
+                                + cst.border_width.right;
+                            if cst.box_sizing_border { px.max(cpb) } else { px + cpb }
+                        }
+                        _ => {
+                            let (cw, dep, dh) = intrinsic_width_inner(doc, styles, c, ctx, avail_w, depth + 1);
+                            avail_dep |= dep;
+                            depth_hit |= dh;
+                            cw
+                        }
+                    }
+                };
+                if w > max_w {
+                    max_w = w;
+                }
+            }
+            max_w
         }
     } else {
-        let has_inline_elem = ch_ids.iter().any(|&c| {
-            matches!(doc.nodes[c.0].kind, NodeKind::Element(_)) && styles[c.0].display != Display::None
-        });
+        let has_inline_elem = ch_ids
+            .iter()
+            .any(|&c| matches!(doc.nodes[c.0].kind, NodeKind::Element(_)));
         if has_inline_elem {
             let mut sum = 0.0f32;
             for &c in &ch_ids {
                 match &doc.nodes[c.0].kind {
                     NodeKind::Text(t) => {
-                        let s = if st.white_space == WhiteSpace::Pre { t.clone() } else { collapse_ws(t) };
+                        let tst = text_node_raw_style(doc, styles, c, st);
+                        let s = if tst.white_space == WhiteSpace::Pre { t.clone() } else { collapse_ws(t) };
                         if !s.trim().is_empty() {
-                            let (tw, _) = metrics.measure(s.trim(), st.font_size, st.font_bold, st.font_italic, st.font_mono, &st.font_family);
+                            let (tw, _) = ctx.metrics.measure(s.trim(), tst.font_size, tst.font_bold, tst.font_italic, tst.font_mono, &tst.font_family);
                             sum += tw;
                         }
                     }
@@ -2073,7 +2499,9 @@ fn intrinsic_width_inner(
                         if cst.display == Display::None || matches!(cst.position, Position::Absolute | Position::Fixed) {
                             continue;
                         }
-                        let cw = intrinsic_width_inner(doc, styles, c, metrics, img_sizes, avail_w, depth + 1);
+                        let (cw, dep, dh) = intrinsic_width_inner(doc, styles, c, ctx, avail_w, depth + 1);
+                        avail_dep |= dep;
+                        depth_hit |= dh;
                         let is_leaf_inline = matches!(
                             ce.tag.as_str(),
                             "img" | "svg" | "video" | "audio" | "canvas" | "iframe" | "input" | "select" | "textarea" | "button"
@@ -2087,11 +2515,22 @@ fn intrinsic_width_inner(
         } else {
             let txt = doc.text_content(id);
             let collapsed = if st.white_space == WhiteSpace::Pre { txt } else { collapse_ws(&txt) };
-            let (tw, _) = metrics.measure(collapsed.trim(), st.font_size, st.font_bold, st.font_italic, st.font_mono, &st.font_family);
+            let (tw, _) = ctx.metrics.measure(collapsed.trim(), st.font_size, st.font_bold, st.font_italic, st.font_mono, &st.font_family);
             tw
         }
     };
-    (content_w + pad_b).min(avail_w.max(pad_b))
+    let raw = content_w + pad_b;
+    let cap = avail_w.max(pad_b);
+    let result = raw.min(cap);
+    if !depth_hit {
+        let mut cache = ctx.intrinsic_w_cache.borrow_mut();
+        if !avail_dep {
+            cache.insert((id, INTRINSIC_UNCLAMPED_KEY), raw);
+        } else {
+            cache.insert((id, avail_w_q), result);
+        }
+    }
+    (result, avail_dep || raw > cap, depth_hit)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2112,16 +2551,22 @@ fn layout_flex_item(
 ) -> LayoutBox {
     match item {
         FlexItem::Text(tid, text) => {
-            let (tw, _) = ctx.metrics.measure(text, parent_st.font_size, parent_st.font_bold, parent_st.font_italic, parent_st.font_mono, &parent_st.font_family);
-            let lh = parent_st.font_size * parent_st.line_height;
+            let tst = text_node_style(doc, styles, *tid, parent_st);
+            let (thref, tlink) = if let Some((h, n)) = contents_ancestor_link(doc, styles, *tid) {
+                (Some(h), Some(n))
+            } else {
+                (link_href, link_node)
+            };
+            let (tw, _) = ctx.metrics.measure(text, tst.font_size, tst.font_bold, tst.font_italic, tst.font_mono, &tst.font_family);
+            let lh = tst.font_size * tst.line_height;
             LayoutBox::leaf(
                 *tid,
                 RectF { x: 0.0, y: 0.0, w: tw.min(item_w.max(tw)), h: lh },
-                parent_st.clone(),
+                tst,
                 BoxKind::TextRun {
                     text: text.clone(),
-                    link_href: link_href.map(String::from),
-                    link_node,
+                    link_href: thref.map(String::from),
+                    link_node: tlink,
                 },
             )
         }
@@ -2151,17 +2596,17 @@ fn flex_base_width(
     parent_st: &ComputedStyle,
     item: &FlexItem,
     iw: f32,
-    metrics: &dyn TextMetrics,
-    img_sizes: &HashMap<String, (u32, u32)>,
+    ctx: &BuildCtx<'_>,
 ) -> f32 {
     match item {
-        FlexItem::Text(_, s) => {
-            let (tw, _) = metrics.measure(s, parent_st.font_size, parent_st.font_bold, parent_st.font_italic, parent_st.font_mono, &parent_st.font_family);
+        FlexItem::Text(tid, s) => {
+            let tst = text_node_raw_style(doc, styles, *tid, parent_st);
+            let (tw, _) = ctx.metrics.measure(s, tst.font_size, tst.font_bold, tst.font_italic, tst.font_mono, &tst.font_family);
             tw.min(iw)
         }
         FlexItem::Pseudo(_, pst, s) => {
             let pad_b = pst.padding.left + pst.padding.right + pst.border_width.left + pst.border_width.right;
-            let (tw, _) = metrics.measure(s, pst.font_size, pst.font_bold, pst.font_italic, pst.font_mono, &pst.font_family);
+            let (tw, _) = ctx.metrics.measure(s, pst.font_size, pst.font_bold, pst.font_italic, pst.font_mono, &pst.font_family);
             (tw + pad_b).min(iw)
         }
         FlexItem::Elem(cid) => {
@@ -2191,7 +2636,7 @@ fn flex_base_width(
                         }
                     }
                     SizeVal::Pct(p) => (iw * p / 100.0).max(pad_b),
-                    SizeVal::Auto => intrinsic_width(doc, styles, *cid, metrics, img_sizes, iw),
+                    SizeVal::Auto => intrinsic_width(doc, styles, *cid, ctx, iw),
                 }
             };
             if let Some(mw) = resolve_opt_len_calc(cst.max_width, cst.max_width_calc.as_ref(), Some(iw)) {
@@ -2230,10 +2675,11 @@ fn layout_flex(
     if let Some((pst, ptext)) = before_pseudo {
         items.push(FlexItem::Pseudo(id, pst.clone(), ptext.to_string()));
     }
-    for c in effective_children(doc, id) {
+    for c in layout_children(doc, styles, id) {
         match &doc.nodes[c.0].kind {
             NodeKind::Text(t) => {
-                let s = if st.white_space == WhiteSpace::Pre { t.clone() } else { collapse_ws(t) };
+                let tst = text_node_raw_style(doc, styles, c, st);
+                let s = if tst.white_space == WhiteSpace::Pre { t.clone() } else { collapse_ws(t) };
                 if !s.trim().is_empty() {
                     items.push(FlexItem::Text(c, s.trim().to_string()));
                 }
@@ -2273,13 +2719,13 @@ fn layout_flex(
                 FlexItem::Text(_, _) => (
                     0.0,
                     1.0,
-                    flex_base_width(doc, styles, st, item, iw, ctx.metrics, ctx.img_sizes),
+                    flex_base_width(doc, styles, st, item, iw, ctx),
                     None,
                 ),
                 FlexItem::Pseudo(_, pst, _) => (
                     pst.flex_grow.max(0.0),
                     pst.flex_shrink.max(0.0),
-                    flex_base_width(doc, styles, st, item, iw, ctx.metrics, ctx.img_sizes),
+                    flex_base_width(doc, styles, st, item, iw, ctx),
                     None,
                 ),
                 FlexItem::Elem(cid) => {
@@ -2288,7 +2734,7 @@ fn layout_flex(
                     let w = if cst.width_calc.is_none() && matches!(cst.width, SizeVal::Auto) && al == AlignItems::Stretch {
                         iw
                     } else {
-                        flex_base_width(doc, styles, st, item, iw, ctx.metrics, ctx.img_sizes)
+                        flex_base_width(doc, styles, st, item, iw, ctx)
                     };
                     let bh = if cst.flex_basis_calc.is_some() || !matches!(cst.flex_basis, SizeVal::Auto) {
                         resolve_opt_len_calc(cst.flex_basis, cst.flex_basis_calc.as_ref(), avail_h)
@@ -2367,7 +2813,7 @@ fn layout_flex(
     let col_gap = st.col_gap;
     let base_widths: Vec<f32> = items
         .iter()
-        .map(|it| flex_base_width(doc, styles, st, it, iw, ctx.metrics, ctx.img_sizes))
+        .map(|it| flex_base_width(doc, styles, st, it, iw, ctx))
         .collect();
 
     let mut lines: Vec<Vec<(usize, f32)>> = Vec::new();
@@ -2521,7 +2967,7 @@ fn layout_grid(
     if let Some((pst, ptext)) = before_pseudo {
         kids.push(GridItem::Pseudo(pst, ptext));
     }
-    for c in effective_children(doc, id) {
+    for c in layout_children(doc, styles, id) {
         if !matches!(doc.nodes[c.0].kind, NodeKind::Element(_)) || styles[c.0].display == Display::None {
             continue;
         }
@@ -2997,12 +3443,12 @@ fn layout_table(
     depth: usize,
 ) -> f32 {
     let mut tr_ids = Vec::new();
-    for child in effective_children(doc, table) {
+    for child in layout_children(doc, styles, table) {
         let Some(e) = doc.elem(child) else { continue };
         match e.tag.as_str() {
             "tr" => tr_ids.push(child),
             "thead" | "tbody" | "tfoot" => {
-                for sub in effective_children(doc, child) {
+                for sub in layout_children(doc, styles, child) {
                     if doc.elem(sub).is_some_and(|se| se.tag == "tr") {
                         tr_ids.push(sub);
                     }
@@ -3016,7 +3462,7 @@ fn layout_table(
         if styles[id.0].display == Display::None {
             continue;
         }
-        let cells: Vec<NodeId> = effective_children(doc, id)
+        let cells: Vec<NodeId> = layout_children(doc, styles, id)
             .into_iter()
             .filter(|&c| {
                 doc.elem(c).is_some_and(|e| matches!(e.tag.as_str(), "td" | "th"))
@@ -3470,12 +3916,21 @@ fn collect_inline_elem(
     out: &mut Vec<InlineItem>,
     depth: usize,
 ) {
-    if depth > MAX_LAYOUT_DEPTH {
+    if depth > MAX_LAYOUT_DEPTH
+        || st.display == Display::None
+        || matches!(st.position, Position::Absolute | Position::Fixed)
+    {
         return;
     }
     let Some(e) = doc.elem(id) else { return };
-    let href = if e.tag == "a" { e.get_attr("href").or(parent_href) } else { parent_href };
-    let lnode = if e.tag == "a" && e.get_attr("href").is_some() { Some(id) } else { parent_link };
+    let own_link = if e.tag == "a" {
+        e.get_attr("href").map(|h| (h, id))
+    } else {
+        None
+    }
+    .or_else(|| contents_ancestor_link(doc, styles, id));
+    let href = own_link.map(|(h, _)| h).or(parent_href);
+    let lnode = own_link.map(|(_, n)| n).or(parent_link);
     let is_container_btn = e.tag == "button" && button_is_container(doc, id, st);
 
     if (st.display == Display::InlineBlock
@@ -3490,7 +3945,7 @@ fn collect_inline_elem(
         } else {
             let pad_x = st.padding.left + st.padding.right + st.border_width.left + st.border_width.right;
             let est_w = clamp_box_width(
-                intrinsic_width(doc, styles, id, ctx.metrics, ctx.img_sizes, avail_w).max(pad_x),
+                intrinsic_width(doc, styles, id, ctx, avail_w).max(pad_x),
                 avail_w,
                 st,
             );
@@ -3549,41 +4004,54 @@ fn collect_inline_elem(
     }
 
     if let Some((pst, ptext)) = ctx.pseudos.and_then(|p| p.before.get(&id)).and_then(|ps| pseudo_visible_content(ps).map(|s| (ps, s))) {
-        if pseudo_is_box(pst, ptext) {
-            let pb = build_pseudo_box(id, pst, ptext, 0.0, 0.0, avail_w, None, href, lnode, ctx.metrics);
-            out.push(InlineItem::Leaf(pb));
-        } else {
-            out.push(InlineItem::Text {
-                node: id,
-                text: ptext.to_string(),
-                style: pst.clone(),
-                link_href: href.map(String::from),
-                link_node: lnode,
-            });
+        if !matches!(pst.position, Position::Absolute | Position::Fixed) {
+            if pseudo_is_box(pst, ptext) {
+                let pb = build_pseudo_box(id, pst, ptext, 0.0, 0.0, avail_w, None, href, lnode, ctx.metrics);
+                out.push(InlineItem::Leaf(pb));
+            } else {
+                out.push(InlineItem::Text {
+                    node: id,
+                    text: ptext.to_string(),
+                    style: ComputedStyle::inherit_from(pst),
+                    link_href: href.map(String::from),
+                    link_node: lnode,
+                });
+            }
         }
     }
 
-    for cid in effective_children(doc, id) {
+    for cid in layout_children(doc, styles, id) {
         match &doc.nodes[cid.0].kind {
             NodeKind::Text(t) => {
-                let s = if st.white_space == WhiteSpace::Pre { t.clone() } else { collapse_ws(t) };
+                let tst = text_node_style(doc, styles, cid, st);
+                let (thref, tlink) = if let Some((h, n)) = contents_ancestor_link(doc, styles, cid) {
+                    (Some(h), Some(n))
+                } else {
+                    (href, lnode)
+                };
+                let s = if tst.white_space == WhiteSpace::Pre { t.clone() } else { collapse_ws(t) };
                 if !s.is_empty() {
                     out.push(InlineItem::Text {
                         node: cid,
                         text: s,
-                        style: st.clone(),
-                        link_href: href.map(String::from),
-                        link_node: lnode,
+                        style: tst,
+                        link_href: thref.map(String::from),
+                        link_node: tlink,
                     });
                 }
             }
             NodeKind::Element(ce) => {
                 let cst = &styles[cid.0];
-                if cst.display == Display::None {
+                if cst.display == Display::None
+                    || matches!(cst.position, Position::Absolute | Position::Fixed)
+                {
                     continue;
                 }
                 if ce.tag == "br" {
                     out.push(InlineItem::Break { line_h: st.font_size * st.line_height });
+                } else if !is_control_or_inline(ce.tag.as_str(), cst.display) {
+                    let b = layout_block(doc, styles, cid, cst, 0.0, 0.0, avail_w, None, cb, vp, href, lnode, ctx, depth + 1);
+                    out.push(InlineItem::Leaf(b));
                 } else {
                     collect_inline_elem(doc, styles, cid, cst, avail_w, cb, vp, href, lnode, ctx, out, depth + 1);
                 }
@@ -3593,17 +4061,19 @@ fn collect_inline_elem(
     }
 
     if let Some((pst, ptext)) = ctx.pseudos.and_then(|p| p.after.get(&id)).and_then(|ps| pseudo_visible_content(ps).map(|s| (ps, s))) {
-        if pseudo_is_box(pst, ptext) {
-            let pb = build_pseudo_box(id, pst, ptext, 0.0, 0.0, avail_w, None, href, lnode, ctx.metrics);
-            out.push(InlineItem::Leaf(pb));
-        } else {
-            out.push(InlineItem::Text {
-                node: id,
-                text: ptext.to_string(),
-                style: pst.clone(),
-                link_href: href.map(String::from),
-                link_node: lnode,
-            });
+        if !matches!(pst.position, Position::Absolute | Position::Fixed) {
+            if pseudo_is_box(pst, ptext) {
+                let pb = build_pseudo_box(id, pst, ptext, 0.0, 0.0, avail_w, None, href, lnode, ctx.metrics);
+                out.push(InlineItem::Leaf(pb));
+            } else {
+                out.push(InlineItem::Text {
+                    node: id,
+                    text: ptext.to_string(),
+                    style: ComputedStyle::inherit_from(pst),
+                    link_href: href.map(String::from),
+                    link_node: lnode,
+                });
+            }
         }
     }
 }
@@ -5719,5 +6189,299 @@ mod tests {
         let empty_imgs = HashMap::new();
         let (_root, total_h) = build_layout(&doc, &styles, 800.0, 600.0, 1.0, None, &FixedMetrics, &empty_imgs);
         assert!(total_h.is_finite());
+    }
+
+    #[test]
+    fn wave3a_display_contents_list_style_none_and_intrinsic_width_cache() {
+        use std::cell::Cell;
+
+        fn find_box<'a>(r: &'a LayoutBox, nid: NodeId) -> Option<&'a LayoutBox> {
+            if r.node == nid {
+                return Some(r);
+            }
+            for c in &r.children {
+                if let Some(x) = find_box(c, nid) {
+                    return Some(x);
+                }
+            }
+            None
+        }
+
+        fn has_bullet(b: &LayoutBox) -> bool {
+            b.children.iter().any(|c| matches!(&c.kind, BoxKind::TextRun { text, .. } if text == "•"))
+        }
+
+        let doc = html::parse_html(
+            r#"<html><body>
+                <div id="fl" style="display:flex; column-gap:10px; width:400px;">
+                    <div id="dc1" style="display:contents">
+                        <div id="dc2" style="display:contents">
+                            <div id="f1" style="width:60px; height:20px;">One</div>
+                            <div id="f2" style="width:80px; height:20px;">Two</div>
+                        </div>
+                    </div>
+                </div>
+                <div id="gr" style="display:grid; grid-template-columns:100px 100px; column-gap:10px; width:210px;">
+                    <div id="gdc" style="display:contents">
+                        <div id="g1" style="height:20px;">G1</div>
+                        <div id="g2" style="height:20px;">G2</div>
+                    </div>
+                </div>
+                <div id="blk">
+                    <div id="bdc" style="display:contents">
+                        <p id="p1">Alpha</p>
+                        <p id="p2">Beta</p>
+                    </div>
+                </div>
+                <ul id="ul-none" style="list-style:none">
+                    <li id="li-none">Nav</li>
+                    <li id="li-disc" style="list-style-type:disc">Disc</li>
+                </ul>
+                <ul id="ul-def">
+                    <li id="li-def">Default</li>
+                </ul>
+            </body></html>"#,
+        );
+        let styles = css::compute_styles(&doc, &[], false, 800.0, 600.0, None, None);
+        let empty_imgs = HashMap::new();
+        let (root, total_h) = build_layout(&doc, &styles, 800.0, 600.0, 1.0, None, &FixedMetrics, &empty_imgs);
+        assert!(total_h.is_finite());
+
+        assert!(find_box(&root, doc.get_element_by_id("dc1").unwrap()).is_none());
+        assert!(find_box(&root, doc.get_element_by_id("dc2").unwrap()).is_none());
+        let fl = find_box(&root, doc.get_element_by_id("fl").unwrap()).unwrap();
+        assert_eq!(fl.children.len(), 2);
+        let f1 = find_box(&root, doc.get_element_by_id("f1").unwrap()).unwrap();
+        let f2 = find_box(&root, doc.get_element_by_id("f2").unwrap()).unwrap();
+        assert!((f2.rect.x - (f1.rect.x + 60.0 + 10.0)).abs() < 0.5);
+        assert!((f2.rect.y - f1.rect.y).abs() < 0.5);
+
+        assert!(find_box(&root, doc.get_element_by_id("gdc").unwrap()).is_none());
+        let g1 = find_box(&root, doc.get_element_by_id("g1").unwrap()).unwrap();
+        let g2 = find_box(&root, doc.get_element_by_id("g2").unwrap()).unwrap();
+        assert!((g1.rect.w - 100.0).abs() < 0.5);
+        assert!((g2.rect.x - (g1.rect.x + 110.0)).abs() < 0.5);
+
+        assert!(find_box(&root, doc.get_element_by_id("bdc").unwrap()).is_none());
+        let blk = find_box(&root, doc.get_element_by_id("blk").unwrap()).unwrap();
+        assert_eq!(blk.children.len(), 2);
+        assert_eq!(blk.children[0].node, doc.get_element_by_id("p1").unwrap());
+        assert_eq!(blk.children[1].node, doc.get_element_by_id("p2").unwrap());
+
+        let li_none = find_box(&root, doc.get_element_by_id("li-none").unwrap()).unwrap();
+        let li_disc = find_box(&root, doc.get_element_by_id("li-disc").unwrap()).unwrap();
+        let li_def = find_box(&root, doc.get_element_by_id("li-def").unwrap()).unwrap();
+        assert!(!has_bullet(li_none));
+        assert!(has_bullet(li_disc));
+        assert!(has_bullet(li_def));
+
+        let deep_dc = format!(
+            "<html><body>{}<p id=\"leaf\">ok</p>{}</body></html>",
+            "<div style=\"display:contents\">".repeat(24),
+            "</div>".repeat(24)
+        );
+        let deep_dc_doc = html::parse_html(&deep_dc);
+        let deep_dc_styles = css::compute_styles(&deep_dc_doc, &[], false, 800.0, 600.0, None, None);
+        let (_deep_dc_root, deep_dc_h) = build_layout(&deep_dc_doc, &deep_dc_styles, 800.0, 600.0, 1.0, None, &FixedMetrics, &empty_imgs);
+        assert!(deep_dc_h.is_finite());
+
+        struct CountingMetrics(Cell<usize>);
+        impl TextMetrics for CountingMetrics {
+            fn measure(&self, text: &str, font_px: f32, _b: bool, _i: bool, _m: bool, _f: &[String]) -> (f32, f32) {
+                self.0.set(self.0.get() + 1);
+                (text.chars().count() as f32 * font_px * 0.55, font_px * 1.2)
+            }
+        }
+
+        let mut nested_doc = html::parse_html(r#"<html><body><div id="root-flex" style="display:flex"></div></body></html>"#);
+        let mut cur = nested_doc.get_element_by_id("root-flex").unwrap();
+        let mut flex_nodes = Vec::new();
+        for _ in 0..32 {
+            let next = nested_doc.create_element("div", vec![("style".into(), "display:flex; padding:1px;".into())]);
+            let sp = nested_doc.create_element("span", Vec::new());
+            let txt = nested_doc.create_text("Item");
+            nested_doc.append_child(sp, txt);
+            nested_doc.append_child(next, sp);
+            nested_doc.append_child(cur, next);
+            flex_nodes.push(next);
+            cur = next;
+        }
+        let nested_styles = css::compute_styles(&nested_doc, &[], false, 2000.0, 600.0, None, None);
+        let counter = CountingMetrics(Cell::new(0));
+        let (_nroot, nh) = build_layout(&nested_doc, &nested_styles, 2000.0, 600.0, 1.0, None, &counter, &empty_imgs);
+        assert!(nh.is_finite() && nh > 0.0);
+        assert!(counter.0.get() < 200, "expected cached linear measurements, got {}", counter.0.get());
+
+        let empty_scrolls = HashMap::new();
+        let probe_counter = CountingMetrics(Cell::new(0));
+        let ctx = BuildCtx {
+            focused: None,
+            metrics: &probe_counter,
+            img_sizes: &empty_imgs,
+            box_scrolls: &empty_scrolls,
+            pseudos: None,
+            intrinsic_w_cache: RefCell::new(HashMap::new()),
+        };
+        let w0 = intrinsic_width(&nested_doc, &nested_styles, flex_nodes[0], &ctx, 2000.0);
+        let after_first = probe_counter.0.get();
+        assert!(w0 > 0.0 && after_first > 0);
+        assert!(ctx.intrinsic_w_cache.borrow().len() >= flex_nodes.len());
+        for &nid in &flex_nodes {
+            let w_cached = intrinsic_width(&nested_doc, &nested_styles, nid, &ctx, 1800.0);
+            assert!(w_cached > 0.0);
+        }
+        assert_eq!(probe_counter.0.get(), after_first);
+    }
+
+    #[test]
+    fn block_in_inline_splitting_react_partial_header_and_oof_dropdown() {
+        fn find_box<'a>(r: &'a LayoutBox, nid: NodeId) -> Option<&'a LayoutBox> {
+            if r.node == nid {
+                return Some(r);
+            }
+            for c in &r.children {
+                if let Some(x) = find_box(c, nid) {
+                    return Some(x);
+                }
+            }
+            None
+        }
+
+        let doc = html::parse_html(
+            r#"<body style="margin:0;">
+                <react-partial>
+                    <header id="hdr" style="position:relative; padding:12px;">
+                        <h2 id="vh" style="position:absolute; width:1px; height:1px; padding:0; margin:-1px; border:0; overflow:hidden; white-space:nowrap;">Navigation Menu</h2>
+                        <button id="prod-btn">Products</button>
+                        <div id="dd" style="position:absolute; visibility:hidden; opacity:0; width:100%;">
+                            <span style="width:min(100%, 240px);">
+                                <img id="promo" src="promo.png" width="240" height="150" style="width:100%; height:auto;">
+                            </span>
+                        </div>
+                    </header>
+                </react-partial>
+                <main id="main"><p id="main-p">Visible Main</p></main>
+                <a id="card-link" href="https://example.com/card"><div id="card-blk" style="height:30px;">Card</div></a>
+                <div style="padding-top:20px;">
+                    <span style="position:relative;">
+                        <div style="height:24px;">Anchor</div>
+                        <div id="rel-abs" style="position:absolute; top:5px; left:10px; width:40px; height:12px;">Tip</div>
+                    </span>
+                </div>
+            </body>"#,
+        );
+        let styles = css::compute_styles(&doc, &[], false, 1920.0, 1080.0, None, None);
+        let mut img_sizes = HashMap::new();
+        img_sizes.insert("promo.png".to_string(), (240, 150));
+        let (root, total_h) = build_layout(&doc, &styles, 1920.0, 1080.0, 1.0, None, &FixedMetrics, &img_sizes);
+        assert!(total_h.is_finite());
+
+        let hdr = find_box(&root, doc.get_element_by_id("hdr").unwrap()).expect("header box");
+        let main = find_box(&root, doc.get_element_by_id("main").unwrap()).expect("main box");
+        let vh = find_box(&root, doc.get_element_by_id("vh").unwrap()).expect("visuallyHidden h2 box");
+        let dd = find_box(&root, doc.get_element_by_id("dd").unwrap()).expect("dropdown box");
+
+        assert!(hdr.rect.h > 0.0 && hdr.rect.h < 200.0, "expected compact header height, got {}", hdr.rect.h);
+        assert!(
+            main.rect.y < 200.0 && (main.rect.y - (hdr.rect.y + hdr.rect.h)).abs() < 24.0,
+            "expected main immediately below header, header_bottom={}, main_y={}",
+            hdr.rect.y + hdr.rect.h,
+            main.rect.y
+        );
+        assert!((vh.rect.w - 1.0).abs() < 0.01 && (vh.rect.h - 1.0).abs() < 0.01, "vh rect={:?}", vh.rect);
+        assert_eq!(vh.style.position, Position::Absolute);
+        assert!(vh.style.clips_overflow());
+        assert!(
+            vh.children
+                .iter()
+                .filter(|c| matches!(c.kind, BoxKind::TextRun { .. }))
+                .all(|c| !is_promoted_child(c)),
+            "TextRun inside visuallyHidden must not be promoted"
+        );
+        assert_eq!(dd.style.position, Position::Absolute);
+        assert_eq!(dd.style.visibility, css::Visibility::Hidden);
+
+        let card_blk = find_box(&root, doc.get_element_by_id("card-blk").unwrap()).expect("card block");
+        let card_tr = card_blk
+            .children
+            .iter()
+            .find(|c| matches!(c.kind, BoxKind::TextRun { .. }))
+            .expect("card TextRun");
+        assert!(matches!(
+            &card_tr.kind,
+            BoxKind::TextRun { link_href: Some(h), .. } if h == "https://example.com/card"
+        ));
+
+        let rel_abs = find_box(&root, doc.get_element_by_id("rel-abs").unwrap()).expect("rel-abs box");
+        assert!((rel_abs.rect.x - 10.0).abs() < 0.5, "rel_abs x={}", rel_abs.rect.x);
+        assert!(rel_abs.rect.y >= main.rect.y, "rel_abs y={} should anchor to relative inline", rel_abs.rect.y);
+    }
+
+    #[test]
+    fn intrinsic_width_ignores_out_of_flow_absolute_children_in_block() {
+        let doc = html::parse_html(
+            r#"<html><body>
+                <div id="blk">
+                    <div style="width:120px; height:20px;">Short</div>
+                    <div style="position:absolute; width:800px; height:200px;">Wide Dropdown</div>
+                </div>
+                <div id="nav-li">
+                    <button style="width:90px;">Products</button>
+                    <div style="position:absolute; width:800px; height:200px;">Wide Dropdown</div>
+                </div>
+            </body></html>"#,
+        );
+        let styles = css::compute_styles(&doc, &[], false, 1200.0, 800.0, None, None);
+        let empty_imgs = HashMap::new();
+        let empty_scrolls = HashMap::new();
+        let ctx = BuildCtx {
+            focused: None,
+            metrics: &FixedMetrics,
+            img_sizes: &empty_imgs,
+            box_scrolls: &empty_scrolls,
+            pseudos: None,
+            intrinsic_w_cache: RefCell::new(HashMap::new()),
+        };
+
+        let blk_w = intrinsic_width(&doc, &styles, doc.get_element_by_id("blk").unwrap(), &ctx, 1200.0);
+        assert!((blk_w - 120.0).abs() < 0.5, "expected ~120px, got {blk_w}");
+
+        let nav_w = intrinsic_width(&doc, &styles, doc.get_element_by_id("nav-li").unwrap(), &ctx, 1200.0);
+        assert!(nav_w < 200.0 && nav_w >= 90.0, "expected button width (~94px), got {nav_w}");
+    }
+
+    #[test]
+    fn text_node_style_resets_box_and_stacking_props_while_preserving_inherited() {
+        let doc = html::parse_html(
+            r#"<html><body>
+                <div id="box" style="position:relative; z-index:42; opacity:0.5; background:#ff0000; border:2px solid #00ff00; overflow:hidden; color:#123456; font-size:22px; visibility:hidden;">Hello</div>
+            </body></html>"#,
+        );
+        let styles = css::compute_styles(&doc, &[], false, 800.0, 600.0, None, None);
+        let box_id = doc.get_element_by_id("box").unwrap();
+        let text_id = doc.nodes[box_id.0].children[0];
+        let parent_st = &styles[box_id.0];
+
+        let tst = text_node_style(&doc, &styles, text_id, parent_st);
+        assert_eq!(tst.position, Position::Static);
+        assert_eq!(tst.z_index, None);
+        assert!((tst.opacity - 1.0).abs() < 1e-6);
+        assert_eq!(tst.background, css::Color::TRANSPARENT);
+        assert_eq!(tst.background_image, BackgroundImage::None);
+        assert_eq!(tst.overflow_x, Overflow::Visible);
+        assert_eq!(tst.overflow_y, Overflow::Visible);
+        assert!(tst.transform.is_empty());
+        assert_eq!(tst.border_width, Edges::default());
+        assert_eq!(tst.color, css::Color { r: 0x12, g: 0x34, b: 0x56, a: 255 });
+        assert!((tst.font_size - 22.0).abs() < 1e-4);
+        assert_eq!(tst.visibility, css::Visibility::Hidden);
+
+        let leaf = LayoutBox::leaf(
+            text_id,
+            RectF { x: 0.0, y: 0.0, w: 50.0, h: 26.0 },
+            tst,
+            BoxKind::TextRun { text: "Hello".into(), link_href: None, link_node: None },
+        );
+        assert!(!is_promoted_child(&leaf));
     }
 }
