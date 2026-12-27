@@ -2,16 +2,29 @@
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
 
 use super::bytecode::{BytecodeChunk, ChunkPool, Op, UpvalueDesc};
-use super::gc::{GcClosure, GcHeap, GcKind, GcUpvalue, UpvalueLoc};
+use super::gc::{GcClosure, GcHeap, GcKind, GcUpvalue, UpvalueLoc, OBJ_FLAG_IS_ARGUMENTS};
 use super::jit_x64::{
-    self, JitCode, JitEntryFn, JIT_DEOPT_SENTINEL, JIT_STEP_BUDGET, JIT_TIER_UP_THRESHOLD,
+    self, JitCode, JitCtxEntryFn, JitEntryFn, JitRuntimeCtx, JIT_CMP_EQ, JIT_CMP_GE, JIT_CMP_GT,
+    JIT_CMP_LE, JIT_CMP_LT, JIT_CMP_NE, JIT_CMP_STRICT_EQ, JIT_CMP_STRICT_NE,
+    JIT_CTX_STEP_BUDGET, JIT_DEOPT_SENTINEL, JIT_ERR_SENTINEL, JIT_NUM_BIT_AND, JIT_NUM_BIT_NOT,
+    JIT_NUM_BIT_OR, JIT_NUM_BIT_XOR, JIT_NUM_DIV, JIT_NUM_INC, JIT_NUM_MOD, JIT_NUM_MUL,
+    JIT_NUM_NEG, JIT_NUM_POS, JIT_NUM_POW, JIT_NUM_SHL, JIT_NUM_SHR, JIT_NUM_SUB, JIT_NUM_USHR,
+    JIT_STEP_BUDGET, JIT_TIER_UP_THRESHOLD,
 };
-use super::shape::{OBJ_FLAG_EXOTIC, OBJ_FLAG_HAS_ACCESSORS, PROP_ENUMERABLE};
+use super::shape::{
+    OBJ_FLAG_EXOTIC, OBJ_FLAG_HAS_ACCESSORS, PROP_CONFIGURABLE, PROP_ENUMERABLE, PROP_WRITABLE,
+};
 use super::value::{AtomId, GcRef, Value};
 
 const MAX_VM_FRAMES: usize = 256;
+const MAX_JIT_CACHE_ENTRIES: usize = 256;
+#[cfg(debug_assertions)]
+const MAX_JIT_CALL_DEPTH: usize = 12;
+#[cfg(not(debug_assertions))]
+const MAX_JIT_CALL_DEPTH: usize = 64;
 const BUDGET_BATCH_STRIDE: usize = 64;
 const MAX_ARRAY_AUTO_EXTEND: usize = 1_048_576;
 const MAX_STR_DEPTH: usize = 64;
@@ -59,8 +72,8 @@ impl VmCore {
         }
         let mut roots = Vec::new();
         self.pool.trace_consts(&mut roots);
-        let collected = self.heap.collect(&roots);
-        if collected > 0 {
+        let _collected = self.heap.collect(&roots);
+        if self.heap.last_collect_dropped_proto() {
             self.heap.shapes.bump_epoch();
         }
         if !self.vm.closure_envs.is_empty() {
@@ -107,6 +120,16 @@ pub trait VmHost {
         val: Value,
     ) -> Result<(), VmError>;
     fn check_budget(&mut self, step_inc: usize) -> Result<(), VmError>;
+
+    fn get_global_by_str(
+        &mut self,
+        core: &mut Option<Box<VmCore>>,
+        env_id: u32,
+        name: &str,
+    ) -> Result<Value, VmError> {
+        let atom = core_mut(core)?.heap.interner.intern(name);
+        self.get_global(core, env_id, atom)
+    }
 
     fn has_global(&self, _heap: &GcHeap, _env_id: u32, _name: AtomId) -> bool {
         false
@@ -284,6 +307,7 @@ struct CallFrame {
     closure: Option<GcRef>,
     host_env: u32,
     this_val: Value,
+    args_val: Option<Value>,
     is_strict: bool,
     try_base: usize,
     construct_instance: Option<Value>,
@@ -316,18 +340,42 @@ struct JitCache {
     pool_high_water: usize,
 }
 
+enum JitCompiledHandle {
+    Pure(JitEntryFn, usize, *const u64),
+    Ctx(JitCtxEntryFn, usize, *const u64, bool),
+}
+
 impl JitCache {
     fn clear(&mut self) {
         self.entries.clear();
         self.pool_high_water = 0;
     }
 
-    fn get_or_compile(
+    fn is_unsupported(&self, pool: &ChunkPool, chunk_id: u32) -> bool {
+        if pool.len() < self.pool_high_water {
+            return false;
+        }
+        let Some(chunk) = pool.get(chunk_id) else {
+            return true;
+        };
+        self.entries.get(&chunk_id).is_some_and(|slot| {
+            slot.code_len == chunk.code.len()
+                && slot.consts_len == chunk.consts.len()
+                && slot.local_count == chunk.local_count
+                && matches!(slot.entry, JitEntry::Unsupported)
+        })
+    }
+
+    fn compile_preferred(chunk: &BytecodeChunk) -> Option<JitCode> {
+        jit_x64::compile_chunk(chunk).or_else(|| jit_x64::compile_chunk_ctx(chunk))
+    }
+
+    fn get_or_compile_slot(
         &mut self,
         pool: &ChunkPool,
         chunk_id: u32,
         compiled_chunks: &mut u64,
-    ) -> Option<(JitEntryFn, usize, *const u64)> {
+    ) -> Option<JitCompiledHandle> {
         if pool.len() < self.pool_high_water {
             self.entries.clear();
         }
@@ -343,8 +391,12 @@ impl JitCache {
             self.entries.remove(&chunk_id);
         }
 
+        if !self.entries.contains_key(&chunk_id) && self.entries.len() >= MAX_JIT_CACHE_ENTRIES {
+            return None;
+        }
+
         let slot = self.entries.entry(chunk_id).or_insert_with(|| {
-            let entry = match jit_x64::compile_chunk(chunk) {
+            let entry = match Self::compile_preferred(chunk) {
                 Some(code) => {
                     *compiled_chunks = compiled_chunks.saturating_add(1);
                     JitEntry::Compiled(code)
@@ -360,14 +412,43 @@ impl JitCache {
         });
 
         match &slot.entry {
-            JitEntry::Compiled(code) => Some((
+            JitEntry::Compiled(code) if !code.uses_ctx() => Some(JitCompiledHandle::Pure(
                 code.entry(),
                 code.local_count(),
                 chunk.consts.as_ptr().cast::<u64>(),
             )),
+            JitEntry::Compiled(code) => Some(JitCompiledHandle::Ctx(
+                code.entry_ctx(),
+                code.local_count(),
+                chunk.consts.as_ptr().cast::<u64>(),
+                code.has_side_effects(),
+            )),
             JitEntry::Unsupported => None,
         }
     }
+
+    fn get_or_compile(
+        &mut self,
+        pool: &ChunkPool,
+        chunk_id: u32,
+        compiled_chunks: &mut u64,
+    ) -> Option<(JitEntryFn, usize, *const u64)> {
+        match self.get_or_compile_slot(pool, chunk_id, compiled_chunks) {
+            Some(JitCompiledHandle::Pure(entry_fn, local_count, consts_ptr)) => {
+                Some((entry_fn, local_count, consts_ptr))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct JitFrameRoots {
+    ctx_ptr: *mut JitRuntimeCtx,
+    locals_ptr: *mut u64,
+    locals_len: usize,
+    this_val: u64,
+    closure: Option<GcRef>,
 }
 
 #[derive(Debug, Default)]
@@ -383,6 +464,8 @@ pub struct Vm {
     pending_budget_steps: usize,
     jit_cache: JitCache,
     jit_locals: Vec<u64>,
+    jit_frames: Vec<JitFrameRoots>,
+    jit_pending_error: Option<VmError>,
     jit_compiled_chunks: u64,
     jit_executions: u64,
     jit_deopts: u64,
@@ -459,6 +542,14 @@ impl Vm {
                 out.insert(frame.host_env);
             }
         }
+        for jf in &self.jit_frames {
+            if !jf.ctx_ptr.is_null() {
+                let he = unsafe { (*jf.ctx_ptr).host_env };
+                if he != 0 {
+                    out.insert(he);
+                }
+            }
+        }
         for &env_id in self.closure_envs.values() {
             if env_id != 0 {
                 out.insert(env_id);
@@ -469,6 +560,7 @@ impl Vm {
     #[inline]
     pub fn is_idle(&self) -> bool {
         self.frames.is_empty()
+            && self.jit_frames.is_empty()
             && self.stack.is_empty()
             && self.open_upvalues.is_empty()
             && self.temp_roots.is_empty()
@@ -547,6 +639,11 @@ impl Vm {
             if frame.this_val.is_gc() {
                 roots.push(frame.this_val);
             }
+            if let Some(args_v) = frame.args_val {
+                if args_v.is_gc() {
+                    roots.push(args_v);
+                }
+            }
             if let Some(cl) = frame.closure {
                 roots.push(Value::from_gc(cl));
             }
@@ -556,12 +653,44 @@ impl Vm {
                 }
             }
         }
+        // Root all live JIT frames (locals, operand stack, this, closure).
+        for jf in &self.jit_frames {
+            let this_v = jit_x64::value_from_bits(jf.this_val);
+            if this_v.is_gc() {
+                roots.push(this_v);
+            }
+            if let Some(cl) = jf.closure {
+                roots.push(Value::from_gc(cl));
+            }
+            if !jf.locals_ptr.is_null() && jf.locals_len > 0 {
+                let locals = unsafe { std::slice::from_raw_parts(jf.locals_ptr, jf.locals_len) };
+                for &bits in locals {
+                    let v = jit_x64::value_from_bits(bits);
+                    if v.is_gc() {
+                        roots.push(v);
+                    }
+                }
+            }
+            if !jf.ctx_ptr.is_null() {
+                let (sb, sp) = unsafe { ((*jf.ctx_ptr).stack_base, (*jf.ctx_ptr).sp_val) };
+                if !sb.is_null() && !sp.is_null() && sp >= sb {
+                    let count = (sp as usize - sb as usize) / std::mem::size_of::<u64>();
+                    let jstack = unsafe { std::slice::from_raw_parts(sb, count) };
+                    for &bits in jstack {
+                        let v = jit_x64::value_from_bits(bits);
+                        if v.is_gc() {
+                            roots.push(v);
+                        }
+                    }
+                }
+            }
+        }
         for &(_, uv_ref) in &self.open_upvalues {
             roots.push(Value::from_gc(uv_ref));
         }
         pool.trace_consts(&mut roots);
-        let collected = heap.collect(&roots);
-        if collected > 0 {
+        let _collected = heap.collect(&roots);
+        if heap.last_collect_dropped_proto() {
             heap.shapes.bump_epoch();
         }
         if !self.closure_envs.is_empty() {
@@ -670,12 +799,12 @@ impl Vm {
         argc: usize,
         construct_instance: Option<Value>,
     ) -> Result<(), VmError> {
-        if self.frames.len() >= MAX_VM_FRAMES {
+        if self.frames.len() + self.jit_frames.len() >= MAX_VM_FRAMES {
             return Err(VmError::RangeError(
                 "Maximum call stack size exceeded".into(),
             ));
         }
-        let (arity, rest_slot, local_count, is_strict, hot_count) = {
+        let (arity, rest_slot, local_count, is_strict, needs_arguments, hot_count) = {
             let chunk = pool.get_mut(cl_chunk_id).ok_or_else(|| {
                 VmError::Internal(format!("Invalid closure chunk id {cl_chunk_id}"))
             })?;
@@ -685,11 +814,15 @@ impl Vm {
                 chunk.rest_slot,
                 chunk_local_slots(chunk),
                 chunk.is_strict,
+                chunk.needs_arguments,
                 chunk.hot_count,
             )
         };
 
-        if construct_instance.is_none() && rest_slot.is_none() && hot_count >= JIT_TIER_UP_THRESHOLD
+        if construct_instance.is_none()
+            && rest_slot.is_none()
+            && !needs_arguments
+            && hot_count >= JIT_TIER_UP_THRESHOLD
         {
             if let Some((entry_fn, jit_locals_n, consts_ptr)) =
                 self.jit_cache
@@ -711,6 +844,15 @@ impl Vm {
                 }
             }
         }
+
+        let args_val = if needs_arguments {
+            Some(alloc_arguments_object(
+                heap,
+                &self.stack[args_start..args_start + argc],
+            ))
+        } else {
+            None
+        };
 
         let rest_val = if rest_slot.is_some() {
             let rest_elems = if argc > arity {
@@ -747,6 +889,7 @@ impl Vm {
             closure: Some(cl_ref),
             host_env,
             this_val,
+            args_val,
             is_strict,
             try_base,
             construct_instance,
@@ -767,12 +910,12 @@ impl Vm {
         args: &[Value],
         construct_instance: Option<Value>,
     ) -> Result<(), VmError> {
-        if self.frames.len() >= MAX_VM_FRAMES {
+        if self.frames.len() + self.jit_frames.len() >= MAX_VM_FRAMES {
             return Err(VmError::RangeError(
                 "Maximum call stack size exceeded".into(),
             ));
         }
-        let (arity, rest_slot, local_count, is_strict, hot_count) = {
+        let (arity, rest_slot, local_count, is_strict, needs_arguments, hot_count) = {
             let chunk = pool.get_mut(cl_chunk_id).ok_or_else(|| {
                 VmError::Internal(format!("Invalid closure chunk id {cl_chunk_id}"))
             })?;
@@ -782,11 +925,15 @@ impl Vm {
                 chunk.rest_slot,
                 chunk_local_slots(chunk),
                 chunk.is_strict,
+                chunk.needs_arguments,
                 chunk.hot_count,
             )
         };
 
-        if construct_instance.is_none() && rest_slot.is_none() && hot_count >= JIT_TIER_UP_THRESHOLD
+        if construct_instance.is_none()
+            && rest_slot.is_none()
+            && !needs_arguments
+            && hot_count >= JIT_TIER_UP_THRESHOLD
         {
             if let Some((entry_fn, jit_locals_n, consts_ptr)) =
                 self.jit_cache
@@ -805,6 +952,12 @@ impl Vm {
                 }
             }
         }
+
+        let args_val = if needs_arguments {
+            Some(alloc_arguments_object(heap, args))
+        } else {
+            None
+        };
 
         let rest_val = if rest_slot.is_some() {
             let rest_elems = if args.len() > arity {
@@ -839,6 +992,7 @@ impl Vm {
             closure: Some(cl_ref),
             host_env,
             this_val,
+            args_val,
             is_strict,
             try_base,
             construct_instance,
@@ -1179,12 +1333,12 @@ impl VmCore {
     ) -> Result<Value, VmError> {
         let (entry_frame_depth, entry_stack_len, entry_try_len, entry_temp_roots_len) = {
             let c = core_mut(core)?;
-            if c.vm.frames.len() >= MAX_VM_FRAMES {
+            if c.vm.frames.len() + c.vm.jit_frames.len() >= MAX_VM_FRAMES {
                 return Err(VmError::RangeError(
                     "Maximum call stack size exceeded".into(),
                 ));
             }
-            let (arity, rest_slot, local_count, is_strict, hot_count) = {
+            let (arity, rest_slot, local_count, is_strict, needs_arguments, hot_count) = {
                 let chunk = c.pool.get_mut(chunk_id).ok_or_else(|| {
                     VmError::Internal(format!("Invalid bytecode chunk id {chunk_id}"))
                 })?;
@@ -1194,35 +1348,42 @@ impl VmCore {
                     chunk.rest_slot,
                     chunk_local_slots(chunk),
                     chunk.is_strict,
+                    chunk.needs_arguments,
                     chunk.hot_count,
                 )
             };
 
-            if construct_instance.is_none()
+            let try_jit = construct_instance.is_none()
                 && rest_slot.is_none()
-                && hot_count >= JIT_TIER_UP_THRESHOLD
-            {
-                if let Some((entry_fn, jit_locals_n, consts_ptr)) =
-                    c.vm
-                        .jit_cache
-                        .get_or_compile(&c.pool, chunk_id, &mut c.vm.jit_compiled_chunks)
-                {
-                    let copy_n = args.len().min(arity).min(jit_locals_n);
-                    c.vm.jit_locals.clear();
-                    c.vm.jit_locals
-                        .extend(args[..copy_n].iter().map(|v| v.raw_bits()));
-                    c.vm.jit_locals
-                        .resize(jit_locals_n, Value::UNDEFINED.raw_bits());
-                    if let Some(val) = c.vm.run_jit_prepared(entry_fn, consts_ptr, host)? {
-                        return Ok(val);
-                    }
+                && !needs_arguments
+                && hot_count >= JIT_TIER_UP_THRESHOLD;
+            if try_jit {
+                if let Some(val) = Self::try_run_jit_ctx(
+                    core,
+                    host,
+                    chunk_id,
+                    arity,
+                    is_strict,
+                    closure,
+                    host_env,
+                    this_val,
+                    args,
+                )? {
+                    return Ok(val);
                 }
             }
 
+            let c = core_mut(core)?;
             let entry_frame_depth = c.vm.frames.len();
             let entry_stack_len = c.vm.stack.len();
             let entry_try_len = c.vm.try_stack.len();
             let entry_temp_roots_len = c.vm.temp_roots.len();
+
+            let args_val = if needs_arguments {
+                Some(alloc_arguments_object(&mut c.heap, args))
+            } else {
+                None
+            };
 
             let rest_val = if rest_slot.is_some() {
                 let rest_elems = if args.len() > arity {
@@ -1254,6 +1415,7 @@ impl VmCore {
                 closure,
                 host_env,
                 this_val,
+                args_val,
                 is_strict,
                 try_base: entry_try_len,
                 construct_instance,
@@ -1365,6 +1527,7 @@ impl VmCore {
                     chunk.code[ip]
                 };
                 ip += 1;
+                c.vm.frames[frame_idx].ip = ip;
 
                 c.vm.step_count = c.vm.step_count.wrapping_add(1);
                 c.vm.pending_budget_steps += 1;
@@ -1377,6 +1540,7 @@ impl VmCore {
                 }
                 (frame_idx, frame, op, ip)
             };
+            let next_ip = ip;
 
             let chunk_id = frame.chunk_id;
             let base = frame.base;
@@ -1411,6 +1575,10 @@ impl VmCore {
                 Op::LoadFalse => core_mut(core)?.vm.stack.push(Value::FALSE),
                 Op::LoadI32(v) => core_mut(core)?.vm.stack.push(Value::from_i32(v)),
                 Op::LoadThis => core_mut(core)?.vm.stack.push(frame.this_val),
+                Op::LoadArguments => {
+                    let v = frame.args_val.unwrap_or(Value::UNDEFINED);
+                    core_mut(core)?.vm.stack.push(v);
+                }
                 Op::Pop => {
                     let c = core_mut(core)?;
                     try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
@@ -1592,7 +1760,11 @@ impl VmCore {
                     };
                     let c = core_mut(core)?;
                     let tag = typeof_str(&c.heap, host, val);
-                    let tag_atom = c.heap.interner.intern(tag);
+                    let tag_atom = c
+                        .heap
+                        .atoms
+                        .typeof_atom(tag)
+                        .unwrap_or_else(|| c.heap.interner.intern(tag));
                     c.vm.stack.push(Value::from_atom(tag_atom));
                 }
 
@@ -1832,7 +2004,11 @@ impl VmCore {
                     let c = core_mut(core)?;
                     let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
                     let tag = typeof_str(&c.heap, host, a);
-                    let tag_atom = c.heap.interner.intern(tag);
+                    let tag_atom = c
+                        .heap
+                        .atoms
+                        .typeof_atom(tag)
+                        .unwrap_or_else(|| c.heap.interner.intern(tag));
                     c.vm.stack.push(Value::from_atom(tag_atom));
                 }
                 Op::Void => {
@@ -2660,6 +2836,60 @@ impl VmCore {
                         } else {
                             Value::UNDEFINED
                         };
+                        let maybe_jit = {
+                            let c = core_mut(core)?;
+                            let (arity, rest_slot, needs_arguments, cl_is_strict, hot_count) =
+                                match c.pool.get_mut(cl_chunk_id) {
+                                    Some(ch) => {
+                                        ch.hot_count = ch.hot_count.saturating_add(1);
+                                        (
+                                            ch.arity as usize,
+                                            ch.rest_slot,
+                                            ch.needs_arguments,
+                                            ch.is_strict,
+                                            ch.hot_count,
+                                        )
+                                    }
+                                    None => (0, None, false, false, 0),
+                                };
+                            if rest_slot.is_none()
+                                && !needs_arguments
+                                && hot_count >= JIT_TIER_UP_THRESHOLD
+                                && !c.vm.jit_cache.is_unsupported(&c.pool, cl_chunk_id)
+                            {
+                                let args_copy: Vec<Value> = c.vm.stack[call_base + 1..].to_vec();
+                                let cl_env = c.vm.closure_envs.get(&cl_ref).copied().unwrap_or(0);
+                                Some((arity, cl_is_strict, cl_env, args_copy))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((arity, cl_is_strict, cl_env, args_copy)) = maybe_jit {
+                            let jit_res = Self::try_run_jit_ctx(
+                                core,
+                                host,
+                                cl_chunk_id,
+                                arity,
+                                cl_is_strict,
+                                Some(cl_ref),
+                                cl_env,
+                                this_val,
+                                &args_copy,
+                            );
+                            match jit_res {
+                                Ok(Some(ret_val)) => {
+                                    let c = core_mut(core)?;
+                                    c.vm.stack.truncate(call_base);
+                                    c.vm.stack.push(ret_val);
+                                    continue;
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    core_mut(core)?.vm.stack.truncate(call_base);
+                                    unwind_vm!(err, frame_idx, ip);
+                                }
+                            }
+                        }
                         let c = core_mut(core)?;
                         try_vm_in!(
                             c,
@@ -2791,55 +3021,26 @@ impl VmCore {
                         unwind_vm!(err, frame_idx, ip);
                     }
 
-                    let fast_arr_done = {
-                        let c = core_mut(core)?;
-                        if let Some(arr_ref) = receiver.as_gc() {
-                            if matches!(c.heap.get(arr_ref), Some(GcKind::Array(_))) {
-                                match c.heap.interner.get(key) {
-                                    "push" => {
-                                        let new_len = {
-                                            let args_slice = &c.vm.stack[call_base + 1..];
-                                            if let Some(GcKind::Array(elems)) =
-                                                c.heap.get_mut(arr_ref)
-                                            {
-                                                elems.extend_from_slice(args_slice);
-                                                elems.len()
-                                            } else {
-                                                0
-                                            }
-                                        };
-                                        c.vm.stack.truncate(call_base);
-                                        c.vm.stack.push(Value::from_number(new_len as f64));
-                                        true
-                                    }
-                                    "pop" => {
-                                        let popped = if let Some(GcKind::Array(elems)) =
-                                            c.heap.get_mut(arr_ref)
-                                        {
-                                            let v = elems.pop().unwrap_or(Value::UNDEFINED);
-                                            if v.is_hole() {
-                                                Value::UNDEFINED
-                                            } else {
-                                                v
-                                            }
-                                        } else {
-                                            Value::UNDEFINED
-                                        };
-                                        c.vm.stack.truncate(call_base);
-                                        c.vm.stack.push(popped);
-                                        true
-                                    }
-                                    _ => false,
-                                }
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
+                    let fast_method_res = try_fast_array_or_string_method(
+                        core,
+                        host,
+                        receiver,
+                        frame.this_val,
+                        key,
+                        call_base,
+                    );
+                    match fast_method_res {
+                        Ok(Some(ret_val)) => {
+                            let c = core_mut(core)?;
+                            c.vm.stack.truncate(call_base);
+                            c.vm.stack.push(ret_val);
+                            continue;
                         }
-                    };
-                    if fast_arr_done {
-                        continue;
+                        Ok(None) => {}
+                        Err(err) => {
+                            core_mut(core)?.vm.stack.truncate(call_base);
+                            unwind_vm!(err, frame_idx, ip);
+                        }
                     }
 
                     let direct_closure = {
@@ -3525,7 +3726,9 @@ impl VmCore {
                 }
             }
 
-            core_mut(core)?.vm.frames[frame_idx].ip = ip;
+            if ip != next_ip {
+                core_mut(core)?.vm.frames[frame_idx].ip = ip;
+            }
         }
     }
 }
@@ -3881,7 +4084,7 @@ fn alloc_concat_str(heap: &mut GcHeap, s: String) -> Value {
             return Value::from_atom(atom);
         }
     }
-    Value::from_gc(heap.alloc_string(&s))
+    Value::from_gc(heap.alloc_string_boxed(s.into_boxed_str()))
 }
 
 #[inline]
@@ -4470,10 +4673,12 @@ fn resolve_direct_closure_method(
     let GcKind::Closure(cl) = heap.get(cl_ref)? else {
         return None;
     };
-    let is_call = match heap.interner.get(key) {
-        "call" => true,
-        "apply" => false,
-        _ => return None,
+    let is_call = if key == heap.atoms.call {
+        true
+    } else if key == heap.atoms.apply {
+        false
+    } else {
+        return None;
     };
     if cl.props.is_some_and(|p_ref| has_own_prop(heap, p_ref, key)) {
         return None;
@@ -4734,6 +4939,31 @@ fn collect_iterable(
                         out.push(Value::from_gc(pair_ref));
                     }
                     Some(out)
+                }
+                Some(GcKind::Object(obj)) if (obj.flags & OBJ_FLAG_IS_ARGUMENTS) != 0 => {
+                    let len_key = c.heap.atoms.length;
+                    let len_opt = c
+                        .heap
+                        .get_prop(r, len_key)
+                        .and_then(|v| to_number(&c.heap, v).ok())
+                        .filter(|n| n.is_finite() && *n >= 0.0)
+                        .map(|n| n.trunc() as usize);
+                    match len_opt {
+                        Some(len) if len <= MAX_ARRAY_AUTO_EXTEND => {
+                            let mut out = Vec::with_capacity(len);
+                            for i in 0..len {
+                                let v = c
+                                    .heap
+                                    .interner
+                                    .lookup(&i.to_string())
+                                    .and_then(|k| c.heap.get_prop(r, k))
+                                    .unwrap_or(Value::UNDEFINED);
+                                out.push(v);
+                            }
+                            Some(out)
+                        }
+                        _ => None,
+                    }
                 }
                 _ => None,
             }
@@ -5201,18 +5431,21 @@ fn exec_get_prop_ic(
                         let name = cl.name;
                         let props = cl.props;
                         let is_arrow = cl.is_arrow;
-                        let special = match c.heap.interner.get(key) {
-                            "length" => 1u8,
-                            "name" => 2u8,
-                            "prototype" if !is_arrow => 3u8,
-                            _ => 0u8,
+                        let special = if key == c.heap.atoms.length {
+                            1u8
+                        } else if key == c.heap.atoms.name {
+                            2u8
+                        } else if !is_arrow && key == c.heap.atoms.prototype {
+                            3u8
+                        } else {
+                            0u8
                         };
                         match special {
                             1 => Some(Value::from_i32(arity as i32)),
                             2 => Some(if name.is_valid() {
                                 Value::from_atom(name)
                             } else {
-                                Value::from_atom(c.heap.interner.intern(""))
+                                Value::from_atom(c.heap.atoms.empty)
                             }),
                             3 => Some(ensure_closure_prototype(&mut c.heap, obj_ref)),
                             _ => props.and_then(|p_ref| c.heap.get_prop(p_ref, key)),
@@ -5220,14 +5453,14 @@ fn exec_get_prop_ic(
                     }
                 }
                 Some(GcKind::Map(m)) => {
-                    if c.heap.interner.get(key) == "size" {
+                    if key == c.heap.atoms.size {
                         Some(Value::from_number(m.len() as f64))
                     } else {
                         None
                     }
                 }
                 Some(GcKind::Set(s)) => {
-                    if c.heap.interner.get(key) == "size" {
+                    if key == c.heap.atoms.size {
                         Some(Value::from_number(s.len() as f64))
                     } else {
                         None
@@ -5236,7 +5469,7 @@ fn exec_get_prop_ic(
                 _ => None,
             }
         } else if let Some(atom) = obj.as_atom() {
-            if c.heap.interner.get(key) == "length" {
+            if key == c.heap.atoms.length {
                 let len = utf16_len(c.heap.interner.get(atom));
                 Some(Value::from_number(len as f64))
             } else {
@@ -5919,6 +6152,1458 @@ fn exec_delete_elem(
         return Err(VmError::TypeError("Cannot delete property".into()));
     }
     Ok(deleted)
+}
+
+#[inline]
+fn alloc_arguments_object(heap: &mut GcHeap, args: &[Value]) -> Value {
+    let obj_ref = heap.alloc_object(None);
+    if let Some(obj) = heap.get_object_mut(obj_ref) {
+        obj.flags |= OBJ_FLAG_IS_ARGUMENTS;
+    }
+    let len_key = heap.atoms.length;
+    for (i, &arg) in args.iter().enumerate() {
+        let key_str = i.to_string();
+        let key_atom = heap.interner.intern(&key_str);
+        heap.set_prop_with_meta(obj_ref, key_atom, arg);
+    }
+    heap.set_prop_detailed_attrs(
+        obj_ref,
+        len_key,
+        Value::from_number(args.len() as f64),
+        PROP_WRITABLE | PROP_CONFIGURABLE,
+    );
+    Value::from_gc(obj_ref)
+}
+
+#[inline]
+fn to_int_or_inf_clamped(heap: &GcHeap, val: Value, default: f64) -> Option<f64> {
+    if val.is_undefined() {
+        return Some(default);
+    }
+    if needs_host_to_primitive(heap, val) {
+        return None;
+    }
+    let n = to_number(heap, val).ok()?;
+    if n.is_nan() || n == 0.0 {
+        Some(0.0)
+    } else {
+        Some(n.trunc())
+    }
+}
+
+#[inline]
+fn resolve_rel_index(raw: f64, len: usize) -> usize {
+    let l = len as f64;
+    if raw < 0.0 {
+        (l + raw).max(0.0) as usize
+    } else {
+        raw.min(l) as usize
+    }
+}
+
+fn try_fast_array_or_string_method(
+    core: &mut Option<Box<VmCore>>,
+    host: &mut dyn VmHost,
+    receiver: Value,
+    caller_this: Value,
+    key: AtomId,
+    call_base: usize,
+) -> Result<Option<Value>, VmError> {
+    // Check for VM-native Array methods.
+    enum ArrayFastAction {
+        Done(Value),
+        Callback {
+            kind: u8, // 0 = forEach, 1 = map, 2 = filter
+            arr_ref: GcRef,
+            cl_ref: GcRef,
+            cl_chunk_id: u32,
+            cl_is_arrow: bool,
+            this_arg: Value,
+            len: usize,
+        },
+        None,
+    }
+
+    let arr_action = {
+        let c = core_mut(core)?;
+        let atoms = c.heap.atoms;
+        if let Some(arr_ref) = receiver.as_gc() {
+            if matches!(c.heap.get(arr_ref), Some(GcKind::Array(_))) {
+                let argc = c.vm.stack.len().saturating_sub(call_base + 1);
+                if key == atoms.push {
+                    let new_len = {
+                        let args_slice = &c.vm.stack[call_base + 1..];
+                        if let Some(GcKind::Array(elems)) = c.heap.get_mut(arr_ref) {
+                            elems.extend_from_slice(args_slice);
+                            elems.len()
+                        } else {
+                            0
+                        }
+                    };
+                    ArrayFastAction::Done(Value::from_number(new_len as f64))
+                } else if key == atoms.pop {
+                    let popped = if let Some(GcKind::Array(elems)) = c.heap.get_mut(arr_ref) {
+                        let v = elems.pop().unwrap_or(Value::UNDEFINED);
+                        if v.is_hole() {
+                            Value::UNDEFINED
+                        } else {
+                            v
+                        }
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    ArrayFastAction::Done(popped)
+                } else if key == atoms.shift {
+                    let first = if let Some(GcKind::Array(elems)) = c.heap.get_mut(arr_ref) {
+                        if elems.is_empty() {
+                            Value::UNDEFINED
+                        } else {
+                            let v = elems.remove(0);
+                            if v.is_hole() {
+                                Value::UNDEFINED
+                            } else {
+                                v
+                            }
+                        }
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    ArrayFastAction::Done(first)
+                } else if key == atoms.unshift {
+                    let new_len = {
+                        let args_slice = &c.vm.stack[call_base + 1..];
+                        if let Some(GcKind::Array(elems)) = c.heap.get_mut(arr_ref) {
+                            if !args_slice.is_empty() {
+                                let old_len = elems.len();
+                                elems.resize(old_len + args_slice.len(), Value::UNDEFINED);
+                                elems.copy_within(0..old_len, args_slice.len());
+                                elems[..args_slice.len()].copy_from_slice(args_slice);
+                            }
+                            elems.len()
+                        } else {
+                            0
+                        }
+                    };
+                    ArrayFastAction::Done(Value::from_number(new_len as f64))
+                } else if key == atoms.slice {
+                    let arg0 = if argc >= 1 {
+                        c.vm.stack[call_base + 1]
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    let arg1 = if argc >= 2 {
+                        c.vm.stack[call_base + 2]
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    let slice_out = if let Some(GcKind::Array(elems)) = c.heap.get(arr_ref) {
+                        let len = elems.len();
+                        match (
+                            to_int_or_inf_clamped(&c.heap, arg0, 0.0),
+                            to_int_or_inf_clamped(&c.heap, arg1, len as f64),
+                        ) {
+                            (Some(s_raw), Some(e_raw)) => {
+                                let s = resolve_rel_index(s_raw, len);
+                                let e = resolve_rel_index(e_raw, len);
+                                if e <= s {
+                                    Some(Vec::new())
+                                } else if elems[s..e].iter().any(|v| v.is_hole()) {
+                                    None
+                                } else {
+                                    Some(elems[s..e].to_vec())
+                                }
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    match slice_out {
+                        Some(v) => ArrayFastAction::Done(Value::from_gc(c.heap.alloc_array(v))),
+                        None => ArrayFastAction::None,
+                    }
+                } else if key == atoms.index_of || key == atoms.includes {
+                    let is_includes = key == atoms.includes;
+                    let search = if argc >= 1 {
+                        c.vm.stack[call_base + 1]
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    let from_arg = if argc >= 2 {
+                        c.vm.stack[call_base + 2]
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    let out = if let Some(GcKind::Array(elems)) = c.heap.get(arr_ref) {
+                        let len = elems.len();
+                        if let Some(f_raw) = to_int_or_inf_clamped(&c.heap, from_arg, 0.0) {
+                            let start = if f_raw < 0.0 {
+                                (len as f64 + f_raw).max(0.0) as usize
+                            } else if f_raw >= len as f64 {
+                                len
+                            } else {
+                                f_raw as usize
+                            };
+                            let mut found = None;
+                            for (i, &el) in elems.iter().enumerate().skip(start) {
+                                if is_includes {
+                                    let effective = if el.is_hole() { Value::UNDEFINED } else { el };
+                                    if effective.same_value_zero(search)
+                                        || c.heap.eq_val_key(effective, search)
+                                    {
+                                        found = Some(i);
+                                        break;
+                                    }
+                                } else if !el.is_hole() && strict_eq(&c.heap, el, search) {
+                                    found = Some(i);
+                                    break;
+                                }
+                            }
+                            if is_includes {
+                                Some(Value::from_bool(found.is_some()))
+                            } else {
+                                Some(Value::from_i32(found.map_or(-1, |i| i as i32)))
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    match out {
+                        Some(v) => ArrayFastAction::Done(v),
+                        None => ArrayFastAction::None,
+                    }
+                } else if key == atoms.join {
+                    let sep_arg = if argc >= 1 {
+                        c.vm.stack[call_base + 1]
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    let joined = if sep_arg.is_undefined() || !needs_host_to_primitive(&c.heap, sep_arg)
+                    {
+                        let sep = if sep_arg.is_undefined() {
+                            ",".to_string()
+                        } else if sep_arg.is_null() {
+                            "null".to_string()
+                        } else {
+                            value_to_string(&c.heap, sep_arg)
+                        };
+                        if let Some(GcKind::Array(elems)) = c.heap.get(arr_ref) {
+                            let all_prim = elems.iter().all(|&el| {
+                                el.is_undefined()
+                                    || el.is_null()
+                                    || el.is_hole()
+                                    || el.is_bool()
+                                    || el.is_number()
+                                    || is_string(&c.heap, el)
+                            });
+                            if all_prim {
+                                let mut buf = String::new();
+                                for (i, &el) in elems.iter().enumerate() {
+                                    if i > 0 {
+                                        buf.push_str(&sep);
+                                    }
+                                    if el.is_undefined() || el.is_null() || el.is_hole() {
+                                        continue;
+                                    }
+                                    if let Some(s) = c.heap.get_str(el) {
+                                        buf.push_str(s);
+                                    } else {
+                                        buf.push_str(&value_to_string(&c.heap, el));
+                                    }
+                                }
+                                Some(buf)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    match joined {
+                        Some(s) => ArrayFastAction::Done(alloc_concat_str(&mut c.heap, s)),
+                        None => ArrayFastAction::None,
+                    }
+                } else if key == atoms.for_each || key == atoms.map || key == atoms.filter {
+                    let kind = if key == atoms.for_each {
+                        0u8
+                    } else if key == atoms.map {
+                        1u8
+                    } else {
+                        2u8
+                    };
+                    let cb = if argc >= 1 {
+                        c.vm.stack[call_base + 1]
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    let this_arg = if argc >= 2 {
+                        c.vm.stack[call_base + 2]
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    let has_holes = matches!(
+                        c.heap.get(arr_ref),
+                        Some(GcKind::Array(elems)) if elems.iter().any(|v| v.is_hole())
+                    );
+                    if !has_holes {
+                        if let Some((cl_ref, cl_chunk_id, cl_is_arrow)) =
+                            extract_closure(&c.heap, cb)
+                        {
+                            if c.vm.closure_host_bridge(cl_ref).is_none() {
+                                let len = match c.heap.get(arr_ref) {
+                                    Some(GcKind::Array(elems)) => elems.len(),
+                                    _ => 0,
+                                };
+                                ArrayFastAction::Callback {
+                                    kind,
+                                    arr_ref,
+                                    cl_ref,
+                                    cl_chunk_id,
+                                    cl_is_arrow,
+                                    this_arg,
+                                    len,
+                                }
+                            } else {
+                                ArrayFastAction::None
+                            }
+                        } else {
+                            ArrayFastAction::None
+                        }
+                    } else {
+                        ArrayFastAction::None
+                    }
+                } else {
+                    ArrayFastAction::None
+                }
+            } else {
+                ArrayFastAction::None
+            }
+        } else {
+            ArrayFastAction::None
+        }
+    };
+
+    match arr_action {
+        ArrayFastAction::Done(val) => return Ok(Some(val)),
+        ArrayFastAction::Callback {
+            kind,
+            arr_ref,
+            cl_ref,
+            cl_chunk_id,
+            cl_is_arrow,
+            this_arg,
+            len,
+        } => {
+            let result_ref = if kind == 1 || kind == 2 {
+                Some(core_mut(core)?.heap.alloc_array(Vec::with_capacity(if kind == 1 {
+                    len
+                } else {
+                    0
+                })))
+            } else {
+                None
+            };
+            let mut roots = vec![
+                Value::from_gc(arr_ref),
+                Value::from_gc(cl_ref),
+                this_arg,
+            ];
+            if cl_is_arrow && caller_this.is_gc() {
+                roots.push(caller_this);
+            }
+            if let Some(rr) = result_ref {
+                roots.push(Value::from_gc(rr));
+            }
+            let effective_this = if cl_is_arrow {
+                caller_this
+            } else {
+                this_arg
+            };
+            let ret = with_temp_roots(core, &roots, |core| {
+                for i in 0..len {
+                    let elem_opt = {
+                        let c = core_mut(core)?;
+                        match c.heap.get(arr_ref) {
+                            Some(GcKind::Array(elems)) => {
+                                elems.get(i).copied().filter(|v| !v.is_hole())
+                            }
+                            _ => None,
+                        }
+                    };
+                    let Some(elem) = elem_opt else {
+                        continue;
+                    };
+                    let cb_ret = VmCore::invoke_closure_sync(
+                        core,
+                        host,
+                        cl_ref,
+                        cl_chunk_id,
+                        effective_this,
+                        &[elem, Value::from_number(i as f64), Value::from_gc(arr_ref)],
+                    )?;
+                    if let Some(rr) = result_ref {
+                        let c = core_mut(core)?;
+                        if kind == 1 {
+                            if let Some(GcKind::Array(out)) = c.heap.get_mut(rr) {
+                                out.push(cb_ret);
+                            }
+                        } else if is_truthy(&c.heap, cb_ret) {
+                            if let Some(GcKind::Array(out)) = c.heap.get_mut(rr) {
+                                out.push(elem);
+                            }
+                        }
+                    }
+                }
+                Ok(result_ref.map_or(Value::UNDEFINED, Value::from_gc))
+            })?;
+            return Ok(Some(ret));
+        }
+        ArrayFastAction::None => {}
+    }
+
+    // Check for VM-native String methods (ASCII fast path for 100% exact UTF-16 semantics).
+    let str_res = {
+        let c = core_mut(core)?;
+        let atoms = c.heap.atoms;
+        let recv_str = c.heap.get_str(receiver).map(|s| s.to_owned());
+        let Some(s) = recv_str else {
+            return Ok(None);
+        };
+        let argc = c.vm.stack.len().saturating_sub(call_base + 1);
+        let arg = |i: usize| -> Value {
+            if argc > i {
+                c.vm.stack[call_base + 1 + i]
+            } else {
+                Value::UNDEFINED
+            }
+        };
+
+        if key == atoms.trim {
+            Some(alloc_concat_str(&mut c.heap, s.trim().to_string()))
+        } else if !s.is_ascii() {
+            None
+        } else if key == atoms.to_lower_case {
+            Some(alloc_concat_str(&mut c.heap, s.to_ascii_lowercase()))
+        } else if key == atoms.slice {
+            let len = s.len();
+            match (
+                to_int_or_inf_clamped(&c.heap, arg(0), 0.0),
+                to_int_or_inf_clamped(&c.heap, arg(1), len as f64),
+            ) {
+                (Some(s_raw), Some(e_raw)) => {
+                    let st = resolve_rel_index(s_raw, len);
+                    let en = resolve_rel_index(e_raw, len);
+                    let out = if en <= st { "" } else { &s[st..en] };
+                    Some(alloc_concat_str(&mut c.heap, out.to_string()))
+                }
+                _ => None,
+            }
+        } else if key == atoms.substring {
+            let len = s.len();
+            match (
+                to_int_or_inf_clamped(&c.heap, arg(0), 0.0),
+                to_int_or_inf_clamped(&c.heap, arg(1), len as f64),
+            ) {
+                (Some(s_raw), Some(e_raw)) => {
+                    let a = s_raw.clamp(0.0, len as f64) as usize;
+                    let b = e_raw.clamp(0.0, len as f64) as usize;
+                    let (st, en) = if a <= b { (a, b) } else { (b, a) };
+                    Some(alloc_concat_str(&mut c.heap, s[st..en].to_string()))
+                }
+                _ => None,
+            }
+        } else if key == atoms.char_code_at {
+            match to_int_or_inf_clamped(&c.heap, arg(0), 0.0) {
+                Some(idx_raw) => {
+                    if idx_raw < 0.0 || idx_raw >= s.len() as f64 {
+                        Some(Value::NAN)
+                    } else {
+                        Some(Value::from_i32(s.as_bytes()[idx_raw as usize] as i32))
+                    }
+                }
+                None => None,
+            }
+        } else if key == atoms.char_at {
+            match to_int_or_inf_clamped(&c.heap, arg(0), 0.0) {
+                Some(idx_raw) => {
+                    if idx_raw < 0.0 || idx_raw >= s.len() as f64 {
+                        Some(Value::from_atom(atoms.empty))
+                    } else {
+                        let i = idx_raw as usize;
+                        Some(alloc_concat_str(&mut c.heap, s[i..i + 1].to_string()))
+                    }
+                }
+                None => None,
+            }
+        } else if key == atoms.index_of || key == atoms.starts_with || key == atoms.ends_with {
+            let needle_val = arg(0);
+            if needs_host_to_primitive(&c.heap, needle_val) {
+                None
+            } else {
+                let needle = if let Some(ns) = c.heap.get_str(needle_val) {
+                    ns.to_string()
+                } else {
+                    value_to_string(&c.heap, needle_val)
+                };
+                if !needle.is_ascii() {
+                    None
+                } else if key == atoms.index_of {
+                    to_int_or_inf_clamped(&c.heap, arg(1), 0.0).map(|pos_raw| {
+                        let pos = pos_raw.clamp(0.0, s.len() as f64) as usize;
+                        let found = s[pos..].find(&needle).map_or(-1, |rel| (pos + rel) as i32);
+                        Value::from_i32(found)
+                    })
+                } else if key == atoms.starts_with {
+                    to_int_or_inf_clamped(&c.heap, arg(1), 0.0).map(|pos_raw| {
+                        let pos = pos_raw.clamp(0.0, s.len() as f64) as usize;
+                        Value::from_bool(s[pos..].starts_with(&needle))
+                    })
+                } else {
+                    to_int_or_inf_clamped(&c.heap, arg(1), s.len() as f64).map(|end_raw| {
+                        let end = end_raw.clamp(0.0, s.len() as f64) as usize;
+                        Value::from_bool(s[..end].ends_with(&needle))
+                    })
+                }
+            }
+        } else if key == atoms.split {
+            let sep_val = arg(0);
+            let lim_val = arg(1);
+            if sep_val.is_undefined() {
+                let v = alloc_concat_str(&mut c.heap, s);
+                Some(Value::from_gc(c.heap.alloc_array(vec![v])))
+            } else if is_string(&c.heap, sep_val)
+                && (lim_val.is_undefined() || !needs_host_to_primitive(&c.heap, lim_val))
+            {
+                let sep = c.heap.get_str(sep_val).unwrap_or("").to_string();
+                let limit = if lim_val.is_undefined() {
+                    usize::MAX
+                } else {
+                    to_int_or_inf_clamped(&c.heap, lim_val, 0.0)
+                        .map(|n| n.max(0.0) as u32 as usize)
+                        .unwrap_or(0)
+                };
+                if limit == 0 {
+                    Some(Value::from_gc(c.heap.alloc_array(Vec::new())))
+                } else if !sep.is_ascii() {
+                    None
+                } else {
+                    let mut parts = Vec::new();
+                    if sep.is_empty() {
+                        for b in s.bytes().take(limit) {
+                            parts.push(alloc_concat_str(
+                                &mut c.heap,
+                                (b as char).to_string(),
+                            ));
+                        }
+                    } else {
+                        for part in s.split(&sep).take(limit) {
+                            parts.push(alloc_concat_str(&mut c.heap, part.to_string()));
+                        }
+                    }
+                    Some(Value::from_gc(c.heap.alloc_array(parts)))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    Ok(str_res)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HostFatPtr {
+    data: *mut c_void,
+    vtable: *mut c_void,
+}
+
+#[inline]
+unsafe fn host_from_jit_ctx<'a>(ctx: *mut JitRuntimeCtx) -> &'a mut dyn VmHost {
+    let raw: *mut dyn VmHost = std::mem::transmute(HostFatPtr {
+        data: (*ctx).host_data,
+        vtable: (*ctx).host_vtable,
+    });
+    &mut *raw
+}
+
+#[inline]
+unsafe fn core_from_jit_ctx<'a>(ctx: *mut JitRuntimeCtx) -> &'a mut Option<Box<VmCore>> {
+    &mut *((*ctx).core.cast::<Option<Box<VmCore>>>())
+}
+
+#[inline]
+unsafe fn jit_fail(ctx: *mut JitRuntimeCtx, core: &mut Option<Box<VmCore>>, err: VmError) -> u64 {
+    (*ctx).error_flag = 1;
+    if let Some(c) = core.as_deref_mut() {
+        c.vm.jit_pending_error = Some(err);
+    }
+    JIT_ERR_SENTINEL
+}
+
+impl VmCore {
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_closure_sync(
+        core: &mut Option<Box<Self>>,
+        host: &mut dyn VmHost,
+        cl_ref: GcRef,
+        cl_chunk_id: u32,
+        this_val: Value,
+        args: &[Value],
+    ) -> Result<Value, VmError> {
+        let (entry_frame_depth, entry_stack_len, entry_try_len, entry_temp_roots_len) = {
+            let c = core_mut(core)?;
+            let efd = c.vm.frames.len();
+            let esl = c.vm.stack.len();
+            let etl = c.vm.try_stack.len();
+            let etrl = c.vm.temp_roots.len();
+            c.vm.push_closure_call_slice(
+                &mut c.heap,
+                &mut c.pool,
+                host,
+                cl_ref,
+                cl_chunk_id,
+                this_val,
+                esl,
+                args,
+                None,
+            )?;
+            if c.vm.frames.len() == efd {
+                let ret = c.vm.stack.pop().unwrap_or(Value::UNDEFINED);
+                c.vm.stack.truncate(esl);
+                return Ok(ret);
+            }
+            (efd, esl, etl, etrl)
+        };
+        Self::run_loop(
+            core,
+            host,
+            entry_frame_depth,
+            entry_stack_len,
+            entry_try_len,
+            entry_temp_roots_len,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_run_jit_ctx(
+        core: &mut Option<Box<Self>>,
+        host: &mut dyn VmHost,
+        chunk_id: u32,
+        arity: usize,
+        is_strict: bool,
+        closure: Option<GcRef>,
+        host_env: u32,
+        this_val: Value,
+        args: &[Value],
+    ) -> Result<Option<Value>, VmError> {
+        let (handle, empty_atom_bits) = {
+            let c = core_mut(core)?;
+            if c.vm.frames.len() + c.vm.jit_frames.len() >= MAX_VM_FRAMES {
+                return Err(VmError::RangeError(
+                    "Maximum call stack size exceeded".into(),
+                ));
+            }
+            let empty_bits = Value::from_atom(c.heap.atoms.empty).raw_bits();
+            let Some(handle) = c
+                .vm
+                .jit_cache
+                .get_or_compile_slot(&c.pool, chunk_id, &mut c.vm.jit_compiled_chunks)
+            else {
+                return Ok(None);
+            };
+            (handle, empty_bits)
+        };
+
+        let (entry_ctx, jit_locals_n, consts_ptr, has_side_effects) = match handle {
+            JitCompiledHandle::Pure(entry_fn, jit_locals_n, consts_ptr) => {
+                let c = core_mut(core)?;
+                let copy_n = args.len().min(arity).min(jit_locals_n);
+                c.vm.jit_locals.clear();
+                c.vm.jit_locals
+                    .extend(args[..copy_n].iter().map(|v| v.raw_bits()));
+                c.vm.jit_locals
+                    .resize(jit_locals_n, Value::UNDEFINED.raw_bits());
+                return c.vm.run_jit_prepared(entry_fn, consts_ptr, host);
+            }
+            JitCompiledHandle::Ctx(entry_ctx, jit_locals_n, consts_ptr, has_side_effects) => {
+                let c = core_mut(core)?;
+                if c.vm.jit_frames.len() >= MAX_JIT_CALL_DEPTH {
+                    return Ok(None);
+                }
+                (entry_ctx, jit_locals_n, consts_ptr, has_side_effects)
+            }
+        };
+
+        let (mut locals, restore_locals) = {
+            let c = core_mut(core)?;
+            let copy_n = args.len().min(arity).min(jit_locals_n);
+            if c.vm.jit_frames.is_empty() {
+                let mut buf = std::mem::take(&mut c.vm.jit_locals);
+                buf.clear();
+                buf.extend(args[..copy_n].iter().map(|v| v.raw_bits()));
+                buf.resize(jit_locals_n, Value::UNDEFINED.raw_bits());
+                (buf, true)
+            } else {
+                let mut buf = vec![Value::UNDEFINED.raw_bits(); jit_locals_n];
+                for (slot, arg) in buf[..copy_n].iter_mut().zip(args[..copy_n].iter()) {
+                    *slot = arg.raw_bits();
+                }
+                (buf, false)
+            }
+        };
+        let mut budget = JIT_CTX_STEP_BUDGET;
+        let host_fat: HostFatPtr = unsafe { std::mem::transmute(host as *mut dyn VmHost) };
+        let core_ptr = (core as *mut Option<Box<Self>>).cast::<c_void>();
+
+        let mut ctx = JitRuntimeCtx {
+            core: core_ptr,
+            host_data: host_fat.data,
+            host_vtable: host_fat.vtable,
+            locals: locals.as_mut_ptr(),
+            consts: consts_ptr,
+            step_budget: &mut budget,
+            stack_base: std::ptr::null_mut(),
+            sp_val: std::ptr::null_mut(),
+            this_val: this_val.raw_bits(),
+            empty_atom_bits,
+            closure_ref: closure.map_or(GcRef::INVALID.0, |r| r.0),
+            chunk_id,
+            host_env,
+            is_strict: u8::from(is_strict),
+            error_flag: 0,
+            _pad: 0,
+            tramp_get_prop_ic: jit_tramp_get_prop_ic,
+            tramp_get_prop_opt_ic: jit_tramp_get_prop_opt_ic,
+            tramp_set_prop_ic: jit_tramp_set_prop_ic,
+            tramp_get_elem: jit_tramp_get_elem,
+            tramp_set_elem: jit_tramp_set_elem,
+            tramp_load_upvalue: jit_tramp_load_upvalue,
+            tramp_store_upvalue: jit_tramp_store_upvalue,
+            tramp_load_global: jit_tramp_load_global,
+            tramp_store_global: jit_tramp_store_global,
+            tramp_call: jit_tramp_call,
+            tramp_call_method_ic: jit_tramp_call_method_ic,
+            tramp_new_object: jit_tramp_new_object,
+            tramp_new_array: jit_tramp_new_array,
+            tramp_create_closure: jit_tramp_create_closure,
+            tramp_add_slow: jit_tramp_add_slow,
+            tramp_num_op: jit_tramp_num_op,
+            tramp_rel_slow: jit_tramp_rel_slow,
+            tramp_is_truthy_gc: jit_tramp_is_truthy_gc,
+            tramp_typeof: jit_tramp_typeof,
+            tramp_loop_safepoint: jit_tramp_loop_safepoint,
+        };
+
+        struct RawPopGuard(*mut Option<Box<VmCore>>);
+        impl Drop for RawPopGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(c) = (*self.0).as_deref_mut() {
+                        c.vm.jit_frames.pop();
+                    }
+                }
+            }
+        }
+
+        let ctx_ptr = &mut ctx as *mut JitRuntimeCtx;
+        unsafe {
+            if let Some(c) = (*core_ptr.cast::<Option<Box<Self>>>()).as_deref_mut() {
+                c.vm.jit_frames.push(JitFrameRoots {
+                    ctx_ptr,
+                    locals_ptr: locals.as_mut_ptr(),
+                    locals_len: locals.len(),
+                    this_val: this_val.raw_bits(),
+                    closure,
+                });
+            }
+        }
+        let _pop_guard = RawPopGuard(core_ptr.cast::<Option<Box<Self>>>());
+
+        let ret_bits = unsafe { entry_ctx(ctx_ptr) };
+        drop(_pop_guard);
+
+        let steps_used = JIT_CTX_STEP_BUDGET.saturating_sub(budget).max(1);
+        let c = core_mut(core)?;
+        if restore_locals
+            && c.vm.jit_frames.is_empty()
+            && locals.capacity() >= c.vm.jit_locals.capacity()
+        {
+            c.vm.jit_locals = locals;
+        }
+        c.vm.step_count = c.vm.step_count.wrapping_add(steps_used);
+        let budget_charge = c
+            .vm
+            .pending_budget_steps
+            .saturating_add(steps_used as usize);
+        c.vm.pending_budget_steps = 0;
+
+        if ctx.error_flag != 0 || ret_bits == JIT_ERR_SENTINEL {
+            let err = c
+                .vm
+                .jit_pending_error
+                .take()
+                .unwrap_or_else(|| VmError::Internal("JIT trampoline error".into()));
+            return Err(err);
+        }
+
+        if ret_bits == JIT_DEOPT_SENTINEL {
+            if has_side_effects {
+                return Err(VmError::Internal(
+                    "Unexpected JIT deopt on side-effecting chunk".into(),
+                ));
+            }
+            c.vm.jit_deopts = c.vm.jit_deopts.saturating_add(1);
+            host.check_budget(budget_charge)?;
+            return Ok(None);
+        }
+
+        host.check_budget(budget_charge)?;
+        c.vm.jit_executions = c.vm.jit_executions.saturating_add(1);
+        Ok(Some(jit_x64::value_from_bits(ret_bits)))
+    }
+}
+
+unsafe extern "win64" fn jit_tramp_get_prop_ic(
+    ctx: *mut JitRuntimeCtx,
+    packed: u64,
+    obj_bits: u64,
+) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let host = host_from_jit_ctx(ctx);
+    let atom = AtomId(packed as u32);
+    let ic_idx = (packed >> 32) as u16;
+    let obj = jit_x64::value_from_bits(obj_bits);
+    match exec_get_prop_ic(core, host, (*ctx).chunk_id, ic_idx, atom, obj, false) {
+        Ok(v) => v.raw_bits(),
+        Err(e) => jit_fail(ctx, core, e),
+    }
+}
+
+unsafe extern "win64" fn jit_tramp_get_prop_opt_ic(
+    ctx: *mut JitRuntimeCtx,
+    packed: u64,
+    obj_bits: u64,
+) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let host = host_from_jit_ctx(ctx);
+    let atom = AtomId(packed as u32);
+    let ic_idx = (packed >> 32) as u16;
+    let obj = jit_x64::value_from_bits(obj_bits);
+    match exec_get_prop_ic(core, host, (*ctx).chunk_id, ic_idx, atom, obj, true) {
+        Ok(v) => v.raw_bits(),
+        Err(e) => jit_fail(ctx, core, e),
+    }
+}
+
+unsafe extern "win64" fn jit_tramp_set_prop_ic(
+    ctx: *mut JitRuntimeCtx,
+    packed: u64,
+    obj_bits: u64,
+    val_bits: u64,
+) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let host = host_from_jit_ctx(ctx);
+    let atom = AtomId(packed as u32);
+    let ic_idx = (packed >> 32) as u16;
+    let obj = jit_x64::value_from_bits(obj_bits);
+    let val = jit_x64::value_from_bits(val_bits);
+    match exec_set_prop_ic(
+        core,
+        host,
+        (*ctx).chunk_id,
+        ic_idx,
+        atom,
+        obj,
+        val,
+        (*ctx).is_strict != 0,
+    ) {
+        Ok(()) => val_bits,
+        Err(e) => jit_fail(ctx, core, e),
+    }
+}
+
+unsafe extern "win64" fn jit_tramp_get_elem(
+    ctx: *mut JitRuntimeCtx,
+    obj_bits: u64,
+    key_bits: u64,
+) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let host = host_from_jit_ctx(ctx);
+    let obj = jit_x64::value_from_bits(obj_bits);
+    let key = jit_x64::value_from_bits(key_bits);
+    match exec_get_elem(core, host, obj, key) {
+        Ok(v) => v.raw_bits(),
+        Err(e) => jit_fail(ctx, core, e),
+    }
+}
+
+unsafe extern "win64" fn jit_tramp_set_elem(
+    ctx: *mut JitRuntimeCtx,
+    obj_bits: u64,
+    key_bits: u64,
+    val_bits: u64,
+) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let host = host_from_jit_ctx(ctx);
+    let obj = jit_x64::value_from_bits(obj_bits);
+    let key = jit_x64::value_from_bits(key_bits);
+    let val = jit_x64::value_from_bits(val_bits);
+    match exec_set_elem(core, host, obj, key, val, (*ctx).is_strict != 0) {
+        Ok(()) => val_bits,
+        Err(e) => jit_fail(ctx, core, e),
+    }
+}
+
+unsafe extern "win64" fn jit_tramp_load_upvalue(ctx: *mut JitRuntimeCtx, idx: u64) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let cl = ((*ctx).closure_ref != GcRef::INVALID.0).then_some(GcRef((*ctx).closure_ref));
+    let res = core_mut(core).and_then(|c| c.vm.read_upvalue(&c.heap, cl, idx as u16));
+    match res {
+        Ok(v) => v.raw_bits(),
+        Err(e) => jit_fail(ctx, core, e),
+    }
+}
+
+unsafe extern "win64" fn jit_tramp_store_upvalue(
+    ctx: *mut JitRuntimeCtx,
+    idx: u64,
+    val_bits: u64,
+) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let cl = ((*ctx).closure_ref != GcRef::INVALID.0).then_some(GcRef((*ctx).closure_ref));
+    let val = jit_x64::value_from_bits(val_bits);
+    let res = core_mut(core).and_then(|c| c.vm.write_upvalue(&mut c.heap, cl, idx as u16, val));
+    match res {
+        Ok(()) => val_bits,
+        Err(e) => jit_fail(ctx, core, e),
+    }
+}
+
+unsafe extern "win64" fn jit_tramp_load_global(ctx: *mut JitRuntimeCtx, atom_raw: u64) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let host = host_from_jit_ctx(ctx);
+    match host.get_global(core, (*ctx).host_env, AtomId(atom_raw as u32)) {
+        Ok(v) => v.raw_bits(),
+        Err(e) => jit_fail(ctx, core, e),
+    }
+}
+
+unsafe extern "win64" fn jit_tramp_store_global(
+    ctx: *mut JitRuntimeCtx,
+    atom_raw: u64,
+    val_bits: u64,
+) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let host = host_from_jit_ctx(ctx);
+    let val = jit_x64::value_from_bits(val_bits);
+    match with_temp_roots(core, &[val], |core| {
+        host.set_global(core, (*ctx).host_env, AtomId(atom_raw as u32), val)
+    }) {
+        Ok(()) => val_bits,
+        Err(e) => jit_fail(ctx, core, e),
+    }
+}
+
+unsafe extern "win64" fn jit_tramp_new_object(ctx: *mut JitRuntimeCtx) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let res = core_mut(core).map(|c| {
+        if c.heap.should_collect() {
+            c.vm.gc_safepoint(&mut c.heap, &c.pool);
+        }
+        Value::from_gc(c.heap.alloc_object(None))
+    });
+    match res {
+        Ok(v) => v.raw_bits(),
+        Err(e) => jit_fail(ctx, core, e),
+    }
+}
+
+unsafe extern "win64" fn jit_tramp_new_array(
+    ctx: *mut JitRuntimeCtx,
+    count: u64,
+    elems_ptr: u64,
+) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let n = count as usize;
+    let elems: Vec<Value> = if n == 0 {
+        Vec::new()
+    } else {
+        std::slice::from_raw_parts(elems_ptr as *const u64, n)
+            .iter()
+            .map(|&b| jit_x64::value_from_bits(b))
+            .collect()
+    };
+    let res = core_mut(core).map(|c| {
+        if c.heap.should_collect() {
+            let saved = c.vm.temp_roots.len();
+            for &v in &elems {
+                if v.is_gc() {
+                    c.vm.temp_roots.push(v);
+                }
+            }
+            c.vm.gc_safepoint(&mut c.heap, &c.pool);
+            c.vm.temp_roots.truncate(saved);
+        }
+        Value::from_gc(c.heap.alloc_array(elems))
+    });
+    match res {
+        Ok(v) => v.raw_bits(),
+        Err(e) => jit_fail(ctx, core, e),
+    }
+}
+
+unsafe extern "win64" fn jit_tramp_create_closure(
+    ctx: *mut JitRuntimeCtx,
+    child_chunk_id: u64,
+) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let cl = ((*ctx).closure_ref != GcRef::INVALID.0).then_some(GcRef((*ctx).closure_ref));
+    let synth_frame = CallFrame {
+        chunk_id: (*ctx).chunk_id,
+        ip: 0,
+        base: 0,
+        local_count: 0,
+        closure: cl,
+        host_env: (*ctx).host_env,
+        this_val: jit_x64::value_from_bits((*ctx).this_val),
+        args_val: None,
+        is_strict: (*ctx).is_strict != 0,
+        try_base: 0,
+        construct_instance: None,
+    };
+    let res = core_mut(core).and_then(|c| {
+        if c.heap.should_collect() {
+            c.vm.gc_safepoint(&mut c.heap, &c.pool);
+        }
+        c.vm.create_closure(&mut c.heap, &c.pool, synth_frame, child_chunk_id as u32)
+            .map(Value::from_gc)
+    });
+    match res {
+        Ok(v) => v.raw_bits(),
+        Err(e) => jit_fail(ctx, core, e),
+    }
+}
+
+unsafe extern "win64" fn jit_tramp_call(
+    ctx: *mut JitRuntimeCtx,
+    argc: u64,
+    call_base_ptr: u64,
+) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let host = host_from_jit_ctx(ctx);
+    let n = argc as usize;
+    let slice = std::slice::from_raw_parts(call_base_ptr as *const u64, n + 1);
+    let callee = jit_x64::value_from_bits(slice[0]);
+    let args: Vec<Value> = slice[1..]
+        .iter()
+        .map(|&b| jit_x64::value_from_bits(b))
+        .collect();
+    if let Err(err) = host.check_budget(1) {
+        return jit_fail(ctx, core, err);
+    }
+    let closure_info = match core_mut(core) {
+        Ok(c) => {
+            if c.heap.should_collect() {
+                c.vm.gc_safepoint(&mut c.heap, &c.pool);
+            }
+            extract_closure(&c.heap, callee)
+        }
+        Err(e) => return jit_fail(ctx, core, e),
+    };
+    let res = if let Some((cl_ref, cl_chunk_id, cl_is_arrow)) = closure_info {
+        let this_val = if cl_is_arrow {
+            jit_x64::value_from_bits((*ctx).this_val)
+        } else {
+            Value::UNDEFINED
+        };
+        VmCore::invoke_closure_sync(core, host, cl_ref, cl_chunk_id, this_val, &args)
+    } else {
+        host.call_host(core, callee, Value::UNDEFINED, &args)
+    };
+    match res {
+        Ok(v) => v.raw_bits(),
+        Err(e) => jit_fail(ctx, core, e),
+    }
+}
+
+unsafe extern "win64" fn jit_tramp_call_method_ic(
+    ctx: *mut JitRuntimeCtx,
+    packed: u64,
+    argc: u64,
+    call_base_ptr: u64,
+) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let host = host_from_jit_ctx(ctx);
+    let key = AtomId(packed as u32);
+    let ic_idx = (packed >> 32) as u16;
+    let n = argc as usize;
+    let slice = std::slice::from_raw_parts(call_base_ptr as *const u64, n + 1);
+    let receiver = jit_x64::value_from_bits(slice[0]);
+    let args: Vec<Value> = slice[1..]
+        .iter()
+        .map(|&b| jit_x64::value_from_bits(b))
+        .collect();
+    if let Err(err) = host.check_budget(1) {
+        return jit_fail(ctx, core, err);
+    }
+    if receiver.is_nullish() {
+        let prop_name = core
+            .as_deref()
+            .map(|c| c.heap.interner.get(key).to_string())
+            .unwrap_or_default();
+        return jit_fail(
+            ctx,
+            core,
+            VmError::TypeError(format!(
+                "Cannot read properties of {} (reading '{prop_name}')",
+                if receiver.is_null() {
+                    "null"
+                } else {
+                    "undefined"
+                }
+            )),
+        );
+    }
+    // Check VM-native Array/String methods by temporarily pushing receiver+args on VM stack.
+    let saved_len = match core_mut(core) {
+        Ok(c) => {
+            if c.heap.should_collect() {
+                c.vm.gc_safepoint(&mut c.heap, &c.pool);
+            }
+            let base = c.vm.stack.len();
+            c.vm.stack.push(receiver);
+            c.vm.stack.extend_from_slice(&args);
+            base
+        }
+        Err(e) => return jit_fail(ctx, core, e),
+    };
+    let caller_this = jit_x64::value_from_bits((*ctx).this_val);
+    let fast_res =
+        try_fast_array_or_string_method(core, host, receiver, caller_this, key, saved_len);
+    if let Ok(c) = core_mut(core) {
+        c.vm.stack.truncate(saved_len);
+    }
+    match fast_res {
+        Ok(Some(v)) => return v.raw_bits(),
+        Ok(None) => {}
+        Err(e) => return jit_fail(ctx, core, e),
+    }
+
+    let direct_closure = match core_mut(core) {
+        Ok(c) => resolve_direct_closure_method(&c.vm, &c.heap, host, receiver, key),
+        Err(e) => return jit_fail(ctx, core, e),
+    };
+    match direct_closure {
+        Some(ClosureDirectMethod::Call {
+            cl_ref,
+            cl_chunk_id,
+            cl_is_arrow,
+        }) => {
+            let target_this = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let this_val = if cl_is_arrow {
+                caller_this
+            } else {
+                target_this
+            };
+            let forward_args = if args.len() > 1 { &args[1..] } else { &[] };
+            let res = with_temp_roots(core, &[Value::from_gc(cl_ref)], |core| {
+                VmCore::invoke_closure_sync(core, host, cl_ref, cl_chunk_id, this_val, forward_args)
+            });
+            return match res {
+                Ok(v) => v.raw_bits(),
+                Err(e) => jit_fail(ctx, core, e),
+            };
+        }
+        Some(ClosureDirectMethod::Apply {
+            cl_ref,
+            cl_chunk_id,
+            cl_is_arrow,
+        }) => {
+            let target_this = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let arg_array = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+            let direct_apply = match core_mut(core) {
+                Ok(c) => extract_direct_apply_args(&c.heap, arg_array),
+                Err(e) => return jit_fail(ctx, core, e),
+            };
+            if let Some(forward_args) = direct_apply {
+                let this_val = if cl_is_arrow {
+                    caller_this
+                } else {
+                    target_this
+                };
+                let res = with_temp_roots(core, &[Value::from_gc(cl_ref)], |core| {
+                    VmCore::invoke_closure_sync(
+                        core,
+                        host,
+                        cl_ref,
+                        cl_chunk_id,
+                        this_val,
+                        &forward_args,
+                    )
+                });
+                return match res {
+                    Ok(v) => v.raw_bits(),
+                    Err(e) => jit_fail(ctx, core, e),
+                };
+            }
+        }
+        None => {}
+    }
+
+    let callee = match resolve_method_ic(core, host, (*ctx).chunk_id, ic_idx, key, receiver) {
+        Ok(v) => v,
+        Err(e) => return jit_fail(ctx, core, e),
+    };
+    let closure_info = match core_mut(core) {
+        Ok(c) => extract_closure(&c.heap, callee),
+        Err(e) => return jit_fail(ctx, core, e),
+    };
+    let res = with_temp_roots(core, &[callee], |core| {
+        if let Some((cl_ref, cl_chunk_id, cl_is_arrow)) = closure_info {
+            let this_val = if cl_is_arrow { caller_this } else { receiver };
+            VmCore::invoke_closure_sync(core, host, cl_ref, cl_chunk_id, this_val, &args)
+        } else {
+            host.call_host(core, callee, receiver, &args)
+        }
+    });
+    match res {
+        Ok(v) => v.raw_bits(),
+        Err(e) => jit_fail(ctx, core, e),
+    }
+}
+
+unsafe extern "win64" fn jit_tramp_add_slow(
+    ctx: *mut JitRuntimeCtx,
+    a_bits: u64,
+    b_bits: u64,
+) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let host = host_from_jit_ctx(ctx);
+    let a = jit_x64::value_from_bits(a_bits);
+    let b = jit_x64::value_from_bits(b_bits);
+    if a.is_symbol() || b.is_symbol() {
+        return jit_fail(
+            ctx,
+            core,
+            VmError::TypeError("Cannot convert a Symbol value to a string".into()),
+        );
+    }
+    let res = (|| -> Result<Value, VmError> {
+        let (sa_opt, sb_opt, need_host) = {
+            let c = core_mut(core)?;
+            if let (Some(sa), Some(sb)) = (c.heap.get_str(a), c.heap.get_str(b)) {
+                (Some(sa.to_string()), Some(sb.to_string()), false)
+            } else {
+                (
+                    None,
+                    None,
+                    needs_host_to_primitive(&c.heap, a) || needs_host_to_primitive(&c.heap, b),
+                )
+            }
+        };
+        if let (Some(mut sa), Some(sb)) = (sa_opt, sb_opt) {
+            sa.push_str(&sb);
+            return Ok(alloc_concat_str(&mut core_mut(core)?.heap, sa));
+        }
+        if !need_host {
+            let c = core_mut(core)?;
+            if is_string(&c.heap, a) || is_string(&c.heap, b) {
+                let mut s = value_to_string(&c.heap, a);
+                s.push_str(&value_to_string(&c.heap, b));
+                return Ok(alloc_concat_str(&mut c.heap, s));
+            }
+            let af = to_number(&c.heap, a)?;
+            let bf = to_number(&c.heap, b)?;
+            return Ok(Value::from_number(af + bf));
+        }
+        let pa = with_temp_roots(core, &[a, b], |core| host.to_primitive_string(core, a))?;
+        let pb = with_temp_roots(core, &[a, b], |core| host.to_primitive_string(core, b))?;
+        let mut s = pa;
+        s.push_str(&pb);
+        Ok(alloc_concat_str(&mut core_mut(core)?.heap, s))
+    })();
+    match res {
+        Ok(v) => v.raw_bits(),
+        Err(e) => jit_fail(ctx, core, e),
+    }
+}
+
+unsafe extern "win64" fn jit_tramp_num_op(
+    ctx: *mut JitRuntimeCtx,
+    op_code: u64,
+    a_bits: u64,
+    b_bits: u64,
+) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let host = host_from_jit_ctx(ctx);
+    let a = jit_x64::value_from_bits(a_bits);
+    let b = jit_x64::value_from_bits(b_bits);
+    let res = (|| -> Result<Value, VmError> {
+        match op_code {
+            JIT_NUM_NEG => {
+                let n = to_number_single(core, host, a)?;
+                Ok(Value::from_number(-n))
+            }
+            JIT_NUM_POS => {
+                let n = to_number_single(core, host, a)?;
+                Ok(Value::from_number(n))
+            }
+            JIT_NUM_BIT_NOT => {
+                let n = to_number_single(core, host, a)?;
+                Ok(Value::from_i32(!to_int32(n)))
+            }
+            JIT_NUM_INC => {
+                let (af, bf) = to_number_pair(core, host, a, b)?;
+                Ok(Value::from_number(af + bf))
+            }
+            _ => {
+                let (af, bf) = to_number_pair(core, host, a, b)?;
+                Ok(match op_code {
+                    JIT_NUM_SUB => Value::from_number(af - bf),
+                    JIT_NUM_MUL => Value::from_number(af * bf),
+                    JIT_NUM_DIV => Value::from_number(af / bf),
+                    JIT_NUM_MOD => Value::from_number(af % bf),
+                    JIT_NUM_POW => {
+                        let r = if bf == 0.0 {
+                            1.0
+                        } else if af.is_nan() || bf.is_nan() {
+                            f64::NAN
+                        } else if af.abs() == 1.0 && bf.is_infinite() {
+                            f64::NAN
+                        } else {
+                            af.powf(bf)
+                        };
+                        Value::from_number(r)
+                    }
+                    JIT_NUM_BIT_AND => Value::from_i32(to_int32(af) & to_int32(bf)),
+                    JIT_NUM_BIT_OR => Value::from_i32(to_int32(af) | to_int32(bf)),
+                    JIT_NUM_BIT_XOR => Value::from_i32(to_int32(af) ^ to_int32(bf)),
+                    JIT_NUM_SHL => Value::from_i32(to_int32(af) << (to_uint32(bf) & 31)),
+                    JIT_NUM_SHR => Value::from_i32(to_int32(af) >> (to_uint32(bf) & 31)),
+                    JIT_NUM_USHR => {
+                        Value::from_number((to_uint32(af) >> (to_uint32(bf) & 31)) as f64)
+                    }
+                    _ => return Err(VmError::Internal(format!("Unknown JIT num op {op_code}"))),
+                })
+            }
+        }
+    })();
+    match res {
+        Ok(v) => v.raw_bits(),
+        Err(e) => jit_fail(ctx, core, e),
+    }
+}
+
+unsafe extern "win64" fn jit_tramp_rel_slow(
+    ctx: *mut JitRuntimeCtx,
+    op_code: u64,
+    a_bits: u64,
+    b_bits: u64,
+) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let host = host_from_jit_ctx(ctx);
+    let a = jit_x64::value_from_bits(a_bits);
+    let b = jit_x64::value_from_bits(b_bits);
+    let res = (|| -> Result<bool, VmError> {
+        let need_host = {
+            let c = core_mut(core)?;
+            needs_host_to_primitive(&c.heap, a) || needs_host_to_primitive(&c.heap, b)
+        };
+        match op_code {
+            JIT_CMP_LT | JIT_CMP_LE | JIT_CMP_GT | JIT_CMP_GE => {
+                if need_host {
+                    let (af, bf) = to_number_pair(core, host, a, b)?;
+                    Ok(match op_code {
+                        JIT_CMP_LT => af < bf,
+                        JIT_CMP_LE => af <= bf,
+                        JIT_CMP_GT => af > bf,
+                        JIT_CMP_GE => af >= bf,
+                        _ => unreachable!(),
+                    })
+                } else {
+                    let c = core_mut(core)?;
+                    match op_code {
+                        JIT_CMP_LT => eval_lt(&c.heap, a, b),
+                        JIT_CMP_LE => eval_le(&c.heap, a, b),
+                        JIT_CMP_GT => eval_lt(&c.heap, b, a),
+                        JIT_CMP_GE => eval_le(&c.heap, b, a),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            JIT_CMP_EQ => {
+                if need_host {
+                    loose_eq_host(core, host, a, b)
+                } else {
+                    Ok(loose_eq(&core_mut(core)?.heap, a, b))
+                }
+            }
+            JIT_CMP_NE => {
+                if need_host {
+                    Ok(!loose_eq_host(core, host, a, b)?)
+                } else {
+                    Ok(!loose_eq(&core_mut(core)?.heap, a, b))
+                }
+            }
+            JIT_CMP_STRICT_EQ => Ok(strict_eq(&core_mut(core)?.heap, a, b)),
+            JIT_CMP_STRICT_NE => Ok(!strict_eq(&core_mut(core)?.heap, a, b)),
+            _ => Err(VmError::Internal(format!("Unknown JIT cmp op {op_code}"))),
+        }
+    })();
+    match res {
+        Ok(b) => u64::from(b),
+        Err(e) => jit_fail(ctx, core, e),
+    }
+}
+
+unsafe extern "win64" fn jit_tramp_is_truthy_gc(ctx: *mut JitRuntimeCtx, val_bits: u64) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let val = jit_x64::value_from_bits(val_bits);
+    let truthy = core
+        .as_deref()
+        .map_or(true, |c| is_truthy(&c.heap, val));
+    u64::from(truthy)
+}
+
+unsafe extern "win64" fn jit_tramp_typeof(ctx: *mut JitRuntimeCtx, val_bits: u64) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let host = host_from_jit_ctx(ctx);
+    let val = jit_x64::value_from_bits(val_bits);
+    let res = core_mut(core).map(|c| {
+        let tag = typeof_str(&c.heap, host, val);
+        let atom = c
+            .heap
+            .atoms
+            .typeof_atom(tag)
+            .unwrap_or_else(|| c.heap.interner.intern(tag));
+        Value::from_atom(atom).raw_bits()
+    });
+    match res {
+        Ok(bits) => bits,
+        Err(e) => jit_fail(ctx, core, e),
+    }
+}
+
+unsafe extern "win64" fn jit_tramp_loop_safepoint(ctx: *mut JitRuntimeCtx) -> u64 {
+    let core = core_from_jit_ctx(ctx);
+    let host = host_from_jit_ctx(ctx);
+    if let Err(err) = host.check_budget(JIT_CTX_STEP_BUDGET as usize) {
+        return jit_fail(ctx, core, err);
+    }
+    if let Ok(c) = core_mut(core) {
+        c.vm.step_count = c.vm.step_count.wrapping_add(JIT_CTX_STEP_BUDGET);
+        if c.heap.should_collect() {
+            c.vm.gc_safepoint(&mut c.heap, &c.pool);
+        }
+    }
+    *(*ctx).step_budget = JIT_CTX_STEP_BUDGET;
+    0
 }
 
 #[cfg(test)]
@@ -7423,5 +9108,428 @@ mod tests {
         assert_eq!(bridged_override_ret, Value::from_i32(777 + 42));
         assert_eq!(host.get_host_prop_count, 1);
         assert_eq!(host.call_host_count, 0);
+    }
+
+    #[test]
+    fn phase10c_try_finally_arguments_and_native_array_string_methods() {
+        struct CountingHost {
+            inner: TestHost,
+            call_host_count: usize,
+        }
+        impl VmHost for CountingHost {
+            fn get_global(
+                &mut self,
+                core: &mut Option<Box<VmCore>>,
+                env_id: u32,
+                name: AtomId,
+            ) -> Result<Value, VmError> {
+                self.inner.get_global(core, env_id, name)
+            }
+            fn set_global(
+                &mut self,
+                core: &mut Option<Box<VmCore>>,
+                env_id: u32,
+                name: AtomId,
+                val: Value,
+            ) -> Result<(), VmError> {
+                self.inner.set_global(core, env_id, name, val)
+            }
+            fn call_host(
+                &mut self,
+                core: &mut Option<Box<VmCore>>,
+                callee: Value,
+                this_val: Value,
+                args: &[Value],
+            ) -> Result<Value, VmError> {
+                self.call_host_count += 1;
+                self.inner.call_host(core, callee, this_val, args)
+            }
+            fn get_host_prop(
+                &mut self,
+                core: &mut Option<Box<VmCore>>,
+                obj: Value,
+                key: AtomId,
+            ) -> Result<Value, VmError> {
+                self.inner.get_host_prop(core, obj, key)
+            }
+            fn set_host_prop(
+                &mut self,
+                core: &mut Option<Box<VmCore>>,
+                obj: Value,
+                key: AtomId,
+                val: Value,
+            ) -> Result<(), VmError> {
+                self.inner.set_host_prop(core, obj, key, val)
+            }
+            fn check_budget(&mut self, step_inc: usize) -> Result<(), VmError> {
+                self.inner.check_budget(step_inc)
+            }
+        }
+
+        let mut core = Some(Box::new(VmCore::new()));
+        let mut host = CountingHost {
+            inner: TestHost::new(100_000),
+            call_host_count: 0,
+        };
+
+        let src = r#"
+            function runAll() {
+                let log = "";
+                function tfNormal() {
+                    try { log = log + "T"; } finally { log = log + "F"; }
+                    return 10;
+                }
+                function tfReturn() {
+                    let x = 1;
+                    try { return x; } finally { x = 99; log = log + "R"; }
+                }
+                function tfOverride() {
+                    try { return 1; } finally { return 42; }
+                }
+                function tfThrow() {
+                    let caught = "";
+                    try {
+                        try { throw "boom"; } finally { log = log + "E"; }
+                    } catch (e) {
+                        caught = e;
+                    }
+                    return caught;
+                }
+                function argSum() {
+                    let arrow = () => arguments[0] + arguments[1] + arguments.length;
+                    return arrow() + arguments[2];
+                }
+                let r1 = tfNormal();
+                let r2 = tfReturn();
+                let r3 = tfOverride();
+                let r4 = tfThrow();
+                let r5 = argSum(10, 20, 5);
+
+                let arr = [1, 2, 3, 4];
+                let shifted = arr.shift();
+                arr.unshift(0, 1);
+                let sl = arr.slice(1, 4);
+                let idx = sl.indexOf(2);
+                let inc = sl.includes(3);
+                let jn = sl.join("-");
+                let mapped = sl.map(x => x * 2);
+                let filtered = mapped.filter(x => x >= 4);
+                let feSum = 0;
+                filtered.forEach(x => { feSum = feSum + x; });
+
+                let s = "  Hello World  ";
+                let tr = s.trim();
+                let lo = tr.toLowerCase();
+                let ss = lo.slice(0, 5);
+                let sub = lo.substring(11, 6);
+                let sp = ss.split("");
+                let sw = lo.startsWith("hello");
+                let ew = lo.endsWith("world");
+                let cc = ss.charCodeAt(0);
+                let ca = ss.charAt(1);
+                let si = lo.indexOf("world");
+
+                return (
+                    r1 === 10 && r2 === 1 && r3 === 42 && r4 === "boom" && r5 === 38 &&
+                    log === "TFRE" &&
+                    shifted === 1 && idx === 1 && inc === true && jn === "1-2-3" &&
+                    feSum === 10 &&
+                    tr === "Hello World" && lo === "hello world" && ss === "hello" &&
+                    sub === "world" && sp.length === 5 && sw === true && ew === true &&
+                    cc === 104 && ca === "e" && si === 6
+                );
+            }
+            runAll();
+        "#;
+
+        let chunk_id = {
+            let c = core.as_deref_mut().unwrap();
+            compile_js(&mut c.heap, &mut c.pool, src)
+        };
+        let ret = VmCore::execute_chunk_with_env(
+            &mut core,
+            &mut host,
+            chunk_id,
+            0,
+            Value::UNDEFINED,
+            &[],
+        )
+        .expect("phase10c script failed");
+        assert_eq!(ret, Value::TRUE);
+        assert_eq!(
+            host.call_host_count, 0,
+            "VM-native Array/String methods must not call host"
+        );
+    }
+
+    #[test]
+    fn phase10_batch_a_gc_jit_and_arguments_regressions() {
+        // 1. ...arguments spread preserves all args and length is non-enumerable;
+        //    parameter named `arguments` shadows properly via JsEngine.
+        {
+            let mut core = Some(Box::new(VmCore::new()));
+            let mut host = TestHost::new(100_000);
+            let src = r#"
+                function spreadArgs() {
+                    let copy = [...arguments];
+                    let enumCount = 0;
+                    for (let k in arguments) {
+                        enumCount = enumCount + 1;
+                    }
+                    return copy.length === 4 && copy[0] === 10 && copy[1] === 20 && copy[2] === 30 && copy[3] === 40 && enumCount === 4;
+                }
+                spreadArgs(10, 20, 30, 40);
+            "#;
+            let chunk_id = {
+                let c = core.as_deref_mut().unwrap();
+                compile_js(&mut c.heap, &mut c.pool, src)
+            };
+            let ret = VmCore::execute_chunk_with_env(
+                &mut core,
+                &mut host,
+                chunk_id,
+                0,
+                Value::UNDEFINED,
+                &[],
+            )
+            .expect("spreadArgs failed");
+            assert_eq!(ret, Value::TRUE);
+
+            let mut eng = super::super::JsEngine::new(None, "https://example.com/", None, None);
+            let shadowed = eng
+                .eval("function f(arguments) { return arguments; } f(42);")
+                .expect("shadowed arguments eval failed");
+            assert_eq!(shadowed.to_num(), 42.0);
+        }
+
+        // 2. is_idle() is false and live_env_ids() contains host_env inside a Stage-2 JIT trampoline callback.
+        {
+            struct EnvCheckHost {
+                inner: TestHost,
+                target_env: u32,
+                saw_not_idle: bool,
+                saw_host_env: bool,
+            }
+            impl VmHost for EnvCheckHost {
+                fn get_global(
+                    &mut self,
+                    core: &mut Option<Box<VmCore>>,
+                    env_id: u32,
+                    name: AtomId,
+                ) -> Result<Value, VmError> {
+                    self.inner.get_global(core, env_id, name)
+                }
+                fn set_global(
+                    &mut self,
+                    core: &mut Option<Box<VmCore>>,
+                    env_id: u32,
+                    name: AtomId,
+                    val: Value,
+                ) -> Result<(), VmError> {
+                    self.inner.set_global(core, env_id, name, val)
+                }
+                fn call_host(
+                    &mut self,
+                    core: &mut Option<Box<VmCore>>,
+                    callee: Value,
+                    this_val: Value,
+                    args: &[Value],
+                ) -> Result<Value, VmError> {
+                    if let Some(c) = core.as_deref() {
+                        if !c.vm.is_idle() {
+                            self.saw_not_idle = true;
+                        }
+                        let mut envs = HashSet::new();
+                        c.vm.live_env_ids(&mut envs);
+                        if envs.contains(&self.target_env) {
+                            self.saw_host_env = true;
+                        }
+                    }
+                    let is_probe = callee.as_gc().and_then(|r| {
+                        core.as_deref().and_then(|c| match c.heap.get(r) {
+                            Some(GcKind::HostBridge(77)) => Some(true),
+                            _ => None,
+                        })
+                    });
+                    if is_probe == Some(true) {
+                        return Ok(Value::from_i32(7));
+                    }
+                    self.inner.call_host(core, callee, this_val, args)
+                }
+                fn get_host_prop(
+                    &mut self,
+                    core: &mut Option<Box<VmCore>>,
+                    obj: Value,
+                    key: AtomId,
+                ) -> Result<Value, VmError> {
+                    self.inner.get_host_prop(core, obj, key)
+                }
+                fn set_host_prop(
+                    &mut self,
+                    core: &mut Option<Box<VmCore>>,
+                    obj: Value,
+                    key: AtomId,
+                    val: Value,
+                ) -> Result<(), VmError> {
+                    self.inner.set_host_prop(core, obj, key, val)
+                }
+                fn check_budget(&mut self, step_inc: usize) -> Result<(), VmError> {
+                    self.inner.check_budget(step_inc)
+                }
+            }
+
+            let target_env = 42u32;
+            let mut core = Some(Box::new(VmCore::new()));
+            let mut host = EnvCheckHost {
+                inner: TestHost::new(200_000),
+                target_env,
+                saw_not_idle: false,
+                saw_host_env: false,
+            };
+            let fn_id = {
+                let c = core.as_deref_mut().unwrap();
+                let probe_ref = c.heap.alloc(GcKind::HostBridge(77));
+                c.heap.add_root(probe_ref);
+                let probe_atom = c.heap.interner.intern("probe");
+                host.inner
+                    .env_globals
+                    .insert((target_env, probe_atom), Value::from_gc(probe_ref));
+                let tokens = lex_spanned_with_deadline(
+                    "function callProbe() { return probe(); }",
+                    0,
+                    None,
+                )
+                .expect("lex failed");
+                let stmts = Parser::with_source(tokens, "function callProbe() { return probe(); }")
+                    .parse_program()
+                    .expect("parse failed");
+                match stmts.first() {
+                    Some(super::super::Stmt::FnDecl {
+                        name,
+                        params,
+                        body,
+                        is_async: false,
+                        is_gen: false,
+                        ..
+                    }) => compiler::try_compile_function(&mut c.heap, &mut c.pool, name, params, body, false)
+                        .expect("compile callProbe failed"),
+                    other => panic!("expected FnDecl, got {other:?}"),
+                }
+            };
+            for _ in 0..(JIT_TIER_UP_THRESHOLD + 2) {
+                let r = VmCore::execute_chunk_with_env(
+                    &mut core,
+                    &mut host,
+                    fn_id,
+                    target_env,
+                    Value::UNDEFINED,
+                    &[],
+                )
+                .expect("callProbe failed");
+                assert_eq!(r, Value::from_i32(7));
+            }
+            assert!(core.as_deref().unwrap().vm.jit_stats().1 >= 2);
+            assert!(host.saw_not_idle, "VM must not report idle inside Stage-2 JIT trampoline");
+            assert!(
+                host.saw_host_env,
+                "live_env_ids must include host_env inside Stage-2 JIT trampoline"
+            );
+        }
+
+        // 3. Stage-2 JIT_CTX_STEP_BUDGET terminates an allocating infinite loop cleanly with BudgetExceeded.
+        {
+            let mut core = Some(Box::new(VmCore::new()));
+            let mut host = TestHost::new(200_000);
+            let spin_src = r#"
+                function spinAlloc(flag) {
+                    let a = [];
+                    if (flag) {
+                        while (true) {
+                            a = [a];
+                        }
+                    }
+                    return a.length;
+                }
+            "#;
+            let spin_id = {
+                let c = core.as_deref_mut().unwrap();
+                let tokens = lex_spanned_with_deadline(spin_src, 0, None).expect("lex failed");
+                let stmts = Parser::with_source(tokens, spin_src)
+                    .parse_program()
+                    .expect("parse failed");
+                match stmts.first() {
+                    Some(super::super::Stmt::FnDecl {
+                        name,
+                        params,
+                        body,
+                        is_async: false,
+                        is_gen: false,
+                        ..
+                    }) => compiler::try_compile_function(&mut c.heap, &mut c.pool, name, params, body, false)
+                        .expect("compile spinAlloc failed"),
+                    other => panic!("expected FnDecl, got {other:?}"),
+                }
+            };
+            for _ in 0..(JIT_TIER_UP_THRESHOLD + 2) {
+                let r = VmCore::execute_chunk_with_env(
+                    &mut core,
+                    &mut host,
+                    spin_id,
+                    0,
+                    Value::UNDEFINED,
+                    &[Value::FALSE],
+                )
+                .expect("spinAlloc warmup failed");
+                assert_eq!(r, Value::from_i32(0));
+            }
+            let deopts_before = core.as_deref().unwrap().vm.jit_stats().2;
+            host.steps = 0;
+            host.max_steps = 20_000;
+            let res = VmCore::execute_chunk_with_env(
+                &mut core,
+                &mut host,
+                spin_id,
+                0,
+                Value::UNDEFINED,
+                &[Value::TRUE],
+            );
+            assert!(
+                matches!(res, Err(VmError::BudgetExceeded(_))),
+                "expected BudgetExceeded on allocating infinite loop, got {res:?}"
+            );
+            assert_eq!(
+                core.as_deref().unwrap().vm.jit_stats().2,
+                deopts_before,
+                "Stage-2 loop safepoint should terminate with 0 deopts"
+            );
+            assert!(
+                host.steps < 30_000,
+                "expected Stage-2 JIT_CTX_STEP_BUDGET to trigger promptly, got steps={}",
+                host.steps
+            );
+        }
+
+        // 4. Hot Stage-1 numeric closure invoked via Array.prototype.map (invoke_closure_sync)
+        // must return inline without underflowing frames (efd == 0 and efd > 0 inside Stage-2 JIT).
+        let mut js = crate::web::js::JsEngine::new(None, "https://example.com/", None, None);
+        let map_out = js
+            .eval(
+                r#"
+                function dbl(x) { return x * 2 + 1; }
+                const base = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20];
+                const topMapped = base.map(dbl);
+                function mapInJit(arr) {
+                    const out = arr.map(dbl);
+                    return out[0] + out[out.length - 1];
+                }
+                let sum = 0;
+                for (let i = 0; i < 24; i++) {
+                    sum += mapInJit(base);
+                }
+                topMapped[0] + "," + topMapped[19] + "," + sum;
+                "#,
+            )
+            .expect("Stage-1 JIT closure via Array.map must not panic");
+        assert_eq!(map_out.to_str_val(), format!("3,41,{}", 24 * 44));
     }
 }

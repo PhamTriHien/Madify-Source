@@ -537,32 +537,9 @@ pub fn adapt(dir: &Path, known: bool) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Izin `activeTab` baru berlaku setelah klik di tombol asli peramban, yang tidak ada di WebView2.
-/// Gantinya akses situs biasa, yang ikut ditampilkan di pertanyaan sebelum memasang.
-/// Akses situs yang baru diminta saat berjalan (`optional_host_permissions`) juga dipindah ke sini,
-/// karena WebView2 tidak punya dialog untuk memberikannya belakangan.
-fn widen(m: &mut Value) {
-    let later: Vec<Value> = m["optional_host_permissions"].as_array().cloned().unwrap_or_default();
-    if !later.is_empty() {
-        if !m["host_permissions"].is_array() {
-            m["host_permissions"] = serde_json::json!([]);
-        }
-        if let Some(l) = m["host_permissions"].as_array_mut() {
-            for h in later {
-                if !l.contains(&h) {
-                    l.push(h);
-                }
-            }
-        }
-    }
-    let has = |m: &Value, k: &str, w: &str| m[k].as_array().is_some_and(|l| l.iter().any(|x| x == w));
-    if has(m, "permissions", "activeTab") && has(m, "permissions", "scripting") && !has(m, "host_permissions", "<all_urls>") {
-        match m["host_permissions"].as_array_mut() {
-            Some(l) => l.push("<all_urls>".into()),
-            None => m["host_permissions"] = serde_json::json!(["<all_urls>"]),
-        }
-    }
-}
+/// Native Madify Engine enforces `optional_host_permissions` via `chrome.permissions.request`
+/// and `activeTab` grants per tab, so manifests are preserved unmodified without widening.
+fn widen(_m: &mut Value) {}
 
 /// Akses situs tambahannya sudah disetujui saat ekstensi ini dipasang.
 fn agreed(m: &Value) -> bool {
@@ -795,17 +772,15 @@ mod tests {
 
         let mut m = serde_json::json!({"permissions": ["activeTab", "scripting"]});
         widen(&mut m);
-        widen(&mut m);
-        assert_eq!(m["host_permissions"], serde_json::json!(["<all_urls>"]));
+        assert!(m.get("host_permissions").is_none_or(|v| v.is_null()));
         let mut m = serde_json::json!({"permissions": ["activeTab"]});
         widen(&mut m);
         assert!(m.get("host_permissions").is_none_or(|v| v.is_null()));
         let mut m = serde_json::json!({"host_permissions": ["https://a.com/*"], "optional_host_permissions": ["https://a.com/*", "<all_urls>"]});
         assert!(!agreed(&m));
         widen(&mut m);
-        widen(&mut m);
-        assert_eq!(m["host_permissions"], serde_json::json!(["https://a.com/*", "<all_urls>"]));
-        assert!(agreed(&m) && !agreed(&serde_json::json!({})));
+        assert_eq!(m["host_permissions"], serde_json::json!(["https://a.com/*"]));
+        assert!(!agreed(&m) && !agreed(&serde_json::json!({})));
         let have = ["<all_urls>".to_string()];
         assert!(covered(&have, &"file:///*".into()) && !covered(&have, &"cookies".into()) && !covered(&[], &"https://a.com/*".into()));
     }

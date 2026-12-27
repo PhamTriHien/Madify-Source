@@ -1,7 +1,7 @@
-use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::{Once, OnceLock};
+use std::sync::{mpsc, Once, OnceLock};
+use std::time::Duration;
 use windows::core::{s, w, Interface};
 use windows::Win32::Graphics::GdiPlus::{
     GdipCreateBitmapFromScan0, GdipDisposeImage, GdipSaveImageToStream, GdiplusStartup,
@@ -36,6 +36,8 @@ const PIXEL_FORMAT_32BPP_PARGB: i32 = 11 | (32 << 8) | 0x0004_0000 | 0x0008_0000
 const MAX_WOFF_INPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SFNT_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RASTER_DIM: u32 = 2048;
+const SVG_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const SVG_TRIM_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const IID_IDWRITE_FACTORY: GUID = GUID::from_u128(0xb859ee5a_d838_4b5b_a2e8_1adc7d93db48);
 const IID_IDWRITE_FACTORY5: GUID = GUID::from_u128(0x958db99a_be2a_4f09_af7d_65189803d1d3);
@@ -575,44 +577,134 @@ impl D2dGpuContext {
     }
 }
 
-thread_local! {
-    static D2D_TLS_CTX: RefCell<Option<D2dGpuContext>> = const { RefCell::new(None) };
+type SvgDrawFn = Box<dyn FnMut(*mut c_void) -> bool + Send + 'static>;
+
+enum SvgJob {
+    Run {
+        width: u32,
+        height: u32,
+        draw: SvgDrawFn,
+        reply: mpsc::Sender<Option<Vec<u32>>>,
+    },
+    Trim {
+        reply: Option<mpsc::Sender<()>>,
+    },
 }
 
-pub fn shutdown_d2d_tls() {
-    D2D_TLS_CTX.with(|slot| {
-        *slot.borrow_mut() = None;
-    });
+static SVG_WORKER: OnceLock<Option<mpsc::Sender<SvgJob>>> = OnceLock::new();
+
+fn svg_worker_tx() -> Option<&'static mpsc::Sender<SvgJob>> {
+    SVG_WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<SvgJob>();
+            std::thread::Builder::new()
+                .name("madify-svg-d2d".into())
+                .spawn(move || svg_worker_loop(rx))
+                .ok()?;
+            Some(tx)
+        })
+        .as_ref()
 }
 
-fn with_d2d_gpu<F>(width: u32, height: u32, mut draw: F) -> Option<Vec<u32>>
+fn run_with_ctx<F>(
+    ctx: &mut Option<D2dGpuContext>,
+    width: u32,
+    height: u32,
+    mut draw: F,
+) -> Option<Vec<u32>>
 where
     F: FnMut(*mut c_void) -> bool,
 {
-    D2D_TLS_CTX.with(|slot| {
-        for attempt in 0..2 {
-            if slot.borrow().is_none() {
-                *slot.borrow_mut() = D2dGpuContext::create();
+    for attempt in 0..2 {
+        if ctx.is_none() {
+            *ctx = D2dGpuContext::create();
+        }
+        let res = ctx.as_ref()?.render_offscreen(width, height, &mut draw);
+        match res {
+            Ok(px) => return Some(px),
+            Err(hr) if hr == D2DERR_RECREATE_TARGET && attempt == 0 => {
+                *ctx = None;
             }
-            let res = slot
-                .borrow()
-                .as_ref()?
-                .render_offscreen(width, height, &mut draw);
-            match res {
-                Ok(px) => return Some(px),
-                Err(hr) if hr == D2DERR_RECREATE_TARGET && attempt == 0 => {
-                    *slot.borrow_mut() = None;
+            Err(hr) => {
+                if hr == D2DERR_RECREATE_TARGET {
+                    *ctx = None;
                 }
-                Err(hr) => {
-                    if hr == D2DERR_RECREATE_TARGET {
-                        *slot.borrow_mut() = None;
-                    }
-                    return None;
+                return None;
+            }
+        }
+    }
+    None
+}
+
+fn svg_worker_loop(rx: mpsc::Receiver<SvgJob>) {
+    let mut ctx: Option<D2dGpuContext> = None;
+    loop {
+        let msg = if ctx.is_some() {
+            match rx.recv_timeout(SVG_WORKER_IDLE_TIMEOUT) {
+                Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    ctx = None;
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(msg) => msg,
+                Err(_) => break,
+            }
+        };
+        match msg {
+            SvgJob::Run {
+                width,
+                height,
+                mut draw,
+                reply,
+            } => {
+                let result = run_with_ctx(&mut ctx, width, height, &mut *draw);
+                let _ = reply.send(result);
+            }
+            SvgJob::Trim { reply } => {
+                ctx = None;
+                if let Some(reply) = reply {
+                    let _ = reply.send(());
                 }
             }
         }
-        None
+    }
+}
+
+pub fn shutdown_d2d_tls() {
+    if let Some(Some(tx)) = SVG_WORKER.get() {
+        let _ = tx.send(SvgJob::Trim { reply: None });
+    }
+}
+
+#[allow(dead_code)]
+pub fn trim_d2d_shared() {
+    let Some(Some(tx)) = SVG_WORKER.get() else {
+        return;
+    };
+    let (reply_tx, reply_rx) = mpsc::channel();
+    if tx.send(SvgJob::Trim { reply: Some(reply_tx) }).is_ok() {
+        let _ = reply_rx.recv_timeout(SVG_TRIM_REPLY_TIMEOUT);
+    }
+}
+
+fn with_d2d_gpu<F>(width: u32, height: u32, draw: F) -> Option<Vec<u32>>
+where
+    F: FnMut(*mut c_void) -> bool + Send + 'static,
+{
+    let tx = svg_worker_tx()?;
+    let (reply_tx, reply_rx) = mpsc::channel();
+    tx.send(SvgJob::Run {
+        width,
+        height,
+        draw: Box::new(draw),
+        reply: reply_tx,
     })
+    .ok()?;
+    reply_rx.recv().ok().flatten()
 }
 
 fn parse_svg_length(val: &str) -> Option<f64> {
@@ -813,12 +905,14 @@ pub fn rasterize_svg(xml: &str, width: u32, height: u32) -> Option<(u32, u32, Ve
     let w = width.clamp(1, MAX_RASTER_DIM);
     let h = height.clamp(1, MAX_RASTER_DIM);
     let normalized = normalize_svg_viewport(xml, w, h);
-    let stream = unsafe { SHCreateMemStream(Some(normalized.as_bytes()))? };
     let viewport = D2D1SizeF {
         width: w as f32,
         height: h as f32,
     };
-    let pixels = with_d2d_gpu(w, h, |dc| unsafe {
+    let pixels = with_d2d_gpu(w, h, move |dc| unsafe {
+        let Some(stream) = SHCreateMemStream(Some(normalized.as_bytes())) else {
+            return false;
+        };
         let _ = stream.Seek(0, STREAM_SEEK_SET, None);
         let vtbl = com_vtable(dc);
         let create_svg: D2DCreateSvgDocumentFn =
@@ -1011,7 +1105,7 @@ mod tests {
     #[test]
     fn linear_gradient_differs_left_to_right() {
         let mut rec = DisplayRecorder::new(64, 16, 0x0000_0000);
-        rec.linear_gradient(0.0, 0.0, 64.0, 16.0, 0.0, 90.0, vec![(0.0, 0xffff_0000), (1.0, 0xff00_00ff)]);
+        rec.linear_gradient(0.0, 0.0, 64.0, 16.0, [0.0; 4], 90.0, vec![(0.0, 0xffff_0000), (1.0, 0xff00_00ff)]);
         let (w, _, px) = gpu::render_display_list_to_pbgra(&rec.finish(), None).expect("gpu linear gradient");
         let left = &px[(8 * w as usize + 1) * 4..][..4];
         let right = &px[(8 * w as usize + 62) * 4..][..4];
@@ -1023,12 +1117,12 @@ mod tests {
     #[test]
     fn radial_gradient_and_shadow_render() {
         let mut rg_rec = DisplayRecorder::new(32, 32, 0x0000_0000);
-        rg_rec.radial_gradient(0.0, 0.0, 32.0, 32.0, 0.0, vec![(0.0, 0xffff_ffff), (1.0, 0xff00_0000)]);
+        rg_rec.radial_gradient(0.0, 0.0, 32.0, 32.0, [0.0; 4], vec![(0.0, 0xffff_ffff), (1.0, 0xff00_0000)]);
         let (rw, _, rg) = gpu::render_display_list_to_pbgra(&rg_rec.finish(), None).expect("gpu radial gradient");
         assert_ne!(&rg[(16 * rw as usize + 16) * 4..][..4], &rg[0..4]);
 
         let mut sh_rec = DisplayRecorder::new(48, 48, 0x0000_0000);
-        sh_rec.box_shadow(12.0, 12.0, 24.0, 24.0, 4.0, 0.0, 0.0, 6.0, 0.0, 0xb400_0000, false);
+        sh_rec.box_shadow(12.0, 12.0, 24.0, 24.0, [4.0; 4], 0.0, 0.0, 6.0, 0.0, 0xb400_0000, false);
         let (sw, sh, spx) = gpu::render_display_list_to_pbgra(&sh_rec.finish(), None).expect("gpu shadow");
         let center_a = spx[((sh as usize / 2) * sw as usize + sw as usize / 2) * 4 + 3];
         assert_eq!(center_a, 0, "outset box-shadow must exclude border-box interior");
@@ -1062,5 +1156,41 @@ mod tests {
             px.iter().any(|&p| ((p >> 8) & 0xFF) > 150),
             "expected green pixels after allowlist sanitization retry"
         );
+    }
+
+    #[test]
+    fn svg_worker_reuses_single_thread_and_survives_trim() {
+        trim_d2d_shared();
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16" fill="#ff0000"/></svg>"##;
+        let (tid_tx, tid_rx) = mpsc::channel();
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let tx = tid_tx.clone();
+            handles.push(std::thread::spawn(move || {
+                let caller = std::thread::current().id();
+                let res = with_d2d_gpu(1, 1, move |_| {
+                    let _ = tx.send((caller, std::thread::current().id()));
+                    true
+                });
+                assert!(res.is_some());
+                let (w, h, px) = rasterize_svg(svg, 16, 16).expect("rasterize on worker");
+                assert_eq!((w, h), (16, 16));
+                assert!((px[8 * 16 + 8] >> 16) & 0xff > 240);
+            }));
+        }
+        drop(tid_tx);
+        for handle in handles {
+            handle.join().expect("thread join");
+        }
+        let ids: Vec<_> = tid_rx.iter().collect();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0].1, ids[1].1, "both callers must share one D2D worker thread");
+        assert_ne!(ids[0].0, ids[0].1);
+        assert_ne!(ids[1].0, ids[1].1);
+
+        trim_d2d_shared();
+        let (w, h, px) = rasterize_svg(svg, 16, 16).expect("rasterize after trim");
+        assert_eq!((w, h), (16, 16));
+        assert!((px[8 * 16 + 8] >> 16) & 0xff > 240);
     }
 }

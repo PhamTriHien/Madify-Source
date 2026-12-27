@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -519,6 +521,7 @@ struct RuntimeInner {
     exts: HashMap<String, LoadedExt>,
     installed_versions: HashMap<String, String>,
     allow_all_tabs: HashMap<(String, u64), i64>,
+    active_tab_grants: HashSet<(String, u64)>,
     dnr_regex_cache: DnrRegexCache,
     matched_rules: HashMap<String, Vec<Value>>,
     next_wr_id: u64,
@@ -538,6 +541,9 @@ pub struct ExtRuntime {
     inner: Mutex<RuntimeInner>,
     jar: Arc<CookieJar>,
     storage_db: Option<OriginKvDb>,
+    #[cfg(test)]
+    action_dirty: AtomicBool,
+    action_dirty_cb: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl ExtRuntime {
@@ -554,6 +560,7 @@ impl ExtRuntime {
                 exts: HashMap::new(),
                 installed_versions,
                 allow_all_tabs: HashMap::new(),
+                active_tab_grants: HashSet::new(),
                 dnr_regex_cache: DnrRegexCache::default(),
                 matched_rules: HashMap::new(),
                 next_wr_id: 1,
@@ -570,7 +577,34 @@ impl ExtRuntime {
             }),
             jar,
             storage_db,
+            #[cfg(test)]
+            action_dirty: AtomicBool::new(false),
+            action_dirty_cb: Mutex::new(None),
         })
+    }
+
+    pub fn set_action_dirty_callback(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut slot) = self.action_dirty_cb.lock() {
+            *slot = cb;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn take_action_dirty(&self) -> bool {
+        self.action_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    fn mark_action_dirty(&self) {
+        #[cfg(test)]
+        self.action_dirty.store(true, Ordering::Release);
+        let cb = self
+            .action_dirty_cb
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(f) = cb {
+            f();
+        }
     }
 
     pub fn set_locale(&self, locale: &str) {
@@ -587,6 +621,7 @@ impl ExtRuntime {
         if let Ok(mut g) = self.inner.lock() {
             let live: HashSet<u64> = tabs.iter().map(|t| t.id).collect();
             g.tab_frames.retain(|id, _| live.contains(id));
+            g.active_tab_grants.retain(|(_, tid)| live.contains(tid));
             g.tabs = tabs;
         }
     }
@@ -859,12 +894,30 @@ impl ExtRuntime {
     #[cfg(test)]
     pub fn has_host_permission(&self, ext_id: &str, url: &str) -> bool {
         let Ok(g) = self.inner.lock() else { return false };
-        let Some(ext) = g.exts.get(ext_id).filter(|e| e.on) else { return false };
-        let is_host_pat = |p: &str| p == "<all_urls>" || p.contains("://");
-        ext.permissions
-            .iter()
-            .chain(ext.optional_granted.iter())
-            .any(|p| is_host_pat(p) && match_pattern(p, url))
+        has_host_or_active_tab_locked(&g, ext_id, url, None)
+    }
+
+    pub fn grant_active_tab(&self, ext_id: &str, tab_id: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.active_tab_grants.insert((ext_id.to_string(), tab_id));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn has_host_or_active_tab(&self, ext_id: &str, url: &str, tab_id: Option<u64>) -> bool {
+        let Ok(g) = self.inner.lock() else { return false };
+        has_host_or_active_tab_locked(&g, ext_id, url, tab_id)
+    }
+
+    pub fn allows_external_sender(&self, target_ext_id: &str, sender_ext_id: &str) -> bool {
+        let Ok(g) = self.inner.lock() else { return false };
+        let Some(ext) = g.exts.get(target_ext_id).filter(|e| e.on) else { return false };
+        let Some(ids) = ext.manifest["externally_connectable"]["ids"].as_array() else {
+            return false;
+        };
+        ids.iter()
+            .filter_map(Value::as_str)
+            .any(|id| id == "*" || id == sender_ext_id)
     }
 
     pub fn ext_ids_enabled(&self) -> HashSet<String> {
@@ -971,7 +1024,6 @@ impl ExtRuntime {
         Some((txt_owned, col, text_col))
     }
 
-    #[cfg(test)]
     pub fn icon_for(&self, ext_id: &str, tab_id: Option<u64>) -> Option<Value> {
         let g = self.inner.lock().ok()?;
         let e = g.exts.get(ext_id)?;
@@ -979,6 +1031,17 @@ impl ExtRuntime {
             .and_then(|id| e.action.tab_icon.get(&id))
             .unwrap_or(&e.action.icon);
         Some(icon.clone())
+    }
+
+    pub fn ext_action_enabled(&self, ext_id: &str, tab_id: Option<u64>) -> bool {
+        let Ok(g) = self.inner.lock() else { return false };
+        let Some(e) = g.exts.get(ext_id).filter(|e| e.on) else { return false };
+        if let Some(tid) = tab_id {
+            if let Some(&enabled) = e.action.tab_enabled.get(&tid) {
+                return enabled;
+            }
+        }
+        !e.action.disabled
     }
 
     pub fn popup_for(&self, ext_id: &str, tab_id: Option<u64>) -> Option<String> {
@@ -1002,6 +1065,7 @@ impl ExtRuntime {
 
     pub fn clear_tab_action_state(&self, tab_id: u64) {
         if let Ok(mut g) = self.inner.lock() {
+            g.active_tab_grants.retain(|(_, tid)| *tid != tab_id);
             for ext in g.exts.values_mut() {
                 ext.action.tab_badge_text.remove(&tab_id);
                 ext.action.tab_badge_color.remove(&tab_id);
@@ -1396,11 +1460,16 @@ impl ExtRuntime {
             combined_mh_rules.clear();
         }
 
+        let mut badge_dirty = false;
         if let Some(tid) = tab_id {
             if is_main_frame {
                 for eid in &ext_ids {
                     if let Some(ext) = inner.exts.get_mut(eid) {
-                        ext.dnr_tab_action_counts.remove(&tid);
+                        if ext.dnr_tab_action_counts.remove(&tid).is_some()
+                            && ext.dnr_display_action_count
+                        {
+                            badge_dirty = true;
+                        }
                     }
                 }
             }
@@ -1413,6 +1482,9 @@ impl ExtRuntime {
                 if let Some(ext) = inner.exts.get_mut(eid) {
                     let count = ext.dnr_tab_action_counts.entry(tid).or_insert(0);
                     *count = count.saturating_add(1);
+                    if ext.dnr_display_action_count {
+                        badge_dirty = true;
+                    }
                 }
             }
         }
@@ -1440,6 +1512,11 @@ impl ExtRuntime {
                     "timeStamp": ts,
                 }),
             );
+        }
+
+        drop(g);
+        if badge_dirty {
+            self.mark_action_dirty();
         }
 
         combined_req_ops.sort_by_key(|(p, _)| *p);
@@ -1689,6 +1766,19 @@ impl ExtRuntime {
         reply_id: u64,
         emit_host: &mut dyn FnMut(HostCmd),
     ) -> Result<Option<Value>, String> {
+        self.handle_rpc_with_reply_ctx(ext_id, method, args, caller_tab_id, reply_id, true, emit_host)
+    }
+
+    pub fn handle_rpc_with_reply_ctx(
+        &self,
+        ext_id: &str,
+        method: &str,
+        args: Value,
+        caller_tab_id: Option<u64>,
+        reply_id: u64,
+        is_trusted_context: bool,
+        emit_host: &mut dyn FnMut(HostCmd),
+    ) -> Result<Option<Value>, String> {
         for api in UNSUPPORTED_APIS {
             if method.starts_with(&format!("{api}.")) {
                 return Err(format!("501 NOT_IMPLEMENTED: chrome.{method} is not supported on Madify Engine"));
@@ -1715,9 +1805,35 @@ impl ExtRuntime {
                 emit_host(HostCmd::ReloadExt { ext_id: ext_id.into() });
                 Ok(Value::Null)
             }
+            "runtime.getContexts" => {
+                let ext = g.exts.get(ext_id).unwrap();
+                let filter = args.get("filter").and_then(Value::as_object);
+                let mut contexts = Vec::new();
+                if let Some(offscreen) = ext.offscreen_doc.as_ref() {
+                    let doc_url = offscreen["url"].as_str().unwrap_or("");
+                    let doc_origin = ParsedUrl::parse(doc_url)
+                        .map(|p| p.origin())
+                        .unwrap_or_default();
+                    let ctx = json!({
+                        "contextType": "OFFSCREEN_DOCUMENT",
+                        "contextId": format!("{ext_id}:offscreen"),
+                        "tabId": -1,
+                        "frameId": -1,
+                        "windowId": -1,
+                        "documentUrl": doc_url,
+                        "documentOrigin": doc_origin,
+                        "incognito": false,
+                    });
+                    if filter.is_none_or(|f| runtime_context_matches(&ctx, f)) {
+                        contexts.push(ctx);
+                    }
+                }
+                Ok(Value::Array(contexts))
+            }
             "storage.get" => {
                 let area = args["area"].as_str().unwrap_or("local");
                 let ext = g.exts.get(ext_id).unwrap();
+                check_session_access(area, is_trusted_context, ext)?;
                 let map = match area {
                     "sync" => &ext.storage.sync,
                     "session" => &ext.storage.session,
@@ -1729,6 +1845,7 @@ impl ExtRuntime {
             "storage.getBytesInUse" => {
                 let area = args["area"].as_str().unwrap_or("local");
                 let ext = g.exts.get(ext_id).unwrap();
+                check_session_access(area, is_trusted_context, ext)?;
                 let map = match area {
                     "sync" => &ext.storage.sync,
                     "session" => &ext.storage.session,
@@ -1758,6 +1875,9 @@ impl ExtRuntime {
                 Ok(json!(storage_bytes_in_use(&ext.storage.managed, keys)))
             }
             "storage.session.setAccessLevel" | "storage.setAccessLevel" => {
+                if !is_trusted_context {
+                    return Err("storage.session.setAccessLevel can only be called from trusted contexts".into());
+                }
                 let level = args["accessLevel"].as_str().unwrap_or("TRUSTED_CONTEXTS");
                 if !matches!(level, "TRUSTED_CONTEXTS" | "TRUSTED_AND_UNTRUSTED_CONTEXTS") {
                     return Err(format!("invalid accessLevel: {level}"));
@@ -1778,6 +1898,7 @@ impl ExtRuntime {
                 };
                 let data_dir = g.data_dir.clone();
                 let ext = g.exts.get_mut(ext_id).unwrap();
+                check_session_access(&area, is_trusted_context, ext)?;
                 let map = match area.as_str() {
                     "sync" => &mut ext.storage.sync,
                     "session" => &mut ext.storage.session,
@@ -1831,6 +1952,7 @@ impl ExtRuntime {
                 };
                 let data_dir = g.data_dir.clone();
                 let ext = g.exts.get_mut(ext_id).unwrap();
+                check_session_access(&area, is_trusted_context, ext)?;
                 let map = match area.as_str() {
                     "sync" => &mut ext.storage.sync,
                     "session" => &mut ext.storage.session,
@@ -1870,6 +1992,7 @@ impl ExtRuntime {
                 }
                 let data_dir = g.data_dir.clone();
                 let ext = g.exts.get_mut(ext_id).unwrap();
+                check_session_access(&area, is_trusted_context, ext)?;
                 let map = match area.as_str() {
                     "sync" => &mut ext.storage.sync,
                     "session" => &mut ext.storage.session,
@@ -2014,13 +2137,26 @@ impl ExtRuntime {
                 Ok(Value::Null)
             }
             "tabs.detectLanguage" => {
-                let lang = g
-                    .locale
-                    .split(['-', '_'])
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("en")
-                    .to_ascii_lowercase();
+                let detected = args["sampleText"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|sample| {
+                        let det = detect_language(sample);
+                        det["languages"]
+                            .as_array()
+                            .and_then(|arr| arr.first())
+                            .and_then(|e| e["language"].as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    });
+                let lang = detected.unwrap_or_else(|| {
+                    g.locale
+                        .split(['-', '_'])
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("en")
+                        .to_ascii_lowercase()
+                });
                 Ok(Value::String(lang))
             }
             "tabs.executeScript" => {
@@ -2028,6 +2164,7 @@ impl ExtRuntime {
                 let tab_id = json_opt_tab_id(args.get("tabId"))
                     .or_else(|| json_opt_tab_id(details.get("tabId")))
                     .unwrap_or(0);
+                ensure_tab_host_access(&g, ext_id, tab_id)?;
                 let all_frames = args["allFrames"]
                     .as_bool()
                     .or_else(|| details["allFrames"].as_bool())
@@ -2087,6 +2224,7 @@ impl ExtRuntime {
             "scripting.executeScript" => {
                 let target = &args["target"];
                 let tab_id = json_opt_tab_id(target.get("tabId")).unwrap_or(0);
+                ensure_tab_host_access(&g, ext_id, tab_id)?;
                 let all_frames = target["allFrames"].as_bool().unwrap_or(false);
                 let frame_ids = target["frameIds"]
                     .as_array()
@@ -2125,30 +2263,36 @@ impl ExtRuntime {
                 Ok(json!([]))
             }
             "scripting.insertCSS" => {
-                let tab_id = args["target"]["tabId"].as_u64().unwrap_or(0);
+                let target = &args["target"];
+                let tab_id = json_opt_tab_id(target.get("tabId")).unwrap_or(0);
+                ensure_tab_host_access(&g, ext_id, tab_id)?;
                 let locale = g.locale.clone();
                 let ext = g.exts.get(ext_id).unwrap();
                 let mut css = args["css"].as_str().unwrap_or("").to_string();
                 for f in args["files"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                    if let Some(bytes) = read_ext_file(&ext.dir, f) {
-                        if let Ok(text) = String::from_utf8(bytes) {
-                            css.push_str(&text);
-                            css.push('\n');
-                        }
-                    }
+                    let Some(bytes) = read_ext_file(&ext.dir, f) else {
+                        return Err(format!("file not found: {f}"));
+                    };
+                    let text = String::from_utf8(bytes)
+                        .map_err(|_| format!("invalid utf-8 in file: {f}"))?;
+                    css.push_str(&text);
+                    css.push('\n');
                 }
                 if css.contains("__MSG_") {
                     let msgs = locales_to_msgs(&ext.locales, ext_id, &locale);
                     css = localize_text_with_msgs(ext_id, &locale, &msgs, &css);
                 }
-                let css_key = css_injection_key(args["css"].as_str(), args["files"].as_array().map(Vec::as_slice))
+                let base_key = css_injection_key(args["css"].as_str(), args["files"].as_array().map(Vec::as_slice))
                     .unwrap_or_else(|| "__inject__".to_string());
+                let css_key = apply_css_target_prefix(base_key, target);
                 emit_host(HostCmd::InjectCss { ext_id: ext_id.into(), tab_id, css, css_key });
                 Ok(Value::Null)
             }
             "scripting.removeCSS" => {
-                let tab_id = args["target"]["tabId"].as_u64().unwrap_or(0);
-                let css_key = css_injection_key(args["css"].as_str(), args["files"].as_array().map(Vec::as_slice));
+                let target = &args["target"];
+                let tab_id = json_opt_tab_id(target.get("tabId")).unwrap_or(0);
+                let css_key = css_injection_key(args["css"].as_str(), args["files"].as_array().map(Vec::as_slice))
+                    .map(|k| apply_css_target_prefix(k, target));
                 emit_host(HostCmd::RemoveCss { ext_id: ext_id.into(), tab_id, css_key });
                 Ok(Value::Null)
             }
@@ -2398,6 +2542,10 @@ impl ExtRuntime {
                         let entry = ext.dnr_tab_action_counts.entry(tid).or_insert(0);
                         *entry = entry.saturating_add(inc).max(0);
                     }
+                }
+                #[cfg(test)]
+                if ext.dnr_display_action_count {
+                    self.action_dirty.store(true, Ordering::Release);
                 }
                 emit_host(HostCmd::ActionUpdated);
                 Ok(Value::Null)
@@ -3385,6 +3533,35 @@ fn push_matched_rule(store: &mut HashMap<String, Vec<Value>>, ext_id: &str, entr
     }
 }
 
+fn runtime_context_matches(ctx: &Value, filter: &serde_json::Map<String, Value>) -> bool {
+    let list_has_str = |key: &str, field: &str| {
+        let Some(arr) = filter.get(key).and_then(Value::as_array) else {
+            return true;
+        };
+        let actual = ctx[field].as_str().unwrap_or("");
+        arr.iter().any(|v| v.as_str() == Some(actual))
+    };
+    let list_has_i64 = |key: &str, field: &str| {
+        let Some(arr) = filter.get(key).and_then(Value::as_array) else {
+            return true;
+        };
+        let actual = ctx[field].as_i64().unwrap_or(-1);
+        arr.iter().any(|v| v.as_i64() == Some(actual))
+    };
+    if let Some(inc) = filter.get("incognito").and_then(Value::as_bool) {
+        if ctx["incognito"].as_bool() != Some(inc) {
+            return false;
+        }
+    }
+    list_has_str("contextTypes", "contextType")
+        && list_has_str("contextIds", "contextId")
+        && list_has_str("documentOrigins", "documentOrigin")
+        && list_has_str("documentUrls", "documentUrl")
+        && list_has_i64("tabIds", "tabId")
+        && list_has_i64("frameIds", "frameId")
+        && list_has_i64("windowIds", "windowId")
+}
+
 fn json_opt_tab_id(v: Option<&Value>) -> Option<u64> {
     let v = v?;
     if let Some(i) = v.as_i64() {
@@ -3808,6 +3985,74 @@ fn with_store_id(mut v: Value) -> Value {
         obj.entry("storeId").or_insert_with(|| Value::String("0".into()));
     }
     v
+}
+
+fn has_host_or_active_tab_locked(
+    g: &RuntimeInner,
+    ext_id: &str,
+    url: &str,
+    tab_id: Option<u64>,
+) -> bool {
+    let Some(ext) = g.exts.get(ext_id).filter(|e| e.on) else { return false };
+    let is_host_pat = |p: &str| p == "<all_urls>" || p.contains("://");
+    if ext
+        .permissions
+        .iter()
+        .chain(ext.optional_granted.iter())
+        .any(|p| is_host_pat(p) && match_pattern(p, url))
+    {
+        return true;
+    }
+    if let Some(tid) = tab_id {
+        if ext.permissions.iter().any(|p| p == "activeTab")
+            && g.active_tab_grants.contains(&(ext_id.to_string(), tid))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_tab_host_access(g: &RuntimeInner, ext_id: &str, tab_id: u64) -> Result<(), String> {
+    if let Some(tab_url) = g.tabs.iter().find(|t| t.id == tab_id).map(|t| t.url.as_str()) {
+        if !tab_url.is_empty() && !has_host_or_active_tab_locked(g, ext_id, tab_url, Some(tab_id)) {
+            return Err(format!(
+                "Cannot access contents of url \"{tab_url}\". Extension manifest must request permission to access this host."
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_session_access(
+    area: &str,
+    is_trusted_context: bool,
+    ext: &LoadedExt,
+) -> Result<(), String> {
+    if area == "session"
+        && !is_trusted_context
+        && ext.storage.session_access_level != "TRUSTED_AND_UNTRUSTED_CONTEXTS"
+    {
+        return Err("Access to storage.session is not allowed from untrusted contexts".into());
+    }
+    Ok(())
+}
+
+fn apply_css_target_prefix(key: String, target: &Value) -> String {
+    if target["allFrames"].as_bool().unwrap_or(false) {
+        return format!("__all_frames__:{key}");
+    }
+    if let Some(ids) = target["frameIds"].as_array() {
+        let joined: Vec<String> = ids
+            .iter()
+            .filter_map(|v| json_opt_i64(Some(v)))
+            .map(|id| id.to_string())
+            .collect();
+        if !joined.is_empty() {
+            return format!("__frames__:{}:{key}", joined.join(","));
+        }
+    }
+    key
 }
 
 fn css_injection_key(css: Option<&str>, files: Option<&[Value]>) -> Option<String> {
@@ -5905,7 +6150,7 @@ mod tests {
         std::fs::create_dir_all(&ext_dir).unwrap();
         std::fs::write(
             ext_dir.join("manifest.json"),
-            r#"{"manifest_version":3,"name":"P2","version":"1.0","permissions":["storage","tabs","scripting"],"action":{"default_popup":"default.html"}}"#,
+            r#"{"manifest_version":3,"name":"P2","version":"1.0","permissions":["storage","tabs","scripting"],"host_permissions":["<all_urls>"],"action":{"default_popup":"default.html"}}"#,
         ).unwrap();
 
         let rt = ExtRuntime::new(tmp.clone(), "en", CookieJar::new(None));
@@ -6279,7 +6524,7 @@ mod tests {
         std::fs::create_dir_all(&ext_bad).unwrap();
         std::fs::write(
             ext_ok.join("manifest.json"),
-            r#"{"manifest_version":3,"name":"Def","version":"1.0","action":{"default_popup":"p.html"}}"#,
+            r#"{"manifest_version":3,"name":"Def","version":"1.0","host_permissions":["<all_urls>"],"action":{"default_popup":"p.html"}}"#,
         ).unwrap();
         std::fs::write(ext_bad.join("manifest.json"), r#"{"manifest_version":1,"name":"Old"}"#).unwrap();
 
@@ -7440,7 +7685,7 @@ mod tests {
         }
         std::fs::write(
             ext_sw.join("manifest.json"),
-            r#"{"manifest_version":3,"name":"SW","version":"1.0","action":{},"background":{"service_worker":"sw.js"},"permissions":["alarms","offscreen","scripting","webNavigation","webRequest"]}"#,
+            r#"{"manifest_version":3,"name":"SW","version":"1.0","action":{},"background":{"service_worker":"sw.js"},"permissions":["alarms","offscreen","scripting","webNavigation","webRequest"],"host_permissions":["<all_urls>"]}"#,
         ).unwrap();
         std::fs::write(ext_sw.join("sw.js"), "console.log(1);").unwrap();
         std::fs::write(ext_sw.join("inject.js"), "window.__mv2 = true;").unwrap();
@@ -8372,6 +8617,137 @@ mod tests {
                 DnrVerdict::None
             );
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase10_wave1d_css_targets_session_access_host_perm_action_and_external_sender() {
+        let tmp = std::env::temp_dir().join(format!("madify-p10-w1d-{}", std::process::id()));
+        let ext_a = tmp.join("ext_a");
+        let ext_b = tmp.join("ext_b");
+        let ext_wild = tmp.join("ext_wild");
+        let _ = std::fs::remove_dir_all(&tmp);
+        for d in [&ext_a, &ext_b, &ext_wild] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            ext_a.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"ExtA","version":"1.0","permissions":["scripting","activeTab","storage"],"host_permissions":["https://allowed.test/*"],"externally_connectable":{"ids":["ext_b"]},"action":{"default_icon":"icon.png"}}"#,
+        ).unwrap();
+        std::fs::write(ext_a.join("style.css"), "body{color:red}").unwrap();
+        std::fs::write(
+            ext_b.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"ExtB","version":"1.0","permissions":["declarativeNetRequest"],"declarative_net_request":{"rule_resources":[{"id":"rs1","enabled":true,"path":"rules.json"}]}}"#,
+        ).unwrap();
+        std::fs::write(
+            ext_b.join("rules.json"),
+            r#"[{"id":1,"priority":1,"action":{"type":"block"},"condition":{"urlFilter":"blocked.test"}}]"#,
+        ).unwrap();
+        std::fs::write(
+            ext_wild.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"ExtWild","version":"1.0","externally_connectable":{"ids":["*"]}}"#,
+        ).unwrap();
+
+        let rt = ExtRuntime::new(tmp.clone(), "en-US", CookieJar::new(None));
+        let dirty_hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let dirty_cb = Arc::clone(&dirty_hits);
+        rt.set_action_dirty_callback(Some(Arc::new(move || {
+            dirty_cb.fetch_add(1, Ordering::Release);
+        })));
+        rt.sync(&[
+            ("ext_a".into(), ext_a, true, false),
+            ("ext_b".into(), ext_b, true, false),
+            ("ext_wild".into(), ext_wild, true, false),
+        ]);
+        rt.update_tabs(vec![
+            TabSnap { id: 1, index: 0, window_id: 1, active: true, url: "https://allowed.test/p".into(), ..TabSnap::default() },
+            TabSnap { id: 2, index: 1, window_id: 1, url: "https://denied.test/p".into(), ..TabSnap::default() },
+        ]);
+
+        // Host permission + activeTab grant enforcement.
+        assert!(rt.has_host_permission("ext_a", "https://allowed.test/p"));
+        assert!(!rt.has_host_permission("ext_a", "https://denied.test/p"));
+        assert!(!rt.has_host_or_active_tab("ext_a", "https://denied.test/p", Some(2)));
+        assert!(rt.handle_rpc("ext_a", "scripting.executeScript", json!({"target":{"tabId":2},"func":"() => 1"}), &mut |_| {}).is_err());
+        assert!(rt.handle_rpc("ext_a", "scripting.insertCSS", json!({"target":{"tabId":2},"css":"a{}"}), &mut |_| {}).is_err());
+        assert!(rt.handle_rpc("ext_a", "tabs.executeScript", json!({"tabId":2,"code":"1"}), &mut |_| {}).is_err());
+        rt.grant_active_tab("ext_a", 2);
+        assert!(rt.has_host_or_active_tab("ext_a", "https://denied.test/p", Some(2)));
+        assert!(rt.handle_rpc("ext_a", "scripting.executeScript", json!({"target":{"tabId":2},"func":"() => 1"}), &mut |_| {}).is_ok());
+
+        // insertCSS / removeCSS allFrames, frameIds, and missing file error.
+        let mut cmds = Vec::new();
+        rt.handle_rpc("ext_a", "scripting.insertCSS", json!({"target":{"tabId":1,"allFrames":true},"files":["style.css"]}), &mut |c| cmds.push(c)).unwrap();
+        rt.handle_rpc("ext_a", "scripting.insertCSS", json!({"target":{"tabId":1,"frameIds":[3, 9]},"css":"p{margin:0}"}), &mut |c| cmds.push(c)).unwrap();
+        rt.handle_rpc("ext_a", "scripting.removeCSS", json!({"target":{"tabId":1,"frameIds":[3, 9]},"css":"p{margin:0}"}), &mut |c| cmds.push(c)).unwrap();
+        let inj_keys: Vec<&str> = cmds.iter().filter_map(|c| match c {
+            HostCmd::InjectCss { css_key, .. } => Some(css_key.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(inj_keys.len(), 2);
+        assert!(inj_keys[0].starts_with("__all_frames__:__inject_"));
+        assert!(inj_keys[1].starts_with("__frames__:3,9:__inject_"));
+        let rm_key = cmds.iter().find_map(|c| match c {
+            HostCmd::RemoveCss { css_key, .. } => css_key.as_deref(),
+            _ => None,
+        }).unwrap();
+        assert_eq!(rm_key, inj_keys[1]);
+        assert_eq!(
+            rt.handle_rpc("ext_a", "scripting.insertCSS", json!({"target":{"tabId":1},"files":["nope.css"]}), &mut |_| {}).unwrap_err(),
+            "file not found: nope.css"
+        );
+
+        // storage.session access level enforcement for untrusted contexts.
+        rt.handle_rpc_with_reply_ctx("ext_a", "storage.set", json!({"area":"session","items":{"tok":"abc"}}), None, 0, true, &mut |_| {}).unwrap();
+        assert!(rt.handle_rpc_with_reply_ctx("ext_a", "storage.get", json!({"area":"session","keys":"tok"}), Some(1), 0, false, &mut |_| {}).is_err());
+        assert!(rt.handle_rpc_with_reply_ctx("ext_a", "storage.getBytesInUse", json!({"area":"session"}), Some(1), 0, false, &mut |_| {}).is_err());
+        assert!(rt.handle_rpc_with_reply_ctx("ext_a", "storage.set", json!({"area":"session","items":{"x":1}}), Some(1), 0, false, &mut |_| {}).is_err());
+        assert!(rt.handle_rpc_with_reply_ctx("ext_a", "storage.remove", json!({"area":"session","keys":"tok"}), Some(1), 0, false, &mut |_| {}).is_err());
+        assert!(rt.handle_rpc_with_reply_ctx("ext_a", "storage.clear", json!({"area":"session"}), Some(1), 0, false, &mut |_| {}).is_err());
+        assert!(rt.handle_rpc_with_reply_ctx("ext_a", "storage.session.setAccessLevel", json!({"accessLevel":"TRUSTED_AND_UNTRUSTED_CONTEXTS"}), Some(1), 0, false, &mut |_| {}).is_err());
+        rt.handle_rpc_with_reply_ctx("ext_a", "storage.session.setAccessLevel", json!({"accessLevel":"TRUSTED_AND_UNTRUSTED_CONTEXTS"}), None, 0, true, &mut |_| {}).unwrap();
+        assert_eq!(
+            rt.handle_rpc_with_reply_ctx("ext_a", "storage.get", json!({"area":"session","keys":"tok"}), Some(1), 0, false, &mut |_| {}).unwrap(),
+            Some(json!({"tok":"abc"}))
+        );
+
+        // ext_action_enabled, icon_for, and DNR badge dirty hook.
+        assert!(rt.ext_action_enabled("ext_a", Some(1)));
+        rt.handle_rpc("ext_a", "action.disable", json!({"tabId":1}), &mut |_| {}).unwrap();
+        assert!(!rt.ext_action_enabled("ext_a", Some(1)));
+        assert!(rt.ext_action_enabled("ext_a", Some(2)));
+        rt.handle_rpc("ext_a", "action.disable", json!({}), &mut |_| {}).unwrap();
+        assert!(!rt.ext_action_enabled("ext_a", Some(2)));
+        rt.handle_rpc("ext_a", "action.enable", json!({"tabId":1}), &mut |_| {}).unwrap();
+        assert!(rt.ext_action_enabled("ext_a", Some(1)));
+        assert!(!rt.ext_action_enabled("ext_a", None));
+        assert!(rt.icon_for("ext_a", Some(1)).is_some());
+
+        rt.handle_rpc("ext_b", "declarativeNetRequest.setExtensionActionOptions", json!({"displayActionCountAsBadgeText":true}), &mut |_| {}).unwrap();
+        assert!(rt.take_action_dirty());
+        let before_hits = dirty_hits.load(Ordering::Acquire);
+        let d = rt.evaluate_dnr_ext("https://blocked.test/ad.js", None, "script", Some(1), "GET");
+        assert_eq!(d.verdict, DnrVerdict::Block);
+        assert!(dirty_hits.load(Ordering::Acquire) > before_hits);
+        assert!(rt.take_action_dirty());
+
+        // Cross-extension externally_connectable check.
+        assert!(rt.allows_external_sender("ext_a", "ext_b"));
+        assert!(!rt.allows_external_sender("ext_a", "ext_wild"));
+        assert!(rt.allows_external_sender("ext_wild", "ext_a"));
+        assert!(!rt.allows_external_sender("ext_b", "ext_a"));
+        assert!(!rt.allows_external_sender("missing", "ext_a"));
+
+        // tabs.detectLanguage with sampleText and locale fallback.
+        assert_eq!(
+            rt.handle_rpc("ext_a", "tabs.detectLanguage", json!({"sampleText":"こんにちは世界"}), &mut |_| {}).unwrap(),
+            json!("ja")
+        );
+        assert_eq!(
+            rt.handle_rpc("ext_a", "tabs.detectLanguage", json!({}), &mut |_| {}).unwrap(),
+            json!("en")
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

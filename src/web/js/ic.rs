@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use super::gc::GcHeap;
+use super::gc::{GcHeap, OBJ_FLAG_IS_PROTO};
 use super::shape::{OBJ_FLAG_FROZEN, OBJ_FLAG_NON_EXTENSIBLE, OBJ_FLAG_SEALED};
 use super::value::{AtomId, GcRef, ShapeId, Value};
 
@@ -14,6 +14,7 @@ struct GetPropICEntry {
     holder: Option<GcRef>,
     offset: u32,
     epoch: u64,
+    is_miss: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -39,6 +40,13 @@ impl GetPropIC {
             let cur_epoch = heap.shapes.epoch();
             for entry in &self.entries {
                 if entry.receiver_shape != recv_shape {
+                    continue;
+                }
+                if entry.is_miss {
+                    if recv_proto.is_none() && entry.epoch == cur_epoch {
+                        self.hits += 1;
+                        return None;
+                    }
                     continue;
                 }
                 match entry.holder {
@@ -76,6 +84,29 @@ impl GetPropIC {
                         && e.holder.is_some()
                         && (e.epoch != cur_epoch || e.receiver_proto == recv_proto))
                 });
+                if is_fast_plain && recv_proto.is_none() {
+                    let miss_entry = GetPropICEntry {
+                        receiver_shape: recv_shape,
+                        receiver_proto: None,
+                        holder_shape: ShapeId::ROOT,
+                        holder: None,
+                        offset: 0,
+                        epoch: cur_epoch,
+                        is_miss: true,
+                    };
+                    if let Some(existing) = self
+                        .entries
+                        .iter_mut()
+                        .find(|e| e.receiver_shape == recv_shape && e.is_miss)
+                    {
+                        *existing = miss_entry;
+                    } else if self.entries.len() < IC_POLY_CAP {
+                        self.entries.push(miss_entry);
+                    } else {
+                        self.entries.clear();
+                        self.megamorphic = true;
+                    }
+                }
             }
             return None;
         };
@@ -95,6 +126,7 @@ impl GetPropIC {
                     holder,
                     offset,
                     epoch: cur_epoch,
+                    is_miss: false,
                 };
                 if let Some(existing) = self.entries.iter_mut().find(|e| {
                     (e.receiver_shape == recv_shape
@@ -160,8 +192,9 @@ impl SetPropIC {
 
     pub fn set(&mut self, heap: &mut GcHeap, obj_ref: GcRef, key: AtomId, val: Value) -> bool {
         if !self.megamorphic {
-            let is_proto = heap.is_proto(obj_ref);
+            let mut is_proto = false;
             let fast_hit = if let Some(obj) = heap.get_object_mut(obj_ref) {
+                is_proto = (obj.flags & OBJ_FLAG_IS_PROTO) != 0;
                 if obj.is_fast_plain()
                     && (obj.flags & (OBJ_FLAG_FROZEN | OBJ_FLAG_SEALED | OBJ_FLAG_NON_EXTENSIBLE))
                         == 0
@@ -552,5 +585,21 @@ mod tests {
             Some(Value::from_gc(fn2))
         );
         assert_eq!((call_ic.hits(), call_ic.misses()), (2, 2));
+
+        // Negative-lookup cache on proto: None objects guarded by epoch.
+        let null_proto_obj = heap.alloc_object(None);
+        let k_missing = heap.interner.intern("doesNotExist");
+        let mut neg_ic = GetPropIC::new();
+        assert_eq!(neg_ic.get(&heap, null_proto_obj, k_missing), None);
+        assert_eq!((neg_ic.hits(), neg_ic.misses()), (0, 1));
+        assert_eq!(neg_ic.get(&heap, null_proto_obj, k_missing), None);
+        assert_eq!((neg_ic.hits(), neg_ic.misses()), (1, 1));
+        // Adding the property transitions shape, invalidating the negative cache entry.
+        heap.set_prop_with_meta(null_proto_obj, k_missing, Value::from_i32(123));
+        assert_eq!(
+            neg_ic.get(&heap, null_proto_obj, k_missing),
+            Some(Value::from_i32(123))
+        );
+        assert_eq!((neg_ic.hits(), neg_ic.misses()), (1, 2));
     }
 }

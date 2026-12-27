@@ -7,7 +7,7 @@ use super::gc::GcHeap;
 use super::value::{AtomId, Value};
 use super::{ArrElem, CallArg, Expr, ObjPatKey, ObjProp, Param, PatElem, Pattern, Stmt};
 
-const MAX_COMPILE_DEPTH: usize = 64;
+const MAX_COMPILE_DEPTH: usize = 256;
 const SHORT_STRING_INTERN_LIMIT: usize = 64;
 
 #[derive(Clone, Debug)]
@@ -41,6 +41,16 @@ struct LoopCtx {
     try_depth: u32,
 }
 
+struct FinallyCtx {
+    outer_try_depth: u32,
+    scope_depth: u32,
+    comp_kind_slot: u16,
+    comp_val_slot: u16,
+    return_patches: Vec<usize>,
+    /// (comp_code, is_continue, loop_idx, jump_patches)
+    abrupt_jumps: Vec<(i32, bool, usize, Vec<usize>)>,
+}
+
 struct FnCompiler {
     chunk: BytecodeChunk,
     locals: Vec<Local>,
@@ -50,11 +60,13 @@ struct FnCompiler {
     max_locals: usize,
     scope_slot_marks: Vec<usize>,
     loops: Vec<LoopCtx>,
+    finally_stack: Vec<FinallyCtx>,
     try_depth: u32,
     try_captured: Vec<(usize, Vec<u16>)>,
     is_script: bool,
     completion_slot: Option<u16>,
     lexical_this_slot: Option<u16>,
+    lexical_arguments_slot: Option<u16>,
 }
 
 impl FnCompiler {
@@ -70,11 +82,13 @@ impl FnCompiler {
             max_locals: arity as usize,
             scope_slot_marks: Vec::new(),
             loops: Vec::new(),
+            finally_stack: Vec::new(),
             try_depth: 0,
             try_captured: Vec::new(),
             is_script,
             completion_slot: None,
             lexical_this_slot: None,
+            lexical_arguments_slot: None,
         }
     }
 
@@ -390,6 +404,64 @@ impl<'a> Compiler<'a> {
         Some(None)
     }
 
+    fn resolve_lexical_arguments_upvalue(&mut self, frame_idx: usize) -> Option<Option<u16>> {
+        if frame_idx == 0 {
+            return Some(None);
+        }
+        let parent_idx = frame_idx - 1;
+        if let Some(args_slot) = self.frames[parent_idx].lexical_arguments_slot {
+            if let Some(local) = self.frames[parent_idx]
+                .locals
+                .iter_mut()
+                .find(|l| l.slot == args_slot && l.name.is_empty())
+            {
+                local.is_captured = true;
+            }
+            let uv_idx = self.frames[frame_idx].add_upvalue(
+                UpvalueDesc {
+                    is_local: true,
+                    index: args_slot,
+                },
+                true,
+            )?;
+            return Some(Some(uv_idx));
+        }
+        if self.frames[parent_idx].chunk.is_arrow {
+            if let Some(parent_uv_idx) = self.resolve_lexical_arguments_upvalue(parent_idx)? {
+                let uv_idx = self.frames[frame_idx].add_upvalue(
+                    UpvalueDesc {
+                        is_local: false,
+                        index: parent_uv_idx,
+                    },
+                    true,
+                )?;
+                return Some(Some(uv_idx));
+            }
+        }
+        Some(None)
+    }
+
+    fn emit_load_arguments(&mut self) -> Option<()> {
+        let frame_idx = self.frames.len() - 1;
+        if self.frames[frame_idx].is_script {
+            let atom = self.heap.interner.intern("arguments");
+            self.cur_mut().chunk.emit(Op::LoadGlobal(atom.0));
+            return Some(());
+        }
+        if self.frames[frame_idx].chunk.is_arrow {
+            let uv = self.resolve_lexical_arguments_upvalue(frame_idx)??;
+            self.cur_mut().chunk.emit(Op::LoadUpvalue(uv));
+            return Some(());
+        }
+        if let Some(args_slot) = self.frames[frame_idx].lexical_arguments_slot {
+            self.cur_mut().chunk.emit(Op::LoadLocal(args_slot));
+        } else {
+            self.cur_mut().chunk.needs_arguments = true;
+            self.cur_mut().chunk.emit(Op::LoadArguments);
+        }
+        Some(())
+    }
+
     fn compile_function_frame(
         &mut self,
         name: &str,
@@ -425,15 +497,8 @@ impl<'a> Compiler<'a> {
                 has_complex_params = true;
             }
             if let Some(ref def_expr) = p.default {
+                let _ = def_expr;
                 has_complex_params = true;
-                if expr_has_fn(def_expr) {
-                    self.leave_depth();
-                    return None;
-                }
-            }
-            if pat_has_fn(&p.pat) {
-                self.leave_depth();
-                return None;
             }
             pat_names.clear();
             if collect_pattern_names(&p.pat, &mut pat_names).is_none() {
@@ -461,6 +526,7 @@ impl<'a> Compiler<'a> {
 
         let needs_lexical_this =
             (self.frames.is_empty() || !is_arrow) && stmts_have_nested_arrow_this(body);
+        let needs_lexical_args = !is_arrow && stmts_have_nested_arrow_arguments(body);
         self.frames
             .push(FnCompiler::new(name_atom, arity, is_arrow, is_strict, false));
 
@@ -551,6 +617,17 @@ impl<'a> Compiler<'a> {
                 self.cur_mut().lexical_this_slot = Some(this_slot);
                 self.cur_mut().chunk.emit(Op::LoadThis);
                 self.cur_mut().chunk.emit(Op::StoreLocal(this_slot));
+                self.cur_mut().chunk.emit(Op::Pop);
+            }
+
+            if needs_lexical_args {
+                let (_, args_slot) = self
+                    .cur_mut()
+                    .declare_local(String::new(), true, false, false, true)?;
+                self.cur_mut().lexical_arguments_slot = Some(args_slot);
+                self.cur_mut().chunk.needs_arguments = true;
+                self.cur_mut().chunk.emit(Op::LoadArguments);
+                self.cur_mut().chunk.emit(Op::StoreLocal(args_slot));
                 self.cur_mut().chunk.emit(Op::Pop);
             }
 
@@ -826,12 +903,7 @@ impl<'a> Compiler<'a> {
                 } else {
                     self.cur_mut().chunk.emit(Op::LoadUndef);
                 }
-                let try_depth = self.cur().try_depth;
-                for _ in 0..try_depth {
-                    self.cur_mut().chunk.emit(Op::TryPop);
-                }
-                self.cur_mut().emit_close_all_captured();
-                self.cur_mut().chunk.emit(Op::Return);
+                self.emit_return_with_finally()?;
                 Some(())
             }
             Stmt::If(cond, then_stmt, else_stmt) => {
@@ -960,18 +1032,7 @@ impl<'a> Compiler<'a> {
                         .iter()
                         .rposition(|l| l.label.as_deref() == Some(lbl.as_str()))?,
                 };
-                let (target_depth, target_try) = {
-                    let lctx = &self.cur().loops[loop_idx];
-                    (lctx.break_scope_depth, lctx.try_depth)
-                };
-                let pops = self.cur().try_depth.checked_sub(target_try)?;
-                for _ in 0..pops {
-                    self.cur_mut().chunk.emit(Op::TryPop);
-                }
-                self.cur_mut().emit_close_above(target_depth);
-                let j = self.cur_mut().chunk.emit(Op::Jump(0));
-                self.cur_mut().loops[loop_idx].break_patches.push(j);
-                Some(())
+                self.emit_abrupt_jump(false, loop_idx)
             }
             Stmt::Continue(lbl_opt) => {
                 let loop_idx = match lbl_opt {
@@ -993,26 +1054,7 @@ impl<'a> Compiler<'a> {
                         idx
                     }
                 };
-                let (target_depth, target_try, cont_target) = {
-                    let lctx = &self.cur().loops[loop_idx];
-                    (
-                        lctx.continue_scope_depth,
-                        lctx.try_depth,
-                        lctx.continue_target,
-                    )
-                };
-                let pops = self.cur().try_depth.checked_sub(target_try)?;
-                for _ in 0..pops {
-                    self.cur_mut().chunk.emit(Op::TryPop);
-                }
-                self.cur_mut().emit_close_above(target_depth);
-                if let Some(target) = cont_target {
-                    self.emit_jump_to(target)?;
-                } else {
-                    let j = self.cur_mut().chunk.emit(Op::Jump(0));
-                    self.cur_mut().loops[loop_idx].continue_patches.push(j);
-                }
-                Some(())
+                self.emit_abrupt_jump(true, loop_idx)
             }
             Stmt::FnDecl { .. }
             | Stmt::With(..)
@@ -1908,6 +1950,116 @@ impl<'a> Compiler<'a> {
         res
     }
 
+    fn emit_return_with_finally(&mut self) -> Option<()> {
+        if let Some((outer_try, scope_depth, comp_kind_slot, comp_val_slot)) =
+            self.cur().finally_stack.last().map(|f| {
+                (
+                    f.outer_try_depth,
+                    f.scope_depth,
+                    f.comp_kind_slot,
+                    f.comp_val_slot,
+                )
+            })
+        {
+            self.cur_mut().chunk.emit(Op::StoreLocal(comp_val_slot));
+            self.cur_mut().chunk.emit(Op::Pop);
+            self.cur_mut().chunk.emit(Op::LoadI32(2));
+            self.cur_mut().chunk.emit(Op::StoreLocal(comp_kind_slot));
+            self.cur_mut().chunk.emit(Op::Pop);
+            let pops = self.cur().try_depth.checked_sub(outer_try)?;
+            for _ in 0..pops {
+                self.cur_mut().chunk.emit(Op::TryPop);
+            }
+            self.cur_mut().emit_close_above(scope_depth);
+            let j = self.cur_mut().chunk.emit(Op::Jump(0));
+            if let Some(f) = self.cur_mut().finally_stack.last_mut() {
+                f.return_patches.push(j);
+            }
+            return Some(());
+        }
+        let try_depth = self.cur().try_depth;
+        for _ in 0..try_depth {
+            self.cur_mut().chunk.emit(Op::TryPop);
+        }
+        self.cur_mut().emit_close_all_captured();
+        self.cur_mut().chunk.emit(Op::Return);
+        Some(())
+    }
+
+    fn emit_abrupt_jump(&mut self, is_continue: bool, loop_idx: usize) -> Option<()> {
+        let (target_depth, target_try, cont_target) = {
+            let lctx = &self.cur().loops[loop_idx];
+            if is_continue {
+                (
+                    lctx.continue_scope_depth,
+                    lctx.try_depth,
+                    lctx.continue_target,
+                )
+            } else {
+                (lctx.break_scope_depth, lctx.try_depth, None)
+            }
+        };
+        if let Some((outer_try, scope_depth, comp_kind_slot)) = self
+            .cur()
+            .finally_stack
+            .last()
+            .filter(|f| target_try <= f.outer_try_depth)
+            .map(|f| (f.outer_try_depth, f.scope_depth, f.comp_kind_slot))
+        {
+            let code = {
+                let f = self.cur_mut().finally_stack.last_mut()?;
+                if let Some(pos) = f
+                    .abrupt_jumps
+                    .iter()
+                    .position(|(_, ic, li, _)| *ic == is_continue && *li == loop_idx)
+                {
+                    f.abrupt_jumps[pos].0
+                } else {
+                    let c = 3i32.checked_add(i32::try_from(f.abrupt_jumps.len()).ok()?)?;
+                    f.abrupt_jumps.push((c, is_continue, loop_idx, Vec::new()));
+                    c
+                }
+            };
+            self.cur_mut().chunk.emit(Op::LoadI32(code));
+            self.cur_mut().chunk.emit(Op::StoreLocal(comp_kind_slot));
+            self.cur_mut().chunk.emit(Op::Pop);
+            let pops = self.cur().try_depth.checked_sub(outer_try)?;
+            for _ in 0..pops {
+                self.cur_mut().chunk.emit(Op::TryPop);
+            }
+            self.cur_mut().emit_close_above(scope_depth);
+            let j = self.cur_mut().chunk.emit(Op::Jump(0));
+            if let Some(f) = self.cur_mut().finally_stack.last_mut() {
+                if let Some(entry) = f
+                    .abrupt_jumps
+                    .iter_mut()
+                    .find(|(c, _, _, _)| *c == code)
+                {
+                    entry.3.push(j);
+                }
+            }
+            return Some(());
+        }
+
+        let pops = self.cur().try_depth.checked_sub(target_try)?;
+        for _ in 0..pops {
+            self.cur_mut().chunk.emit(Op::TryPop);
+        }
+        self.cur_mut().emit_close_above(target_depth);
+        if is_continue {
+            if let Some(target) = cont_target {
+                self.emit_jump_to(target)?;
+            } else {
+                let j = self.cur_mut().chunk.emit(Op::Jump(0));
+                self.cur_mut().loops[loop_idx].continue_patches.push(j);
+            }
+        } else {
+            let j = self.cur_mut().chunk.emit(Op::Jump(0));
+            self.cur_mut().loops[loop_idx].break_patches.push(j);
+        }
+        Some(())
+    }
+
     fn compile_try(
         &mut self,
         body: &[Stmt],
@@ -1915,58 +2067,205 @@ impl<'a> Compiler<'a> {
         catch_body: Option<&[Stmt]>,
         finally_body: Option<&[Stmt]>,
     ) -> Option<()> {
-        if finally_body.is_some() {
-            return None;
-        }
-        let catch_stmts = catch_body?;
         if let Some(pat) = catch_pat {
             let mut names = Vec::new();
             collect_pattern_names(pat, &mut names)?;
         }
 
-        let try_push_idx = self.cur_mut().chunk.emit(Op::TryPush(0));
-        self.cur_mut().try_depth += 1;
+        let Some(finally_stmts) = finally_body else {
+            let catch_stmts = catch_body?;
+            let try_push_idx = self.cur_mut().chunk.emit(Op::TryPush(0));
+            self.cur_mut().try_depth += 1;
 
-        self.cur_mut().begin_scope();
+            self.cur_mut().begin_scope();
+            let try_slot_mark = self.cur().next_slot;
+            self.cur_mut()
+                .try_captured
+                .push((try_slot_mark, Vec::new()));
+            let body_res = self.compile_block_stmts(body);
+            let try_captured_slots = self
+                .cur_mut()
+                .try_captured
+                .pop()
+                .map_or_else(Vec::new, |(_, slots)| slots);
+            self.cur_mut().end_scope();
+            self.cur_mut().try_depth -= 1;
+            body_res?;
+
+            self.cur_mut().chunk.emit(Op::TryPop);
+            let j_end = self.cur_mut().chunk.emit(Op::Jump(0));
+
+            let catch_ip = self.cur().chunk.code.len();
+            self.cur_mut()
+                .chunk
+                .try_patch_try_push(try_push_idx, catch_ip)?;
+
+            for slot in try_captured_slots {
+                self.cur_mut().chunk.emit(Op::CloseUpvalue(slot));
+            }
+
+            self.cur_mut().begin_scope();
+            let catch_res = (|| -> Option<()> {
+                if let Some(pat) = catch_pat {
+                    self.compile_pattern_bind(
+                        pat,
+                        PatternBindMode::FreshLocal { is_const: false },
+                    )?;
+                } else {
+                    self.cur_mut().chunk.emit(Op::Pop);
+                }
+                self.compile_block_stmts(catch_stmts)
+            })();
+            self.cur_mut().end_scope();
+            catch_res?;
+
+            self.patch_jump_here(j_end)?;
+            return Some(());
+        };
+
+        let comp_kind_slot = self.cur_mut().alloc_slot()?;
+        let comp_val_slot = self.cur_mut().alloc_slot()?;
+        self.cur_mut().chunk.emit(Op::LoadI32(0));
+        self.cur_mut().chunk.emit(Op::StoreLocal(comp_kind_slot));
+        self.cur_mut().chunk.emit(Op::Pop);
+
+        let outer_try_depth = self.cur().try_depth;
+        let outer_scope_depth = self.cur().scope_depth;
+        let try_finally_push = self.cur_mut().chunk.emit(Op::TryPush(0));
+        self.cur_mut().try_depth += 1;
+        self.cur_mut().finally_stack.push(FinallyCtx {
+            outer_try_depth,
+            scope_depth: outer_scope_depth,
+            comp_kind_slot,
+            comp_val_slot,
+            return_patches: Vec::new(),
+            abrupt_jumps: Vec::new(),
+        });
+
         let try_slot_mark = self.cur().next_slot;
         self.cur_mut()
             .try_captured
             .push((try_slot_mark, Vec::new()));
-        let body_res = self.compile_block_stmts(body);
+
+        let body_res = (|| -> Option<()> {
+            if let Some(catch_stmts) = catch_body {
+                let try_catch_push = self.cur_mut().chunk.emit(Op::TryPush(0));
+                self.cur_mut().try_depth += 1;
+                self.cur_mut().begin_scope();
+                let inner_res = self.compile_block_stmts(body);
+                self.cur_mut().end_scope();
+                self.cur_mut().try_depth -= 1;
+                inner_res?;
+
+                self.cur_mut().chunk.emit(Op::TryPop);
+                let j_after_catch = self.cur_mut().chunk.emit(Op::Jump(0));
+
+                let catch_ip = self.cur().chunk.code.len();
+                self.cur_mut()
+                    .chunk
+                    .try_patch_try_push(try_catch_push, catch_ip)?;
+
+                self.cur_mut().begin_scope();
+                let catch_res = (|| -> Option<()> {
+                    if let Some(pat) = catch_pat {
+                        self.compile_pattern_bind(
+                            pat,
+                            PatternBindMode::FreshLocal { is_const: false },
+                        )?;
+                    } else {
+                        self.cur_mut().chunk.emit(Op::Pop);
+                    }
+                    self.compile_block_stmts(catch_stmts)
+                })();
+                self.cur_mut().end_scope();
+                catch_res?;
+
+                self.patch_jump_here(j_after_catch)?;
+            } else {
+                self.cur_mut().begin_scope();
+                let inner_res = self.compile_block_stmts(body);
+                self.cur_mut().end_scope();
+                inner_res?;
+            }
+            Some(())
+        })();
+
         let try_captured_slots = self
             .cur_mut()
             .try_captured
             .pop()
             .map_or_else(Vec::new, |(_, slots)| slots);
-        self.cur_mut().end_scope();
         self.cur_mut().try_depth -= 1;
+        let fctx = self.cur_mut().finally_stack.pop()?;
         body_res?;
 
         self.cur_mut().chunk.emit(Op::TryPop);
-        let j_end = self.cur_mut().chunk.emit(Op::Jump(0));
+        let j_normal_to_finally = self.cur_mut().chunk.emit(Op::Jump(0));
 
-        let catch_ip = self.cur().chunk.code.len();
+        let catch_finally_ip = self.cur().chunk.code.len();
         self.cur_mut()
             .chunk
-            .try_patch_try_push(try_push_idx, catch_ip)?;
+            .try_patch_try_push(try_finally_push, catch_finally_ip)?;
+        self.cur_mut().chunk.emit(Op::StoreLocal(comp_val_slot));
+        self.cur_mut().chunk.emit(Op::Pop);
+        self.cur_mut().chunk.emit(Op::LoadI32(1));
+        self.cur_mut().chunk.emit(Op::StoreLocal(comp_kind_slot));
+        self.cur_mut().chunk.emit(Op::Pop);
 
+        let finally_ip = self.cur().chunk.code.len();
+        self.patch_jump_here(j_normal_to_finally)?;
+        for rp in fctx.return_patches {
+            self.cur_mut().chunk.try_patch_jump_to(rp, finally_ip)?;
+        }
+        for (_, _, _, patches) in &fctx.abrupt_jumps {
+            for &jp in patches {
+                self.cur_mut().chunk.try_patch_jump_to(jp, finally_ip)?;
+            }
+        }
         for slot in try_captured_slots {
             self.cur_mut().chunk.emit(Op::CloseUpvalue(slot));
         }
 
         self.cur_mut().begin_scope();
-        let catch_res = (|| -> Option<()> {
-            if let Some(pat) = catch_pat {
-                self.compile_pattern_bind(pat, PatternBindMode::FreshLocal { is_const: false })?;
-            } else {
-                self.cur_mut().chunk.emit(Op::Pop);
-            }
-            self.compile_block_stmts(catch_stmts)
-        })();
+        let fin_res = self.compile_block_stmts(finally_stmts);
         self.cur_mut().end_scope();
-        catch_res?;
+        fin_res?;
 
-        self.patch_jump_here(j_end)?;
+        // Normal completion: comp_kind == 0.
+        self.cur_mut().chunk.emit(Op::LoadLocal(comp_kind_slot));
+        self.cur_mut().chunk.emit(Op::LoadI32(0));
+        self.cur_mut().chunk.emit(Op::StrictEq);
+        let j_done = self.cur_mut().chunk.emit(Op::JumpIfTrue(0));
+
+        // Throw completion: comp_kind == 1.
+        self.cur_mut().chunk.emit(Op::LoadLocal(comp_kind_slot));
+        self.cur_mut().chunk.emit(Op::LoadI32(1));
+        self.cur_mut().chunk.emit(Op::StrictEq);
+        let j_not_throw = self.cur_mut().chunk.emit(Op::JumpIfFalse(0));
+        self.cur_mut().chunk.emit(Op::LoadLocal(comp_val_slot));
+        self.cur_mut().chunk.emit(Op::Throw);
+        self.patch_jump_here(j_not_throw)?;
+
+        // Return completion: comp_kind == 2.
+        self.cur_mut().chunk.emit(Op::LoadLocal(comp_kind_slot));
+        self.cur_mut().chunk.emit(Op::LoadI32(2));
+        self.cur_mut().chunk.emit(Op::StrictEq);
+        let j_not_ret = self.cur_mut().chunk.emit(Op::JumpIfFalse(0));
+        self.cur_mut().chunk.emit(Op::LoadLocal(comp_val_slot));
+        self.emit_return_with_finally()?;
+        self.patch_jump_here(j_not_ret)?;
+
+        // Abrupt break/continue completions: comp_kind >= 3.
+        for (code, is_continue, loop_idx, _) in fctx.abrupt_jumps {
+            self.cur_mut().chunk.emit(Op::LoadLocal(comp_kind_slot));
+            self.cur_mut().chunk.emit(Op::LoadI32(code));
+            self.cur_mut().chunk.emit(Op::StrictEq);
+            let j_skip = self.cur_mut().chunk.emit(Op::JumpIfFalse(0));
+            self.emit_abrupt_jump(is_continue, loop_idx)?;
+            self.patch_jump_here(j_skip)?;
+        }
+
+        self.patch_jump_here(j_done)?;
         Some(())
     }
 
@@ -2017,6 +2316,27 @@ impl<'a> Compiler<'a> {
                 Some(())
             }
             Expr::Ident(name) => {
+                if name == "arguments" {
+                    let frame_idx = self.frames.len() - 1;
+                    let local_slot = self.frames[frame_idx]
+                        .locals
+                        .iter()
+                        .rev()
+                        .find(|l| l.name == *name)
+                        .map(|l| (l.initialized, l.slot));
+                    if let Some((initialized, slot)) = local_slot {
+                        if !initialized {
+                            return None;
+                        }
+                        self.cur_mut().chunk.emit(Op::LoadLocal(slot));
+                        return Some(());
+                    }
+                    if let Some((uv_idx, _)) = self.resolve_upvalue(frame_idx, name)? {
+                        self.cur_mut().chunk.emit(Op::LoadUpvalue(uv_idx));
+                        return Some(());
+                    }
+                    return self.emit_load_arguments();
+                }
                 match self.resolve_var(name)? {
                     VarBinding::Local { slot, .. } => {
                         self.cur_mut().chunk.emit(Op::LoadLocal(slot));
@@ -2025,7 +2345,11 @@ impl<'a> Compiler<'a> {
                         self.cur_mut().chunk.emit(Op::LoadUpvalue(index));
                     }
                     VarBinding::Global(atom) => {
-                        self.cur_mut().chunk.emit(Op::LoadGlobal(atom.0));
+                        if name == "undefined" {
+                            self.cur_mut().chunk.emit(Op::LoadUndef);
+                        } else {
+                            self.cur_mut().chunk.emit(Op::LoadGlobal(atom.0));
+                        }
                     }
                 }
                 Some(())
@@ -2758,6 +3082,11 @@ impl<'a> Compiler<'a> {
             }
             "typeof" => {
                 if let Expr::Ident(name) = inner {
+                    if name == "arguments" {
+                        self.emit_load_arguments()?;
+                        self.cur_mut().chunk.emit(Op::TypeOf);
+                        return Some(());
+                    }
                     match self.resolve_var(name)? {
                         VarBinding::Local { slot, .. } => {
                             self.cur_mut().chunk.emit(Op::LoadLocal(slot));
@@ -3326,12 +3655,15 @@ fn collect_hoisted_vars_stmt(
         Stmt::Try {
             body,
             catch_body,
-            finally_body: None,
+            finally_body,
             ..
         } => {
             collect_hoisted_vars(body, out, seen)?;
             if let Some(cb) = catch_body {
                 collect_hoisted_vars(cb, out, seen)?;
+            }
+            if let Some(fb) = finally_body {
+                collect_hoisted_vars(fb, out, seen)?;
             }
             Some(())
         }
@@ -3495,7 +3827,7 @@ fn stmt_has_arrow_this(stmt: &Stmt, inside_arrow: bool) -> bool {
             body,
             catch_pat,
             catch_body,
-            ..
+            finally_body,
         } => {
             body.iter().any(|s| stmt_has_arrow_this(s, inside_arrow))
                 || catch_pat
@@ -3504,6 +3836,9 @@ fn stmt_has_arrow_this(stmt: &Stmt, inside_arrow: bool) -> bool {
                 || catch_body
                     .as_deref()
                     .is_some_and(|cb| cb.iter().any(|s| stmt_has_arrow_this(s, inside_arrow)))
+                || finally_body
+                    .as_deref()
+                    .is_some_and(|fb| fb.iter().any(|s| stmt_has_arrow_this(s, inside_arrow)))
         }
         Stmt::FnDecl { .. } => false,
         _ => false,
@@ -3559,6 +3894,175 @@ fn expr_has_arrow_this(expr: &Expr, inside_arrow: bool) -> bool {
             expr_has_arrow_this(c, inside_arrow)
                 || expr_has_arrow_this(t, inside_arrow)
                 || expr_has_arrow_this(f, inside_arrow)
+        }
+        _ => false,
+    }
+}
+
+fn stmts_have_nested_arrow_arguments(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| stmt_has_arrow_arguments(s, false))
+}
+
+fn pat_has_arrow_arguments(pat: &Pattern, inside_arrow: bool) -> bool {
+    match pat {
+        Pattern::Arr(elems) => elems.iter().any(|el| match el {
+            PatElem::Item(sub, def) => {
+                pat_has_arrow_arguments(sub, inside_arrow)
+                    || def
+                        .as_ref()
+                        .is_some_and(|e| expr_has_arrow_arguments(e, inside_arrow))
+            }
+            PatElem::Hole | PatElem::Rest(_) => false,
+        }),
+        Pattern::Obj(props, _) => props.iter().any(|(k, sub, def)| {
+            matches!(k, ObjPatKey::Computed(ke) if expr_has_arrow_arguments(ke, inside_arrow))
+                || pat_has_arrow_arguments(sub, inside_arrow)
+                || def
+                    .as_ref()
+                    .is_some_and(|e| expr_has_arrow_arguments(e, inside_arrow))
+        }),
+        _ => false,
+    }
+}
+
+fn stmt_has_arrow_arguments(stmt: &Stmt, inside_arrow: bool) -> bool {
+    match stmt {
+        Stmt::Decl { pat, init, .. } => {
+            pat_has_arrow_arguments(pat, inside_arrow)
+                || init
+                    .as_ref()
+                    .is_some_and(|e| expr_has_arrow_arguments(e, inside_arrow))
+        }
+        Stmt::Decls(ds) | Stmt::Block(ds) => {
+            ds.iter().any(|s| stmt_has_arrow_arguments(s, inside_arrow))
+        }
+        Stmt::Labeled(_, inner) => stmt_has_arrow_arguments(inner, inside_arrow),
+        Stmt::Expr(e) | Stmt::Throw(e) => expr_has_arrow_arguments(e, inside_arrow),
+        Stmt::Return(oe) => oe
+            .as_ref()
+            .is_some_and(|e| expr_has_arrow_arguments(e, inside_arrow)),
+        Stmt::If(c, t, f) => {
+            expr_has_arrow_arguments(c, inside_arrow)
+                || stmt_has_arrow_arguments(t, inside_arrow)
+                || f.as_deref()
+                    .is_some_and(|fb| stmt_has_arrow_arguments(fb, inside_arrow))
+        }
+        Stmt::While(c, b) | Stmt::DoWhile(b, c) => {
+            expr_has_arrow_arguments(c, inside_arrow) || stmt_has_arrow_arguments(b, inside_arrow)
+        }
+        Stmt::For {
+            init,
+            cond,
+            update,
+            body,
+        } => {
+            init.as_deref()
+                .is_some_and(|i| stmt_has_arrow_arguments(i, inside_arrow))
+                || cond
+                    .as_ref()
+                    .is_some_and(|c| expr_has_arrow_arguments(c, inside_arrow))
+                || update
+                    .as_ref()
+                    .is_some_and(|u| expr_has_arrow_arguments(u, inside_arrow))
+                || stmt_has_arrow_arguments(body, inside_arrow)
+        }
+        Stmt::ForOf {
+            pat,
+            assign_lhs,
+            expr,
+            body,
+            ..
+        } => {
+            pat_has_arrow_arguments(pat, inside_arrow)
+                || assign_lhs
+                    .as_ref()
+                    .is_some_and(|e| expr_has_arrow_arguments(e, inside_arrow))
+                || expr_has_arrow_arguments(expr, inside_arrow)
+                || stmt_has_arrow_arguments(body, inside_arrow)
+        }
+        Stmt::Switch(d, cases) => {
+            expr_has_arrow_arguments(d, inside_arrow)
+                || cases.iter().any(|(l, b)| {
+                    l.as_ref()
+                        .is_some_and(|e| expr_has_arrow_arguments(e, inside_arrow))
+                        || b.iter().any(|s| stmt_has_arrow_arguments(s, inside_arrow))
+                })
+        }
+        Stmt::Try {
+            body,
+            catch_pat,
+            catch_body,
+            finally_body,
+        } => {
+            body.iter()
+                .any(|s| stmt_has_arrow_arguments(s, inside_arrow))
+                || catch_pat
+                    .as_ref()
+                    .is_some_and(|p| pat_has_arrow_arguments(p, inside_arrow))
+                || catch_body
+                    .as_deref()
+                    .is_some_and(|cb| cb.iter().any(|s| stmt_has_arrow_arguments(s, inside_arrow)))
+                || finally_body
+                    .as_deref()
+                    .is_some_and(|fb| fb.iter().any(|s| stmt_has_arrow_arguments(s, inside_arrow)))
+        }
+        Stmt::FnDecl { .. } => false,
+        _ => false,
+    }
+}
+
+fn expr_has_arrow_arguments(expr: &Expr, inside_arrow: bool) -> bool {
+    match expr {
+        Expr::Ident(n) => inside_arrow && n == "arguments",
+        Expr::Fn {
+            params,
+            body,
+            is_arrow: true,
+            ..
+        } => {
+            params.iter().any(|p| {
+                pat_has_arrow_arguments(&p.pat, true)
+                    || p.default
+                        .as_ref()
+                        .is_some_and(|e| expr_has_arrow_arguments(e, true))
+            }) || body.iter().any(|s| stmt_has_arrow_arguments(s, true))
+        }
+        Expr::Fn {
+            is_arrow: false, ..
+        } => false,
+        Expr::Template(_, es) | Expr::Seq(es) => {
+            es.iter().any(|e| expr_has_arrow_arguments(e, inside_arrow))
+        }
+        Expr::Arr(elems) => elems.iter().any(|el| match el {
+            ArrElem::Val(e) | ArrElem::Spread(e) => expr_has_arrow_arguments(e, inside_arrow),
+            ArrElem::Hole => false,
+        }),
+        Expr::Obj(props) => props.iter().any(|p| match p {
+            ObjProp::Prop(_, v) | ObjProp::Spread(v) => expr_has_arrow_arguments(v, inside_arrow),
+            ObjProp::Computed(k, v) => {
+                expr_has_arrow_arguments(k, inside_arrow)
+                    || expr_has_arrow_arguments(v, inside_arrow)
+            }
+            _ => false,
+        }),
+        Expr::Member(b, _, _) | Expr::Unary(_, b) | Expr::PostInc(b, _) => {
+            expr_has_arrow_arguments(b, inside_arrow)
+        }
+        Expr::Index(b, i, _) | Expr::Assign(_, b, i) | Expr::Binary(_, b, i) => {
+            expr_has_arrow_arguments(b, inside_arrow) || expr_has_arrow_arguments(i, inside_arrow)
+        }
+        Expr::Call(f, args, _) | Expr::New(f, args) => {
+            expr_has_arrow_arguments(f, inside_arrow)
+                || args.iter().any(|a| match a {
+                    CallArg::Val(e) | CallArg::Spread(e) => {
+                        expr_has_arrow_arguments(e, inside_arrow)
+                    }
+                })
+        }
+        Expr::Cond(c, t, f) => {
+            expr_has_arrow_arguments(c, inside_arrow)
+                || expr_has_arrow_arguments(t, inside_arrow)
+                || expr_has_arrow_arguments(f, inside_arrow)
         }
         _ => false,
     }
@@ -4082,5 +4586,71 @@ mod tests {
             None
         );
         assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn phase10c_compiler_try_finally_arguments_defaults_and_undefined() {
+        let mut heap = GcHeap::new();
+        let mut pool = ChunkPool::new();
+
+        // try..finally compiles without bailout.
+        let try_fin_body = vec![Stmt::Try {
+            body: vec![Stmt::Return(Some(Expr::Num(1.0)))],
+            catch_pat: None,
+            catch_body: None,
+            finally_body: Some(vec![Stmt::Return(Some(Expr::Num(2.0)))]),
+        }];
+        let cid = try_compile_function(&mut heap, &mut pool, "tf", &[], &try_fin_body, false)
+            .expect("try..finally must compile");
+        assert!(pool.get(cid).is_some());
+
+        // arguments inside regular function sets needs_arguments and emits LoadArguments.
+        let args_body = vec![Stmt::Return(Some(Expr::Member(
+            Box::new(Expr::Ident("arguments".to_string())),
+            "length".to_string(),
+            false,
+        )))];
+        let args_cid =
+            try_compile_function(&mut heap, &mut pool, "getArgLen", &[], &args_body, false)
+                .expect("arguments must compile");
+        let args_chunk = pool.get(args_cid).unwrap();
+        assert!(args_chunk.needs_arguments);
+        assert!(args_chunk.code.contains(&Op::LoadArguments));
+
+        // Function expression inside default parameter compiles cleanly.
+        let def_params = vec![Param {
+            pat: Pattern::Ident("cb".to_string()),
+            default: Some(Expr::Fn {
+                name: None,
+                params: Rc::from(Vec::new()),
+                body: Rc::from(vec![Stmt::Return(Some(Expr::Num(7.0)))]),
+                is_async: false,
+                is_arrow: true,
+                is_gen: false,
+                source: FnSource::Empty,
+            }),
+            rest: false,
+        }];
+        let def_body = vec![Stmt::Return(Some(Expr::Call(
+            Box::new(Expr::Ident("cb".to_string())),
+            Vec::new(),
+            false,
+        )))];
+        assert!(
+            try_compile_function(&mut heap, &mut pool, "defFn", &def_params, &def_body, false)
+                .is_some()
+        );
+
+        // Unshadowed `undefined` identifier folds to Op::LoadUndef.
+        let undef_body = vec![Stmt::Return(Some(Expr::Ident("undefined".to_string())))];
+        let undef_cid =
+            try_compile_function(&mut heap, &mut pool, "retUndef", &[], &undef_body, false)
+                .expect("undefined must compile");
+        let undef_chunk = pool.get(undef_cid).unwrap();
+        assert!(undef_chunk.code.contains(&Op::LoadUndef));
+        assert!(!undef_chunk
+            .code
+            .iter()
+            .any(|op| matches!(op, Op::LoadGlobal(_))));
     }
 }

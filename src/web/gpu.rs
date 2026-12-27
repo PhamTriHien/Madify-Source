@@ -13,10 +13,11 @@ use std::sync::Arc;
 use windows::core::{w, IUnknown, Interface, BOOL, HRESULT, HSTRING};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_LINEAR, D2D1_ALPHA_MODE_IGNORE,
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_SOFT, D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT,
-    D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
-    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, ID2D1SimplifiedGeometrySink,
+    D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_LINEAR, D2D1_ALPHA_MODE_PREMULTIPLIED,
+    D2D1_BORDER_MODE_SOFT, D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT, D2D1_COLOR_F,
+    D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D1_FILL_MODE_WINDING, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F,
+    D2D_SIZE_U, ID2D1SimplifiedGeometrySink,
 };
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D12DAffineTransform, CLSID_D2D1ColorMatrix, CLSID_D2D1Composite,
@@ -25,22 +26,23 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Geometry, ID2D1Image, ID2D1Layer, ID2D1RenderTarget, ID2D1SolidColorBrush,
     ID2D1StrokeStyle, D2D1_2DAFFINETRANSFORM_PROP_BORDER_MODE,
     D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE, D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_COLORMATRIX_PROP_ALPHA_MODE,
-    D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
-    D2D1_COMBINE_MODE_EXCLUDE, D2D1_COMPOSITE_PROP_MODE, D2D1_DEFAULT_FLATTENING_TOLERANCE,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
-    D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
-    D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_MAP_OPTIONS_READ, D2D1_PROPERTY_TYPE_BOOL,
-    D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_MATRIX_3X2,
-    D2D1_PROPERTY_TYPE_MATRIX_5X4, D2D1_PROPERTY_TYPE_VECTOR4,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_NONE,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES,
+    D2D1_COLORMATRIX_PROP_ALPHA_MODE, D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT,
+    D2D1_COLORMATRIX_PROP_COLOR_MATRIX, D2D1_COMBINE_MODE_EXCLUDE, D2D1_COMBINE_MODE_INTERSECT,
+    D2D1_COMPOSITE_PROP_MODE, D2D1_DEFAULT_FLATTENING_TOLERANCE, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
+    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
+    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_MAP_OPTIONS_READ, D2D1_PRIMITIVE_BLEND_COPY, D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
+    D2D1_PROPERTY_TYPE_BOOL, D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT,
+    D2D1_PROPERTY_TYPE_MATRIX_3X2, D2D1_PROPERTY_TYPE_MATRIX_5X4, D2D1_PROPERTY_TYPE_VECTOR4,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SHADOW_OPTIMIZATION_BALANCED,
     D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR,
-    D2D1_SHADOW_PROP_OPTIMIZATION,
+    D2D1_SHADOW_PROP_OPTIMIZATION, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
@@ -60,7 +62,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter, IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGIOutput, IDXGISurface,
@@ -84,11 +86,12 @@ const MAX_OFFSCREEN_DIM: u32 = 8192;
 const MAX_SUBLIST_DEPTH: u32 = 32;
 const MAX_FILTER_DIM: u32 = 2048;
 const MAX_FILTER_POOL_ENTRIES: usize = 12;
-const MAX_FILTER_POOL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_FILTER_POOL_BYTES: usize = 12 * 1024 * 1024;
 const MAX_FILTER_DEPTH: usize = 8;
 const IDENTITY_MAT: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 static GPU_GEN: AtomicU64 = AtomicU64::new(1);
+static VISUAL_GEN: AtomicU64 = AtomicU64::new(1);
 
 // Construct `windows_numerics::{Vector2, Matrix3x2}` without requiring a direct
 // `windows-numerics` crate dependency in `Cargo.toml`.
@@ -1068,28 +1071,8 @@ enum FilterFrame {
     Passthrough,
 }
 
-struct SharedGpuContext {
-    generation: u64,
-    // Ordered child-before-parent so COM resources release cleanly on Drop.
-    image_bitmaps: BoundedGpuMap<u64, ID2D1Bitmap1>,
-    pbgra_bitmaps: BoundedGpuMap<u64, ID2D1Bitmap1>,
-    svg_bitmaps: BoundedGpuMap<(u64, u32, u32), ID2D1Bitmap1>,
-    frame_svgs: HashMap<(u64, u32, u32), ID2D1Bitmap1>,
-    frame_filter_bitmaps: Vec<(u32, u32, ID2D1Bitmap1)>,
-    filter_bitmap_pool: Vec<(u32, u32, ID2D1Bitmap1)>,
-    filter_dc_pool: Vec<(ID2D1DeviceContext, ID2D1SolidColorBrush)>,
+struct DWriteState {
     text_formats: HashMap<FormatKey, IDWriteTextFormat>,
-    solid_brush: ID2D1SolidColorBrush,
-    dc5: Option<ID2D1DeviceContext5>,
-    dc: ID2D1DeviceContext,
-    d2d_device: ID2D1Device,
-    d2d_factory: ID2D1Factory1,
-    dcomp: Option<IDCompositionDevice>,
-    #[allow(dead_code)]
-    mf_dxgi_manager: Option<IMFDXGIDeviceManager>,
-    dxgi_factory: IDXGIFactory2,
-    dxgi_device: IDXGIDevice,
-    d3d_device: ID3D11Device,
     webfont_collection: Option<IDWriteFontCollection1>,
     mem_loader: Option<IDWriteInMemoryFontFileLoader>,
     kept_font_blobs: Vec<Arc<[u8]>>,
@@ -1099,7 +1082,7 @@ struct SharedGpuContext {
     dwrite: IDWriteFactory,
 }
 
-impl Drop for SharedGpuContext {
+impl Drop for DWriteState {
     fn drop(&mut self) {
         self.text_formats.clear();
         self.webfont_collection = None;
@@ -1109,86 +1092,11 @@ impl Drop for SharedGpuContext {
             }
         }
         self.kept_font_blobs.clear();
-        self.image_bitmaps.clear();
-        self.pbgra_bitmaps.clear();
-        self.frame_svgs.clear();
-        self.svg_bitmaps.clear();
-        self.frame_filter_bitmaps.clear();
-        self.filter_bitmap_pool.clear();
-        for (dc, _) in self.filter_dc_pool.drain(..) {
-            unsafe {
-                dc.SetTarget(None::<&ID2D1Image>);
-            }
-        }
-        unsafe {
-            self.dc.SetTarget(None::<&ID2D1Image>);
-        }
     }
 }
 
-fn create_d3d11_device() -> Option<ID3D11Device> {
-    let attempts = [
-        (
-            D3D_DRIVER_TYPE_HARDWARE,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-        ),
-        (D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT),
-        (D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT),
-    ];
-    for (driver, flags) in attempts {
-        let mut device: Option<ID3D11Device> = None;
-        let hr = unsafe {
-            D3D11CreateDevice(
-                None::<&IDXGIAdapter>,
-                driver,
-                HMODULE::default(),
-                flags,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
-            )
-        };
-        if hr.is_ok() {
-            if let Some(dev) = device {
-                if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
-                    let _ = unsafe { mt.SetMultithreadProtected(true) };
-                }
-                return Some(dev);
-            }
-        }
-    }
-    None
-}
-
-fn create_mf_dxgi_device_manager(d3d_device: &ID3D11Device) -> Option<IMFDXGIDeviceManager> {
-    let mut reset_token: u32 = 0;
-    let mut mgr: Option<IMFDXGIDeviceManager> = None;
-    unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr) }.ok()?;
-    let mgr = mgr?;
-    unsafe { mgr.ResetDevice(d3d_device, reset_token) }.ok()?;
-    Some(mgr)
-}
-
-impl SharedGpuContext {
+impl DWriteState {
     fn create() -> Option<Self> {
-        let d3d_device = create_d3d11_device()?;
-        let dxgi_device: IDXGIDevice = d3d_device.cast().ok()?;
-        let adapter = unsafe { dxgi_device.GetAdapter().ok()? };
-        let dxgi_factory: IDXGIFactory2 = unsafe { adapter.GetParent().ok()? };
-
-        let d2d_factory: ID2D1Factory1 =
-            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()? };
-        let d2d_device = unsafe { d2d_factory.CreateDevice(&dxgi_device).ok()? };
-        let dc = unsafe {
-            d2d_device
-                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
-                .ok()?
-        };
-        unsafe { dc.SetDpi(96.0, 96.0) };
-        let dc5: Option<ID2D1DeviceContext5> = dc.cast().ok();
-
         let dwrite: IDWriteFactory =
             unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()? };
         let dwrite5: Option<IDWriteFactory5> = dwrite.cast().ok();
@@ -1199,39 +1107,8 @@ impl SharedGpuContext {
                 .ok()
                 .and(sys_coll)
         };
-
-        let dcomp: Option<IDCompositionDevice> =
-            unsafe { DCompositionCreateDevice(&dxgi_device).ok() };
-        let mf_dxgi_manager = create_mf_dxgi_device_manager(&d3d_device);
-
-        let init_color = D2D1_COLOR_F {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 1.0,
-        };
-        let solid_brush = unsafe { dc.CreateSolidColorBrush(&init_color, None).ok()? };
-
         Some(Self {
-            generation: GPU_GEN.load(Ordering::Acquire),
-            image_bitmaps: BoundedGpuMap::new(IMAGE_CACHE_MAX_ENTRIES, IMAGE_CACHE_MAX_BYTES),
-            pbgra_bitmaps: BoundedGpuMap::new(PBGRA_CACHE_MAX_ENTRIES, PBGRA_CACHE_MAX_BYTES),
-            svg_bitmaps: BoundedGpuMap::new(SVG_CACHE_MAX_ENTRIES, SVG_CACHE_MAX_BYTES),
-            frame_svgs: HashMap::new(),
-            frame_filter_bitmaps: Vec::new(),
-            filter_bitmap_pool: Vec::new(),
-            filter_dc_pool: Vec::new(),
             text_formats: HashMap::new(),
-            solid_brush,
-            dc5,
-            dc,
-            d2d_device,
-            d2d_factory,
-            dcomp,
-            mf_dxgi_manager,
-            dxgi_factory,
-            dxgi_device,
-            d3d_device,
             webfont_collection: None,
             mem_loader: None,
             kept_font_blobs: Vec::new(),
@@ -1399,6 +1276,159 @@ impl SharedGpuContext {
         self.text_formats.insert(key, fmt.clone());
         Some(fmt)
     }
+}
+
+struct SharedGpuContext {
+    generation: u64,
+    // Ordered child-before-parent so COM resources release cleanly on Drop.
+    image_bitmaps: BoundedGpuMap<u64, ID2D1Bitmap1>,
+    pbgra_bitmaps: BoundedGpuMap<u64, ID2D1Bitmap1>,
+    svg_bitmaps: BoundedGpuMap<(u64, u32, u32), ID2D1Bitmap1>,
+    frame_svgs: HashMap<(u64, u32, u32), ID2D1Bitmap1>,
+    frame_filter_bitmaps: Vec<(u32, u32, ID2D1Bitmap1)>,
+    filter_bitmap_pool: Vec<(u32, u32, ID2D1Bitmap1)>,
+    filter_dc_pool: Vec<(ID2D1DeviceContext, ID2D1SolidColorBrush)>,
+    dw: DWriteState,
+    solid_brush: ID2D1SolidColorBrush,
+    dc5: Option<ID2D1DeviceContext5>,
+    dc: ID2D1DeviceContext,
+    d2d_device: ID2D1Device,
+    d2d_factory: ID2D1Factory1,
+    dcomp: Option<IDCompositionDevice>,
+    #[allow(dead_code)]
+    mf_dxgi_manager: Option<IMFDXGIDeviceManager>,
+    dxgi_factory: IDXGIFactory2,
+    dxgi_device: IDXGIDevice,
+    d3d_device: ID3D11Device,
+}
+
+impl Drop for SharedGpuContext {
+    fn drop(&mut self) {
+        self.dw.text_formats.clear();
+        self.image_bitmaps.clear();
+        self.pbgra_bitmaps.clear();
+        self.frame_svgs.clear();
+        self.svg_bitmaps.clear();
+        self.frame_filter_bitmaps.clear();
+        self.filter_bitmap_pool.clear();
+        for (dc, _) in self.filter_dc_pool.drain(..) {
+            unsafe {
+                dc.SetTarget(None::<&ID2D1Image>);
+            }
+        }
+        unsafe {
+            self.dc.SetTarget(None::<&ID2D1Image>);
+        }
+    }
+}
+
+fn create_d3d11_device() -> Option<ID3D11Device> {
+    let attempts = [
+        (
+            D3D_DRIVER_TYPE_HARDWARE,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        ),
+        (D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT),
+        (D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT),
+    ];
+    for (driver, flags) in attempts {
+        let mut device: Option<ID3D11Device> = None;
+        let hr = unsafe {
+            D3D11CreateDevice(
+                None::<&IDXGIAdapter>,
+                driver,
+                HMODULE::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+        };
+        if hr.is_ok() {
+            if let Some(dev) = device {
+                if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+                    let _ = unsafe { mt.SetMultithreadProtected(true) };
+                }
+                return Some(dev);
+            }
+        }
+    }
+    None
+}
+
+fn create_mf_dxgi_device_manager(d3d_device: &ID3D11Device) -> Option<IMFDXGIDeviceManager> {
+    let mut reset_token: u32 = 0;
+    let mut mgr: Option<IMFDXGIDeviceManager> = None;
+    unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr) }.ok()?;
+    let mgr = mgr?;
+    unsafe { mgr.ResetDevice(d3d_device, reset_token) }.ok()?;
+    Some(mgr)
+}
+
+impl SharedGpuContext {
+    fn create() -> Option<Self> {
+        let d3d_device = create_d3d11_device()?;
+        let dxgi_device: IDXGIDevice = d3d_device.cast().ok()?;
+        let adapter = unsafe { dxgi_device.GetAdapter().ok()? };
+        let dxgi_factory: IDXGIFactory2 = unsafe { adapter.GetParent().ok()? };
+
+        let d2d_factory: ID2D1Factory1 =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()? };
+        let d2d_device = unsafe { d2d_factory.CreateDevice(&dxgi_device).ok()? };
+        let dc = unsafe {
+            d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .ok()?
+        };
+        unsafe { dc.SetDpi(96.0, 96.0) };
+        let dc5: Option<ID2D1DeviceContext5> = dc.cast().ok();
+
+        let dw = DWriteState::create()?;
+
+        let dcomp: Option<IDCompositionDevice> =
+            unsafe { DCompositionCreateDevice(&dxgi_device).ok() };
+        let mf_dxgi_manager = create_mf_dxgi_device_manager(&d3d_device);
+
+        let init_color = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let solid_brush = unsafe { dc.CreateSolidColorBrush(&init_color, None).ok()? };
+
+        Some(Self {
+            generation: GPU_GEN.load(Ordering::Acquire),
+            image_bitmaps: BoundedGpuMap::new(IMAGE_CACHE_MAX_ENTRIES, IMAGE_CACHE_MAX_BYTES),
+            pbgra_bitmaps: BoundedGpuMap::new(PBGRA_CACHE_MAX_ENTRIES, PBGRA_CACHE_MAX_BYTES),
+            svg_bitmaps: BoundedGpuMap::new(SVG_CACHE_MAX_ENTRIES, SVG_CACHE_MAX_BYTES),
+            frame_svgs: HashMap::new(),
+            frame_filter_bitmaps: Vec::new(),
+            filter_bitmap_pool: Vec::new(),
+            filter_dc_pool: Vec::new(),
+            dw,
+            solid_brush,
+            dc5,
+            dc,
+            d2d_device,
+            d2d_factory,
+            dcomp,
+            mf_dxgi_manager,
+            dxgi_factory,
+            dxgi_device,
+            d3d_device,
+        })
+    }
+
+    fn sync_webfonts(&mut self, webfonts: Option<(u64, &[Arc<[u8]>])>) {
+        self.dw.sync_webfonts(webfonts);
+    }
+
+    fn resolve_text_format(&mut self, font: &TextFontSpec) -> Option<IDWriteTextFormat> {
+        self.dw.resolve_text_format(font)
+    }
 
     fn pre_rasterize_svgs(&mut self, list: &DisplayList) -> Result<(), HRESULT> {
         self.frame_svgs.clear();
@@ -1549,17 +1579,356 @@ impl SharedGpuContext {
         Ok(())
     }
 
-    fn push_rounded_clip_layer(&self, x: f32, y: f32, w: f32, h: f32, radius: f32) -> bool {
-        let r = radius.min(w * 0.5).min(h * 0.5);
-        let rr = D2D1_ROUNDED_RECT {
-            rect: rect_f(x, y, w, h),
-            radiusX: r,
-            radiusY: r,
+    #[inline]
+    fn normalize_radii(w: f32, h: f32, radii: [f32; 4]) -> [f32; 4] {
+        let mut r = [
+            if radii[0].is_finite() { radii[0].max(0.0) } else { 0.0 },
+            if radii[1].is_finite() { radii[1].max(0.0) } else { 0.0 },
+            if radii[2].is_finite() { radii[2].max(0.0) } else { 0.0 },
+            if radii[3].is_finite() { radii[3].max(0.0) } else { 0.0 },
+        ];
+        if w <= 0.0 || h <= 0.0 {
+            return [0.0; 4];
+        }
+        let mut f = 1.0f32;
+        for (sum, dim) in [
+            (r[0] + r[1], w),
+            (r[2] + r[3], w),
+            (r[0] + r[3], h),
+            (r[1] + r[2], h),
+        ] {
+            if sum > dim && sum > 0.0 {
+                f = f.min(dim / sum);
+            }
+        }
+        if f < 1.0 {
+            for v in &mut r {
+                *v *= f;
+            }
+        }
+        r
+    }
+
+    #[inline]
+    fn normalize_elliptical_radii(w: f32, h: f32, mut r: [(f32, f32); 4]) -> [(f32, f32); 4] {
+        if w <= 0.0 || h <= 0.0 {
+            return [(0.0, 0.0); 4];
+        }
+        for pair in &mut r {
+            if !pair.0.is_finite() || pair.0 < 0.0 {
+                pair.0 = 0.0;
+            }
+            if !pair.1.is_finite() || pair.1 < 0.0 {
+                pair.1 = 0.0;
+            }
+            if pair.0 == 0.0 || pair.1 == 0.0 {
+                *pair = (0.0, 0.0);
+            }
+        }
+        let mut f = 1.0f32;
+        for (sum, dim) in [
+            (r[0].0 + r[1].0, w),
+            (r[2].0 + r[3].0, w),
+            (r[0].1 + r[3].1, h),
+            (r[1].1 + r[2].1, h),
+        ] {
+            if sum > dim && sum > 0.0 {
+                f = f.min(dim / sum);
+            }
+        }
+        if f < 1.0 {
+            for pair in &mut r {
+                pair.0 *= f;
+                pair.1 *= f;
+            }
+        }
+        r
+    }
+
+    #[inline]
+    fn uniform_radius(radii: [f32; 4]) -> Option<f32> {
+        let r0 = radii[0];
+        if radii.iter().all(|&r| (r - r0).abs() <= 0.01) {
+            Some(r0)
+        } else {
+            None
+        }
+    }
+
+    fn create_elliptical_radii_geometry(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r_xy: [(f32, f32); 4],
+    ) -> Option<ID2D1Geometry> {
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let r = Self::normalize_elliptical_radii(w, h, r_xy);
+        let all_zero = r.iter().all(|&(rx, ry)| rx <= 0.001 || ry <= 0.001);
+        if all_zero {
+            let rect = rect_f(x, y, w, h);
+            let g = unsafe { self.d2d_factory.CreateRectangleGeometry(&rect).ok()? };
+            return Some(g.into());
+        }
+        let (tl, tr, br, bl) = (r[0], r[1], r[2], r[3]);
+        if (tl.0 - tl.1).abs() <= 0.01
+            && (tl.0 - tr.0).abs() <= 0.01
+            && (tl.0 - tr.1).abs() <= 0.01
+            && (tl.0 - br.0).abs() <= 0.01
+            && (tl.0 - br.1).abs() <= 0.01
+            && (tl.0 - bl.0).abs() <= 0.01
+            && (tl.0 - bl.1).abs() <= 0.01
+        {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect_f(x, y, w, h),
+                radiusX: tl.0,
+                radiusY: tl.1,
+            };
+            let g = unsafe { self.d2d_factory.CreateRoundedRectangleGeometry(&rr).ok()? };
+            return Some(g.into());
+        }
+        let path = unsafe { self.d2d_factory.CreatePathGeometry().ok()? };
+        let sink = unsafe { path.Open().ok()? };
+        unsafe {
+            sink.SetFillMode(D2D1_FILL_MODE_WINDING);
+            sink.BeginFigure(vec2!(x + tl.0, y), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(vec2!(x + w - tr.0, y));
+            if tr.0 > 0.001 && tr.1 > 0.001 {
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: vec2!(x + w, y + tr.1),
+                    size: D2D_SIZE_F { width: tr.0, height: tr.1 },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            }
+            sink.AddLine(vec2!(x + w, y + h - br.1));
+            if br.0 > 0.001 && br.1 > 0.001 {
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: vec2!(x + w - br.0, y + h),
+                    size: D2D_SIZE_F { width: br.0, height: br.1 },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            }
+            sink.AddLine(vec2!(x + bl.0, y + h));
+            if bl.0 > 0.001 && bl.1 > 0.001 {
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: vec2!(x, y + h - bl.1),
+                    size: D2D_SIZE_F { width: bl.0, height: bl.1 },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            }
+            sink.AddLine(vec2!(x, y + tl.1));
+            if tl.0 > 0.001 && tl.1 > 0.001 {
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: vec2!(x + tl.0, y),
+                    size: D2D_SIZE_F { width: tl.0, height: tl.1 },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close().ok()?;
+        }
+        Some(path.into())
+    }
+
+    fn create_rounded_rect_geometry(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radii: [f32; 4],
+    ) -> Option<ID2D1Geometry> {
+        let nr = Self::normalize_radii(w, h, radii);
+        self.create_elliptical_radii_geometry(
+            x,
+            y,
+            w,
+            h,
+            [(nr[0], nr[0]), (nr[1], nr[1]), (nr[2], nr[2]), (nr[3], nr[3])],
+        )
+    }
+
+    fn fill_radii_rect(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radii: [f32; 4],
+        brush: &ID2D1Brush,
+    ) {
+        let nr = Self::normalize_radii(w, h, radii);
+        if nr.iter().all(|&r| r <= 0.001) {
+            let r = rect_f(x, y, w, h);
+            unsafe { self.dc.FillRectangle(&r, brush) };
+        } else if let Some(u) = Self::uniform_radius(nr) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect_f(x, y, w, h),
+                radiusX: u,
+                radiusY: u,
+            };
+            unsafe { self.dc.FillRoundedRectangle(&rr, brush) };
+        } else if let Some(geom) = self.create_rounded_rect_geometry(x, y, w, h, nr) {
+            unsafe { self.dc.FillGeometry(&geom, brush, None::<&ID2D1Brush>) };
+        }
+    }
+
+    fn create_quad_geometry(&self, pts: [(f32, f32); 4]) -> Option<ID2D1Geometry> {
+        let path = unsafe { self.d2d_factory.CreatePathGeometry().ok()? };
+        let sink = unsafe { path.Open().ok()? };
+        unsafe {
+            sink.SetFillMode(D2D1_FILL_MODE_WINDING);
+            sink.BeginFigure(vec2!(pts[0].0, pts[0].1), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(vec2!(pts[1].0, pts[1].1));
+            sink.AddLine(vec2!(pts[2].0, pts[2].1));
+            sink.AddLine(vec2!(pts[3].0, pts[3].1));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close().ok()?;
+        }
+        Some(path.into())
+    }
+
+    fn combine_geometries(
+        &self,
+        a: &ID2D1Geometry,
+        b: &ID2D1Geometry,
+        mode: windows::Win32::Graphics::Direct2D::D2D1_COMBINE_MODE,
+    ) -> Option<ID2D1Geometry> {
+        let path = unsafe { self.d2d_factory.CreatePathGeometry().ok()? };
+        let sink = unsafe { path.Open().ok()? };
+        let simp: &ID2D1SimplifiedGeometrySink = &sink;
+        let combined = unsafe {
+            a.CombineWithGeometry(b, mode, None, D2D1_DEFAULT_FLATTENING_TOLERANCE, simp)
         };
-        let Ok(rr_geom) = (unsafe { self.d2d_factory.CreateRoundedRectangleGeometry(&rr) }) else {
+        let closed = unsafe { sink.Close() };
+        if combined.is_ok() && closed.is_ok() {
+            Some(path.into())
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_border_sides(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        widths: [f32; 4],
+        colors: [u32; 4],
+        radii: [f32; 4],
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let wt = widths[0].max(0.0).min(h);
+        let wr = widths[1].max(0.0).min(w);
+        let wb = widths[2].max(0.0).min(h);
+        let wl = widths[3].max(0.0).min(w);
+        let sw = [wt, wr, wb, wl];
+        let visible_colors: Vec<u32> = (0..4)
+            .filter(|&i| sw[i] > 0.0 && (colors[i] >> 24) != 0)
+            .map(|i| colors[i])
+            .collect();
+        if visible_colors.is_empty() {
+            return;
+        }
+        let nr = Self::normalize_radii(w, h, radii);
+        let Some(outer_geom) = self.create_rounded_rect_geometry(x, y, w, h, nr) else {
+            return;
+        };
+        let iw = (w - wl - wr).max(0.0);
+        let ih = (h - wt - wb).max(0.0);
+        let ring_geom: ID2D1Geometry = if iw > 0.0 && ih > 0.0 {
+            let inner_r = [
+                ((nr[0] - wl).max(0.0), (nr[0] - wt).max(0.0)),
+                ((nr[1] - wr).max(0.0), (nr[1] - wt).max(0.0)),
+                ((nr[2] - wr).max(0.0), (nr[2] - wb).max(0.0)),
+                ((nr[3] - wl).max(0.0), (nr[3] - wb).max(0.0)),
+            ];
+            let Some(inner_geom) =
+                self.create_elliptical_radii_geometry(x + wl, y + wt, iw, ih, inner_r)
+            else {
+                return;
+            };
+            let Some(combined) =
+                self.combine_geometries(&outer_geom, &inner_geom, D2D1_COMBINE_MODE_EXCLUDE)
+            else {
+                return;
+            };
+            combined
+        } else {
+            outer_geom
+        };
+
+        let first_col = visible_colors[0];
+        let uniform_col = visible_colors.iter().all(|&c| c == first_col);
+        if uniform_col {
+            let c = argb_to_d2d(first_col);
+            unsafe {
+                self.solid_brush.SetColor(&c);
+                self.dc
+                    .FillGeometry(&ring_geom, &self.solid_brush, None::<&ID2D1Brush>);
+            }
+            return;
+        }
+
+        let ox0 = x;
+        let oy0 = y;
+        let ox1 = x + w;
+        let oy1 = y + h;
+        let ix0 = x + wl.min(w * 0.5);
+        let iy0 = y + wt.min(h * 0.5);
+        let ix1 = (x + w - wr).max(ix0);
+        let iy1 = (y + h - wb).max(iy0);
+
+        let quads = [
+            // Top
+            [(ox0, oy0), (ox1, oy0), (ix1, iy0), (ix0, iy0)],
+            // Right
+            [(ox1, oy0), (ox1, oy1), (ix1, iy1), (ix1, iy0)],
+            // Bottom
+            [(ox1, oy1), (ox0, oy1), (ix0, iy1), (ix1, iy1)],
+            // Left
+            [(ox0, oy1), (ox0, oy0), (ix0, iy0), (ix0, iy1)],
+        ];
+        for i in 0..4 {
+            if sw[i] <= 0.0 || (colors[i] >> 24) == 0 {
+                continue;
+            }
+            let Some(quad) = self.create_quad_geometry(quads[i]) else {
+                continue;
+            };
+            let Some(side_geom) =
+                self.combine_geometries(&ring_geom, &quad, D2D1_COMBINE_MODE_INTERSECT)
+            else {
+                continue;
+            };
+            let c = argb_to_d2d(colors[i]);
+            unsafe {
+                self.solid_brush.SetColor(&c);
+                self.dc
+                    .FillGeometry(&side_geom, &self.solid_brush, None::<&ID2D1Brush>);
+            }
+        }
+    }
+
+    fn push_rounded_clip_layer(&self, x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> bool {
+        let Some(geom) = self.create_rounded_rect_geometry(x, y, w, h, radii) else {
             return false;
         };
-        let geom: ID2D1Geometry = rr_geom.into();
         let mut lp = D2D1_LAYER_PARAMETERS1 {
             contentBounds: rect_f(x, y, w, h),
             geometricMask: ManuallyDrop::new(Some(geom)),
@@ -1626,51 +1995,20 @@ impl SharedGpuContext {
         y: f32,
         w: f32,
         h: f32,
-        radius: f32,
+        radii: [f32; 4],
     ) -> bool {
         let Ok(outer_geom) = (unsafe { self.d2d_factory.CreateRectangleGeometry(&outer) }) else {
             return false;
         };
-        let inner_geom: ID2D1Geometry = if radius > 0.0 {
-            let r = radius.min(w * 0.5).min(h * 0.5);
-            let rr = D2D1_ROUNDED_RECT {
-                rect: rect_f(x, y, w, h),
-                radiusX: r,
-                radiusY: r,
-            };
-            let Ok(g) = (unsafe { self.d2d_factory.CreateRoundedRectangleGeometry(&rr) }) else {
-                return false;
-            };
-            g.into()
-        } else {
-            let r = rect_f(x, y, w, h);
-            let Ok(g) = (unsafe { self.d2d_factory.CreateRectangleGeometry(&r) }) else {
-                return false;
-            };
-            g.into()
-        };
-        let Ok(path) = (unsafe { self.d2d_factory.CreatePathGeometry() }) else {
+        let Some(inner_geom) = self.create_rounded_rect_geometry(x, y, w, h, radii) else {
             return false;
         };
-        let Ok(sink) = (unsafe { path.Open() }) else {
+        let outer_g: ID2D1Geometry = outer_geom.into();
+        let Some(mask) =
+            self.combine_geometries(&outer_g, &inner_geom, D2D1_COMBINE_MODE_EXCLUDE)
+        else {
             return false;
         };
-        let outer_g: &ID2D1Geometry = &outer_geom;
-        let simp: &ID2D1SimplifiedGeometrySink = &sink;
-        let combined = unsafe {
-            outer_g.CombineWithGeometry(
-                &inner_geom,
-                D2D1_COMBINE_MODE_EXCLUDE,
-                None,
-                D2D1_DEFAULT_FLATTENING_TOLERANCE,
-                simp,
-            )
-        };
-        let closed = unsafe { sink.Close() };
-        if combined.is_err() || closed.is_err() {
-            return false;
-        }
-        let mask: ID2D1Geometry = path.into();
         let mut lp = D2D1_LAYER_PARAMETERS1 {
             contentBounds: outer,
             geometricMask: ManuallyDrop::new(Some(mask)),
@@ -2062,13 +2400,14 @@ impl SharedGpuContext {
         self.frame_filter_bitmaps.push((bmp_w, bmp_h, offscreen_bmp));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_box_shadow(
         &self,
         x: f32,
         y: f32,
         w: f32,
         h: f32,
-        radius: f32,
+        radii: [f32; 4],
         offset_x: f32,
         offset_y: f32,
         blur: f32,
@@ -2079,6 +2418,8 @@ impl SharedGpuContext {
         if w <= 0.0 || h <= 0.0 || (color >> 24) == 0 {
             return;
         }
+        let nr = Self::normalize_radii(w, h, radii);
+        let any_radius = nr.iter().any(|&r| r > 0.001);
         let blur = blur.max(0.0);
         let target_alpha = ((color >> 24) & 0xFF) as f32 / 255.0;
         let r_ch = ((color >> 16) & 0xFF) as f32 / 255.0;
@@ -2092,9 +2433,9 @@ impl SharedGpuContext {
             else {
                 return;
             };
-            let border_g: &ID2D1Geometry = &border_geom;
-            let pushed_layer = if radius > 0.0 {
-                self.push_rounded_clip_layer(x, y, w, h, radius)
+            let border_g: ID2D1Geometry = border_geom.into();
+            let pushed_layer = if any_radius {
+                self.push_rounded_clip_layer(x, y, w, h, nr)
             } else {
                 false
             };
@@ -2109,22 +2450,15 @@ impl SharedGpuContext {
             let cut_y = y + offset_y + spread;
             let cut_w = (w - spread * 2.0).max(0.0);
             let cut_h = (h - spread * 2.0).max(0.0);
-            let cut_r = if radius > 0.0 {
-                (radius - spread).max(0.0)
-            } else {
-                0.0
-            };
+            let cut_r = nr.map(|r| if r > 0.0 { (r - spread).max(0.0) } else { 0.0 });
 
             let fill_outside_hole = |dist: f32, step_a: f32| {
                 let hole_l = cut_x + dist;
                 let hole_t = cut_y + dist;
                 let hole_w = (cut_w - dist * 2.0).max(0.0);
                 let hole_h = (cut_h - dist * 2.0).max(0.0);
-                let hole_r = if cut_r > 0.0 {
-                    (cut_r - dist).max(0.0).min(hole_w * 0.5).min(hole_h * 0.5)
-                } else {
-                    0.0
-                };
+                let hole_r = cut_r.map(|r| if r > 0.0 { (r - dist).max(0.0) } else { 0.0 });
+                let hole_norm = Self::normalize_radii(hole_w, hole_h, hole_r);
                 if hole_w <= 0.0 || hole_h <= 0.0 {
                     let c = D2D1_COLOR_F {
                         r: r_ch,
@@ -2138,7 +2472,7 @@ impl SharedGpuContext {
                     }
                     return;
                 }
-                if hole_r <= 0.0
+                if hole_norm.iter().all(|&r| r <= 0.001)
                     && hole_l <= x
                     && hole_t <= y
                     && hole_l + hole_w >= x + w
@@ -2146,42 +2480,14 @@ impl SharedGpuContext {
                 {
                     return;
                 }
-                let hole_geom: ID2D1Geometry = if hole_r > 0.0 {
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: rect_f(hole_l, hole_t, hole_w, hole_h),
-                        radiusX: hole_r,
-                        radiusY: hole_r,
-                    };
-                    let Ok(g) = (unsafe { self.d2d_factory.CreateRoundedRectangleGeometry(&rr) })
-                    else {
-                        return;
-                    };
-                    g.into()
-                } else {
-                    let hr = rect_f(hole_l, hole_t, hole_w, hole_h);
-                    let Ok(g) = (unsafe { self.d2d_factory.CreateRectangleGeometry(&hr) }) else {
-                        return;
-                    };
-                    g.into()
-                };
-                let Ok(path) = (unsafe { self.d2d_factory.CreatePathGeometry() }) else {
+                let Some(hole_geom) =
+                    self.create_rounded_rect_geometry(hole_l, hole_t, hole_w, hole_h, hole_norm)
+                else {
                     return;
                 };
-                let Ok(sink) = (unsafe { path.Open() }) else {
-                    return;
-                };
-                let simp: &ID2D1SimplifiedGeometrySink = &sink;
-                let combined = unsafe {
-                    border_g.CombineWithGeometry(
-                        &hole_geom,
-                        D2D1_COMBINE_MODE_EXCLUDE,
-                        None,
-                        D2D1_DEFAULT_FLATTENING_TOLERANCE,
-                        simp,
-                    )
-                };
-                let closed = unsafe { sink.Close() };
-                if combined.is_ok() && closed.is_ok() {
+                if let Some(path) =
+                    self.combine_geometries(&border_g, &hole_geom, D2D1_COMBINE_MODE_EXCLUDE)
+                {
                     let c = D2D1_COLOR_F {
                         r: r_ch,
                         g: g_ch,
@@ -2243,17 +2549,19 @@ impl SharedGpuContext {
             right: (left0 + base_w + d_max).max(x + w) + 1.0,
             bottom: (top0 + base_h + d_max).max(y + h) + 1.0,
         };
-        let excluded = self.push_excluded_border_box_layer(outer, x, y, w, h, radius);
-        let base_r = if radius > 0.0 {
-            if spread >= 0.0 {
-                radius + spread
+        let excluded = self.push_excluded_border_box_layer(outer, x, y, w, h, nr);
+        let base_r = nr.map(|r| {
+            if r > 0.0 {
+                if spread >= 0.0 {
+                    r + spread
+                } else {
+                    let ratio = (r / (-spread)).min(1.0);
+                    (r + spread * (1.0 - (1.0 - ratio).powi(3))).max(0.0)
+                }
             } else {
-                let ratio = (radius / (-spread)).min(1.0);
-                (radius + spread * (1.0 - (1.0 - ratio).powi(3))).max(0.0)
+                0.0
             }
-        } else {
-            0.0
-        };
+        });
 
         let fill_shadow_band = |expand: f32, step_a: f32| {
             let ew = base_w + expand * 2.0;
@@ -2261,13 +2569,13 @@ impl SharedGpuContext {
             if ew <= 0.0 || eh <= 0.0 {
                 return;
             }
-            let rx = if base_r > 0.0 {
-                (base_r + expand).max(0.0)
-            } else {
-                expand.max(0.0)
-            }
-            .min(ew * 0.5)
-            .min(eh * 0.5);
+            let er = base_r.map(|r| {
+                if r > 0.0 {
+                    (r + expand).max(0.0)
+                } else {
+                    expand.max(0.0)
+                }
+            });
             let c = D2D1_COLOR_F {
                 r: r_ch,
                 g: g_ch,
@@ -2276,28 +2584,9 @@ impl SharedGpuContext {
             };
             unsafe {
                 self.solid_brush.SetColor(&c);
-                if rx > 0.0 {
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: left0 - expand,
-                            top: top0 - expand,
-                            right: left0 + base_w + expand,
-                            bottom: top0 + base_h + expand,
-                        },
-                        radiusX: rx,
-                        radiusY: rx,
-                    };
-                    self.dc.FillRoundedRectangle(&rr, &self.solid_brush);
-                } else {
-                    let r = D2D_RECT_F {
-                        left: left0 - expand,
-                        top: top0 - expand,
-                        right: left0 + base_w + expand,
-                        bottom: top0 + base_h + expand,
-                    };
-                    self.dc.FillRectangle(&r, &self.solid_brush);
-                }
             }
+            let brush: &ID2D1Brush = &self.solid_brush;
+            self.fill_radii_rect(left0 - expand, top0 - expand, ew, eh, er, brush);
         };
 
         if blur <= 0.5 {
@@ -2329,7 +2618,13 @@ impl SharedGpuContext {
         }
     }
 
-    fn execute_commands(&mut self, cmds: &[DisplayCmd], depth: u32, base_mat: [f32; 6]) {
+    fn execute_commands(
+        &mut self,
+        cmds: &[DisplayCmd],
+        font_specs: &[TextFontSpec],
+        depth: u32,
+        base_mat: [f32; 6],
+    ) {
         if depth >= MAX_SUBLIST_DEPTH {
             return;
         }
@@ -2356,7 +2651,7 @@ impl SharedGpuContext {
                     y,
                     w,
                     h,
-                    radius,
+                    radii,
                     color,
                 } => {
                     if *w <= 0.0 || *h <= 0.0 || (*color >> 24) == 0 {
@@ -2365,76 +2660,101 @@ impl SharedGpuContext {
                     let c = argb_to_d2d(*color);
                     unsafe {
                         self.solid_brush.SetColor(&c);
-                        if *radius > 0.0 {
-                            let rad = radius.min(*w * 0.5).min(*h * 0.5);
-                            let rr = D2D1_ROUNDED_RECT {
-                                rect: rect_f(*x, *y, *w, *h),
-                                radiusX: rad,
-                                radiusY: rad,
-                            };
-                            self.dc.FillRoundedRectangle(&rr, &self.solid_brush);
-                        } else {
-                            let r = rect_f(*x, *y, *w, *h);
-                            self.dc.FillRectangle(&r, &self.solid_brush);
-                        }
                     }
+                    let brush: &ID2D1Brush = &self.solid_brush;
+                    self.fill_radii_rect(*x, *y, *w, *h, *radii, brush);
                 }
                 DisplayCmd::StrokeRoundedRect {
                     x,
                     y,
                     w,
                     h,
-                    radius,
+                    radii,
                     thickness,
                     color,
                 } => {
                     if *w <= 0.0 || *h <= 0.0 || *thickness <= 0.0 || (*color >> 24) == 0 {
                         continue;
                     }
-                    let c = argb_to_d2d(*color);
-                    unsafe {
-                        self.solid_brush.SetColor(&c);
-                        if *thickness * 2.0 >= *w || *thickness * 2.0 >= *h {
-                            let rad = radius.min(*w * 0.5).min(*h * 0.5);
-                            let rr = D2D1_ROUNDED_RECT {
-                                rect: rect_f(*x, *y, *w, *h),
-                                radiusX: rad,
-                                radiusY: rad,
-                            };
-                            self.dc.FillRoundedRectangle(&rr, &self.solid_brush);
-                        } else {
-                            let half = *thickness * 0.5;
-                            let inset_rect = D2D_RECT_F {
-                                left: *x + half,
-                                top: *y + half,
-                                right: *x + *w - half,
-                                bottom: *y + *h - half,
-                            };
-                            let rad = (*radius - half)
-                                .max(0.0)
-                                .min((*w - *thickness) * 0.5)
-                                .min((*h - *thickness) * 0.5);
-                            if rad > 0.0 {
+                    let nr = Self::normalize_radii(*w, *h, *radii);
+                    if let Some(u) = Self::uniform_radius(nr) {
+                        let c = argb_to_d2d(*color);
+                        unsafe {
+                            self.solid_brush.SetColor(&c);
+                            if *thickness * 2.0 >= *w || *thickness * 2.0 >= *h {
                                 let rr = D2D1_ROUNDED_RECT {
-                                    rect: inset_rect,
-                                    radiusX: rad,
-                                    radiusY: rad,
+                                    rect: rect_f(*x, *y, *w, *h),
+                                    radiusX: u,
+                                    radiusY: u,
                                 };
-                                self.dc.DrawRoundedRectangle(
-                                    &rr,
-                                    &self.solid_brush,
-                                    *thickness,
-                                    None::<&ID2D1StrokeStyle>,
-                                );
+                                self.dc.FillRoundedRectangle(&rr, &self.solid_brush);
                             } else {
-                                self.dc.DrawRectangle(
-                                    &inset_rect,
-                                    &self.solid_brush,
-                                    *thickness,
-                                    None::<&ID2D1StrokeStyle>,
-                                );
+                                let half = *thickness * 0.5;
+                                let inset_rect = D2D_RECT_F {
+                                    left: *x + half,
+                                    top: *y + half,
+                                    right: *x + *w - half,
+                                    bottom: *y + *h - half,
+                                };
+                                let rad = (u - half)
+                                    .max(0.0)
+                                    .min((*w - *thickness) * 0.5)
+                                    .min((*h - *thickness) * 0.5);
+                                if rad > 0.0 {
+                                    let rr = D2D1_ROUNDED_RECT {
+                                        rect: inset_rect,
+                                        radiusX: rad,
+                                        radiusY: rad,
+                                    };
+                                    self.dc.DrawRoundedRectangle(
+                                        &rr,
+                                        &self.solid_brush,
+                                        *thickness,
+                                        None::<&ID2D1StrokeStyle>,
+                                    );
+                                } else {
+                                    self.dc.DrawRectangle(
+                                        &inset_rect,
+                                        &self.solid_brush,
+                                        *thickness,
+                                        None::<&ID2D1StrokeStyle>,
+                                    );
+                                }
                             }
                         }
+                    } else {
+                        self.draw_border_sides(*x, *y, *w, *h, [*thickness; 4], [*color; 4], nr);
+                    }
+                }
+                DisplayCmd::StrokeBorderSides {
+                    x,
+                    y,
+                    w,
+                    h,
+                    widths,
+                    colors,
+                    radii,
+                } => {
+                    self.draw_border_sides(*x, *y, *w, *h, *widths, *colors, *radii);
+                }
+                DisplayCmd::PunchVideoHole { x, y, w, h, radii } => {
+                    if *w <= 0.0 || *h <= 0.0 {
+                        continue;
+                    }
+                    let transparent = D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    };
+                    unsafe {
+                        self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+                        self.solid_brush.SetColor(&transparent);
+                    }
+                    let brush: &ID2D1Brush = &self.solid_brush;
+                    self.fill_radii_rect(*x, *y, *w, *h, *radii, brush);
+                    unsafe {
+                        self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
                     }
                 }
                 DisplayCmd::LinearGradient {
@@ -2442,7 +2762,7 @@ impl SharedGpuContext {
                     y,
                     w,
                     h,
-                    radius,
+                    radii,
                     angle_deg,
                     stops,
                 } => {
@@ -2478,27 +2798,15 @@ impl SharedGpuContext {
                     else {
                         continue;
                     };
-                    unsafe {
-                        if *radius > 0.0 {
-                            let rad = radius.min(*w * 0.5).min(*h * 0.5);
-                            let rr = D2D1_ROUNDED_RECT {
-                                rect: rect_f(*x, *y, *w, *h),
-                                radiusX: rad,
-                                radiusY: rad,
-                            };
-                            self.dc.FillRoundedRectangle(&rr, &brush);
-                        } else {
-                            let r = rect_f(*x, *y, *w, *h);
-                            self.dc.FillRectangle(&r, &brush);
-                        }
-                    }
+                    let b: &ID2D1Brush = &brush;
+                    self.fill_radii_rect(*x, *y, *w, *h, *radii, b);
                 }
                 DisplayCmd::RadialGradient {
                     x,
                     y,
                     w,
                     h,
-                    radius,
+                    radii,
                     stops,
                 } => {
                     if *w <= 0.0 || *h <= 0.0 || stops.is_empty() {
@@ -2529,27 +2837,15 @@ impl SharedGpuContext {
                     else {
                         continue;
                     };
-                    unsafe {
-                        if *radius > 0.0 {
-                            let rad = radius.min(*w * 0.5).min(*h * 0.5);
-                            let rr = D2D1_ROUNDED_RECT {
-                                rect: rect_f(*x, *y, *w, *h),
-                                radiusX: rad,
-                                radiusY: rad,
-                            };
-                            self.dc.FillRoundedRectangle(&rr, &brush);
-                        } else {
-                            let r = rect_f(*x, *y, *w, *h);
-                            self.dc.FillRectangle(&r, &brush);
-                        }
-                    }
+                    let b: &ID2D1Brush = &brush;
+                    self.fill_radii_rect(*x, *y, *w, *h, *radii, b);
                 }
                 DisplayCmd::BoxShadow {
                     x,
                     y,
                     w,
                     h,
-                    radius,
+                    radii,
                     offset_x,
                     offset_y,
                     blur,
@@ -2558,7 +2854,7 @@ impl SharedGpuContext {
                     inset,
                 } => {
                     self.draw_box_shadow(
-                        *x, *y, *w, *h, *radius, *offset_x, *offset_y, *blur, *spread, *color,
+                        *x, *y, *w, *h, *radii, *offset_x, *offset_y, *blur, *spread, *color,
                         *inset,
                     );
                 }
@@ -2568,7 +2864,7 @@ impl SharedGpuContext {
                     y,
                     w,
                     h,
-                    radius,
+                    radii,
                 } => {
                     if *w <= 0.0 || *h <= 0.0 || image.w == 0 || image.h == 0 {
                         continue;
@@ -2613,7 +2909,8 @@ impl SharedGpuContext {
                         b
                     };
                     let dst = rect_f(*x, *y, *w, *h);
-                    let clipped = *radius > 0.0 && self.push_rounded_clip_layer(*x, *y, *w, *h, *radius);
+                    let clipped = radii.iter().any(|&r| r > 0.001)
+                        && self.push_rounded_clip_layer(*x, *y, *w, *h, *radii);
                     unsafe {
                         self.dc.DrawBitmap(
                             &bmp,
@@ -2733,7 +3030,7 @@ impl SharedGpuContext {
                     w,
                     h,
                     color,
-                    font,
+                    font_id,
                     align,
                     wrap,
                     ellipsis,
@@ -2742,6 +3039,9 @@ impl SharedGpuContext {
                     if text.is_empty() || (*color >> 24) == 0 {
                         continue;
                     }
+                    let Some(font) = font_specs.get(*font_id as usize) else {
+                        continue;
+                    };
                     let Some(fmt) = self.resolve_text_format(font) else {
                         continue;
                     };
@@ -2752,7 +3052,7 @@ impl SharedGpuContext {
                     let max_w = if *w > 0.0 { *w } else { 1_000_000.0 };
                     let max_h = if *h > 0.0 { *h } else { 1_000_000.0 };
                     let Ok(layout) = (unsafe {
-                        self.dwrite.CreateTextLayout(&utf16, &fmt, max_w, max_h)
+                        self.dw.dwrite.CreateTextLayout(&utf16, &fmt, max_w, max_h)
                     }) else {
                         continue;
                     };
@@ -2786,7 +3086,7 @@ impl SharedGpuContext {
                             let _ = layout.SetStrikethrough(true, range);
                         }
                         if *ellipsis {
-                            if let Ok(sign) = self.dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                            if let Ok(sign) = self.dw.dwrite.CreateEllipsisTrimmingSign(&fmt) {
                                 let trim = DWRITE_TRIMMING {
                                     granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
                                     delimiter: 0,
@@ -2824,12 +3124,12 @@ impl SharedGpuContext {
                     y,
                     w,
                     h,
-                    radius,
+                    radii,
                 } => {
-                    if *radius > 0.0
+                    if radii.iter().any(|&r| r > 0.001)
                         && *w > 0.0
                         && *h > 0.0
-                        && self.push_rounded_clip_layer(*x, *y, *w, *h, *radius)
+                        && self.push_rounded_clip_layer(*x, *y, *w, *h, *radii)
                     {
                         scope_stack.push(ScopeKind::ClipRoundLayer);
                     } else {
@@ -2985,7 +3285,7 @@ impl SharedGpuContext {
                     y,
                     w,
                     h,
-                    radius,
+                    radii,
                     scale_x,
                     scale_y,
                     list,
@@ -2993,8 +3293,8 @@ impl SharedGpuContext {
                     if *w <= 0.0 || *h <= 0.0 || *scale_x == 0.0 || *scale_y == 0.0 {
                         continue;
                     }
-                    let pushed_layer = if *radius > 0.0 {
-                        self.push_rounded_clip_layer(*x, *y, *w, *h, *radius)
+                    let pushed_layer = if radii.iter().any(|&r| r > 0.001) {
+                        self.push_rounded_clip_layer(*x, *y, *w, *h, *radii)
                     } else {
                         false
                     };
@@ -3017,7 +3317,7 @@ impl SharedGpuContext {
                     let sub_mat = mul_affine(sub_local, cur_mat);
                     let m = mat3x2!(sub_mat);
                     unsafe { self.dc.SetTransform(&m) };
-                    self.execute_commands(&list.cmds, depth + 1, sub_mat);
+                    self.execute_commands(&list.cmds, &list.font_specs, depth + 1, sub_mat);
                     let restore = mat3x2!(cur_mat);
                     unsafe {
                         self.dc.SetTransform(&restore);
@@ -3062,6 +3362,7 @@ impl SharedGpuContext {
 
 thread_local! {
     static GPU_CTX: RefCell<Option<SharedGpuContext>> = const { RefCell::new(None) };
+    static DWRITE_MEASURE_TLS: RefCell<Option<DWriteState>> = const { RefCell::new(None) };
 }
 
 fn reset_gpu_tls_on_loss() {
@@ -3076,6 +3377,11 @@ fn reset_gpu_tls_on_loss() {
 #[allow(dead_code)]
 pub fn shutdown_gpu_tls() {
     let _ = GPU_CTX.try_with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = None;
+        }
+    });
+    let _ = DWRITE_MEASURE_TLS.try_with(|slot| {
         if let Ok(mut guard) = slot.try_borrow_mut() {
             *guard = None;
         }
@@ -3097,7 +3403,7 @@ pub fn trim_gpu_caches(clear_bitmaps: bool) {
             ctx.image_bitmaps.clear();
             ctx.pbgra_bitmaps.clear();
             ctx.svg_bitmaps.clear();
-            ctx.text_formats.clear();
+            ctx.dw.text_formats.clear();
             ctx.filter_bitmap_pool.clear();
             for (dc, _) in ctx.filter_dc_pool.drain(..) {
                 unsafe {
@@ -3111,6 +3417,16 @@ pub fn trim_gpu_caches(clear_bitmaps: bool) {
             }
         }
     });
+    if clear_bitmaps {
+        let _ = DWRITE_MEASURE_TLS.try_with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                if let Some(dw) = guard.as_mut() {
+                    dw.text_formats.clear();
+                }
+            }
+        });
+        crate::web::os_d2d::trim_d2d_shared();
+    }
 }
 
 #[allow(dead_code)]
@@ -3153,7 +3469,7 @@ fn create_swap_chain_target_bitmap(
     let props = D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
         },
         dpiX: 96.0,
         dpiY: 96.0,
@@ -3165,9 +3481,12 @@ fn create_swap_chain_target_bitmap(
 
 struct SurfaceResources {
     device_gen: u64,
+    visual_gen: u64,
     swap_chain: IDXGISwapChain1,
     dcomp_target: IDCompositionTarget,
-    dcomp_visual: IDCompositionVisual,
+    root_visual: IDCompositionVisual,
+    video_layer_visual: IDCompositionVisual,
+    page_visual: IDCompositionVisual,
     target_bitmap: Option<ID2D1Bitmap1>,
 }
 
@@ -3208,6 +3527,10 @@ impl GpuSurface {
         })
     }
 
+    pub fn visual_gen(&self) -> u64 {
+        self.res.as_ref().map_or(0, |r| r.visual_gen)
+    }
+
     fn create_resources(hwnd: HWND, width: u32, height: u32) -> Option<SurfaceResources> {
         GPU_CTX.with(|slot| {
             let mut guard = slot.borrow_mut();
@@ -3230,7 +3553,7 @@ impl GpuSurface {
                 BufferCount: 2,
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 Flags: 0,
             };
             let swap_chain = unsafe {
@@ -3238,20 +3561,31 @@ impl GpuSurface {
                     .CreateSwapChainForComposition(&ctx.d3d_device, &desc, None::<&IDXGIOutput>)
                     .ok()?
             };
-            // `topmost = false` keeps MFPlay child `<video>` HWNDs visible above the page visual.
+            // Layer order: video_layer_visual sits below page_visual; PunchVideoHole reveals video underneath CSS overlays.
             let dcomp_target = unsafe { dcomp.CreateTargetForHwnd(hwnd, false).ok()? };
-            let dcomp_visual = unsafe { dcomp.CreateVisual().ok()? };
+            let root_visual = unsafe { dcomp.CreateVisual().ok()? };
+            let video_layer_visual = unsafe { dcomp.CreateVisual().ok()? };
+            let page_visual = unsafe { dcomp.CreateVisual().ok()? };
             unsafe {
-                dcomp_visual.SetContent(&swap_chain).ok()?;
-                dcomp_target.SetRoot(&dcomp_visual).ok()?;
+                page_visual.SetContent(&swap_chain).ok()?;
+                root_visual
+                    .AddVisual(&video_layer_visual, false, None::<&IDCompositionVisual>)
+                    .ok()?;
+                root_visual
+                    .AddVisual(&page_visual, true, Some(&video_layer_visual))
+                    .ok()?;
+                dcomp_target.SetRoot(&root_visual).ok()?;
                 dcomp.Commit().ok()?;
             }
             let target_bitmap = create_swap_chain_target_bitmap(&ctx.dc, &swap_chain).ok()?;
             Some(SurfaceResources {
                 device_gen: ctx.generation,
+                visual_gen: VISUAL_GEN.fetch_add(1, Ordering::Relaxed),
                 swap_chain,
                 dcomp_target,
-                dcomp_visual,
+                root_visual,
+                video_layer_visual,
+                page_visual,
                 target_bitmap: Some(target_bitmap),
             })
         })
@@ -3261,7 +3595,9 @@ impl GpuSurface {
         if let Some(mut res) = self.res.take() {
             res.target_bitmap = None;
             unsafe {
-                let _ = res.dcomp_visual.SetContent(None::<&IUnknown>);
+                let _ = res.video_layer_visual.RemoveAllVisuals();
+                let _ = res.page_visual.SetContent(None::<&IUnknown>);
+                let _ = res.root_visual.RemoveAllVisuals();
                 let _ = res.dcomp_target.SetRoot(None::<&IDCompositionVisual>);
             }
             drop(res);
@@ -3282,7 +3618,7 @@ impl GpuSurface {
             return false;
         };
         if unsafe {
-            res.dcomp_visual
+            res.video_layer_visual
                 .AddVisual(visual, true, None::<&IDCompositionVisual>)
         }
         .is_err()
@@ -3296,7 +3632,7 @@ impl GpuSurface {
         let Some(res) = self.res.as_ref() else {
             return false;
         };
-        if unsafe { res.dcomp_visual.RemoveVisual(visual) }.is_err() {
+        if unsafe { res.video_layer_visual.RemoveVisual(visual) }.is_err() {
             return false;
         }
         self.commit_dcomp()
@@ -3421,10 +3757,11 @@ impl GpuSurface {
                     ctx.dc.BeginDraw();
                     let id_mat = mat3x2!(IDENTITY_MAT);
                     ctx.dc.SetTransform(&id_mat);
-                    let clear = argb_to_d2d(list.clear_color);
+                    let opaque_clear = 0xFF00_0000 | (list.clear_color & 0x00FF_FFFF);
+                    let clear = argb_to_d2d(opaque_clear);
                     ctx.dc.Clear(Some(&clear));
                 }
-                ctx.execute_commands(&list.cmds, 0, IDENTITY_MAT);
+                ctx.execute_commands(&list.cmds, &list.font_specs, 0, IDENTITY_MAT);
                 let end_res = unsafe { ctx.dc.EndDraw(None, None) };
                 unsafe { ctx.dc.SetTarget(None::<&ID2D1Image>) };
                 ctx.frame_svgs.clear();
@@ -3559,7 +3896,7 @@ pub fn render_display_list_to_pbgra(
                 let clear = argb_to_d2d(list.clear_color);
                 ctx.dc.Clear(Some(&clear));
             }
-            ctx.execute_commands(&list.cmds, 0, IDENTITY_MAT);
+            ctx.execute_commands(&list.cmds, &list.font_specs, 0, IDENTITY_MAT);
             let end_res = unsafe { ctx.dc.EndDraw(None, None) };
             unsafe { ctx.dc.SetTarget(None::<&ID2D1Image>) };
             ctx.frame_svgs.clear();
@@ -3649,20 +3986,20 @@ pub fn measure_text_dwrite(
         return None;
     }
 
-    GPU_CTX.with(|slot| {
+    DWRITE_MEASURE_TLS.with(|slot| {
         let mut guard = slot.borrow_mut();
         if guard.is_none() {
-            *guard = SharedGpuContext::create();
+            *guard = DWriteState::create();
         }
-        let ctx = guard.as_mut()?;
-        ctx.sync_webfonts(webfonts);
-        let fmt = ctx.resolve_text_format(font)?;
+        let dw = guard.as_mut()?;
+        dw.sync_webfonts(webfonts);
+        let fmt = dw.resolve_text_format(font)?;
         let (layout_w, wrapping) = match max_w {
             Some(mw) if mw.is_finite() && mw > 0.0 => (mw, DWRITE_WORD_WRAPPING_WRAP),
             _ => (1_000_000.0, DWRITE_WORD_WRAPPING_NO_WRAP),
         };
         let layout = unsafe {
-            ctx.dwrite
+            dw.dwrite
                 .CreateTextLayout(&utf16, &fmt, layout_w, 1_000_000.0)
                 .ok()?
         };
@@ -3718,6 +4055,7 @@ mod tests {
             width: 24,
             height: 24,
             clear_color: 0xFF00_4080,
+            font_specs: Vec::new(),
             cmds: vec![DisplayCmd::FillRect {
                 x: 4.0,
                 y: 4.0,
@@ -3734,6 +4072,7 @@ mod tests {
             width: 256,
             height: 256,
             clear_color: 0xFF10_1010,
+            font_specs: vec![text_font],
             cmds: vec![
                 // Solid rect (red)
                 DisplayCmd::FillRect {
@@ -3749,7 +4088,7 @@ mod tests {
                     y: 4.0,
                     w: 26.0,
                     h: 26.0,
-                    radius: 8.0,
+                    radii: [8.0; 4],
                     color: 0xFF00_FF00,
                 },
                 // Stroked rounded ring (blue)
@@ -3758,7 +4097,7 @@ mod tests {
                     y: 34.0,
                     w: 56.0,
                     h: 26.0,
-                    radius: 6.0,
+                    radii: [6.0; 4],
                     thickness: 4.0,
                     color: 0xFF00_00FF,
                 },
@@ -3768,7 +4107,7 @@ mod tests {
                     y: 4.0,
                     w: 60.0,
                     h: 24.0,
-                    radius: 0.0,
+                    radii: [0.0; 4],
                     angle_deg: 90.0,
                     stops: vec![(0.0, 0xFFFF_0000), (1.0, 0xFF00_00FF)],
                 },
@@ -3778,7 +4117,7 @@ mod tests {
                     y: 34.0,
                     w: 60.0,
                     h: 26.0,
-                    radius: 4.0,
+                    radii: [4.0; 4],
                     stops: vec![(0.0, 0xFFFF_FFFF), (1.0, 0xFF00_0000)],
                 },
                 // Outset box shadow on white backing
@@ -3794,7 +4133,7 @@ mod tests {
                     y: 8.0,
                     w: 20.0,
                     h: 16.0,
-                    radius: 4.0,
+                    radii: [4.0; 4],
                     offset_x: 6.0,
                     offset_y: 4.0,
                     blur: 6.0,
@@ -3809,7 +4148,7 @@ mod tests {
                     y: 36.0,
                     w: 24.0,
                     h: 24.0,
-                    radius: 0.0,
+                    radii: [0.0; 4],
                 },
                 DisplayCmd::DrawPbgra {
                     cache_key: Some(42),
@@ -3845,7 +4184,7 @@ mod tests {
                     w: 236.0,
                     h: 40.0,
                     color: 0xFF00_0000,
-                    font: text_font,
+                    font_id: 0,
                     align: TextAlign::Left,
                     wrap: false,
                     ellipsis: false,
@@ -3907,7 +4246,7 @@ mod tests {
                     y: 140.0,
                     w: 48.0,
                     h: 48.0,
-                    radius: 6.0,
+                    radii: [6.0; 4],
                     scale_x: 2.0,
                     scale_y: 2.0,
                     list: child_list,
@@ -4126,6 +4465,7 @@ mod tests {
             width: 32,
             height: 16,
             clear_color: 0xFF00_0000,
+            font_specs: Vec::new(),
             cmds,
         };
         let (w, h, pixels) =
@@ -4166,13 +4506,14 @@ mod tests {
             width: 160,
             height: 120,
             clear_color: 0xFFFF_FFFF,
+            font_specs: Vec::new(),
             cmds: vec![
                 DisplayCmd::BoxShadow {
                     x: 30.0,
                     y: 30.0,
                     w: 40.0,
                     h: 40.0,
-                    radius: 0.0,
+                    radii: [0.0; 4],
                     offset_x: 0.0,
                     offset_y: 0.0,
                     blur: 12.0,
@@ -4186,7 +4527,7 @@ mod tests {
                     y: 30.0,
                     w: 32.0,
                     h: 32.0,
-                    radius: 4.0,
+                    radii: [4.0; 4],
                     offset_x: 0.0,
                     offset_y: 0.0,
                     blur: 8.0,
@@ -4302,6 +4643,7 @@ mod tests {
             width: 192,
             height: 64,
             clear_color: 0xFF00_0000,
+            font_specs: Vec::new(),
             cmds: vec![
                 // 1) Invert(1.0) on red square -> cyan
                 DisplayCmd::PushFilter {
@@ -4453,5 +4795,61 @@ mod tests {
             !cleaned.contains(r#"viewBox="0 0 24 24" style="#),
             "empty style attribute on root svg must be removed: {cleaned}"
         );
+    }
+
+    #[test]
+    fn phase10_punch_hole_asymmetric_border_and_dwrite_only_tls() {
+        assert_eq!(MAX_FILTER_POOL_BYTES, 12 * 1024 * 1024);
+
+        let gpu_created = std::thread::spawn(|| {
+            let f = base_font(14.0, 400);
+            let res = measure_text_dwrite("DWrite TLS check", &f, None, None);
+            assert!(res.is_some());
+            let created = GPU_CTX.with(|slot| slot.borrow().is_some());
+            shutdown_gpu_tls();
+            created
+        })
+        .join()
+        .expect("worker thread");
+        assert!(!gpu_created, "measure_text_dwrite must not create D3D/D2D/DComp GPU_CTX");
+
+        let list = DisplayList {
+            width: 160,
+            height: 80,
+            clear_color: 0xFFFF_FFFF,
+            font_specs: Vec::new(),
+            cmds: vec![
+                DisplayCmd::PunchVideoHole {
+                    x: 10.0,
+                    y: 10.0,
+                    w: 60.0,
+                    h: 60.0,
+                    radii: [12.0, 0.0, 0.0, 12.0],
+                },
+                DisplayCmd::StrokeBorderSides {
+                    x: 80.0,
+                    y: 10.0,
+                    w: 60.0,
+                    h: 60.0,
+                    widths: [4.0, 0.0, 4.0, 4.0],
+                    colors: [0xFFFF_0000, 0x0000_0000, 0xFFFF_0000, 0xFFFF_0000],
+                    radii: [20.0, 0.0, 0.0, 20.0],
+                },
+            ],
+        };
+        let (w, h, px) = render_display_list_to_pbgra(&list, None).expect("phase10 render");
+        assert_eq!((w, h), (160, 80));
+
+        let (_, _, _, hole_a) = px_bgra(&px, w, 40, 40);
+        assert_eq!(hole_a, 0, "PunchVideoHole center must be transparent");
+        let (_, _, cr, ca) = px_bgra(&px, w, 10, 10);
+        assert!(ca == 255 && cr >= 250, "corner outside rounded hole must stay opaque white: r={cr}, a={ca}");
+
+        let (_, _, lr, la) = px_bgra(&px, w, 82, 40);
+        assert!(la == 255 && lr >= 240, "left border must be red: r={lr}, a={la}");
+        let (rb, rg, rr, ra) = px_bgra(&px, w, 138, 40);
+        assert!(ra == 255 && rr >= 250 && rg >= 250 && rb >= 250, "missing right border must stay white: ({rr},{rg},{rb},{ra})");
+        let (tlb, tlg, tlr, _) = px_bgra(&px, w, 80, 10);
+        assert!(tlr >= 250 && tlg >= 250 && tlb >= 250, "outer TL rounded corner must stay white");
     }
 }

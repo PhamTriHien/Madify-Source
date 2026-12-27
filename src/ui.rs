@@ -296,15 +296,22 @@ impl App {
         let cy = (r.top + r.bottom) / 2;
         let d = self.s(20);
         let ir = rect(r.left + (r.right - r.left - d) / 2, cy - d / 2, d, d);
-        match self.ext_icon(i) {
-            Some(m) => c.image_round(m, &ir, self.s(5)),
-            None => c.text("\u{EA86}", &r, &self.fonts.icon, if on { k.text } else { k.dim }, CENTER),
+        let tid = self.tabs.get(self.active).map(|t| t.id);
+        let action_on = on
+            && (!self.ext_synced
+                || self
+                    .env
+                    .as_ref()
+                    .zip(self.exts.get(i))
+                    .map_or(true, |(env, ext)| env.ext.ext_action_enabled(&ext.id, tid)));
+        let icon_r = self.s(5);
+        match self.resolve_ext_icon(i, tid, d.max(1) as u32) {
+            Some(m) => c.image_round(m, &ir, icon_r),
+            None => c.text("\u{EA86}", &r, &self.fonts.icon, if action_on { k.text } else { k.dim }, CENTER),
         }
-        // Ekstensi yang dimatikan tampil redup.
-        if !on {
-            c.round(&ir, self.s(5), 0x9e << 24 | (k.bar & 0xffffff));
+        if !action_on {
+            c.round(&ir, icon_r, 0x9e << 24 | (k.bar & 0xffffff));
         } else if let Some(ext) = self.exts.get(i) {
-            let tid = self.tabs.get(self.active).map(|t| t.id);
             if let Some((badge, col, txt_col)) = crate::engine::ext_badge(&ext.id, tid) {
                 let short: String = badge.chars().take(4).collect();
                 let bw = self.s(14).max(c.text_width(&short, &self.fonts.small) + self.s(6));

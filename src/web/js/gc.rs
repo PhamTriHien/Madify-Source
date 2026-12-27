@@ -7,6 +7,9 @@ use super::shape::{
 use super::value::{AtomId, GcRef, ShapeId, StringInterner, Value};
 use std::collections::{HashMap, HashSet};
 
+pub const OBJ_FLAG_IS_PROTO: u32 = 1 << 11;
+pub const OBJ_FLAG_IS_ARGUMENTS: u32 = 1 << 12;
+
 const INITIAL_GC_THRESHOLD: usize = 1024;
 const INITIAL_GC_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PROTO_HOPS: usize = 64;
@@ -324,16 +327,118 @@ impl GcWeakMap {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct WellKnownAtoms {
+    pub empty: AtomId,
+    pub length: AtomId,
+    pub prototype: AtomId,
+    pub constructor: AtomId,
+    pub name: AtomId,
+    pub size: AtomId,
+    pub push: AtomId,
+    pub pop: AtomId,
+    pub slice: AtomId,
+    pub index_of: AtomId,
+    pub includes: AtomId,
+    pub join: AtomId,
+    pub shift: AtomId,
+    pub unshift: AtomId,
+    pub for_each: AtomId,
+    pub map: AtomId,
+    pub filter: AtomId,
+    pub substring: AtomId,
+    pub starts_with: AtomId,
+    pub ends_with: AtomId,
+    pub char_code_at: AtomId,
+    pub char_at: AtomId,
+    pub split: AtomId,
+    pub trim: AtomId,
+    pub to_lower_case: AtomId,
+    pub call: AtomId,
+    pub apply: AtomId,
+    pub proto: AtomId,
+    pub to_string: AtomId,
+    pub value_of: AtomId,
+    pub typeof_undefined: AtomId,
+    pub typeof_object: AtomId,
+    pub typeof_boolean: AtomId,
+    pub typeof_number: AtomId,
+    pub typeof_string: AtomId,
+    pub typeof_function: AtomId,
+    pub typeof_symbol: AtomId,
+    pub typeof_bigint: AtomId,
+}
+
+impl WellKnownAtoms {
+    fn intern_all(interner: &mut StringInterner) -> Self {
+        Self {
+            empty: interner.intern(""),
+            length: interner.intern("length"),
+            prototype: interner.intern("prototype"),
+            constructor: interner.intern("constructor"),
+            name: interner.intern("name"),
+            size: interner.intern("size"),
+            push: interner.intern("push"),
+            pop: interner.intern("pop"),
+            slice: interner.intern("slice"),
+            index_of: interner.intern("indexOf"),
+            includes: interner.intern("includes"),
+            join: interner.intern("join"),
+            shift: interner.intern("shift"),
+            unshift: interner.intern("unshift"),
+            for_each: interner.intern("forEach"),
+            map: interner.intern("map"),
+            filter: interner.intern("filter"),
+            substring: interner.intern("substring"),
+            starts_with: interner.intern("startsWith"),
+            ends_with: interner.intern("endsWith"),
+            char_code_at: interner.intern("charCodeAt"),
+            char_at: interner.intern("charAt"),
+            split: interner.intern("split"),
+            trim: interner.intern("trim"),
+            to_lower_case: interner.intern("toLowerCase"),
+            call: interner.intern("call"),
+            apply: interner.intern("apply"),
+            proto: interner.intern("__proto__"),
+            to_string: interner.intern("toString"),
+            value_of: interner.intern("valueOf"),
+            typeof_undefined: interner.intern("undefined"),
+            typeof_object: interner.intern("object"),
+            typeof_boolean: interner.intern("boolean"),
+            typeof_number: interner.intern("number"),
+            typeof_string: interner.intern("string"),
+            typeof_function: interner.intern("function"),
+            typeof_symbol: interner.intern("symbol"),
+            typeof_bigint: interner.intern("bigint"),
+        }
+    }
+
+    #[inline]
+    pub fn typeof_atom(&self, s: &str) -> Option<AtomId> {
+        Some(match s {
+            "undefined" => self.typeof_undefined,
+            "object" => self.typeof_object,
+            "boolean" => self.typeof_boolean,
+            "number" => self.typeof_number,
+            "string" => self.typeof_string,
+            "function" => self.typeof_function,
+            "symbol" => self.typeof_symbol,
+            "bigint" => self.typeof_bigint,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum GcKind {
     String(Box<str>),
-    Object(GcObject),
+    Object(Box<GcObject>),
     Array(Vec<Value>),
-    Closure(GcClosure),
+    Closure(Box<GcClosure>),
     Upvalue(GcUpvalue),
-    Map(GcMap),
-    Set(GcSet),
-    WeakMap(GcWeakMap),
+    Map(Box<GcMap>),
+    Set(Box<GcSet>),
+    WeakMap(Box<GcWeakMap>),
     HostBridge(u32),
 }
 
@@ -357,10 +462,11 @@ struct GcCell {
 pub struct GcHeap {
     pub shapes: ShapeTable,
     pub interner: StringInterner,
+    pub atoms: WellKnownAtoms,
     slots: Vec<Option<GcCell>>,
     free_list: Vec<u32>,
     roots: Vec<GcRef>,
-    proto_objects: HashSet<GcRef>,
+    last_collect_dropped_proto: bool,
     live_objects: usize,
     next_gc_threshold: usize,
     string_bytes: usize,
@@ -378,13 +484,16 @@ impl Default for GcHeap {
 
 impl GcHeap {
     pub fn new() -> Self {
+        let mut interner = StringInterner::new();
+        let atoms = WellKnownAtoms::intern_all(&mut interner);
         Self {
             shapes: ShapeTable::new(),
-            interner: StringInterner::new(),
+            interner,
+            atoms,
             slots: Vec::new(),
             free_list: Vec::new(),
             roots: Vec::new(),
-            proto_objects: HashSet::new(),
+            last_collect_dropped_proto: false,
             live_objects: 0,
             next_gc_threshold: INITIAL_GC_THRESHOLD,
             string_bytes: 0,
@@ -396,18 +505,18 @@ impl GcHeap {
     }
 
     pub fn alloc(&mut self, kind: GcKind) -> GcRef {
-        match &kind {
+        let mark_proto = match &kind {
             GcKind::String(s) => {
                 self.string_bytes = self.string_bytes.saturating_add(s.len());
+                None
             }
-            GcKind::Object(obj) => {
-                if let Some(proto) = obj.proto {
-                    if proto != GcRef::INVALID {
-                        self.proto_objects.insert(proto);
-                    }
-                }
+            GcKind::Object(obj) => obj.proto.filter(|&p| p != GcRef::INVALID),
+            _ => None,
+        };
+        if let Some(proto) = mark_proto {
+            if let Some(proto_obj) = self.get_object_mut(proto) {
+                proto_obj.flags |= OBJ_FLAG_IS_PROTO;
             }
-            _ => {}
         }
         let cell = GcCell {
             kind,
@@ -433,7 +542,7 @@ impl GcHeap {
 
     #[inline]
     pub fn alloc_object(&mut self, proto: Option<GcRef>) -> GcRef {
-        self.alloc(GcKind::Object(GcObject::new(proto)))
+        self.alloc(GcKind::Object(Box::new(GcObject::new(proto))))
     }
 
     #[inline]
@@ -447,8 +556,13 @@ impl GcHeap {
     }
 
     #[inline]
+    pub fn alloc_string_boxed(&mut self, s: Box<str>) -> GcRef {
+        self.alloc(GcKind::String(s))
+    }
+
+    #[inline]
     pub fn alloc_closure(&mut self, closure: GcClosure) -> GcRef {
-        self.alloc(GcKind::Closure(closure))
+        self.alloc(GcKind::Closure(Box::new(closure)))
     }
 
     #[inline]
@@ -458,17 +572,17 @@ impl GcHeap {
 
     #[inline]
     pub fn alloc_map(&mut self) -> GcRef {
-        self.alloc(GcKind::Map(GcMap::new()))
+        self.alloc(GcKind::Map(Box::new(GcMap::new())))
     }
 
     #[inline]
     pub fn alloc_set(&mut self) -> GcRef {
-        self.alloc(GcKind::Set(GcSet::new()))
+        self.alloc(GcKind::Set(Box::new(GcSet::new())))
     }
 
     #[inline]
     pub fn alloc_weak_map(&mut self) -> GcRef {
-        self.alloc(GcKind::WeakMap(GcWeakMap::new()))
+        self.alloc(GcKind::WeakMap(Box::new(GcWeakMap::new())))
     }
 
     #[inline]
@@ -537,7 +651,33 @@ impl GcHeap {
 
     #[inline]
     pub(crate) fn is_proto(&self, r: GcRef) -> bool {
-        !self.proto_objects.is_empty() && self.proto_objects.contains(&r)
+        self.get_object(r)
+            .is_some_and(|o| (o.flags & OBJ_FLAG_IS_PROTO) != 0)
+    }
+
+    #[inline]
+    pub fn last_collect_dropped_proto(&self) -> bool {
+        self.last_collect_dropped_proto
+    }
+
+    pub fn trim(&mut self) {
+        let mut popped = false;
+        while matches!(self.slots.last(), Some(None)) {
+            self.slots.pop();
+            popped = true;
+        }
+        let slots_len = self.slots.len();
+        if popped {
+            self.free_list.retain(|&idx| (idx as usize) < slots_len);
+        }
+        let desired_slots_cap = slots_len.saturating_mul(2).saturating_add(4096);
+        if self.slots.capacity() > desired_slots_cap {
+            self.slots.shrink_to(desired_slots_cap);
+        }
+        let desired_free_cap = self.free_list.len().saturating_mul(2).saturating_add(4096);
+        if self.free_list.capacity() > desired_free_cap {
+            self.free_list.shrink_to(desired_free_cap);
+        }
     }
 
     pub fn add_root(&mut self, r: GcRef) {
@@ -725,18 +865,8 @@ impl GcHeap {
             self.slots[idx] = Some(cell);
         }
 
-        if !self.proto_objects.is_empty() {
-            let slots_ref = &self.slots;
-            self.proto_objects.retain(|&r| {
-                r != GcRef::INVALID
-                    && slots_ref
-                        .get(r.0 as usize)
-                        .and_then(|s| s.as_ref())
-                        .is_some_and(|c| c.marked)
-            });
-        }
-
         let mut collected = 0usize;
+        let mut dropped_proto = false;
         let mut surviving_string_bytes = 0usize;
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             if let Some(cell) = slot.as_mut() {
@@ -747,6 +877,9 @@ impl GcHeap {
                         surviving_string_bytes = surviving_string_bytes.saturating_add(s.len());
                     }
                 } else {
+                    if matches!(&cell.kind, GcKind::Object(o) if (o.flags & OBJ_FLAG_IS_PROTO) != 0) {
+                        dropped_proto = true;
+                    }
                     *slot = None;
                     self.free_list.push(idx as u32);
                     collected += 1;
@@ -754,12 +887,14 @@ impl GcHeap {
             }
         }
 
+        self.last_collect_dropped_proto = dropped_proto;
         self.live_objects = self.live_objects.saturating_sub(collected);
         self.string_bytes = surviving_string_bytes;
         self.total_collected += collected as u64;
         self.collections += 1;
         self.next_gc_threshold = self.live_objects.saturating_mul(2).max(INITIAL_GC_THRESHOLD);
         self.next_gc_bytes = self.string_bytes.saturating_mul(2).max(INITIAL_GC_BYTES);
+        self.trim();
         collected
     }
 
@@ -818,6 +953,16 @@ impl GcHeap {
         key: AtomId,
         val: Value,
     ) -> (bool, Option<(ShapeId, ShapeId, u32)>) {
+        self.set_prop_detailed_attrs(obj_ref, key, val, PROP_DEFAULT)
+    }
+
+    pub(crate) fn set_prop_detailed_attrs(
+        &mut self,
+        obj_ref: GcRef,
+        key: AtomId,
+        val: Value,
+        attrs: u8,
+    ) -> (bool, Option<(ShapeId, ShapeId, u32)>) {
         if !key.is_valid() {
             return (false, None);
         }
@@ -851,7 +996,7 @@ impl GcHeap {
             {
                 return (false, None);
             }
-            let ok = dict.set(key, val, PROP_DEFAULT);
+            let ok = dict.set(key, val, attrs);
             if ok && is_proto {
                 self.shapes.bump_epoch();
             }
@@ -887,7 +1032,7 @@ impl GcHeap {
             return (false, None);
         }
 
-        if let Some((new_shape, offset)) = self.shapes.transition(old_shape, key, PROP_DEFAULT) {
+        if let Some((new_shape, offset)) = self.shapes.transition(old_shape, key, attrs) {
             let Some(obj) = self.get_object_mut(obj_ref) else {
                 return (false, None);
             };
@@ -926,7 +1071,7 @@ impl GcHeap {
                 .unwrap_or(Value::UNDEFINED);
             dict.insert_preserved(k, v, slot.attrs);
         }
-        dict.insert_preserved(key, val, PROP_DEFAULT);
+        dict.insert_preserved(key, val, attrs);
         obj.slots.clear();
         obj.shape = ShapeId::DICTIONARY;
         obj.dict = Some(Box::new(dict));
@@ -1024,7 +1169,9 @@ impl GcHeap {
         }
         if let Some(p) = proto {
             if p != GcRef::INVALID {
-                self.proto_objects.insert(p);
+                if let Some(proto_obj) = self.get_object_mut(p) {
+                    proto_obj.flags |= OBJ_FLAG_IS_PROTO;
+                }
             }
         }
         if let Some(obj) = self.get_object_mut(obj_ref) {
@@ -1550,5 +1697,43 @@ mod tests {
         live_bridges.clear();
         heap.live_host_bridge_indices(&mut live_bridges);
         assert!(live_bridges.is_empty());
+    }
+
+    #[test]
+    fn phase10b_gc_cell_size_proto_flag_and_trim() {
+        let cell_opt_size = std::mem::size_of::<Option<GcCell>>();
+        assert!(
+            cell_opt_size <= 40,
+            "Option<GcCell> size regressed to {cell_opt_size} bytes (expected <= 40)"
+        );
+
+        let mut heap = GcHeap::new();
+        let proto = heap.alloc_object(None);
+        assert!(!heap.is_proto(proto));
+        let child = heap.alloc_object(Some(proto));
+        assert!(heap.is_proto(proto));
+        assert!(!heap.is_proto(child));
+
+        // Collecting non-prototype garbage must not set last_collect_dropped_proto.
+        heap.add_root(child);
+        let _tmp = heap.alloc_object(None);
+        let _ = heap.collect(&[]);
+        assert!(!heap.last_collect_dropped_proto());
+
+        // Collecting a prototype object must set last_collect_dropped_proto.
+        heap.remove_root(child);
+        let _ = heap.collect(&[]);
+        assert!(heap.last_collect_dropped_proto());
+        assert_eq!(heap.stats().live_objects, 0);
+
+        // Allocate many objects and collect -> trailing None slots popped by trim().
+        for _ in 0..5_000 {
+            let _ = heap.alloc_object(None);
+        }
+        let slots_before = heap.slots.len();
+        assert!(slots_before >= 5_000);
+        let _ = heap.collect(&[]);
+        assert_eq!(heap.slots.len(), 0);
+        assert!(heap.free_list.is_empty());
     }
 }

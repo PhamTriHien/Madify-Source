@@ -3,7 +3,7 @@ use crate::engine_bridge::{
     self, CommittedFrame, CursorKind as BridgeCursor, InputEvent, InputMods, MediaUiOp,
     MediaUiSnap, MenuEntry, PageCmd, UiMsg, WorkerCmd,
 };
-use crate::gfx::{decode_web_bytes_bg, DecodedWebImage, Image};
+use crate::gfx::{decode_web_bytes_bg_max_dim, DecodedWebImage, Image};
 use crate::web::css::{self, BackgroundImage, CssSheet, CursorKind, FontFaceRule};
 use crate::web::display_list::{argb_from_rgb, DisplayList, DisplayRecorder, TextAlign, TextFontSpec};
 use crate::web::dom::{self, Document, NodeId, SelectedFile};
@@ -28,7 +28,7 @@ use crate::web::os_media::MseEvent;
 use crate::web::os_uia;
 use crate::web::paint::{
     compute_input_caret_xy, measure_input_caret_for_click, record_inspector_overlay_with_ime,
-    record_page_v2, textarea_visual_line_bounds, textarea_visual_move_vert, FindOverlay,
+    record_page_v2_with_videos, textarea_visual_line_bounds, textarea_visual_move_vert, FindOverlay,
     FontCache, InputCaret, InspectorOverlay, PaintOverlay, QuickTip,
 };
 use crate::web::sandbox::{SiteInstanceKey, SiteInstanceManager, SwHibernationTracker};
@@ -1874,6 +1874,12 @@ pub fn create_env(dir: &Path, dns: &str, _grab: &str, _lean: bool, private: bool
     let indexed_db = open_indexed_db_store(storage_dir);
     let cache_storage = open_cache_storage_db(storage_dir);
     let ext = ExtRuntime::new(dir.to_path_buf(), crate::lang::code(), jar.clone());
+    ext.set_action_dirty_callback(Some(Arc::new(|| {
+        let raw = main_hwnd_raw();
+        if raw != 0 {
+            let _ = unsafe { InvalidateRect(Some(HWND(raw as _)), None, false) };
+        }
+    })));
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
     let init_adblock = ADBLOCK.get();
     let init_look = LOOK.get();
@@ -2051,6 +2057,7 @@ struct SyncLayoutSnap {
     hovered: Option<NodeId>,
     active: Option<NodeId>,
     img_sizes: HashMap<String, (u32, u32)>,
+    video_sizes: HashMap<NodeId, (u32, u32)>,
     box_scrolls: HashMap<NodeId, (f32, f32)>,
     sync_ran: Cell<bool>,
 }
@@ -2072,6 +2079,7 @@ impl SyncLayoutSnap {
             hovered: None,
             active: None,
             img_sizes: HashMap::new(),
+            video_sizes: HashMap::new(),
             box_scrolls: HashMap::new(),
             sync_ran: Cell::new(false),
         }
@@ -2109,7 +2117,6 @@ struct PageState {
     session_storage: Arc<OriginStorage>,
     layout_bridge: Rc<RefCell<LayoutBridge>>,
     sync_layout_snap: Rc<RefCell<SyncLayoutSnap>>,
-    sync_fonts: Rc<RefCell<FontCache>>,
     media_states: Rc<RefCell<HashMap<NodeId, MediaStateSnapshot>>>,
     media_nodes: HashSet<NodeId>,
     media_mse_ids: HashMap<NodeId, u64>,
@@ -2134,8 +2141,7 @@ struct PageState {
     raw_html: String,
     sheets: Vec<(Option<(String, String)>, Rc<CssSheet>)>,
     sheets_version: u64,
-    compiled_style_index: Option<css::CompiledStyleIndex>,
-    style_index_key: (u64, bool, i32, i32),
+    compiled_style_index: Rc<RefCell<Option<((u64, bool, i32, i32), css::CompiledStyleIndex)>>>,
     prev_match_state: dom::MatchState,
     layout_cache: layout::LayoutCache,
     img_version: u64,
@@ -2144,6 +2150,7 @@ struct PageState {
     relayout_count: u64,
     loaded_css: HashMap<String, Rc<CssSheet>>,
     inline_sheet_cache: HashMap<(NodeId, u64), Rc<CssSheet>>,
+    adopted_sheet_cache: HashMap<(usize, u64), Rc<CssSheet>>,
     last_style_sig: u64,
     layout: Option<LayoutBox>,
     total_w: f32,
@@ -2221,7 +2228,7 @@ struct PageState {
     quick_rid: u64,
     quick_pos: (i32, i32),
     quick_tip: Option<QuickTipData>,
-    fonts: FontCache,
+    fonts: Rc<RefCell<FontCache>>,
     tr_orig: HashMap<NodeId, String>,
     tr_title_orig: Option<String>,
     tr_tl: String,
@@ -2243,6 +2250,7 @@ struct PageState {
     last_bg_tick: Option<Instant>,
     needs_relayout_on_show: bool,
     hidden_since: Option<Instant>,
+    post_load_tidy_at: Option<Instant>,
     bg_caches_trimmed: bool,
     suspended: bool,
 }
@@ -2437,7 +2445,7 @@ impl PageState {
                 ime_preedit: None,
                 iframes: &empty_iframes,
             };
-            record_page_v2(
+            record_page_v2_with_videos(
                 &ov.layout,
                 &empty_imgs,
                 w,
@@ -2450,7 +2458,8 @@ impl PageState {
                 None,
                 None,
                 ov.paper_rgb,
-                &mut self.fonts,
+                &mut self.fonts.borrow_mut(),
+                None,
                 None,
                 None,
             )
@@ -2513,8 +2522,21 @@ impl PageState {
                     ime_preedit: ime_pre,
                     iframes: &iframe_map,
                 };
+                let active_video_nodes: HashSet<NodeId> = {
+                    let ms = self.media_states.borrow();
+                    self.media_nodes
+                        .iter()
+                        .copied()
+                        .filter(|nid| {
+                            self.pip_node != Some(*nid)
+                                && ms.get(nid).is_some_and(|s| {
+                                    s.ready_state >= 1 || (!s.paused && !s.ended)
+                                })
+                        })
+                        .collect()
+                };
                 let doc_ref = self.doc.borrow();
-                record_page_v2(
+                record_page_v2_with_videos(
                     root,
                     &self.images,
                     w,
@@ -2527,9 +2549,10 @@ impl PageState {
                     fbar.as_ref(),
                     qtip.as_ref(),
                     paper,
-                    &mut self.fonts,
+                    &mut self.fonts.borrow_mut(),
                     Some(&doc_ref.canvases),
                     Some(&p_media),
+                    (!active_video_nodes.is_empty()).then_some(&active_video_nodes),
                 )
             } else {
                 DisplayList::empty(w, h, argb_from_rgb(self.paper_rgb))
@@ -2573,12 +2596,16 @@ impl PageState {
                 && self.focused_subframe.is_none()
                 && !self.ime_preedit.is_empty())
                 .then_some(self.ime_preedit.as_str());
-            record_inspector_overlay_with_ime(&mut dl, &insp, insp_ime, w, h, &mut self.fonts);
+            record_inspector_overlay_with_ime(&mut dl, &insp, insp_ime, w, h, &mut self.fonts.borrow_mut());
         }
-        let (wf_gen, wf_blobs) = self.fonts.webfonts.sfnt_blobs();
+        let webfonts = {
+            let fonts_ref = self.fonts.borrow();
+            let (wf_gen, wf_blobs) = fonts_ref.webfonts.sfnt_blobs();
+            (wf_gen, Arc::from(wf_blobs))
+        };
         let frame = CommittedFrame {
             display_list: Arc::new(dl),
-            webfonts: (wf_gen, Arc::from(wf_blobs)),
+            webfonts,
         };
         let ime_rect = self.compute_ime_rect();
         (frame, ime_rect)
@@ -2695,6 +2722,7 @@ impl PageState {
             let d = self.doc.borrow();
             self.compute_layout_img_sizes(&d, scale)
         });
+        let video_sizes = self.collect_video_sizes();
         if let Ok(mut snap) = self.sync_layout_snap.try_borrow_mut() {
             snap.sheets = self.sheets.iter().map(|(_, s)| Rc::clone(s)).collect();
             snap.sheets_version = self.sheets_version;
@@ -2713,8 +2741,16 @@ impl PageState {
             snap.hovered = self.hovered;
             snap.active = self.active;
             snap.img_sizes = resolved_imgs;
+            snap.video_sizes = video_sizes;
             snap.box_scrolls = self.box_scrolls.clone();
         }
+    }
+
+    fn collect_video_sizes(&self) -> HashMap<NodeId, (u32, u32)> {
+        let ms = self.media_states.borrow();
+        ms.iter()
+            .filter_map(|(&nid, s)| (s.video_width > 0 && s.video_height > 0).then_some((nid, (s.video_width, s.video_height))))
+            .collect()
     }
 
     fn update_sync_layout_snap(&self) {
@@ -2724,9 +2760,9 @@ impl PageState {
     fn install_sync_layout_hook(&self) {
         let doc = Rc::clone(&self.doc);
         let snap = Rc::clone(&self.sync_layout_snap);
-        let fonts = Rc::clone(&self.sync_fonts);
+        let fonts = Rc::clone(&self.fonts);
+        let shared_index = Rc::clone(&self.compiled_style_index);
         let bridge_weak = Rc::downgrade(&self.layout_bridge);
-        let mut cached_index: Option<((u64, bool, i32, i32), css::CompiledStyleIndex)> = None;
         let hook: Rc<RefCell<dyn FnMut()>> = Rc::new(RefCell::new(move || {
             let Some(bridge_rc) = bridge_weak.upgrade() else {
                 return;
@@ -2784,13 +2820,14 @@ impl PageState {
                     eff_vw.round() as i32,
                     eff_vh.round() as i32,
                 );
-                if cached_index.as_ref().is_none_or(|(k, _)| *k != idx_key) {
-                    cached_index = Some((
+                let Ok(mut idx_guard) = shared_index.try_borrow_mut() else { return; };
+                if idx_guard.as_ref().is_none_or(|(k, _)| *k != idx_key) {
+                    *idx_guard = Some((
                         idx_key,
                         css::CompiledStyleIndex::build(&s.sheets, s.dark, eff_vw, eff_vh),
                     ));
                 }
-                let index = &cached_index.as_ref().expect("cached sync index").1;
+                let index = &idx_guard.as_ref().expect("cached sync index").1;
                 let styles = css::compute_styles_with_index(
                     &d,
                     index,
@@ -2824,7 +2861,7 @@ impl PageState {
                         active: s.active,
                     },
                 };
-                let (root, total_h) = layout::build_layout_ng(
+                let (root, total_h) = layout::build_layout_ng_with_videos(
                     &d,
                     &styles,
                     vw_px,
@@ -2837,6 +2874,7 @@ impl PageState {
                     Some(&pseudos),
                     None,
                     Some(&container_env),
+                    (!s.video_sizes.is_empty()).then_some(&s.video_sizes),
                 );
                 (styles, pseudos, root, total_h)
             } else {
@@ -2877,7 +2915,7 @@ impl PageState {
                         active: s.active,
                     },
                 };
-                let (root, total_h) = layout::build_layout_ng(
+                let (root, total_h) = layout::build_layout_ng_with_videos(
                     &d,
                     &styles,
                     vw_px,
@@ -2890,6 +2928,7 @@ impl PageState {
                     Some(&pseudos),
                     None,
                     Some(&container_env),
+                    (!s.video_sizes.is_empty()).then_some(&s.video_sizes),
                 );
                 (styles, pseudos, root, total_h)
             };
@@ -3254,6 +3293,7 @@ impl PageState {
         self.sync_page_selection_text();
         self.sync_bridge_scroll();
         self.sync_media_bounds();
+        self.flush_observers_and_outputs();
         self.mark_dirty();
         true
     }
@@ -3347,6 +3387,7 @@ impl PageState {
         enum StyleEntry {
             Inline(NodeId, u64, String),
             Link(String),
+            Adopted(usize, u64, String),
         }
         let (entries, sig) = {
             let d = self.doc.borrow();
@@ -3395,6 +3436,19 @@ impl PageState {
                     }
                 }
             }
+            mix(&mut h, b"A");
+            mix(&mut h, &d.adopted_sheets_ver.to_le_bytes());
+            mix(&mut h, &(d.doc_adopted_sheets.len() as u64).to_le_bytes());
+            for sh_arc in &d.doc_adopted_sheets {
+                let ptr = std::sync::Arc::as_ptr(sh_arc) as usize;
+                let css_txt = sh_arc.read().map(|g| g.clone()).unwrap_or_default();
+                let th = fnv1a_bytes(&[css_txt.as_bytes()]);
+                mix(&mut h, &(ptr as u64).to_le_bytes());
+                mix(&mut h, &th.to_le_bytes());
+                if !css_txt.is_empty() {
+                    entries.push(StyleEntry::Adopted(ptr, th, css_txt));
+                }
+            }
             mix(&mut h, &(self.loaded_css.len() as u64).to_le_bytes());
             (entries, h)
         };
@@ -3409,6 +3463,7 @@ impl PageState {
             .collect();
         let mut ordered: Vec<(Option<(String, String)>, Rc<CssSheet>)> = Vec::new();
         let mut active_inline_keys: HashSet<(NodeId, u64)> = HashSet::new();
+        let mut active_adopted_keys: HashSet<(usize, u64)> = HashSet::new();
         let mut visited_urls: HashSet<String> = HashSet::new();
         let mut to_queue: Vec<Rc<CssSheet>> = Vec::new();
         for entry in entries {
@@ -3444,9 +3499,23 @@ impl PageState {
                 StyleEntry::Link(url) => {
                     push_css_with_imports(&url, &self.loaded_css, &mut visited_urls, &mut ordered);
                 }
+                StyleEntry::Adopted(ptr, th, css_txt) => {
+                    active_adopted_keys.insert((ptr, th));
+                    let sheet = Rc::clone(
+                        self.adopted_sheet_cache
+                            .entry((ptr, th))
+                            .or_insert_with(|| {
+                                let sh = Rc::new(css::parse_css_with_base(&css_txt, Some(base_str.clone())));
+                                to_queue.push(Rc::clone(&sh));
+                                sh
+                            }),
+                    );
+                    ordered.push((Some(("__page__".into(), "__adopted__".into())), sheet));
+                }
             }
         }
         self.inline_sheet_cache.retain(|k, _| active_inline_keys.contains(k));
+        self.adopted_sheet_cache.retain(|k, _| active_adopted_keys.contains(k));
         ordered.extend(ext_sheets);
         self.sheets = ordered;
         self.sheets_version = self.sheets_version.wrapping_add(1);
@@ -3570,6 +3639,7 @@ impl PageState {
             }
         }
         self.start_autoplay_media();
+        self.post_load_tidy_at = Some(Instant::now() + Duration::from_secs(2));
     }
 
     fn sync_iframes(&mut self, seq: u64) {
@@ -4140,7 +4210,7 @@ impl PageState {
                         }
                     }
                     "image" => {
-                        let decoded = decode_web_bytes_bg(&resp.body);
+                        let decoded = decode_web_bytes_bg_max_dim(&resp.body, 1536);
                         let bytes = if decoded.is_some() { Vec::new() } else { resp.body };
                         NetEvent::IframeImgLoaded {
                             tab_id,
@@ -4322,6 +4392,9 @@ impl PageState {
     }
 
     fn publish_uia_snapshot(&self) {
+        if !os_uia::is_uia_active() {
+            return;
+        }
         let Some(ref root_box) = self.layout else { return };
         let doc_ref = self.doc.borrow();
         let fallback_title = if self.last_title.is_empty() {
@@ -4656,7 +4729,8 @@ impl PageState {
                 &styles,
             );
             let (sub_root, sub_h) = {
-                let metrics = self.fonts.metrics();
+                let fonts_ref = self.fonts.borrow();
+                let metrics = fonts_ref.metrics();
                 layout::build_layout_ext(
                     &doc_mut,
                     &styles,
@@ -4687,7 +4761,7 @@ impl PageState {
                 ime_preedit: None,
                 iframes: &empty_iframes,
             };
-            let dl = record_page_v2(
+            let dl = record_page_v2_with_videos(
                 &sub_root,
                 &sf.images,
                 cw,
@@ -4700,8 +4774,9 @@ impl PageState {
                 None,
                 None,
                 0xffff_ffff,
-                &mut self.fonts,
+                &mut self.fonts.borrow_mut(),
                 Some(&doc_mut.canvases),
+                None,
                 None,
             );
             drop(doc_mut);
@@ -5095,20 +5170,33 @@ impl PageState {
     }
 
     fn start_autoplay_media(&mut self) {
-        let auto_nodes: Vec<NodeId> = {
+        let media_candidates: Vec<(NodeId, bool)> = {
             let d = self.doc.borrow();
             d.iter_elements(d.root)
                 .into_iter()
-                .filter(|&id| {
-                    d.elem(id).is_some_and(|e| {
-                        (e.tag == "video" || e.tag == "audio") && e.get_attr("autoplay").is_some()
-                    })
+                .filter_map(|id| {
+                    let e = d.elem(id)?;
+                    if e.tag != "video" && e.tag != "audio" {
+                        return None;
+                    }
+                    let is_auto = e.get_attr("autoplay").is_some();
+                    if is_auto {
+                        return Some((id, true));
+                    }
+                    let preload_auto = e
+                        .get_attr("preload")
+                        .is_some_and(|p| p.trim().eq_ignore_ascii_case("auto"));
+                    if preload_auto && resolve_media_url(&d, id).is_some() {
+                        Some((id, false))
+                    } else {
+                        None
+                    }
                 })
                 .collect()
         };
-        for nid in auto_nodes {
+        for (nid, autoplay) in media_candidates {
             if self.autoplay_started.insert(nid) {
-                self.start_or_toggle_media(nid, None, false, true);
+                self.start_or_toggle_media(nid, None, false, autoplay);
             }
         }
     }
@@ -5214,43 +5302,43 @@ impl PageState {
         if self.media_nodes.is_empty() {
             return;
         }
-        let detached: Vec<NodeId> = {
-            let doc = self.doc.borrow();
-            self.media_nodes
-                .iter()
-                .copied()
-                .filter(|&nid| !is_node_attached(&doc, nid))
-                .collect()
-        };
-        for nid in detached {
-            self.media_nodes.remove(&nid);
-            self.media_mse_ids.remove(&nid);
-            self.media_open_srcs.remove(&nid);
-            self.media_snaps.remove(&nid);
-            self.media_meta_emitted.remove(&nid);
-            self.queue_media_op(MediaUiOp::Remove(nid));
-            self.media_states.borrow_mut().remove(&nid);
-            if self.pip_node == Some(nid) {
-                self.pip_node = None;
-                post(Ev::Pip(self.tab_id, false, true));
-            }
-            if self.fullscreen_node == Some(nid) {
-                self.fullscreen_node = None;
-                post(Ev::PageFullscreen(self.tab_id, false));
-            }
-        }
         if self.fullscreen_node.is_some_and(|fs| !is_node_attached(&self.doc.borrow(), fs)) {
             self.fullscreen_node = None;
             post(Ev::PageFullscreen(self.tab_id, false));
         }
-        if self.media_nodes.is_empty() {
-            self.update_audio_indicator();
-            return;
+        let detached_idle: Vec<NodeId> = {
+            let doc = self.doc.borrow();
+            let ms = self.media_states.borrow();
+            self.media_nodes
+                .iter()
+                .copied()
+                .filter(|&nid| {
+                    !is_node_attached(&doc, nid)
+                        && ms.get(&nid).map_or(true, |s| s.paused || s.ended)
+                })
+                .collect()
+        };
+        if !detached_idle.is_empty() {
+            for nid in detached_idle {
+                self.media_nodes.remove(&nid);
+                self.media_mse_ids.remove(&nid);
+                self.media_open_srcs.remove(&nid);
+                self.media_snaps.remove(&nid);
+                self.media_meta_emitted.remove(&nid);
+                if self.pip_node == Some(nid) {
+                    self.pip_node = None;
+                    post(Ev::Pip(self.tab_id, false, true));
+                }
+                self.queue_media_op(MediaUiOp::Remove(nid));
+            }
+            if self.media_nodes.is_empty() {
+                return;
+            }
         }
         let vw_i = self.vw.max(1);
         let vh_i = self.vh.max(1);
         let can_show = self.tab_visible && !self.suspended && self.reader_overlay.is_none();
-        let mut bounds_out: Vec<(NodeId, i32, i32, i32, i32, bool)> = Vec::new();
+        let mut bounds_out: Vec<(NodeId, i32, i32, i32, i32, bool, Option<(f32, f32, f32, f32)>)> = Vec::new();
         if let Some((vid_nid, bar_h)) = self.fullscreen_video_and_bar_h() {
             let vid_h = (vh_i - bar_h).max(1);
             for &nid in &self.media_nodes {
@@ -5258,9 +5346,9 @@ impl PageState {
                     continue;
                 }
                 if nid == vid_nid {
-                    bounds_out.push((nid, 0, 0, vw_i, vid_h, can_show));
+                    bounds_out.push((nid, 0, 0, vw_i, vid_h, can_show, None));
                 } else {
-                    bounds_out.push((nid, 0, 0, 1, 1, false));
+                    bounds_out.push((nid, 0, 0, 1, 1, false, None));
                 }
             }
             if !bounds_out.is_empty() {
@@ -5271,7 +5359,7 @@ impl PageState {
         let Some(root) = self.layout.as_ref() else {
             for &nid in &self.media_nodes {
                 if self.pip_node != Some(nid) {
-                    bounds_out.push((nid, 0, 0, 1, 1, false));
+                    bounds_out.push((nid, 0, 0, 1, 1, false, None));
                 }
             }
             if !bounds_out.is_empty() {
@@ -5279,14 +5367,23 @@ impl PageState {
             }
             return;
         };
-        let mut boxes = Vec::new();
-        collect_video_screen_rects(root, self.scroll_x, self.scroll_y, 0.0, false, &mut boxes);
         let vw = vw_i as f32;
         let vh = vh_i as f32;
         let insp_h = if self.inspector_open { 220 } else { 0 };
+        let vp_clip = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: vw,
+            h: (vh - insp_h as f32).max(0.0),
+        };
+        let mut boxes = Vec::new();
+        collect_video_screen_rects(root, self.scroll_x, self.scroll_y, 0.0, false, Some(vp_clip), &mut boxes);
         let doc = self.doc.borrow();
         let mut laid_out: HashSet<NodeId> = HashSet::new();
-        for (node, srect) in boxes {
+        for (node, srect, clip_opt) in boxes {
+            if !is_node_attached(&doc, node) {
+                continue;
+            }
             laid_out.insert(node);
             if self.media_nodes.contains(&node) {
                 if self.pip_node == Some(node) {
@@ -5303,17 +5400,30 @@ impl PageState {
                 let sx = srect.x.round() as i32;
                 let sy = srect.y.round() as i32;
                 let sh = (bh - bar_h).max(1);
+                let clip = clip_opt.map(|cr| (cr.x, cr.y, cr.x + cr.w, cr.y + cr.h));
                 let visible = can_show
-                    && sx + sw > 0
-                    && sy + sh > 0
-                    && (sx as f32) < vw
-                    && (sy as f32) < (vh - insp_h as f32);
-                bounds_out.push((node, sx, sy, sw, sh, visible));
+                    && match clip_opt {
+                        Some(cr) => {
+                            cr.w > 0.0
+                                && cr.h > 0.0
+                                && (sx + sw) as f32 > cr.x
+                                && (sy + sh) as f32 > cr.y
+                                && (sx as f32) < cr.x + cr.w
+                                && (sy as f32) < cr.y + cr.h
+                        }
+                        None => {
+                            sx + sw > 0
+                                && sy + sh > 0
+                                && (sx as f32) < vw
+                                && (sy as f32) < (vh - insp_h as f32)
+                        }
+                    };
+                bounds_out.push((node, sx, sy, sw, sh, visible, clip));
             }
         }
         for &nid in &self.media_nodes {
             if !laid_out.contains(&nid) && self.pip_node != Some(nid) {
-                bounds_out.push((nid, 0, 0, 1, 1, false));
+                bounds_out.push((nid, 0, 0, 1, 1, false, None));
             }
         }
         drop(doc);
@@ -5829,6 +5939,7 @@ impl PageState {
         }
         let mut dirty = false;
         let mut meta_changed = false;
+        let mut video_size_changed = false;
         let mut media_events: Vec<(NodeId, &'static str)> = Vec::new();
         let mut mse_events: Vec<(NodeId, MseEvent)> = Vec::new();
         let mut retry_fetch_nodes: Vec<(NodeId, String, bool, bool)> = Vec::new();
@@ -5942,6 +6053,7 @@ impl PageState {
                 if prev_w != snap.video_width || prev_h != snap.video_height {
                     meta_changed = true;
                     dirty = true;
+                    video_size_changed = true;
                 }
                 if (prev_pos - snap.current_time).abs() > 0.2
                     || entry.paused != snap.paused
@@ -6014,6 +6126,9 @@ impl PageState {
         if meta_changed {
             self.emit_media_dom();
         }
+        if video_size_changed {
+            self.relayout();
+        }
         self.update_audio_indicator();
         if dirty {
             self.sync_media_bounds();
@@ -6023,7 +6138,7 @@ impl PageState {
 
     fn trim_background_caches(&mut self) {
         self.layout = None;
-        self.compiled_style_index = None;
+        *self.compiled_style_index.borrow_mut() = None;
         self.layout_cache.clear_and_shrink();
         {
             let mut lb = self.layout_bridge.borrow_mut();
@@ -6047,10 +6162,7 @@ impl PageState {
                 w.trim_memory();
             }
         }
-        self.fonts.clear_hfonts();
-        if let Ok(mut sf_fonts) = self.sync_fonts.try_borrow_mut() {
-            sf_fonts.clear_hfonts();
-        }
+        self.fonts.borrow_mut().clear_hfonts();
         self.js.trim_memory();
         for w in self.ext_worlds.values_mut() {
             w.trim_memory();
@@ -6115,16 +6227,16 @@ impl PageState {
             eff_vw.round() as i32,
             eff_vh.round() as i32,
         );
-        if self.compiled_style_index.is_none() || self.style_index_key != idx_key {
+        if self.compiled_style_index.borrow().as_ref().is_none_or(|(k, _)| *k != idx_key) {
             let sheet_rcs: Vec<Rc<CssSheet>> =
                 self.sheets.iter().map(|(_, s)| Rc::clone(s)).collect();
-            self.compiled_style_index = Some(css::CompiledStyleIndex::build(
+            let built = css::CompiledStyleIndex::build(
                 &sheet_rcs,
                 self.dark,
                 eff_vw,
                 eff_vh,
-            ));
-            self.style_index_key = idx_key;
+            );
+            *self.compiled_style_index.borrow_mut() = Some((idx_key, built));
             self.doc.borrow_mut().full_restyle_needed = true;
             self.layout_cache.clear();
         }
@@ -6145,10 +6257,8 @@ impl PageState {
             active: self.active,
         };
         let prev_match_state = self.prev_match_state;
-        let index = self
-            .compiled_style_index
-            .as_ref()
-            .expect("compiled style index");
+        let idx_borrow = self.compiled_style_index.borrow();
+        let index = &idx_borrow.as_ref().expect("compiled style index").1;
         let stats = css::compute_styles_incremental(
             &mut doc_mut,
             index,
@@ -6223,14 +6333,14 @@ impl PageState {
                     .chain(pseudos.before.values())
                     .chain(pseudos.after.values())
                 {
-                    if let BackgroundImage::Url(ref u) = st.background_image {
+                    if let BackgroundImage::Url(ref u) = st.background_image() {
                         if !u.is_empty() {
                             urls.push(u.clone());
                         }
                     }
-                    if let Some(ref u) = st.mask_image {
+                    if let Some(u) = st.mask_image() {
                         if !u.is_empty() {
-                            urls.push(u.clone());
+                            urls.push(u.to_string());
                         }
                     }
                 }
@@ -6246,6 +6356,7 @@ impl PageState {
                 lb.last_layout_ver.set(layout_ver);
             }
             self.update_sync_layout_snap();
+            drop(idx_borrow);
             if !bg_urls.is_empty() {
                 self.queue_bg_image_urls(self.nav_seq, &bg_urls);
             }
@@ -6282,7 +6393,9 @@ impl PageState {
         }
         let (root, total_h, img_sizes) = {
             let img_sizes = self.compute_layout_img_sizes(&doc_mut, scale);
-            let metrics = self.fonts.metrics();
+            let video_sizes = self.collect_video_sizes();
+            let fonts_ref = self.fonts.borrow();
+            let metrics = fonts_ref.metrics();
             let container_env = layout::LayoutContainerEnv {
                 index,
                 dark: self.dark,
@@ -6290,7 +6403,7 @@ impl PageState {
                 vh: eff_vh,
                 match_state: new_match_state,
             };
-            let (r, th) = layout::build_layout_ng(
+            let (r, th) = layout::build_layout_ng_with_videos(
                 &doc_mut,
                 &styles,
                 self.vw.max(1) as f32,
@@ -6303,9 +6416,11 @@ impl PageState {
                 Some(&pseudos),
                 Some(&mut self.layout_cache),
                 Some(&container_env),
+                (!video_sizes.is_empty()).then_some(&video_sizes),
             );
             (r, th, img_sizes)
         };
+        drop(idx_borrow);
         doc_mut.clear_layout_dirty_all();
         for node in &mut doc_mut.nodes {
             node.dirty &= !dom::DIRTY_PAINT;
@@ -6319,14 +6434,14 @@ impl PageState {
             .chain(pseudos.before.values())
             .chain(pseudos.after.values())
         {
-            if let BackgroundImage::Url(ref u) = st.background_image {
+            if let BackgroundImage::Url(ref u) = st.background_image() {
                 if !u.is_empty() {
                     bg_urls.push(u.clone());
                 }
             }
-            if let Some(ref u) = st.mask_image {
+            if let Some(u) = st.mask_image() {
                 if !u.is_empty() {
-                    bg_urls.push(u.clone());
+                    bg_urls.push(u.to_string());
                 }
             }
         }
@@ -6397,7 +6512,8 @@ impl PageState {
             let r_styles = css::compute_styles(&ov.doc, &ov.sheets, self.dark, r_eff_vw, r_eff_vh, None, None);
             let empty_imgs = HashMap::new();
             let (r_root, r_h) = {
-                let r_metrics = self.fonts.metrics();
+                let fonts_ref = self.fonts.borrow();
+                let r_metrics = fonts_ref.metrics();
                 layout::build_layout(
                     &ov.doc,
                     &r_styles,
@@ -7235,9 +7351,66 @@ impl PageState {
         let dpr = self.effective_scale();
         let base_str = self.base_url_override.as_deref().unwrap_or(&self.url);
         let base = ParsedUrl::parse(base_str);
-        let mut active_srcs: HashSet<String> = {
+        let mut active_srcs: HashSet<String> = HashSet::new();
+        let insert_src = |set: &mut HashSet<String>, raw: &str| {
+            if raw.is_empty() {
+                return;
+            }
+            if let Some(res) = base.as_ref().and_then(|b| b.resolve(raw)).map(|u| u.raw) {
+                set.insert(res);
+            }
+            set.insert(raw.to_string());
+        };
+        if let Some(root) = self.layout.as_ref() {
+            let vh = self.vh.max(1) as f32;
+            let band_top = self.scroll_y - 1.5 * vh;
+            let band_bot = self.scroll_y + 2.5 * vh;
+            fn collect_band_imgs(
+                b: &LayoutBox,
+                sy: f32,
+                sticky_off: f32,
+                has_tf_cb: bool,
+                band_top: f32,
+                band_bot: f32,
+                out: &mut Vec<String>,
+            ) {
+                let (eff_sy, next_sticky, is_fixed) = if b.style.position == css::Position::Fixed && !has_tf_cb {
+                    (0.0, 0.0, true)
+                } else {
+                    (sy, sticky_off + sticky_delta(b, sy), false)
+                };
+                let doc_y = b.rect.y + next_sticky - if is_fixed { 0.0 } else { eff_sy - sy };
+                let in_band = is_fixed || (doc_y + b.rect.h >= band_top && doc_y <= band_bot);
+                if in_band {
+                    match &b.kind {
+                        BoxKind::Image { src, .. } if !src.is_empty() => out.push(src.clone()),
+                        BoxKind::Video { poster: Some(p), .. } if !p.is_empty() => out.push(p.clone()),
+                        _ => {}
+                    }
+                    if let BackgroundImage::Url(ref u) = b.style.background_image() {
+                        if !u.is_empty() {
+                            out.push(u.clone());
+                        }
+                    }
+                    if let Some(u) = b.style.mask_image() {
+                        if !u.is_empty() {
+                            out.push(u.to_string());
+                        }
+                    }
+                }
+                let next_tf_cb = has_tf_cb || !b.style.transform().is_empty();
+                let child_sy = eff_sy + b.scroll_y;
+                for c in &b.children {
+                    collect_band_imgs(c, child_sy, next_sticky, next_tf_cb, band_top, band_bot, out);
+                }
+            }
+            let mut band_urls = Vec::new();
+            collect_band_imgs(root, self.scroll_y, 0.0, false, band_top, band_bot, &mut band_urls);
+            for u in band_urls {
+                insert_src(&mut active_srcs, &u);
+            }
+        } else {
             let doc = self.doc.borrow();
-            let mut set = HashSet::new();
             for id in doc.iter_elements(doc.root) {
                 let Some(e) = doc.elem(id) else { continue };
                 if e.tag == "img" {
@@ -7249,44 +7422,11 @@ impl PageState {
                     .into_iter()
                     .flatten()
                     {
-                        if let Some(res) = base.as_ref().and_then(|b| b.resolve(&cand)).map(|u| u.raw) {
-                            set.insert(res);
-                        }
-                        set.insert(cand);
+                        insert_src(&mut active_srcs, &cand);
                     }
                 } else if e.tag == "video" {
-                    if let Some(s) = e.get_attr("poster").filter(|s| !s.is_empty()) {
-                        if let Some(res) = base.as_ref().and_then(|b| b.resolve(s)).map(|u| u.raw) {
-                            set.insert(res);
-                        }
-                        set.insert(s.to_string());
-                    }
-                }
-            }
-            set
-        };
-        {
-            let lb = self.layout_bridge.borrow();
-            for style in lb
-                .styles
-                .iter()
-                .chain(lb.pseudo_before.values())
-                .chain(lb.pseudo_after.values())
-            {
-                if let BackgroundImage::Url(ref u) = style.background_image {
-                    if !u.is_empty() {
-                        if let Some(res) = base.as_ref().and_then(|b| b.resolve(u)).map(|r| r.raw) {
-                            active_srcs.insert(res);
-                        }
-                        active_srcs.insert(u.clone());
-                    }
-                }
-                if let Some(ref u) = style.mask_image {
-                    if !u.is_empty() {
-                        if let Some(res) = base.as_ref().and_then(|b| b.resolve(u)).map(|r| r.raw) {
-                            active_srcs.insert(res);
-                        }
-                        active_srcs.insert(u.clone());
+                    if let Some(s) = e.get_attr("poster") {
+                        insert_src(&mut active_srcs, s);
                     }
                 }
             }
@@ -7332,9 +7472,7 @@ impl PageState {
             for vk in &victim_keys {
                 self.images.remove(vk);
                 self.svg_scales.remove(vk);
-                self.requested_images.remove(vk);
                 lb.image_bitmaps.remove(vk);
-                lb.image_sizes.remove(vk);
             }
             drop(lb);
             total_bytes = total_bytes.saturating_sub(img_bytes);
@@ -7623,6 +7761,7 @@ impl PageState {
             );
         }
         self.start_autoplay_media();
+        self.post_load_tidy_at = Some(Instant::now() + Duration::from_secs(2));
     }
 
     fn navigate(&mut self, raw_url: &str, push_hist: bool) {
@@ -7862,6 +8001,7 @@ impl PageState {
         self.base_url_override = None;
         self.pending_hash = None;
         self.ready_dispatched = false;
+        self.post_load_tidy_at = None;
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
         self.sb_drag = false;
@@ -7903,6 +8043,7 @@ impl PageState {
         self.favicon_queue.clear();
         self.loaded_css.clear();
         self.inline_sheet_cache.clear();
+        self.adopted_sheet_cache.clear();
         self.last_style_sig = 0;
         self.csp = CspPolicySet::default();
         self.reset_page_transient_state();
@@ -8053,7 +8194,8 @@ impl PageState {
 
         let doc_rc = Rc::new(RefCell::new(doc));
         self.doc = doc_rc.clone();
-        self.compiled_style_index = None;
+        self.last_dom_ver = self.doc.borrow().mutation_ver;
+        *self.compiled_style_index.borrow_mut() = None;
         self.layout_cache.clear();
         self.prev_match_state = dom::MatchState::default();
         self.images.clear();
@@ -8063,7 +8205,7 @@ impl PageState {
         self.requested_images.clear();
         self.requested_css.clear();
         self.autoplay_started.clear();
-        self.fonts.clear_all();
+        self.fonts.borrow_mut().clear_all();
         self.requested_fonts.clear();
         self.ext_worlds.clear();
         self.ext_style_nodes.clear();
@@ -8127,6 +8269,9 @@ impl PageState {
         self.js = js;
 
         self.run_content_phase("document_start");
+        if !self.ext_worlds.is_empty() || self.doc.borrow().mutation_ver != self.last_dom_ver {
+            self.flush_js_all();
+        }
 
         let mut mod_idx = 0usize;
         for (idx, tag) in scripts.into_iter().enumerate() {
@@ -8390,7 +8535,7 @@ impl PageState {
                 }
                 "image" => {
                     let byte_len = resp.body.len();
-                    let decoded = decode_web_bytes_bg(&resp.body);
+                    let decoded = decode_web_bytes_bg_max_dim(&resp.body, 1536);
                     let bytes = if decoded.is_some() { Vec::new() } else { resp.body };
                     NetEvent::ImgLoaded {
                         tab_id,
@@ -8761,11 +8906,29 @@ fn collect_screen_rects(
             b.rect.h * inv_scale,
         ));
     }
-    let next_tf_cb = has_tf_cb || !b.style.transform.is_empty();
+    let next_tf_cb = has_tf_cb || !b.style.transform().is_empty();
     let child_sx = eff_sx + b.scroll_x;
     let child_sy = eff_sy + b.scroll_y;
     for c in &b.children {
         collect_screen_rects(c, child_sx, child_sy, next_sticky, next_tf_cb, inv_scale, out);
+    }
+}
+
+fn intersect_clip_rect(a: Option<RectF>, b: RectF) -> RectF {
+    match a {
+        None => b,
+        Some(prev) => {
+            let x0 = prev.x.max(b.x);
+            let y0 = prev.y.max(b.y);
+            let x1 = (prev.x + prev.w).min(b.x + b.w);
+            let y1 = (prev.y + prev.h).min(b.y + b.h);
+            RectF {
+                x: x0,
+                y: y0,
+                w: (x1 - x0).max(0.0),
+                h: (y1 - y0).max(0.0),
+            }
+        }
     }
 }
 
@@ -8775,29 +8938,33 @@ fn collect_video_screen_rects(
     sy: f32,
     sticky_off: f32,
     has_tf_cb: bool,
-    out: &mut Vec<(NodeId, RectF)>,
+    clip: Option<RectF>,
+    out: &mut Vec<(NodeId, RectF, Option<RectF>)>,
 ) {
-    let (eff_sx, eff_sy, next_sticky) = if b.style.position == css::Position::Fixed && !has_tf_cb {
-        (0.0, 0.0, 0.0)
+    let (eff_sx, eff_sy, next_sticky, cur_clip) = if b.style.position == css::Position::Fixed && !has_tf_cb {
+        (0.0, 0.0, 0.0, None)
     } else {
-        (sx, sy, sticky_off + sticky_delta(b, sy))
+        (sx, sy, sticky_off + sticky_delta(b, sy), clip)
+    };
+    let srect = RectF {
+        x: b.rect.x - eff_sx,
+        y: b.rect.y - eff_sy + next_sticky,
+        w: b.rect.w,
+        h: b.rect.h,
     };
     if let BoxKind::Video { node, .. } = &b.kind {
-        out.push((
-            *node,
-            RectF {
-                x: b.rect.x - eff_sx,
-                y: b.rect.y - eff_sy + next_sticky,
-                w: b.rect.w,
-                h: b.rect.h,
-            },
-        ));
+        out.push((*node, srect, cur_clip));
     }
-    let next_tf_cb = has_tf_cb || !b.style.transform.is_empty();
+    let next_clip = if b.style.clips_overflow() {
+        Some(intersect_clip_rect(cur_clip, srect))
+    } else {
+        cur_clip
+    };
+    let next_tf_cb = has_tf_cb || !b.style.transform().is_empty();
     let child_sx = eff_sx + b.scroll_x;
     let child_sy = eff_sy + b.scroll_y;
     for c in &b.children {
-        collect_video_screen_rects(c, child_sx, child_sy, next_sticky, next_tf_cb, out);
+        collect_video_screen_rects(c, child_sx, child_sy, next_sticky, next_tf_cb, next_clip, out);
     }
 }
 
@@ -9530,6 +9697,7 @@ fn ensure_bg_awake(env: &EnvCore, ext_id: &str) -> bool {
 fn bg_has_active_work(env: &EnvCore, ext_id: &str, bg: &mut JsEngine) -> bool {
     bg.drain_microtasks();
     if bg.next_timer_deadline().is_some()
+        || bg.has_pending_wait_until()
         || !bg.ctx.ext_ports.is_empty()
         || !bg.ctx.pending_host_rpcs.is_empty()
         || !bg.ctx.pending_fetches.is_empty()
@@ -10542,8 +10710,21 @@ fn drain_deferred_ext_msgs_for_tab(
                     .filter(|&tid| tid != active_tab_id)
                     .collect();
                 match m {
-                    OutExtMsg::RuntimeSend { ext_id, message, reply, from_user_script } => {
-                        let sender = sender_json(env, &ext_id, from_tab, from_url.as_deref(), Some(&caller_wk));
+                    OutExtMsg::RuntimeSend { ext_id, sender_ext_id, message, reply, from_user_script } => {
+                        let is_external = sender_ext_id.as_deref().is_some_and(|sid| sid != ext_id.as_str());
+                        if is_external {
+                            let sid = sender_ext_id.as_deref().unwrap_or("");
+                            if !env.ext.allows_external_sender(&ext_id, sid) {
+                                deliver_reply_to_caller(env, &ext_id, from_tab, &caller_wk, caller_is_page, &mut None, &mut None, reply, Err(NO_RECEIVER_ERR.into()));
+                                continue;
+                            }
+                        }
+                        let sender_id_for_json = if is_external {
+                            sender_ext_id.as_deref().unwrap_or(&ext_id)
+                        } else {
+                            &ext_id
+                        };
+                        let sender = sender_json(env, sender_id_for_json, from_tab, from_url.as_deref(), Some(&caller_wk));
                         let ext_prefix = format!("chrome-extension://{ext_id}/");
                         let rid = env.next_reply_id.get();
                         env.next_reply_id.set(rid.wrapping_add(1));
@@ -10560,7 +10741,9 @@ fn drain_deferred_ext_msgs_for_tab(
                         };
                         let mut this_rid_deferred = false;
                         if from_tab != Some(active_tab_id) && active_js.ctx.page_url.starts_with(&ext_prefix) {
-                            let r = if from_user_script {
+                            let r = if is_external {
+                                active_js.dispatch_runtime_message_external(&message, &sender, rid)
+                            } else if from_user_script {
                                 active_js.dispatch_user_script_message(&message, &sender, rid)
                             } else {
                                 active_js.dispatch_runtime_message(&message, &sender, rid)
@@ -10587,7 +10770,7 @@ fn drain_deferred_ext_msgs_for_tab(
                                 had_listener: next_had_listener,
                                 had_deferred: next_had_deferred,
                                 target_tabs: remaining_tabs,
-                                msgs: vec![OutExtMsg::RuntimeSend { ext_id, message, reply, from_user_script }],
+                                msgs: vec![OutExtMsg::RuntimeSend { ext_id, sender_ext_id, message, reply, from_user_script }],
                             });
                         } else if matches!(agg_res, RuntimeMsgResult::Deferred) {
                             if !this_rid_deferred {
@@ -10710,11 +10893,25 @@ fn drain_deferred_ext_msgs_for_tab(
                             }
                         }
                     }
-                    OutExtMsg::PortConnect { ext_id, port_id, name, from_user_script } => {
+                    OutExtMsg::PortConnect { ext_id, sender_ext_id, port_id, name, from_user_script } => {
+                        let is_external = sender_ext_id.as_deref().is_some_and(|sid| sid != ext_id.as_str());
+                        if is_external {
+                            let sid = sender_ext_id.as_deref().unwrap_or("");
+                            if !env.ext.allows_external_sender(&ext_id, sid) {
+                                continue;
+                            }
+                        }
                         let ext_prefix = format!("chrome-extension://{ext_id}/");
                         if from_tab != Some(active_tab_id) && active_js.ctx.page_url.starts_with(&ext_prefix) {
-                            let sender = sender_json(env, &ext_id, from_tab, from_url.as_deref(), Some(&caller_wk));
-                            if from_user_script {
+                            let sender_id_for_json = if is_external {
+                                sender_ext_id.as_deref().unwrap_or(&ext_id)
+                            } else {
+                                &ext_id
+                            };
+                            let sender = sender_json(env, sender_id_for_json, from_tab, from_url.as_deref(), Some(&caller_wk));
+                            if is_external {
+                                active_js.dispatch_port_connect_external(&ext_id, port_id, &name, &sender, true);
+                            } else if from_user_script {
                                 active_js.dispatch_user_script_port_connect(&ext_id, port_id, &name, &sender, true);
                             } else {
                                 active_js.dispatch_port_connect(&ext_id, port_id, &name, &sender, true);
@@ -10730,7 +10927,7 @@ fn drain_deferred_ext_msgs_for_tab(
                                 had_listener,
                                 had_deferred,
                                 target_tabs: remaining_tabs,
-                                msgs: vec![OutExtMsg::PortConnect { ext_id, port_id, name, from_user_script }],
+                                msgs: vec![OutExtMsg::PortConnect { ext_id, sender_ext_id, port_id, name, from_user_script }],
                             });
                         }
                     }
@@ -11004,8 +11201,21 @@ fn route_ext_messages_inner(
     let mut touched_sfs: Vec<NodeId> = Vec::new();
     for m in msgs {
         match m {
-            OutExtMsg::RuntimeSend { ext_id, message, reply, from_user_script } => {
-                let sender = sender_json(env, &ext_id, from_tab, from_url, Some(&caller_wk));
+            OutExtMsg::RuntimeSend { ext_id, sender_ext_id, message, reply, from_user_script } => {
+                let is_external = sender_ext_id.as_deref().is_some_and(|sid| sid != ext_id.as_str());
+                if is_external {
+                    let sid = sender_ext_id.as_deref().unwrap_or("");
+                    if !env.ext.allows_external_sender(&ext_id, sid) {
+                        deliver_reply_to_caller(env, &ext_id, from_tab, &caller_wk, from_page_js, &mut caller_js, &mut caller_worlds, reply, Err(NO_RECEIVER_ERR.into()));
+                        continue;
+                    }
+                }
+                let sender_id_for_json = if is_external {
+                    sender_ext_id.as_deref().unwrap_or(&ext_id)
+                } else {
+                    &ext_id
+                };
+                let sender = sender_json(env, sender_id_for_json, from_tab, from_url, Some(&caller_wk));
                 let rid = env.next_reply_id.get();
                 env.next_reply_id.set(rid.wrapping_add(1));
                 env.pending_async_replies
@@ -11020,9 +11230,11 @@ fn route_ext_messages_inner(
                 };
                 let mut this_rid_deferred = false;
                 if !pages_only {
-                    if from_tab.is_some() || from_offscreen {
+                    if from_tab.is_some() || from_offscreen || is_external {
                         let r = with_bg(env, &ext_id, |bg| {
-                            if from_user_script {
+                            if is_external {
+                                bg.dispatch_runtime_message_external(&message, &sender, rid)
+                            } else if from_user_script {
                                 bg.dispatch_user_script_message(&message, &sender, rid)
                             } else {
                                 bg.dispatch_runtime_message(&message, &sender, rid)
@@ -11034,11 +11246,13 @@ fn route_ext_messages_inner(
                         }
                         merge_runtime_msg_res(&mut agg_res, r);
                     }
-                    if !from_offscreen
+                    if (!from_offscreen || is_external)
                         && !matches!(agg_res, RuntimeMsgResult::Immediate(_) | RuntimeMsgResult::Rejected(_))
                     {
                         let r = with_offscreen(env, &ext_id, |eng| {
-                            if from_user_script {
+                            if is_external {
+                                eng.dispatch_runtime_message_external(&message, &sender, rid)
+                            } else if from_user_script {
                                 eng.dispatch_user_script_message(&message, &sender, rid)
                             } else {
                                 eng.dispatch_runtime_message(&message, &sender, rid)
@@ -11067,7 +11281,9 @@ fn route_ext_messages_inner(
                                     if !target_tabs.is_empty() && !target_tabs.contains(&st.tab_id) {
                                         continue;
                                     }
-                                    let r = if from_user_script {
+                                    let r = if is_external {
+                                        st.js.dispatch_runtime_message_external(&message, &sender, rid)
+                                    } else if from_user_script {
                                         st.js.dispatch_user_script_message(&message, &sender, rid)
                                     } else {
                                         st.js.dispatch_runtime_message(&message, &sender, rid)
@@ -11119,7 +11335,7 @@ fn route_ext_messages_inner(
                         had_l,
                         had_d,
                         busy_tabs,
-                        OutExtMsg::RuntimeSend { ext_id, message, reply, from_user_script },
+                        OutExtMsg::RuntimeSend { ext_id, sender_ext_id, message, reply, from_user_script },
                     );
                     continue;
                 }
@@ -11438,24 +11654,40 @@ fn route_ext_messages_inner(
                 }
                 deliver_reply_to_caller(env, &ext_id, target_tab, &target_wk, is_page_js, &mut None, &mut None, reply, value);
             }
-            OutExtMsg::PortConnect { ext_id, port_id, name, from_user_script } => {
-                let sender = sender_json(env, &ext_id, from_tab, from_url, Some(&caller_wk));
+            OutExtMsg::PortConnect { ext_id, sender_ext_id, port_id, name, from_user_script } => {
+                let is_external = sender_ext_id.as_deref().is_some_and(|sid| sid != ext_id.as_str());
+                if is_external {
+                    let sid = sender_ext_id.as_deref().unwrap_or("");
+                    if !env.ext.allows_external_sender(&ext_id, sid) {
+                        continue;
+                    }
+                }
+                let sender_id_for_json = if is_external {
+                    sender_ext_id.as_deref().unwrap_or(&ext_id)
+                } else {
+                    &ext_id
+                };
+                let sender = sender_json(env, sender_id_for_json, from_tab, from_url, Some(&caller_wk));
                 if !pages_only {
                     env.port_owners
                         .borrow_mut()
                         .insert(port_id, ((ext_id.clone(), caller_wk.clone()), from_tab, from_page_js));
-                    if from_tab.is_some() || from_offscreen {
+                    if from_tab.is_some() || from_offscreen || is_external {
                         let _ = with_bg(env, &ext_id, |bg| {
-                            if from_user_script {
+                            if is_external {
+                                bg.dispatch_port_connect_external(&ext_id, port_id, &name, &sender, true);
+                            } else if from_user_script {
                                 bg.dispatch_user_script_port_connect(&ext_id, port_id, &name, &sender, true);
                             } else {
                                 bg.dispatch_port_connect(&ext_id, port_id, &name, &sender, true);
                             }
                         });
                     }
-                    if !from_offscreen {
+                    if !from_offscreen || is_external {
                         let _ = with_offscreen(env, &ext_id, |eng| {
-                            if from_user_script {
+                            if is_external {
+                                eng.dispatch_port_connect_external(&ext_id, port_id, &name, &sender, true);
+                            } else if from_user_script {
                                 eng.dispatch_user_script_port_connect(&ext_id, port_id, &name, &sender, true);
                             } else {
                                 eng.dispatch_port_connect(&ext_id, port_id, &name, &sender, true);
@@ -11477,7 +11709,9 @@ fn route_ext_messages_inner(
                                 if !target_tabs.is_empty() && !target_tabs.contains(&st.tab_id) {
                                     continue;
                                 }
-                                if from_user_script {
+                                if is_external {
+                                    st.js.dispatch_port_connect_external(&ext_id, port_id, &name, &sender, true);
+                                } else if from_user_script {
                                     st.js.dispatch_user_script_port_connect(&ext_id, port_id, &name, &sender, true);
                                 } else {
                                     st.js.dispatch_port_connect(&ext_id, port_id, &name, &sender, true);
@@ -11516,7 +11750,7 @@ fn route_ext_messages_inner(
                         false,
                         false,
                         busy_tabs,
-                        OutExtMsg::PortConnect { ext_id, port_id, name, from_user_script },
+                        OutExtMsg::PortConnect { ext_id, sender_ext_id, port_id, name, from_user_script },
                     );
                 }
             }
@@ -11890,8 +12124,16 @@ fn route_ext_messages_inner(
 
 fn broadcast_storage_changed_local(env: &EnvCore, ext_id: &str, area: &str, changes: &Value) {
     let args = vec![changes.clone(), Value::String(area.to_string())];
-    let _ = with_bg(env, ext_id, |bg| bg.dispatch_ext_event("storage.onChanged", args.clone()));
-    let _ = with_offscreen(env, ext_id, |eng| eng.dispatch_ext_event("storage.onChanged", args.clone()));
+    let area_event = format!("storage.{area}.onChanged");
+    let area_args = vec![changes.clone()];
+    let _ = with_bg(env, ext_id, |bg| {
+        bg.dispatch_ext_event("storage.onChanged", args.clone());
+        bg.dispatch_ext_event(&area_event, area_args.clone());
+    });
+    let _ = with_offscreen(env, ext_id, |eng| {
+        eng.dispatch_ext_event("storage.onChanged", args.clone());
+        eng.dispatch_ext_event(&area_event, area_args.clone());
+    });
     let ext_prefix = format!("chrome-extension://{ext_id}/");
     let iso_key = (ext_id.to_string(), "ISOLATED".to_string());
     PAGES.with(|map| {
@@ -11901,15 +12143,28 @@ fn broadcast_storage_changed_local(env: &EnvCore, ext_id: &str, area: &str, chan
                 let mut touched = false;
                 if st.url.starts_with(&ext_prefix) {
                     st.js.dispatch_ext_event("storage.onChanged", args.clone());
+                    st.js.dispatch_ext_event(&area_event, area_args.clone());
                     touched = true;
                 }
                 if st.ext_worlds.contains_key(&iso_key) {
                     let before = st.snapshot_style_nodes_if_csp();
                     if let Some(w) = st.ext_worlds.get_mut(&iso_key) {
                         w.dispatch_ext_event("storage.onChanged", args.clone());
+                        w.dispatch_ext_event(&area_event, area_args.clone());
                         touched = true;
                     }
                     st.record_new_ext_styles(before);
+                }
+                let sf_nodes: Vec<NodeId> = st.subframes.keys().copied().collect();
+                for sf_nid in sf_nodes {
+                    if let Some(sf) = st.subframes.get_mut(&sf_nid) {
+                        if let Some(w) = sf.ext_worlds.get_mut(&iso_key) {
+                            w.dispatch_ext_event("storage.onChanged", args.clone());
+                            w.dispatch_ext_event(&area_event, area_args.clone());
+                            sf.dirty = true;
+                            touched = true;
+                        }
+                    }
                 }
                 if touched {
                     st.flush_js_all();
@@ -12537,8 +12792,9 @@ fn start_bg_worker(
         }
     }
     if spec.is_sw {
-        eng.dispatch_window_event("install");
-        eng.dispatch_window_event("activate");
+        eng.set_service_worker(true);
+        eng.dispatch_sw_event("install");
+        eng.dispatch_sw_event("activate");
     }
     match lifecycle {
         Some(("install", _)) => {
@@ -12673,6 +12929,11 @@ fn compute_next_worker_timeout(env: &EnvCore) -> Duration {
                         break;
                     }
                 }
+                if st.tab_visible {
+                    if let Some(due) = st.post_load_tidy_at {
+                        earliest = Some(earliest.map_or(due, |cur| cur.min(due)));
+                    }
+                }
                 if let Some((due, _, _)) = st.meta_refresh {
                     earliest = Some(earliest.map_or(due, |cur| cur.min(due)));
                 }
@@ -12789,7 +13050,6 @@ fn create_page_local(
         h.max(1) as f32,
         init_scale,
     )));
-    let sync_fonts = Rc::new(RefCell::new(FontCache::default()));
     let state = Rc::new(RefCell::new(PageState {
         tab_id,
         hwnd_key,
@@ -12805,7 +13065,6 @@ fn create_page_local(
         session_storage,
         layout_bridge,
         sync_layout_snap,
-        sync_fonts,
         media_states,
         media_nodes: HashSet::new(),
         media_mse_ids: HashMap::new(),
@@ -12830,8 +13089,7 @@ fn create_page_local(
         raw_html: String::new(),
         sheets: Vec::new(),
         sheets_version: 0,
-        compiled_style_index: None,
-        style_index_key: (0, false, 0, 0),
+        compiled_style_index: Rc::new(RefCell::new(None)),
         prev_match_state: dom::MatchState::default(),
         layout_cache: layout::LayoutCache::new(),
         img_version: 0,
@@ -12839,6 +13097,7 @@ fn create_page_local(
         relayout_count: 0,
         loaded_css: HashMap::new(),
         inline_sheet_cache: HashMap::new(),
+        adopted_sheet_cache: HashMap::new(),
         last_style_sig: 0,
         layout: None,
         total_w: 0.0,
@@ -12916,7 +13175,7 @@ fn create_page_local(
         quick_rid: 0,
         quick_pos: (0, 0),
         quick_tip: None,
-        fonts: FontCache::default(),
+        fonts: Rc::new(RefCell::new(FontCache::default())),
         tr_orig: HashMap::new(),
         tr_title_orig: None,
         tr_tl: String::new(),
@@ -12938,6 +13197,7 @@ fn create_page_local(
         last_bg_tick: None,
         needs_relayout_on_show: false,
         hidden_since: None,
+        post_load_tidy_at: None,
         bg_caches_trimmed: false,
         suspended: false,
     }));
@@ -13783,8 +14043,16 @@ fn tick_engine_local() {
                 if let Some(p) = pages.iter().find(|p| p.try_borrow().is_ok_and(|s| s.tab_id == tab_id)) {
                     if let Ok(mut st) = p.try_borrow_mut() {
                         if st.nav_seq == seq {
-                            if st.fonts.webfonts.register_ext(&family, weight, italic, unicode_range.as_deref(), &bytes).is_ok() {
-                                st.fonts.clear_hfonts();
+                            let registered = {
+                                let mut fonts = st.fonts.borrow_mut();
+                                if fonts.webfonts.register_ext(&family, weight, italic, unicode_range.as_deref(), &bytes).is_ok() {
+                                    fonts.clear_hfonts();
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if registered {
                                 st.layout_cache.clear();
                                 let root_id = st.doc.borrow().root;
                                 st.doc.borrow_mut().mark_layout_dirty(root_id);
@@ -14564,6 +14832,23 @@ fn tick_engine_local() {
         }
     }
 
+    let tidy_pages = pages_cache.get_or_insert_with(|| {
+        PAGES.with(|map| map.borrow().values().cloned().collect())
+    });
+    let now = Instant::now();
+    for p in tidy_pages.iter() {
+        let Ok(mut st) = p.try_borrow_mut() else { continue };
+        if st.tab_visible
+            && !st.suspended
+            && st.post_load_tidy_at.is_some_and(|t| now >= t)
+            && st.js.ctx.pending_fetches.is_empty()
+        {
+            st.post_load_tidy_at = None;
+            st.js.trim_memory();
+            os_d2d::trim_d2d_shared();
+        }
+    }
+
     if any_img_decoded {
         let all_pages = pages_cache.get_or_insert_with(|| {
             PAGES.with(|map| map.borrow().values().cloned().collect())
@@ -15221,12 +15506,12 @@ fn handle_page_cmd(_env: &EnvCore, hwnd_key: isize, cmd: PageCmd) {
         PageCmd::Suspend => {
             if let Ok(mut st) = page.try_borrow_mut() {
                 st.suspended = true;
-                let non_pip_bounds: Vec<(NodeId, i32, i32, i32, i32, bool)> = st
+                let non_pip_bounds: Vec<(NodeId, i32, i32, i32, i32, bool, Option<(f32, f32, f32, f32)>)> = st
                     .media_nodes
                     .iter()
                     .copied()
                     .filter(|nid| st.pip_node != Some(*nid))
-                    .map(|nid| (nid, 0, 0, 1, 1, false))
+                    .map(|nid| (nid, 0, 0, 1, 1, false, None))
                     .collect();
                 let nodes: Vec<NodeId> = st.media_nodes.iter().copied().collect();
                 for nid in nodes {
@@ -15307,11 +15592,11 @@ fn handle_page_cmd(_env: &EnvCore, hwnd_key: isize, cmd: PageCmd) {
                         .chain(lb.pseudo_before.values())
                         .chain(lb.pseudo_after.values())
                     {
-                        if let BackgroundImage::Url(ref u) = style.background_image {
+                        if let BackgroundImage::Url(ref u) = style.background_image() {
                             if !u.is_empty() { active_srcs.insert(u.clone()); }
                         }
-                        if let Some(ref u) = style.mask_image {
-                            if !u.is_empty() { active_srcs.insert(u.clone()); }
+                        if let Some(u) = style.mask_image() {
+                            if !u.is_empty() { active_srcs.insert(u.to_string()); }
                         }
                     }
                 }
@@ -15335,9 +15620,11 @@ fn handle_page_cmd(_env: &EnvCore, hwnd_key: isize, cmd: PageCmd) {
                     lb.image_bitmaps.shrink_to_fit();
                     lb.image_sizes.retain(|k, _| active_srcs.contains(k));
                 }
-                if st.fonts.hfont_count() > 32 {
-                    st.fonts.clear_hfonts();
+                if st.fonts.borrow().hfont_count() > 32 {
+                    st.fonts.borrow_mut().clear_hfonts();
                 }
+                st.js.trim_memory();
+                os_d2d::trim_d2d_shared();
             }
         }
         PageCmd::ToggleInspector => {
@@ -15411,7 +15698,8 @@ fn handle_page_cmd(_env: &EnvCore, hwnd_key: isize, cmd: PageCmd) {
                 let styles = css::compute_styles(&doc, &sheets, dark, eff_vw, eff_vh, None, None);
                 let empty_imgs = HashMap::new();
                 let (layout, total_h) = {
-                    let metrics = st.fonts.metrics();
+                    let fonts_ref = st.fonts.borrow();
+                    let metrics = fonts_ref.metrics();
                     layout::build_layout(
                         &doc,
                         &styles,
@@ -15519,7 +15807,7 @@ fn handle_page_cmd(_env: &EnvCore, hwnd_key: isize, cmd: PageCmd) {
                     let mut pages = Vec::with_capacity(num_pages as usize);
                     for p in 0..num_pages {
                         let sy = (p * vh) as f32;
-                        let dl = record_page_v2(
+                        let dl = record_page_v2_with_videos(
                             &root,
                             &imgs,
                             vw,
@@ -15532,17 +15820,22 @@ fn handle_page_cmd(_env: &EnvCore, hwnd_key: isize, cmd: PageCmd) {
                             None,
                             None,
                             paper,
-                            &mut s.fonts,
+                            &mut s.fonts.borrow_mut(),
                             Some(&canvases_opt),
                             Some(&p_media),
+                            None,
                         );
                         pages.push(dl);
                     }
-                    let (wf_gen, wf_blobs) = s.fonts.webfonts.sfnt_blobs();
+                    let webfonts = {
+                        let fonts_ref = s.fonts.borrow();
+                        let (wf_gen, wf_blobs) = fonts_ref.webfonts.sfnt_blobs();
+                        (wf_gen, Arc::from(wf_blobs))
+                    };
                     engine_bridge::post_ui_msg(UiMsg::PrintDialog {
                         hwnd_key,
                         pages,
-                        webfonts: (wf_gen, Arc::from(wf_blobs)),
+                        webfonts,
                     });
                 }
             }
@@ -15892,7 +16185,7 @@ fn measure_popup_size(st: &PageState) -> (i32, i32) {
         let eff_r = clip_r.map_or(raw_r, |cr| raw_r.min(cr));
         let is_auto_container = matches!(b.kind, BoxKind::Container)
             && matches!(b.style.width, css::SizeVal::Auto)
-            && b.style.width_calc.is_none();
+            && b.style.width_calc().is_none();
         if !is_auto_container && eff_r > *max_r {
             *max_r = eff_r;
         }
@@ -16062,7 +16355,7 @@ fn input_style_and_box(st: &PageState, node: NodeId) -> (f32, bool, bool, bool, 
     let (font_px, bold, italic, mono, families) = lb
         .styles
         .get(node.0)
-        .map(|s| (s.font_size * scale, s.font_bold, s.font_italic, s.font_mono, s.font_family.clone()))
+        .map(|s| (s.font_size * scale, s.font_bold, s.font_italic, s.font_mono, s.font_family.to_vec()))
         .unwrap_or_else(|| (14.0 * scale, false, false, false, Vec::new()));
     let (bw, bh) = lb
         .screen_rects
@@ -16682,7 +16975,7 @@ fn record_fullscreen_video_bar(
         }
     }
     let track_w = (track_r - track_l).max(0);
-    rec.fill_rounded_rect(track_l as f32, (cy - 2) as f32, track_w as f32, 4.0, 2.0, 0x66ff_ffff);
+    rec.fill_rounded_rect(track_l as f32, (cy - 2) as f32, track_w as f32, 4.0, [2.0; 4], 0x66ff_ffff);
     let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
     let fill_w = (track_w as f64 * frac).round() as i32;
     if fill_w > 0 {
@@ -16691,7 +16984,7 @@ fn record_fullscreen_video_bar(
             (cy - 2) as f32,
             fill_w.min(track_w) as f32,
             4.0,
-            2.0,
+            [2.0; 4],
             0xff4f_8cff,
         );
     }
@@ -16734,7 +17027,7 @@ fn record_fullscreen_video_bar(
     }
     if fs_w > 0 {
         let fx = w - fs_w / 2;
-        rec.stroke_rounded_rect((fx - 6) as f32, (cy - 4) as f32, 12.0, 8.0, 1.0, 1.0, 0xffe8_e8f0);
+        rec.stroke_rounded_rect((fx - 6) as f32, (cy - 4) as f32, 12.0, 8.0, [1.0; 4], 1.0, 0xffe8_e8f0);
         rec.fill_rect((fx - 2) as f32, (cy - 1) as f32, 4.0, 2.0, 0xffe8_e8f0);
     }
     rec.finish()
@@ -19368,6 +19661,7 @@ pub unsafe extern "system" fn engine_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
     match msg {
         WM_GETOBJECT => {
             if let Some(res) = os_uia::handle_wm_getobject(hwnd, wp, lp) {
+                os_uia::mark_uia_active();
                 return res;
             }
         }
@@ -19805,11 +20099,27 @@ pub fn memory_report(_env: Option<&Env>) -> Vec<(String, u64)> {
     if let Some(core) = ACTIVE_ENV.with(|e| e.borrow().clone()) {
         return compute_memory_report(Some(&core));
     }
-    let rows = engine_bridge::get_shared_memory_report();
+    let live_ws = private_bytes(std::process::id()).unwrap_or(0);
+    let mut rows = engine_bridge::get_shared_memory_report();
     if !rows.is_empty() {
+        if live_ws > 0 {
+            if rows.len() > 1 {
+                let sum_sub: u64 = rows[1..].iter().map(|(_, b)| *b).sum();
+                let cap = live_ws * 3 / 4;
+                if sum_sub > cap {
+                    for (_, b) in &mut rows[1..] {
+                        *b = ((*b as u128) * (cap as u128) / (sum_sub as u128)) as u64;
+                    }
+                }
+                let used: u64 = rows[1..].iter().map(|(_, b)| *b).sum();
+                rows[0].1 = live_ws.saturating_sub(used);
+            } else {
+                rows[0].1 = live_ws;
+            }
+        }
         return rows;
     }
-    vec![("Madify Engine (Rust)".to_string(), private_bytes(std::process::id()).unwrap_or(0))]
+    vec![("Madify Engine (Rust)".to_string(), live_ws)]
 }
 
 #[cfg(test)]
@@ -20336,7 +20646,6 @@ mod tests {
             session_storage,
             layout_bridge,
             sync_layout_snap: Rc::new(RefCell::new(SyncLayoutSnap::new(false, 800.0, 600.0, 1.0))),
-            sync_fonts: Rc::new(RefCell::new(FontCache::default())),
             media_states,
             media_nodes: HashSet::new(),
             media_mse_ids: HashMap::new(),
@@ -20361,8 +20670,7 @@ mod tests {
             raw_html: html_src.to_string(),
             sheets: Vec::new(),
             sheets_version: 0,
-            compiled_style_index: None,
-            style_index_key: (0, false, 0, 0),
+            compiled_style_index: Rc::new(RefCell::new(None)),
             prev_match_state: dom::MatchState::default(),
             layout_cache: layout::LayoutCache::new(),
             img_version: 0,
@@ -20370,6 +20678,7 @@ mod tests {
             relayout_count: 0,
             loaded_css: HashMap::new(),
             inline_sheet_cache: HashMap::new(),
+            adopted_sheet_cache: HashMap::new(),
             last_style_sig: 0,
             layout: None,
             total_w: 0.0,
@@ -20447,7 +20756,7 @@ mod tests {
             quick_rid: 0,
             quick_pos: (0, 0),
             quick_tip: None,
-            fonts: FontCache::default(),
+            fonts: Rc::new(RefCell::new(FontCache::default())),
             tr_orig: HashMap::new(),
             tr_title_orig: None,
             tr_tl: String::new(),
@@ -20469,6 +20778,7 @@ mod tests {
             last_bg_tick: None,
             needs_relayout_on_show: false,
             hidden_since: None,
+            post_load_tidy_at: None,
             bg_caches_trimmed: false,
             suspended: false,
         }));
@@ -22460,7 +22770,7 @@ mod tests {
         let styles = css::compute_styles_refs(&css_doc, &sheet_refs, false, 800.0, 600.0, None, None, None);
         let pseudos = css::compute_pseudo_styles_refs(&css_doc, &sheet_refs, false, 800.0, 600.0, None, None, None, &styles);
         assert_eq!(styles[target_id.0].color, css::Color { r: 0x12, g: 0x34, b: 0x56, a: 255 });
-        assert_eq!(pseudos.before.get(&target_id).and_then(|s| s.content.as_deref()), Some("ok"));
+        assert_eq!(pseudos.before.get(&target_id).and_then(|s| s.content()), Some("ok"));
 
         let tmp_root = std::env::temp_dir().join(format!("madify_wave3b_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_root);
@@ -22492,7 +22802,7 @@ mod tests {
             });
         }
         let svg_raw = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="20" viewBox="0 0 32 20"><rect width="32" height="20" fill="#336699"/></svg>"##;
-        let bg_decoded = std::thread::spawn(move || decode_web_bytes_bg(svg_raw)).join().unwrap();
+        let bg_decoded = std::thread::spawn(move || crate::gfx::decode_web_bytes_bg(svg_raw)).join().unwrap();
         assert!(bg_decoded.is_some());
         let _ = env.net_tx.send(NetEvent::ImgLoaded {
             tab_id: 951,
@@ -22522,7 +22832,7 @@ mod tests {
             let tid = st.doc.borrow().get_element_by_id("target").unwrap();
             let lb = st.layout_bridge.borrow();
             assert_eq!(lb.styles[tid.0].color, css::Color { r: 0x12, g: 0x34, b: 0x56, a: 255 });
-            assert_eq!(lb.pseudo_before.get(&tid).and_then(|s| s.content.as_deref()), Some("ok"));
+            assert_eq!(lb.pseudo_before.get(&tid).and_then(|s| s.content()), Some("ok"));
             assert_eq!(lb.image_sizes.get("/img/logo.svg"), Some(&(32, 20)));
         }
 
@@ -22905,7 +23215,7 @@ mod tests {
         {
             let mut st = page.borrow_mut();
             st.relayout();
-            assert!(st.compiled_style_index.is_some());
+            assert!(st.compiled_style_index.borrow().is_some());
             assert!(st.layout_cache.len() > 0);
             let initial_relayouts = st.relayout_count;
             assert_eq!(initial_relayouts, 1);
@@ -23162,6 +23472,7 @@ mod tests {
             body: body.as_bytes().to_vec(),
         };
 
+        os_uia::mark_uia_active();
         {
             let mut st = page_gh.borrow_mut();
             let seq = st.nav_seq;

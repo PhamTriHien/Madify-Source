@@ -821,13 +821,28 @@ fn u32_bgra_to_bytes(pixels: &[u32]) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 pub fn decode_web_bytes_bg(raw: &[u8]) -> Option<DecodedWebImage> {
+    decode_web_bytes_bg_max_dim(raw, MAX_WEB_IMG_DIM)
+}
+
+pub fn decode_web_bytes_bg_max_dim(raw: &[u8], max_dim: u32) -> Option<DecodedWebImage> {
     if raw.is_empty() {
         return None;
     }
+    let cap = if max_dim == 0 { MAX_WEB_IMG_DIM } else { max_dim };
     if is_svg_payload(raw, "") {
         let xml = String::from_utf8_lossy(raw);
-        let (w, h) = parse_svg_intrinsic_size(&xml);
+        let (iw, ih) = parse_svg_intrinsic_size(&xml);
+        let (w, h) = if iw > cap || ih > cap {
+            let big = u64::from(iw.max(ih));
+            let c = u64::from(cap);
+            let sw = ((u64::from(iw) * c + big / 2) / big).max(1) as u32;
+            let sh = ((u64::from(ih) * c + big / 2) / big).max(1) as u32;
+            (sw.min(cap), sh.min(cap))
+        } else {
+            (iw, ih)
+        };
         let (rw, rh, pixels) = crate::web::os_d2d::rasterize_svg(&xml, w, h)?;
         let expected = usize::try_from(u64::from(rw).checked_mul(u64::from(rh))?).ok()?;
         if pixels.len() != expected {
@@ -839,7 +854,7 @@ pub fn decode_web_bytes_bg(raw: &[u8]) -> Option<DecodedWebImage> {
             pbgra: u32_bgra_to_bytes(&pixels),
         });
     }
-    let (w, h, pbgra) = decode_wic_bgra(raw, MAX_WEB_IMG_DIM)?;
+    let (w, h, pbgra) = decode_wic_bgra(raw, cap)?;
     Some(DecodedWebImage { w, h, pbgra })
 }
 

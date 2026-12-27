@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use windows::Win32::Foundation::{E_OUTOFMEMORY, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -1663,6 +1664,18 @@ fn children_union_bounds(nodes: &[UiaNodeData], parent_id: usize) -> Option<(f64
 fn rect_contains(bounds: (f64, f64, f64, f64), px: f64, py: f64) -> bool {
     let (x, y, w, h) = bounds;
     w > 0.0 && h > 0.0 && px >= x && px < x + w && py >= y && py < y + h
+}
+
+static UIA_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[allow(dead_code)]
+pub fn mark_uia_active() {
+    UIA_ACTIVE.store(true, Ordering::Release);
+}
+
+#[allow(dead_code)]
+pub fn is_uia_active() -> bool {
+    UIA_ACTIVE.load(Ordering::Acquire)
 }
 
 fn snapshot_registry() -> &'static RwLock<HashMap<isize, Arc<UiaTreeSnapshot>>> {

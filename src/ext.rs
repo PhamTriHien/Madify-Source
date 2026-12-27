@@ -31,6 +31,7 @@ pub struct Ext {
     pub(super) pin: bool,
     pub(super) info: Info,
     icon: Option<Image>,
+    dyn_icons: std::collections::HashMap<String, Option<Image>>,
     /// Dimuat dari folder pengembang, jadi bisa dimuat ulang.
     dev: bool,
     /// Isi foldernya sudah diganti, tetapi mesin web belum memuatnya lagi.
@@ -68,6 +69,66 @@ pub(super) const LOAD: u8 = 9;
 /// Ambil ulang ekstensi dari folder pengembangnya.
 pub(super) const RELOAD: u8 = 10;
 
+fn pick_icon_variant<'a>(val: &'a serde_json::Value, target_px: u32) -> Option<&'a serde_json::Value> {
+    let map = val.as_object()?;
+    if map.contains_key("width") && map.contains_key("height") {
+        return Some(val);
+    }
+    let mut best_ge: Option<(u32, &'a serde_json::Value)> = None;
+    let mut best_any: Option<(u32, &'a serde_json::Value)> = None;
+    for (k, v) in map {
+        let Ok(sz) = k.parse::<u32>() else { continue };
+        if sz >= target_px && best_ge.is_none_or(|(b, _)| sz < b) {
+            best_ge = Some((sz, v));
+        }
+        if best_any.is_none_or(|(b, _)| sz > b) {
+            best_any = Some((sz, v));
+        }
+    }
+    best_ge.or(best_any).map(|(_, v)| v)
+}
+
+fn decode_action_icon(
+    rt: &crate::web::ext_runtime::ExtRuntime,
+    ext_id: &str,
+    val: &serde_json::Value,
+    target_px: u32,
+) -> Option<Image> {
+    if let Some(p) = val.get("path") {
+        let path_str = p
+            .as_str()
+            .or_else(|| pick_icon_variant(p, target_px).and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let rel = path_str.trim_start_matches('/');
+        let (bytes, mime) = rt.read_file(ext_id, rel)?;
+        return Image::from_web_bytes(&bytes, mime);
+    }
+    if let Some(d) = val.get("imageData") {
+        let img_obj = pick_icon_variant(d, target_px)?;
+        let w = img_obj.get("width").and_then(|v| v.as_u64()).filter(|&n| n > 0 && n <= 512)? as u32;
+        let h = img_obj.get("height").and_then(|v| v.as_u64()).filter(|&n| n > 0 && n <= 512)? as u32;
+        let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        let data = img_obj.get("data")?.as_array()?;
+        if data.len() != expected {
+            return None;
+        }
+        let mut pbgra = Vec::with_capacity(expected);
+        for px in data.chunks_exact(4) {
+            let r = px[0].as_u64()?.min(255) as u32;
+            let g = px[1].as_u64()?.min(255) as u32;
+            let b = px[2].as_u64()?.min(255) as u32;
+            let a = px[3].as_u64()?.min(255) as u32;
+            pbgra.push(((b * a + 127) / 255) as u8);
+            pbgra.push(((g * a + 127) / 255) as u8);
+            pbgra.push(((r * a + 127) / 255) as u8);
+            pbgra.push(a as u8);
+        }
+        return Image::from_pbgra_owned(w, h, pbgra);
+    }
+    None
+}
+
 impl App {
     pub(super) fn load_exts(&mut self) {
         if self.private {
@@ -93,7 +154,17 @@ impl App {
         let icon = info.icon.as_deref().and_then(Image::from_file);
         self.exts.retain(|e| e.id != id);
         let dev = crx::source(&self.dir, &id).is_some();
-        self.exts.push(Ext { id, on, gone, pin, info, icon, dev, stale: false });
+        self.exts.push(Ext {
+            id,
+            on,
+            gone,
+            pin,
+            info,
+            icon,
+            dyn_icons: std::collections::HashMap::new(),
+            dev,
+            stale: false,
+        });
     }
 
     fn save_exts(&mut self) {
@@ -391,6 +462,7 @@ impl App {
             Ok(info) => {
                 let e = &mut self.exts[i];
                 e.icon = info.icon.as_deref().and_then(Image::from_file);
+                e.dyn_icons.clear();
                 e.info = info;
             }
             Err(e) => return self.modals.push(Modal::Msg(format!("{}\n\n{e}", tr("Ekstensi tidak bisa dimuat ulang.")))),
@@ -445,6 +517,15 @@ impl App {
             self.sync_exts();
         }
         let tid = self.tabs.get(self.active).map_or(0, |t| t.id);
+        let tab_opt = (tid != 0).then_some(tid);
+        if let Some(env) = self.env.as_ref() {
+            if self.ext_synced && !env.ext.ext_action_enabled(id, tab_opt) {
+                return;
+            }
+            if tid != 0 {
+                env.ext.grant_active_tab(id, tid);
+            }
+        }
         let rt_popup = engine::ext_popup(id, Some(tid));
         let has_bg = engine::ext_has_bg_action(id);
         let click = match &rt_popup {
@@ -551,6 +632,31 @@ impl App {
     /// Ikon asli ekstensi ke-i, bila berhasil dimuat dari manifest.
     pub(super) fn ext_icon(&self, i: usize) -> Option<&Image> {
         self.exts.get(i).and_then(|e| e.icon.as_ref())
+    }
+
+    pub(super) fn resolve_ext_icon(&mut self, i: usize, tab_id: Option<u64>, target_px: u32) -> Option<&Image> {
+        let Some(ext_id) = self.exts.get(i).map(|e| e.id.clone()) else {
+            return None;
+        };
+        let rt = self.env.as_ref().map(|e| e.ext.clone());
+        let icon_val = rt.as_ref().and_then(|r| r.icon_for(&ext_id, tab_id));
+        if let (Some(rt), Some(val)) = (rt, icon_val.filter(|v| !v.is_null())) {
+            let key = val.to_string();
+            let needs_decode = self.exts.get(i).is_some_and(|e| !e.dyn_icons.contains_key(&key));
+            if needs_decode {
+                let decoded = decode_action_icon(&rt, &ext_id, &val, target_px);
+                if let Some(e) = self.exts.get_mut(i) {
+                    if e.dyn_icons.len() >= 16 {
+                        e.dyn_icons.clear();
+                    }
+                    e.dyn_icons.insert(key.clone(), decoded);
+                }
+            }
+            if let Some(Some(img)) = self.exts.get(i).and_then(|e| e.dyn_icons.get(&key)) {
+                return Some(img);
+            }
+        }
+        self.ext_icon(i)
     }
 
     /// Data satu ekstensi untuk menu klik-kanan: (id, nama, aktif, tersemat).

@@ -41,7 +41,7 @@ pub enum DisplayCmd {
         y: f32,
         w: f32,
         h: f32,
-        radius: f32,
+        radii: [f32; 4],
         color: u32,
     },
     StrokeRoundedRect {
@@ -49,16 +49,32 @@ pub enum DisplayCmd {
         y: f32,
         w: f32,
         h: f32,
-        radius: f32,
+        radii: [f32; 4],
         thickness: f32,
         color: u32,
+    },
+    StrokeBorderSides {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        widths: [f32; 4],
+        colors: [u32; 4],
+        radii: [f32; 4],
+    },
+    PunchVideoHole {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radii: [f32; 4],
     },
     LinearGradient {
         x: f32,
         y: f32,
         w: f32,
         h: f32,
-        radius: f32,
+        radii: [f32; 4],
         angle_deg: f32,
         stops: Vec<(f32, u32)>,
     },
@@ -67,7 +83,7 @@ pub enum DisplayCmd {
         y: f32,
         w: f32,
         h: f32,
-        radius: f32,
+        radii: [f32; 4],
         stops: Vec<(f32, u32)>,
     },
     BoxShadow {
@@ -75,7 +91,7 @@ pub enum DisplayCmd {
         y: f32,
         w: f32,
         h: f32,
-        radius: f32,
+        radii: [f32; 4],
         offset_x: f32,
         offset_y: f32,
         blur: f32,
@@ -89,7 +105,7 @@ pub enum DisplayCmd {
         y: f32,
         w: f32,
         h: f32,
-        radius: f32,
+        radii: [f32; 4],
     },
     DrawPbgra {
         cache_key: Option<u64>,
@@ -116,7 +132,7 @@ pub enum DisplayCmd {
         w: f32,
         h: f32,
         color: u32,
-        font: TextFontSpec,
+        font_id: u32,
         align: TextAlign,
         wrap: bool,
         ellipsis: bool,
@@ -134,7 +150,7 @@ pub enum DisplayCmd {
         y: f32,
         w: f32,
         h: f32,
-        radius: f32,
+        radii: [f32; 4],
     },
     PopClipRoundRect,
     PushTransform {
@@ -162,7 +178,7 @@ pub enum DisplayCmd {
         y: f32,
         w: f32,
         h: f32,
-        radius: f32,
+        radii: [f32; 4],
         scale_x: f32,
         scale_y: f32,
         list: Arc<DisplayList>,
@@ -180,42 +196,66 @@ impl fmt::Debug for DisplayCmd {
                 .field("h", h)
                 .field("color", &format_args!("0x{color:08X}"))
                 .finish(),
-            Self::FillRoundedRect { x, y, w, h, radius, color } => f
+            Self::FillRoundedRect { x, y, w, h, radii, color } => f
                 .debug_struct("FillRoundedRect")
                 .field("x", x)
                 .field("y", y)
                 .field("w", w)
                 .field("h", h)
-                .field("radius", radius)
+                .field("radii", radii)
                 .field("color", &format_args!("0x{color:08X}"))
                 .finish(),
-            Self::StrokeRoundedRect { x, y, w, h, radius, thickness, color } => f
+            Self::StrokeRoundedRect { x, y, w, h, radii, thickness, color } => f
                 .debug_struct("StrokeRoundedRect")
                 .field("x", x)
                 .field("y", y)
                 .field("w", w)
                 .field("h", h)
-                .field("radius", radius)
+                .field("radii", radii)
                 .field("thickness", thickness)
                 .field("color", &format_args!("0x{color:08X}"))
                 .finish(),
-            Self::LinearGradient { x, y, w, h, radius, angle_deg, stops } => f
+            Self::StrokeBorderSides { x, y, w, h, widths, colors, radii } => f
+                .debug_struct("StrokeBorderSides")
+                .field("x", x)
+                .field("y", y)
+                .field("w", w)
+                .field("h", h)
+                .field("widths", widths)
+                .field(
+                    "colors",
+                    &format_args!(
+                        "[0x{:08X}, 0x{:08X}, 0x{:08X}, 0x{:08X}]",
+                        colors[0], colors[1], colors[2], colors[3]
+                    ),
+                )
+                .field("radii", radii)
+                .finish(),
+            Self::PunchVideoHole { x, y, w, h, radii } => f
+                .debug_struct("PunchVideoHole")
+                .field("x", x)
+                .field("y", y)
+                .field("w", w)
+                .field("h", h)
+                .field("radii", radii)
+                .finish(),
+            Self::LinearGradient { x, y, w, h, radii, angle_deg, stops } => f
                 .debug_struct("LinearGradient")
                 .field("x", x)
                 .field("y", y)
                 .field("w", w)
                 .field("h", h)
-                .field("radius", radius)
+                .field("radii", radii)
                 .field("angle_deg", angle_deg)
                 .field("stops", stops)
                 .finish(),
-            Self::RadialGradient { x, y, w, h, radius, stops } => f
+            Self::RadialGradient { x, y, w, h, radii, stops } => f
                 .debug_struct("RadialGradient")
                 .field("x", x)
                 .field("y", y)
                 .field("w", w)
                 .field("h", h)
-                .field("radius", radius)
+                .field("radii", radii)
                 .field("stops", stops)
                 .finish(),
             Self::BoxShadow {
@@ -223,7 +263,7 @@ impl fmt::Debug for DisplayCmd {
                 y,
                 w,
                 h,
-                radius,
+                radii,
                 offset_x,
                 offset_y,
                 blur,
@@ -236,7 +276,7 @@ impl fmt::Debug for DisplayCmd {
                 .field("y", y)
                 .field("w", w)
                 .field("h", h)
-                .field("radius", radius)
+                .field("radii", radii)
                 .field("offset_x", offset_x)
                 .field("offset_y", offset_y)
                 .field("blur", blur)
@@ -244,7 +284,7 @@ impl fmt::Debug for DisplayCmd {
                 .field("color", &format_args!("0x{color:08X}"))
                 .field("inset", inset)
                 .finish(),
-            Self::DrawImage { image, x, y, w, h, radius } => f
+            Self::DrawImage { image, x, y, w, h, radii } => f
                 .debug_struct("DrawImage")
                 .field("image_id", &image.id)
                 .field("image_w", &image.w)
@@ -254,7 +294,7 @@ impl fmt::Debug for DisplayCmd {
                 .field("y", y)
                 .field("w", w)
                 .field("h", h)
-                .field("radius", radius)
+                .field("radii", radii)
                 .finish(),
             Self::DrawPbgra { cache_key, src_w, src_h, pixels, x, y, w, h } => f
                 .debug_struct("DrawPbgra")
@@ -276,7 +316,7 @@ impl fmt::Debug for DisplayCmd {
                 .field("w", w)
                 .field("h", h)
                 .finish(),
-            Self::DrawText { text, x, y, w, h, color, font, align, wrap, ellipsis, vcenter } => f
+            Self::DrawText { text, x, y, w, h, color, font_id, align, wrap, ellipsis, vcenter } => f
                 .debug_struct("DrawText")
                 .field("text", text)
                 .field("x", x)
@@ -284,7 +324,7 @@ impl fmt::Debug for DisplayCmd {
                 .field("w", w)
                 .field("h", h)
                 .field("color", &format_args!("0x{color:08X}"))
-                .field("font", font)
+                .field("font_id", font_id)
                 .field("align", align)
                 .field("wrap", wrap)
                 .field("ellipsis", ellipsis)
@@ -298,13 +338,13 @@ impl fmt::Debug for DisplayCmd {
                 .field("h", h)
                 .finish(),
             Self::PopClipRect => f.write_str("PopClipRect"),
-            Self::PushClipRoundRect { x, y, w, h, radius } => f
+            Self::PushClipRoundRect { x, y, w, h, radii } => f
                 .debug_struct("PushClipRoundRect")
                 .field("x", x)
                 .field("y", y)
                 .field("w", w)
                 .field("h", h)
-                .field("radius", radius)
+                .field("radii", radii)
                 .finish(),
             Self::PopClipRoundRect => f.write_str("PopClipRoundRect"),
             Self::PushTransform { mat } => f.debug_struct("PushTransform").field("mat", mat).finish(),
@@ -327,13 +367,13 @@ impl fmt::Debug for DisplayCmd {
                 .field("filters", filters)
                 .finish(),
             Self::PopFilter => f.write_str("PopFilter"),
-            Self::SubList { x, y, w, h, radius, scale_x, scale_y, list } => f
+            Self::SubList { x, y, w, h, radii, scale_x, scale_y, list } => f
                 .debug_struct("SubList")
                 .field("x", x)
                 .field("y", y)
                 .field("w", w)
                 .field("h", h)
-                .field("radius", radius)
+                .field("radii", radii)
                 .field("scale_x", scale_x)
                 .field("scale_y", scale_y)
                 .field("list", list)
@@ -348,6 +388,7 @@ pub struct DisplayList {
     pub width: i32,
     pub height: i32,
     pub clear_color: u32,
+    pub font_specs: Vec<TextFontSpec>,
     pub cmds: Vec<DisplayCmd>,
 }
 
@@ -358,12 +399,27 @@ impl DisplayList {
             width: width.max(0),
             height: height.max(0),
             clear_color,
+            font_specs: Vec::new(),
             cmds: Vec::new(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.cmds.is_empty()
+    }
+
+    pub fn intern_font_spec(&mut self, spec: &TextFontSpec) -> u32 {
+        if let Some(idx) = self.font_specs.iter().position(|existing| existing == spec) {
+            return idx as u32;
+        }
+        let id = self.font_specs.len() as u32;
+        self.font_specs.push(spec.clone());
+        id
+    }
+
+    #[inline]
+    pub fn font_spec(&self, font_id: u32) -> Option<&TextFontSpec> {
+        self.font_specs.get(font_id as usize)
     }
 }
 
@@ -390,6 +446,16 @@ fn clamp_non_neg(v: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+#[inline]
+fn sanitize_radii(radii: [f32; 4]) -> [f32; 4] {
+    [
+        clamp_non_neg(radii[0]),
+        clamp_non_neg(radii[1]),
+        clamp_non_neg(radii[2]),
+        clamp_non_neg(radii[3]),
+    ]
 }
 
 #[inline]
@@ -478,7 +544,15 @@ impl DisplayRecorder {
         self.list.cmds.push(DisplayCmd::FillRect { x, y, w, h, color });
     }
 
-    pub fn fill_rounded_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) {
+    pub fn fill_rounded_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radii: [f32; 4],
+        color: u32,
+    ) {
         if !is_valid_rect(x, y, w, h) || !has_alpha(color) {
             return;
         }
@@ -487,7 +561,7 @@ impl DisplayRecorder {
             y,
             w,
             h,
-            radius: clamp_non_neg(radius),
+            radii: sanitize_radii(radii),
             color,
         });
     }
@@ -499,7 +573,7 @@ impl DisplayRecorder {
         y: f32,
         w: f32,
         h: f32,
-        radius: f32,
+        radii: [f32; 4],
         thickness: f32,
         color: u32,
     ) {
@@ -515,9 +589,57 @@ impl DisplayRecorder {
             y,
             w,
             h,
-            radius: clamp_non_neg(radius),
+            radii: sanitize_radii(radii),
             thickness,
             color,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_border_sides(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        widths: [f32; 4],
+        colors: [u32; 4],
+        radii: [f32; 4],
+    ) {
+        if !is_valid_rect(x, y, w, h) {
+            return;
+        }
+        let widths = [
+            clamp_non_neg(widths[0]),
+            clamp_non_neg(widths[1]),
+            clamp_non_neg(widths[2]),
+            clamp_non_neg(widths[3]),
+        ];
+        let any_visible = (0..4).any(|i| widths[i] > 0.0 && has_alpha(colors[i]));
+        if !any_visible {
+            return;
+        }
+        self.list.cmds.push(DisplayCmd::StrokeBorderSides {
+            x,
+            y,
+            w,
+            h,
+            widths,
+            colors,
+            radii: sanitize_radii(radii),
+        });
+    }
+
+    pub fn punch_video_hole(&mut self, x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) {
+        if !is_valid_rect(x, y, w, h) {
+            return;
+        }
+        self.list.cmds.push(DisplayCmd::PunchVideoHole {
+            x,
+            y,
+            w,
+            h,
+            radii: sanitize_radii(radii),
         });
     }
 
@@ -528,7 +650,7 @@ impl DisplayRecorder {
         y: f32,
         w: f32,
         h: f32,
-        radius: f32,
+        radii: [f32; 4],
         angle_deg: f32,
         stops: Vec<(f32, u32)>,
     ) {
@@ -543,7 +665,7 @@ impl DisplayRecorder {
             y,
             w,
             h,
-            radius: clamp_non_neg(radius),
+            radii: sanitize_radii(radii),
             angle_deg,
             stops,
         });
@@ -555,7 +677,7 @@ impl DisplayRecorder {
         y: f32,
         w: f32,
         h: f32,
-        radius: f32,
+        radii: [f32; 4],
         stops: Vec<(f32, u32)>,
     ) {
         if !is_valid_rect(x, y, w, h) {
@@ -569,7 +691,7 @@ impl DisplayRecorder {
             y,
             w,
             h,
-            radius: clamp_non_neg(radius),
+            radii: sanitize_radii(radii),
             stops,
         });
     }
@@ -581,7 +703,7 @@ impl DisplayRecorder {
         y: f32,
         w: f32,
         h: f32,
-        radius: f32,
+        radii: [f32; 4],
         offset_x: f32,
         offset_y: f32,
         blur: f32,
@@ -603,7 +725,7 @@ impl DisplayRecorder {
             y,
             w,
             h,
-            radius: clamp_non_neg(radius),
+            radii: sanitize_radii(radii),
             offset_x,
             offset_y,
             blur: clamp_non_neg(blur),
@@ -620,7 +742,7 @@ impl DisplayRecorder {
         y: f32,
         w: f32,
         h: f32,
-        radius: f32,
+        radii: [f32; 4],
     ) {
         if !is_valid_rect(x, y, w, h) || image.w == 0 || image.h == 0 || image.pixels.is_empty() {
             return;
@@ -631,7 +753,7 @@ impl DisplayRecorder {
             y,
             w,
             h,
-            radius: clamp_non_neg(radius),
+            radii: sanitize_radii(radii),
         });
     }
 
@@ -701,6 +823,7 @@ impl DisplayRecorder {
             return;
         }
         font.weight = font.weight.clamp(100, 900);
+        let font_id = self.list.intern_font_spec(&font);
         self.list.cmds.push(DisplayCmd::DrawText {
             text,
             x,
@@ -708,7 +831,7 @@ impl DisplayRecorder {
             w: clamp_non_neg(w),
             h: clamp_non_neg(h),
             color,
-            font,
+            font_id,
             align,
             wrap,
             ellipsis,
@@ -729,13 +852,13 @@ impl DisplayRecorder {
         self.list.cmds.push(DisplayCmd::PopClipRect);
     }
 
-    pub fn push_clip_round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+    pub fn push_clip_round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) {
         self.list.cmds.push(DisplayCmd::PushClipRoundRect {
             x: finite_or_zero(x),
             y: finite_or_zero(y),
             w: clamp_non_neg(w),
             h: clamp_non_neg(h),
-            radius: clamp_non_neg(radius),
+            radii: sanitize_radii(radii),
         });
     }
 
@@ -792,7 +915,7 @@ impl DisplayRecorder {
         y: f32,
         w: f32,
         h: f32,
-        radius: f32,
+        radii: [f32; 4],
         scale_x: f32,
         scale_y: f32,
         list: Arc<DisplayList>,
@@ -805,7 +928,7 @@ impl DisplayRecorder {
             y,
             w,
             h,
-            radius: clamp_non_neg(radius),
+            radii: sanitize_radii(radii),
             scale_x,
             scale_y,
             list,
@@ -859,6 +982,7 @@ mod tests {
         assert_eq!(dl.width, 800);
         assert_eq!(dl.height, 600);
         assert_eq!(dl.clear_color, 0xFF11_2233);
+        assert!(dl.font_specs.is_empty());
         assert!(dl.is_empty());
 
         let clamped = DisplayList::empty(-50, -1, argb_from_rgb(0xAB12_3456));
@@ -877,36 +1001,59 @@ mod tests {
         rec.fill_rect(0.0, 0.0, f32::INFINITY, 10.0, 0xFFFF_0000);
         rec.fill_rect(0.0, 0.0, 10.0, 10.0, 0x00FF_0000);
 
-        rec.fill_rounded_rect(0.0, 0.0, 0.0, 10.0, 4.0, 0xFFFF_0000);
-        rec.fill_rounded_rect(0.0, 0.0, 10.0, 10.0, 4.0, 0x0012_3456);
+        rec.fill_rounded_rect(0.0, 0.0, 0.0, 10.0, [4.0; 4], 0xFFFF_0000);
+        rec.fill_rounded_rect(0.0, 0.0, 10.0, 10.0, [4.0; 4], 0x0012_3456);
 
-        rec.stroke_rounded_rect(0.0, 0.0, 10.0, 10.0, 4.0, 0.0, 0xFFFF_0000);
-        rec.stroke_rounded_rect(0.0, 0.0, 10.0, 10.0, 4.0, -1.0, 0xFFFF_0000);
-        rec.stroke_rounded_rect(0.0, 0.0, 10.0, 10.0, 4.0, 2.0, 0x00FF_0000);
-        rec.stroke_rounded_rect(0.0, 0.0, 10.0, 0.0, 4.0, 2.0, 0xFFFF_0000);
+        rec.stroke_rounded_rect(0.0, 0.0, 10.0, 10.0, [4.0; 4], 0.0, 0xFFFF_0000);
+        rec.stroke_rounded_rect(0.0, 0.0, 10.0, 10.0, [4.0; 4], -1.0, 0xFFFF_0000);
+        rec.stroke_rounded_rect(0.0, 0.0, 10.0, 10.0, [4.0; 4], 2.0, 0x00FF_0000);
+        rec.stroke_rounded_rect(0.0, 0.0, 10.0, 0.0, [4.0; 4], 2.0, 0xFFFF_0000);
+
+        rec.stroke_border_sides(0.0, 0.0, 10.0, 10.0, [0.0; 4], [0xFFFF_0000; 4], [4.0; 4]);
+        rec.stroke_border_sides(0.0, 0.0, 10.0, 10.0, [2.0; 4], [0x00FF_0000; 4], [4.0; 4]);
+        rec.punch_video_hole(0.0, 0.0, 0.0, 10.0, [4.0; 4]);
 
         assert_eq!(rec.cmds_len(), 0);
 
         rec.fill_rect(1.0, 2.0, 20.0, 10.0, 0x80FF_0000);
-        rec.fill_rounded_rect(1.0, 2.0, 20.0, 10.0, -8.0, 0xFFFF_0000);
-        rec.stroke_rounded_rect(1.0, 2.0, 20.0, 10.0, f32::NAN, 1.5, 0xFFFF_0000);
+        rec.fill_rounded_rect(1.0, 2.0, 20.0, 10.0, [-8.0, 4.0, f32::NAN, 2.0], 0xFFFF_0000);
+        rec.stroke_rounded_rect(1.0, 2.0, 20.0, 10.0, [f32::NAN; 4], 1.5, 0xFFFF_0000);
+        rec.stroke_border_sides(
+            1.0,
+            2.0,
+            20.0,
+            10.0,
+            [-1.0, 2.0, 0.0, 3.0],
+            [0xFFFF_0000, 0xFF00_FF00, 0x0, 0xFF00_00FF],
+            [10.0, 0.0, 0.0, 10.0],
+        );
+        rec.punch_video_hole(5.0, 6.0, 100.0, 60.0, [8.0, 8.0, 0.0, 0.0]);
 
         let dl = rec.finish();
         assert!(!dl.is_empty());
-        assert_eq!(dl.cmds.len(), 3);
+        assert_eq!(dl.cmds.len(), 5);
         assert!(matches!(
             dl.cmds[1],
-            DisplayCmd::FillRoundedRect { radius, .. } if radius == 0.0
+            DisplayCmd::FillRoundedRect { radii, .. } if radii == [0.0, 4.0, 0.0, 2.0]
         ));
         assert!(matches!(
             dl.cmds[2],
-            DisplayCmd::StrokeRoundedRect { radius, thickness, .. }
-                if radius == 0.0 && thickness == 1.5
+            DisplayCmd::StrokeRoundedRect { radii, thickness, .. }
+                if radii == [0.0; 4] && thickness == 1.5
+        ));
+        assert!(matches!(
+            dl.cmds[3],
+            DisplayCmd::StrokeBorderSides { widths, radii, .. }
+                if widths == [0.0, 2.0, 0.0, 3.0] && radii == [10.0, 0.0, 0.0, 10.0]
+        ));
+        assert!(matches!(
+            dl.cmds[4],
+            DisplayCmd::PunchVideoHole { radii, .. } if radii == [8.0, 8.0, 0.0, 0.0]
         ));
     }
 
     #[test]
-    fn filters_text_and_clamps_font_weight() {
+    fn filters_text_clamps_font_weight_and_interns_specs() {
         let mut rec = DisplayRecorder::new(400, 300, 0xFFFF_FFFF);
 
         rec.draw_text(
@@ -977,6 +1124,19 @@ mod tests {
             true,
         );
         rec.draw_text(
+            "thin-dup",
+            5.0,
+            20.0,
+            120.0,
+            24.0,
+            0xFF22_2222,
+            sample_font(16.0, 100),
+            TextAlign::Center,
+            true,
+            false,
+            true,
+        );
+        rec.draw_text(
             String::from("heavy"),
             5.0,
             40.0,
@@ -991,19 +1151,29 @@ mod tests {
         );
 
         let dl = rec.finish();
-        assert_eq!(dl.cmds.len(), 2);
+        assert_eq!(dl.cmds.len(), 3);
+        assert_eq!(dl.font_specs.len(), 2);
         match &dl.cmds[0] {
-            DisplayCmd::DrawText { text, font, align, .. } => {
+            DisplayCmd::DrawText { text, font_id, align, .. } => {
                 assert_eq!(text, "thin");
-                assert_eq!(font.weight, 100);
+                assert_eq!(*font_id, 0);
+                assert_eq!(dl.font_spec(*font_id).unwrap().weight, 100);
                 assert_eq!(*align, TextAlign::Center);
             }
             other => panic!("unexpected cmd: {other:?}"),
         }
         match &dl.cmds[1] {
-            DisplayCmd::DrawText { text, font, align, .. } => {
+            DisplayCmd::DrawText { text, font_id, .. } => {
+                assert_eq!(text, "thin-dup");
+                assert_eq!(*font_id, 0);
+            }
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+        match &dl.cmds[2] {
+            DisplayCmd::DrawText { text, font_id, align, .. } => {
                 assert_eq!(text, "heavy");
-                assert_eq!(font.weight, 900);
+                assert_eq!(*font_id, 1);
+                assert_eq!(dl.font_spec(*font_id).unwrap().weight, 900);
                 assert_eq!(*align, TextAlign::Right);
             }
             other => panic!("unexpected cmd: {other:?}"),
@@ -1014,13 +1184,13 @@ mod tests {
     fn filters_gradients_shadows_and_media_commands() {
         let mut rec = DisplayRecorder::new(400, 300, 0xFFFF_FFFF);
 
-        rec.linear_gradient(0.0, 0.0, 100.0, 50.0, 4.0, 90.0, vec![(0.0, 0xFFFF_0000)]);
+        rec.linear_gradient(0.0, 0.0, 100.0, 50.0, [4.0; 4], 90.0, vec![(0.0, 0xFFFF_0000)]);
         rec.linear_gradient(
             0.0,
             0.0,
             0.0,
             50.0,
-            4.0,
+            [4.0; 4],
             90.0,
             vec![(0.0, 0xFFFF_0000), (1.0, 0xFF00_00FF)],
         );
@@ -1029,19 +1199,26 @@ mod tests {
             0.0,
             100.0,
             50.0,
-            4.0,
+            [4.0; 4],
             f32::NAN,
             vec![(0.0, 0xFFFF_0000), (1.0, 0xFF00_00FF)],
         );
-        rec.radial_gradient(0.0, 0.0, 100.0, 50.0, 4.0, vec![(f32::NAN, 0xFFFF_0000), (1.0, 0xFF00_00FF)]);
+        rec.radial_gradient(
+            0.0,
+            0.0,
+            100.0,
+            50.0,
+            [4.0; 4],
+            vec![(f32::NAN, 0xFFFF_0000), (1.0, 0xFF00_00FF)],
+        );
 
-        rec.box_shadow(0.0, 0.0, 0.0, 20.0, 4.0, 0.0, 2.0, 6.0, 0.0, 0x8000_0000, false);
-        rec.box_shadow(0.0, 0.0, 20.0, 20.0, 4.0, 0.0, 2.0, 6.0, 0.0, 0x0000_0000, false);
+        rec.box_shadow(0.0, 0.0, 0.0, 20.0, [4.0; 4], 0.0, 2.0, 6.0, 0.0, 0x8000_0000, false);
+        rec.box_shadow(0.0, 0.0, 20.0, 20.0, [4.0; 4], 0.0, 2.0, 6.0, 0.0, 0x0000_0000, false);
 
         let zero_img = Arc::new(PbgraImage { id: 1, w: 0, h: 4, pixels: Vec::new() });
-        rec.draw_image(zero_img, 0.0, 0.0, 10.0, 10.0, 2.0);
+        rec.draw_image(zero_img, 0.0, 0.0, 10.0, 10.0, [2.0; 4]);
         let valid_img = sample_image(2, 2, 2);
-        rec.draw_image(Arc::clone(&valid_img), 0.0, 0.0, 0.0, 10.0, 2.0);
+        rec.draw_image(Arc::clone(&valid_img), 0.0, 0.0, 0.0, 10.0, [2.0; 4]);
 
         let short_pbgra: Arc<[u32]> = Arc::from(vec![0xFFFF_0000u32; 2]);
         rec.draw_pbgra(Some(10), 2, 2, short_pbgra, 0.0, 0.0, 10.0, 10.0);
@@ -1058,7 +1235,7 @@ mod tests {
             0.0,
             100.0,
             50.0,
-            -3.0,
+            [-3.0; 4],
             45.0,
             vec![(-0.5, 0xFFFF_0000), (1.5, 0xFF00_00FF)],
         );
@@ -1067,33 +1244,33 @@ mod tests {
             0.0,
             100.0,
             50.0,
-            6.0,
+            [6.0; 4],
             vec![(0.0, 0xFFFF_FFFF), (1.0, 0xFF00_0000)],
         );
-        rec.box_shadow(10.0, 10.0, 80.0, 40.0, -2.0, 0.0, 4.0, -5.0, -2.0, 0x4000_0000, true);
-        rec.draw_image(valid_img, 0.0, 0.0, 32.0, 32.0, -1.0);
+        rec.box_shadow(10.0, 10.0, 80.0, 40.0, [-2.0; 4], 0.0, 4.0, -5.0, -2.0, 0x4000_0000, true);
+        rec.draw_image(valid_img, 0.0, 0.0, 32.0, 32.0, [-1.0; 4]);
         rec.draw_pbgra(Some(42), 2, 2, good_pbgra, 4.0, 4.0, 16.0, 16.0);
         rec.draw_svg(99, Arc::from("<svg viewBox='0 0 10 10'/>"), 8.0, 8.0, 24.0, 24.0);
 
         let dl = rec.finish();
         assert_eq!(dl.cmds.len(), 6);
         match &dl.cmds[0] {
-            DisplayCmd::LinearGradient { radius, stops, .. } => {
-                assert_eq!(*radius, 0.0);
+            DisplayCmd::LinearGradient { radii, stops, .. } => {
+                assert_eq!(*radii, [0.0; 4]);
                 assert_eq!(stops, &vec![(0.0, 0xFFFF_0000), (1.0, 0xFF00_00FF)]);
             }
             other => panic!("unexpected cmd: {other:?}"),
         }
         match &dl.cmds[2] {
-            DisplayCmd::BoxShadow { radius, blur, spread, inset, .. } => {
-                assert_eq!(*radius, 0.0);
+            DisplayCmd::BoxShadow { radii, blur, spread, inset, .. } => {
+                assert_eq!(*radii, [0.0; 4]);
                 assert_eq!(*blur, 0.0);
                 assert_eq!(*spread, -2.0);
                 assert!(*inset);
             }
             other => panic!("unexpected cmd: {other:?}"),
         }
-        assert!(matches!(dl.cmds[3], DisplayCmd::DrawImage { radius, .. } if radius == 0.0));
+        assert!(matches!(dl.cmds[3], DisplayCmd::DrawImage { radii, .. } if radii == [0.0; 4]));
         assert!(matches!(dl.cmds[4], DisplayCmd::DrawPbgra { cache_key: Some(42), .. }));
         assert!(matches!(dl.cmds[5], DisplayCmd::DrawSvg { key: 99, .. }));
     }
@@ -1103,7 +1280,7 @@ mod tests {
         let mut rec = DisplayRecorder::new(640, 480, 0xFFFF_FFFF);
 
         rec.push_clip_rect(-10.0, 0.0, 200.0, 100.0);
-        rec.push_clip_round_rect(10.0, 10.0, 100.0, 50.0, -4.0);
+        rec.push_clip_round_rect(10.0, 10.0, 100.0, 50.0, [-4.0; 4]);
         rec.push_transform([2.0, 0.0, 0.0, 2.0, 5.0, 6.0]);
         rec.push_opacity(0.0, 0.0, 100.0, 50.0, 1.75);
         rec.fill_rect(0.0, 0.0, 50.0, 25.0, 0xFF33_6699);
@@ -1128,8 +1305,8 @@ mod tests {
             match cmd {
                 DisplayCmd::PushClipRect { .. } => clip_depth += 1,
                 DisplayCmd::PopClipRect => clip_depth -= 1,
-                DisplayCmd::PushClipRoundRect { radius, .. } => {
-                    assert_eq!(*radius, 0.0);
+                DisplayCmd::PushClipRoundRect { radii, .. } => {
+                    assert_eq!(*radii, [0.0; 4]);
                     rclip_depth += 1;
                 }
                 DisplayCmd::PopClipRoundRect => rclip_depth -= 1,
@@ -1174,19 +1351,19 @@ mod tests {
         let child = Arc::new(child_rec.finish());
 
         let mut root_rec = DisplayRecorder::new(800, 600, 0xFFFF_FFFF);
-        root_rec.sub_list(10.0, 20.0, 0.0, 100.0, 4.0, 1.0, 1.0, Arc::clone(&child));
-        root_rec.sub_list(10.0, 20.0, 100.0, 100.0, 4.0, f32::NAN, 1.0, Arc::clone(&child));
+        root_rec.sub_list(10.0, 20.0, 0.0, 100.0, [4.0; 4], 1.0, 1.0, Arc::clone(&child));
+        root_rec.sub_list(10.0, 20.0, 100.0, 100.0, [4.0; 4], f32::NAN, 1.0, Arc::clone(&child));
         assert_eq!(root_rec.cmds_len(), 0);
 
-        root_rec.sub_list(10.0, 20.0, 100.0, 100.0, -5.0, 1.5, 1.5, Arc::clone(&child));
+        root_rec.sub_list(10.0, 20.0, 100.0, 100.0, [-5.0; 4], 1.5, 1.5, Arc::clone(&child));
         let root = Arc::new(root_rec.finish());
 
         let moved = Arc::clone(&root);
         let debug_str = std::thread::spawn(move || {
             assert_eq!(moved.cmds.len(), 1);
             match &moved.cmds[0] {
-                DisplayCmd::SubList { radius, scale_x, scale_y, list, .. } => {
-                    assert_eq!(*radius, 0.0);
+                DisplayCmd::SubList { radii, scale_x, scale_y, list, .. } => {
+                    assert_eq!(*radii, [0.0; 4]);
                     assert_eq!((*scale_x, *scale_y), (1.5, 1.5));
                     assert_eq!(list.cmds.len(), 1);
                 }

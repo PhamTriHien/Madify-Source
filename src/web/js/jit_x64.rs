@@ -12,7 +12,34 @@ use super::value::{AtomId, GcRef, Value};
 
 pub const JIT_TIER_UP_THRESHOLD: u32 = 16;
 pub const JIT_DEOPT_SENTINEL: u64 = 0xfff8_dead_beef_cafe;
+pub const JIT_ERR_SENTINEL: u64 = 0xfff8_e770_0000_0001;
 pub const JIT_STEP_BUDGET: u64 = 1_000_000;
+pub const JIT_CTX_STEP_BUDGET: u64 = 4_096;
+
+pub const JIT_NUM_SUB: u64 = 0;
+pub const JIT_NUM_MUL: u64 = 1;
+pub const JIT_NUM_DIV: u64 = 2;
+pub const JIT_NUM_MOD: u64 = 3;
+pub const JIT_NUM_POW: u64 = 4;
+pub const JIT_NUM_BIT_AND: u64 = 5;
+pub const JIT_NUM_BIT_OR: u64 = 6;
+pub const JIT_NUM_BIT_XOR: u64 = 7;
+pub const JIT_NUM_SHL: u64 = 8;
+pub const JIT_NUM_SHR: u64 = 9;
+pub const JIT_NUM_USHR: u64 = 10;
+pub const JIT_NUM_NEG: u64 = 11;
+pub const JIT_NUM_POS: u64 = 12;
+pub const JIT_NUM_BIT_NOT: u64 = 13;
+pub const JIT_NUM_INC: u64 = 14;
+
+pub const JIT_CMP_LT: u64 = 0;
+pub const JIT_CMP_LE: u64 = 1;
+pub const JIT_CMP_GT: u64 = 2;
+pub const JIT_CMP_GE: u64 = 3;
+pub const JIT_CMP_EQ: u64 = 4;
+pub const JIT_CMP_NE: u64 = 5;
+pub const JIT_CMP_STRICT_EQ: u64 = 6;
+pub const JIT_CMP_STRICT_NE: u64 = 7;
 
 const MAX_JIT_STACK: usize = 256;
 const MAX_JIT_LOCALS: usize = 1024;
@@ -49,6 +76,127 @@ pub type JitEntryFn = unsafe extern "win64" fn(
     consts: *const u64,
     step_budget: *mut u64,
 ) -> u64;
+
+pub type JitCtxEntryFn = unsafe extern "win64" fn(ctx: *mut JitRuntimeCtx) -> u64;
+
+pub type JitTrampVoidFn = unsafe extern "win64" fn(ctx: *mut JitRuntimeCtx) -> u64;
+pub type JitTrampUnaryFn = unsafe extern "win64" fn(ctx: *mut JitRuntimeCtx, a: u64) -> u64;
+pub type JitTrampBinFn = unsafe extern "win64" fn(ctx: *mut JitRuntimeCtx, a: u64, b: u64) -> u64;
+pub type JitTrampTerFn =
+    unsafe extern "win64" fn(ctx: *mut JitRuntimeCtx, a: u64, b: u64, c: u64) -> u64;
+
+#[repr(C)]
+pub struct JitRuntimeCtx {
+    pub core: *mut c_void,
+    pub host_data: *mut c_void,
+    pub host_vtable: *mut c_void,
+    pub locals: *mut u64,
+    pub consts: *const u64,
+    pub step_budget: *mut u64,
+    pub stack_base: *mut u64,
+    pub sp_val: *mut u64,
+    pub this_val: u64,
+    pub empty_atom_bits: u64,
+    pub closure_ref: u32,
+    pub chunk_id: u32,
+    pub host_env: u32,
+    pub is_strict: u8,
+    pub error_flag: u8,
+    pub _pad: u16,
+    pub tramp_get_prop_ic: JitTrampBinFn,
+    pub tramp_get_prop_opt_ic: JitTrampBinFn,
+    pub tramp_set_prop_ic: JitTrampTerFn,
+    pub tramp_get_elem: JitTrampBinFn,
+    pub tramp_set_elem: JitTrampTerFn,
+    pub tramp_load_upvalue: JitTrampUnaryFn,
+    pub tramp_store_upvalue: JitTrampBinFn,
+    pub tramp_load_global: JitTrampUnaryFn,
+    pub tramp_store_global: JitTrampBinFn,
+    pub tramp_call: JitTrampBinFn,
+    pub tramp_call_method_ic: JitTrampTerFn,
+    pub tramp_new_object: JitTrampVoidFn,
+    pub tramp_new_array: JitTrampBinFn,
+    pub tramp_create_closure: JitTrampUnaryFn,
+    pub tramp_add_slow: JitTrampBinFn,
+    pub tramp_num_op: JitTrampTerFn,
+    pub tramp_rel_slow: JitTrampTerFn,
+    pub tramp_is_truthy_gc: JitTrampUnaryFn,
+    pub tramp_typeof: JitTrampUnaryFn,
+    pub tramp_loop_safepoint: JitTrampVoidFn,
+}
+
+const OFF_LOCALS: i32 = std::mem::offset_of!(JitRuntimeCtx, locals) as i32;
+const OFF_CONSTS: i32 = std::mem::offset_of!(JitRuntimeCtx, consts) as i32;
+const OFF_STEP_BUDGET: i32 = std::mem::offset_of!(JitRuntimeCtx, step_budget) as i32;
+const OFF_STACK_BASE: i32 = std::mem::offset_of!(JitRuntimeCtx, stack_base) as i32;
+const OFF_SP_VAL: i32 = std::mem::offset_of!(JitRuntimeCtx, sp_val) as i32;
+const OFF_THIS_VAL: i32 = std::mem::offset_of!(JitRuntimeCtx, this_val) as i32;
+const OFF_EMPTY_ATOM: i32 = std::mem::offset_of!(JitRuntimeCtx, empty_atom_bits) as i32;
+const OFF_ERROR_FLAG: i32 = std::mem::offset_of!(JitRuntimeCtx, error_flag) as i32;
+const OFF_TRAMP_GET_PROP_IC: i32 = std::mem::offset_of!(JitRuntimeCtx, tramp_get_prop_ic) as i32;
+const OFF_TRAMP_GET_PROP_OPT_IC: i32 =
+    std::mem::offset_of!(JitRuntimeCtx, tramp_get_prop_opt_ic) as i32;
+const OFF_TRAMP_SET_PROP_IC: i32 = std::mem::offset_of!(JitRuntimeCtx, tramp_set_prop_ic) as i32;
+const OFF_TRAMP_GET_ELEM: i32 = std::mem::offset_of!(JitRuntimeCtx, tramp_get_elem) as i32;
+const OFF_TRAMP_SET_ELEM: i32 = std::mem::offset_of!(JitRuntimeCtx, tramp_set_elem) as i32;
+const OFF_TRAMP_LOAD_UPVALUE: i32 =
+    std::mem::offset_of!(JitRuntimeCtx, tramp_load_upvalue) as i32;
+const OFF_TRAMP_STORE_UPVALUE: i32 =
+    std::mem::offset_of!(JitRuntimeCtx, tramp_store_upvalue) as i32;
+const OFF_TRAMP_LOAD_GLOBAL: i32 = std::mem::offset_of!(JitRuntimeCtx, tramp_load_global) as i32;
+const OFF_TRAMP_STORE_GLOBAL: i32 =
+    std::mem::offset_of!(JitRuntimeCtx, tramp_store_global) as i32;
+const OFF_TRAMP_CALL: i32 = std::mem::offset_of!(JitRuntimeCtx, tramp_call) as i32;
+const OFF_TRAMP_CALL_METHOD_IC: i32 =
+    std::mem::offset_of!(JitRuntimeCtx, tramp_call_method_ic) as i32;
+const OFF_TRAMP_NEW_OBJECT: i32 = std::mem::offset_of!(JitRuntimeCtx, tramp_new_object) as i32;
+const OFF_TRAMP_NEW_ARRAY: i32 = std::mem::offset_of!(JitRuntimeCtx, tramp_new_array) as i32;
+const OFF_TRAMP_CREATE_CLOSURE: i32 =
+    std::mem::offset_of!(JitRuntimeCtx, tramp_create_closure) as i32;
+const OFF_TRAMP_ADD_SLOW: i32 = std::mem::offset_of!(JitRuntimeCtx, tramp_add_slow) as i32;
+const OFF_TRAMP_NUM_OP: i32 = std::mem::offset_of!(JitRuntimeCtx, tramp_num_op) as i32;
+const OFF_TRAMP_REL_SLOW: i32 = std::mem::offset_of!(JitRuntimeCtx, tramp_rel_slow) as i32;
+const OFF_TRAMP_IS_TRUTHY_GC: i32 =
+    std::mem::offset_of!(JitRuntimeCtx, tramp_is_truthy_gc) as i32;
+const OFF_TRAMP_TYPEOF: i32 = std::mem::offset_of!(JitRuntimeCtx, tramp_typeof) as i32;
+const OFF_TRAMP_LOOP_SAFEPOINT: i32 =
+    std::mem::offset_of!(JitRuntimeCtx, tramp_loop_safepoint) as i32;
+
+extern "win64" fn pure_helper_pow(a_bits: u64, b_bits: u64) -> u64 {
+    let a = value_from_bits(a_bits).as_f64().unwrap_or(f64::NAN);
+    let b = value_from_bits(b_bits).as_f64().unwrap_or(f64::NAN);
+    let r = if b == 0.0 {
+        1.0
+    } else if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a.abs() == 1.0 && b.is_infinite() {
+        f64::NAN
+    } else {
+        a.powf(b)
+    };
+    Value::from_number(r).raw_bits()
+}
+
+extern "win64" fn pure_helper_mod(a_bits: u64, b_bits: u64) -> u64 {
+    let a = value_from_bits(a_bits).as_f64().unwrap_or(f64::NAN);
+    let b = value_from_bits(b_bits).as_f64().unwrap_or(f64::NAN);
+    Value::from_number(a % b).raw_bits()
+}
+
+extern "win64" fn pure_helper_to_i32(bits: u64) -> u64 {
+    let n = value_from_bits(bits).as_f64().unwrap_or(f64::NAN);
+    let i = if !n.is_finite() || n == 0.0 {
+        0i32
+    } else {
+        let t = n.trunc();
+        if t >= 0.0 && t < 4_294_967_296.0 {
+            t as u32 as i32
+        } else {
+            t.rem_euclid(4_294_967_296.0) as u32 as i32
+        }
+    };
+    Value::from_i32(i).raw_bits()
+}
 
 #[inline]
 pub fn value_from_bits(bits: u64) -> Value {
@@ -134,12 +282,31 @@ impl fmt::Debug for ExecMem {
 pub struct JitCode {
     mem: ExecMem,
     local_count: usize,
+    uses_ctx: bool,
+    has_side_effects: bool,
 }
 
 impl JitCode {
     #[inline]
     pub fn entry(&self) -> JitEntryFn {
+        debug_assert!(!self.uses_ctx);
         unsafe { std::mem::transmute::<*mut c_void, JitEntryFn>(self.mem.ptr) }
+    }
+
+    #[inline]
+    pub fn entry_ctx(&self) -> JitCtxEntryFn {
+        debug_assert!(self.uses_ctx);
+        unsafe { std::mem::transmute::<*mut c_void, JitCtxEntryFn>(self.mem.ptr) }
+    }
+
+    #[inline]
+    pub fn uses_ctx(&self) -> bool {
+        self.uses_ctx
+    }
+
+    #[inline]
+    pub fn has_side_effects(&self) -> bool {
+        self.has_side_effects
     }
 
     #[allow(dead_code)]
@@ -164,6 +331,7 @@ struct ChunkAnalysis {
     local_count: usize,
     max_stack: usize,
     depths: Vec<Option<usize>>,
+    has_side_effects: bool,
 }
 
 #[inline]
@@ -174,8 +342,8 @@ fn resolve_target(ip: usize, off: i32, code_len: usize) -> Option<usize> {
     (idx <= code_len).then_some(idx)
 }
 
-fn analyze_chunk(chunk: &BytecodeChunk) -> Option<ChunkAnalysis> {
-    if chunk.rest_slot.is_some() {
+fn analyze_chunk(chunk: &BytecodeChunk, allow_ctx: bool) -> Option<ChunkAnalysis> {
+    if chunk.rest_slot.is_some() || chunk.needs_arguments {
         return None;
     }
     let code_len = chunk.code.len();
@@ -187,6 +355,7 @@ fn analyze_chunk(chunk: &BytecodeChunk) -> Option<ChunkAnalysis> {
         return None;
     }
 
+    let mut has_side_effects = false;
     for (ip, &op) in chunk.code.iter().enumerate() {
         match op {
             Op::LoadConst(idx) => {
@@ -207,7 +376,8 @@ fn analyze_chunk(chunk: &BytecodeChunk) -> Option<ChunkAnalysis> {
             | Op::JumpIfTrue(off)
             | Op::JumpIfFalseKeep(off)
             | Op::JumpIfTrueKeep(off)
-            | Op::JumpIfNotNullishKeep(off) => {
+            | Op::JumpIfNotNullishKeep(off)
+            | Op::JumpIfNullishUndef(off) => {
                 resolve_target(ip, off, code_len)?;
             }
             Op::LoadUndef
@@ -223,6 +393,7 @@ fn analyze_chunk(chunk: &BytecodeChunk) -> Option<ChunkAnalysis> {
             | Op::Mul
             | Op::Div
             | Op::Mod
+            | Op::Pow
             | Op::Neg
             | Op::Pos
             | Op::Not
@@ -244,6 +415,25 @@ fn analyze_chunk(chunk: &BytecodeChunk) -> Option<ChunkAnalysis> {
             | Op::Ge
             | Op::LoopCheck
             | Op::Return => {}
+            Op::LoadThis | Op::TypeOf if allow_ctx => {}
+            Op::GetPropIC(..)
+            | Op::GetPropOptIC(..)
+            | Op::SetPropIC(..)
+            | Op::GetElem
+            | Op::SetElem
+            | Op::LoadUpvalue(_)
+            | Op::StoreUpvalue(_)
+            | Op::LoadGlobal(_)
+            | Op::StoreGlobal(_)
+            | Op::Call(_)
+            | Op::CallMethodIC(..)
+            | Op::NewObject
+            | Op::NewArray(_)
+            | Op::CreateClosure(_)
+                if allow_ctx =>
+            {
+                has_side_effects = true;
+            }
             _ => return None,
         }
     }
@@ -290,10 +480,29 @@ fn analyze_chunk(chunk: &BytecodeChunk) -> Option<ChunkAnalysis> {
             | Op::LoadTrue
             | Op::LoadFalse
             | Op::LoadI32(_)
+            | Op::LoadThis
             | Op::LoadLocal(_)
+            | Op::LoadUpvalue(_)
+            | Op::LoadGlobal(_)
+            | Op::NewObject
+            | Op::CreateClosure(_)
             | Op::IncLocal(_, _)
             | Op::PostIncLocal(_, _) => {
                 push_edge(ip + 1, d + 1, &mut depths, &mut worklist, &mut max_stack)?;
+            }
+            Op::NewArray(count) => {
+                let n = count as usize;
+                if d < n {
+                    return None;
+                }
+                push_edge(ip + 1, d - n + 1, &mut depths, &mut worklist, &mut max_stack)?;
+            }
+            Op::Call(argc) | Op::CallMethodIC(_, _, argc) => {
+                let n = argc as usize + 1;
+                if d < n {
+                    return None;
+                }
+                push_edge(ip + 1, d - n + 1, &mut depths, &mut worklist, &mut max_stack)?;
             }
             Op::Pop => {
                 if d < 1 {
@@ -314,10 +523,15 @@ fn analyze_chunk(chunk: &BytecodeChunk) -> Option<ChunkAnalysis> {
                 push_edge(ip + 1, d, &mut depths, &mut worklist, &mut max_stack)?;
             }
             Op::StoreLocal(_)
+            | Op::StoreUpvalue(_)
+            | Op::StoreGlobal(_)
+            | Op::GetPropIC(..)
+            | Op::GetPropOptIC(..)
             | Op::Neg
             | Op::Pos
             | Op::Not
             | Op::BitNot
+            | Op::TypeOf
             | Op::Void => {
                 if d < 1 {
                     return None;
@@ -329,6 +543,7 @@ fn analyze_chunk(chunk: &BytecodeChunk) -> Option<ChunkAnalysis> {
             | Op::Mul
             | Op::Div
             | Op::Mod
+            | Op::Pow
             | Op::BitAnd
             | Op::BitOr
             | Op::BitXor
@@ -342,11 +557,19 @@ fn analyze_chunk(chunk: &BytecodeChunk) -> Option<ChunkAnalysis> {
             | Op::Lt
             | Op::Le
             | Op::Gt
-            | Op::Ge => {
+            | Op::Ge
+            | Op::GetElem
+            | Op::SetPropIC(..) => {
                 if d < 2 {
                     return None;
                 }
                 push_edge(ip + 1, d - 1, &mut depths, &mut worklist, &mut max_stack)?;
+            }
+            Op::SetElem => {
+                if d < 3 {
+                    return None;
+                }
+                push_edge(ip + 1, d - 2, &mut depths, &mut worklist, &mut max_stack)?;
             }
             Op::LoopCheck => {
                 push_edge(ip + 1, d, &mut depths, &mut worklist, &mut max_stack)?;
@@ -374,6 +597,14 @@ fn analyze_chunk(chunk: &BytecodeChunk) -> Option<ChunkAnalysis> {
                 push_edge(target, d, &mut depths, &mut worklist, &mut max_stack)?;
                 push_edge(ip + 1, d - 1, &mut depths, &mut worklist, &mut max_stack)?;
             }
+            Op::JumpIfNullishUndef(off) => {
+                if d < 1 {
+                    return None;
+                }
+                let target = resolve_target(ip, off, code_len)?;
+                push_edge(target, d, &mut depths, &mut worklist, &mut max_stack)?;
+                push_edge(ip + 1, d, &mut depths, &mut worklist, &mut max_stack)?;
+            }
             _ => return None,
         }
     }
@@ -382,6 +613,7 @@ fn analyze_chunk(chunk: &BytecodeChunk) -> Option<ChunkAnalysis> {
         local_count,
         max_stack,
         depths,
+        has_side_effects,
     })
 }
 
@@ -540,6 +772,25 @@ impl Assembler {
         self.emit_rex(true, dst.hi(), base.hi());
         self.code.push(0x8B);
         self.emit_modrm_mem(dst.lo(), base, disp);
+    }
+
+    fn lea_rm(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.emit_rex(true, dst.hi(), base.hi());
+        self.code.push(0x8D);
+        self.emit_modrm_mem(dst.lo(), base, disp);
+    }
+
+    fn cmp_rm8_imm(&mut self, base: Reg, disp: i32, imm: u8) {
+        self.emit_rex(false, 0, base.hi());
+        self.code.push(0x80);
+        self.emit_modrm_mem(7, base, disp);
+        self.code.push(imm);
+    }
+
+    fn call_r64(&mut self, target: Reg) {
+        self.emit_rex(false, 0, target.hi());
+        self.code.push(0xFF);
+        self.code.push(Self::modrm_reg(2, target.lo()));
     }
 
     fn mov_mr64(&mut self, base: Reg, disp: i32, src: Reg) {
@@ -861,16 +1112,19 @@ enum RelOp {
 struct Compiler {
     asm: Assembler,
     deopt: Label,
+    err_exit: Label,
     epilogue: Label,
     helper_box_f64: Label,
     helper_load_f64_pair: Label,
     helper_is_truthy: Label,
+    ctx_mode: bool,
 }
 
 impl Compiler {
-    fn new(op_count: usize) -> Self {
-        let mut asm = Assembler::new(op_count.saturating_mul(24).max(256));
+    fn new(op_count: usize, ctx_mode: bool) -> Self {
+        let mut asm = Assembler::new(op_count.saturating_mul(32).max(256));
         let deopt = asm.new_label();
+        let err_exit = asm.new_label();
         let epilogue = asm.new_label();
         let helper_box_f64 = asm.new_label();
         let helper_load_f64_pair = asm.new_label();
@@ -878,11 +1132,80 @@ impl Compiler {
         Self {
             asm,
             deopt,
+            err_exit,
             epilogue,
             helper_box_f64,
             helper_load_f64_pair,
             helper_is_truthy,
+            ctx_mode,
         }
+    }
+
+    fn emit_tramp_call(&mut self, tramp_offset: i32, check_err: bool, extra_pad: i32) {
+        self.asm.mov_mr64(Reg::R13, OFF_SP_VAL, Reg::R14);
+        self.asm.mov_rm64(Reg::Rax, Reg::R13, tramp_offset);
+        self.asm.sub_ri64(Reg::Rsp, 32 + extra_pad);
+        self.asm.call_r64(Reg::Rax);
+        self.asm.add_ri64(Reg::Rsp, 32 + extra_pad);
+        if check_err {
+            self.asm.cmp_rm8_imm(Reg::R13, OFF_ERROR_FLAG, 0);
+            self.asm.jcc(Cond::Ne, self.err_exit);
+        }
+    }
+
+    fn emit_tramp_call_keep_prev_top(&mut self, tramp_offset: i32, check_err: bool) {
+        self.asm.add_ri64(Reg::R14, 8);
+        self.asm.mov_mr64(Reg::R13, OFF_SP_VAL, Reg::R14);
+        self.asm.sub_ri64(Reg::R14, 8);
+        self.asm.mov_rm64(Reg::Rax, Reg::R13, tramp_offset);
+        self.asm.sub_ri64(Reg::Rsp, 32);
+        self.asm.call_r64(Reg::Rax);
+        self.asm.add_ri64(Reg::Rsp, 32);
+        if check_err {
+            self.asm.cmp_rm8_imm(Reg::R13, OFF_ERROR_FLAG, 0);
+            self.asm.jcc(Cond::Ne, self.err_exit);
+        }
+    }
+
+    fn emit_pure_bin_call(&mut self, func: extern "win64" fn(u64, u64) -> u64) {
+        self.asm.mov_rr64(Reg::Rdx, Reg::Rcx);
+        self.asm.mov_rr64(Reg::Rcx, Reg::Rax);
+        self.asm.mov_ri64(Reg::Rax, func as usize as u64);
+        self.asm.sub_ri64(Reg::Rsp, 32);
+        self.asm.call_r64(Reg::Rax);
+        self.asm.add_ri64(Reg::Rsp, 32);
+    }
+
+    fn emit_pure_unary_call(&mut self, func: extern "win64" fn(u64) -> u64) {
+        self.asm.mov_rr64(Reg::Rcx, Reg::Rax);
+        self.asm.mov_ri64(Reg::Rax, func as usize as u64);
+        self.asm.sub_ri64(Reg::Rsp, 32);
+        self.asm.call_r64(Reg::Rax);
+        self.asm.add_ri64(Reg::Rsp, 32);
+    }
+
+    fn emit_tramp_num_bin(&mut self, op_code: u64) {
+        self.asm.mov_rr64(Reg::R9, Reg::Rcx);
+        self.asm.mov_rr64(Reg::R8, Reg::Rax);
+        self.asm.mov_ri64(Reg::Rdx, op_code);
+        self.asm.mov_rr64(Reg::Rcx, Reg::R13);
+        self.emit_tramp_call_keep_prev_top(OFF_TRAMP_NUM_OP, true);
+    }
+
+    fn emit_tramp_num_unary(&mut self, op_code: u64) {
+        self.asm.mov_rr64(Reg::R8, Reg::Rax);
+        self.asm.mov_ri64(Reg::Rdx, op_code);
+        self.asm.mov_ri64(Reg::R9, VAL_UNDEFINED);
+        self.asm.mov_rr64(Reg::Rcx, Reg::R13);
+        self.emit_tramp_call(OFF_TRAMP_NUM_OP, true, 0);
+    }
+
+    fn emit_tramp_cmp(&mut self, op_code: u64) {
+        self.asm.mov_rr64(Reg::R9, Reg::Rcx);
+        self.asm.mov_rr64(Reg::R8, Reg::Rax);
+        self.asm.mov_ri64(Reg::Rdx, op_code);
+        self.asm.mov_rr64(Reg::Rcx, Reg::R13);
+        self.emit_tramp_call_keep_prev_top(OFF_TRAMP_REL_SLOW, true);
     }
 
     fn emit_push_rax(&mut self) {
@@ -933,19 +1256,58 @@ impl Compiler {
         self.asm.jmp(store);
 
         self.asm.bind(slow);
-        self.asm.sub_ri32(Reg::Rdx, TAG_SPECIAL_U32);
-        self.asm.cmp_ri32(Reg::Rdx, 5);
-        self.asm.jcc(Cond::Be, self.deopt);
-
-        self.asm.movq_xr(Xmm::Xmm0, Reg::Rax);
-        if post {
+        if self.ctx_mode {
+            let is_non_num = self.asm.new_label();
+            self.asm.sub_ri32(Reg::Rdx, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::Rdx, 5);
+            self.asm.jcc(Cond::Be, is_non_num);
+            self.asm.movq_xr(Xmm::Xmm0, Reg::Rax);
+            if post {
+                self.asm.call(self.helper_box_f64);
+                self.asm.mov_rr64(Reg::R8, Reg::Rax);
+            }
+            self.asm.mov_ri64(Reg::Rcx, (delta as f64).to_bits());
+            self.asm.movq_xr(Xmm::Xmm1, Reg::Rcx);
+            self.asm.addsd(Xmm::Xmm0, Xmm::Xmm1);
             self.asm.call(self.helper_box_f64);
+            self.asm.jmp(store);
+
+            self.asm.bind(is_non_num);
+            // Trampoline returns old coerced numeric value when `post` (wait: store new value!).
+            // First coerce `rax` via ToNumber using JIT_NUM_POS.
             self.asm.mov_rr64(Reg::R8, Reg::Rax);
+            self.asm.mov_ri64(Reg::Rdx, JIT_NUM_POS);
+            self.asm.mov_ri64(Reg::R9, VAL_UNDEFINED);
+            self.asm.mov_rr64(Reg::Rcx, Reg::R13);
+            self.emit_tramp_call(OFF_TRAMP_NUM_OP, true, 0);
+            if post {
+                self.asm.mov_mr64(Reg::R14, 0, Reg::Rax);
+                self.asm.add_ri64(Reg::R14, 8);
+            }
+            self.asm.mov_rr64(Reg::R8, Reg::Rax);
+            self.asm.mov_ri64(Reg::R9, Value::from_i32(delta as i32).raw_bits());
+            self.asm.mov_ri64(Reg::Rdx, JIT_NUM_INC);
+            self.asm.mov_rr64(Reg::Rcx, Reg::R13);
+            self.emit_tramp_call(OFF_TRAMP_NUM_OP, true, 0);
+            if post {
+                self.asm.sub_ri64(Reg::R14, 8);
+                self.asm.mov_rm64(Reg::R8, Reg::R14, 0);
+            }
+        } else {
+            self.asm.sub_ri32(Reg::Rdx, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::Rdx, 5);
+            self.asm.jcc(Cond::Be, self.deopt);
+
+            self.asm.movq_xr(Xmm::Xmm0, Reg::Rax);
+            if post {
+                self.asm.call(self.helper_box_f64);
+                self.asm.mov_rr64(Reg::R8, Reg::Rax);
+            }
+            self.asm.mov_ri64(Reg::Rcx, (delta as f64).to_bits());
+            self.asm.movq_xr(Xmm::Xmm1, Reg::Rcx);
+            self.asm.addsd(Xmm::Xmm0, Xmm::Xmm1);
+            self.asm.call(self.helper_box_f64);
         }
-        self.asm.mov_ri64(Reg::Rcx, (delta as f64).to_bits());
-        self.asm.movq_xr(Xmm::Xmm1, Reg::Rcx);
-        self.asm.addsd(Xmm::Xmm0, Xmm::Xmm1);
-        self.asm.call(self.helper_box_f64);
 
         self.asm.bind(store);
         self.asm.mov_mr64(Reg::Rbx, disp, Reg::Rax);
@@ -1016,13 +1378,62 @@ impl Compiler {
         self.asm.jmp(store);
 
         self.asm.bind(slow);
-        self.asm.call(self.helper_load_f64_pair);
-        match op {
-            ArithOp::Add => self.asm.addsd(Xmm::Xmm0, Xmm::Xmm1),
-            ArithOp::Sub => self.asm.subsd(Xmm::Xmm0, Xmm::Xmm1),
-            ArithOp::Mul => self.asm.mulsd(Xmm::Xmm0, Xmm::Xmm1),
+        if self.ctx_mode {
+            let non_num = self.asm.new_label();
+            let a_ok = self.asm.new_label();
+            let b_ok = self.asm.new_label();
+            let a_i32 = self.asm.new_label();
+            let b_i32 = self.asm.new_label();
+            self.asm.cmp_ri32(Reg::Rdx, TAG_INT32_U32);
+            self.asm.jcc(Cond::E, a_i32);
+            self.asm.sub_ri32(Reg::Rdx, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::Rdx, 5);
+            self.asm.jcc(Cond::Be, non_num);
+            self.asm.movq_xr(Xmm::Xmm0, Reg::Rax);
+            self.asm.jmp(a_ok);
+            self.asm.bind(a_i32);
+            self.asm.cvtsi2sd_r32(Xmm::Xmm0, Reg::Rax);
+            self.asm.bind(a_ok);
+
+            self.asm.cmp_ri32(Reg::R8, TAG_INT32_U32);
+            self.asm.jcc(Cond::E, b_i32);
+            self.asm.sub_ri32(Reg::R8, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::R8, 5);
+            self.asm.jcc(Cond::Be, non_num);
+            self.asm.movq_xr(Xmm::Xmm1, Reg::Rcx);
+            self.asm.jmp(b_ok);
+            self.asm.bind(b_i32);
+            self.asm.cvtsi2sd_r32(Xmm::Xmm1, Reg::Rcx);
+            self.asm.bind(b_ok);
+
+            match op {
+                ArithOp::Add => self.asm.addsd(Xmm::Xmm0, Xmm::Xmm1),
+                ArithOp::Sub => self.asm.subsd(Xmm::Xmm0, Xmm::Xmm1),
+                ArithOp::Mul => self.asm.mulsd(Xmm::Xmm0, Xmm::Xmm1),
+            }
+            self.asm.call(self.helper_box_f64);
+            self.asm.jmp(store);
+
+            self.asm.bind(non_num);
+            match op {
+                ArithOp::Add => {
+                    self.asm.mov_rr64(Reg::R8, Reg::Rcx);
+                    self.asm.mov_rr64(Reg::Rdx, Reg::Rax);
+                    self.asm.mov_rr64(Reg::Rcx, Reg::R13);
+                    self.emit_tramp_call_keep_prev_top(OFF_TRAMP_ADD_SLOW, true);
+                }
+                ArithOp::Sub => self.emit_tramp_num_bin(JIT_NUM_SUB),
+                ArithOp::Mul => self.emit_tramp_num_bin(JIT_NUM_MUL),
+            }
+        } else {
+            self.asm.call(self.helper_load_f64_pair);
+            match op {
+                ArithOp::Add => self.asm.addsd(Xmm::Xmm0, Xmm::Xmm1),
+                ArithOp::Sub => self.asm.subsd(Xmm::Xmm0, Xmm::Xmm1),
+                ArithOp::Mul => self.asm.mulsd(Xmm::Xmm0, Xmm::Xmm1),
+            }
+            self.asm.call(self.helper_box_f64);
         }
-        self.asm.call(self.helper_box_f64);
 
         self.asm.bind(store);
         self.asm.mov_mr64(Reg::R14, -8, Reg::Rax);
@@ -1030,30 +1441,123 @@ impl Compiler {
 
     fn emit_div(&mut self) {
         self.emit_pop_binary();
-        self.asm.call(self.helper_load_f64_pair);
-        self.asm.divsd(Xmm::Xmm0, Xmm::Xmm1);
-        self.asm.call(self.helper_box_f64);
-        self.asm.mov_mr64(Reg::R14, -8, Reg::Rax);
+        if self.ctx_mode {
+            let non_num = self.asm.new_label();
+            let a_i32 = self.asm.new_label();
+            let a_ok = self.asm.new_label();
+            let b_i32 = self.asm.new_label();
+            let b_ok = self.asm.new_label();
+            let store = self.asm.new_label();
+            self.asm.mov_rr64(Reg::Rdx, Reg::Rax);
+            self.asm.shr_ri64(Reg::Rdx, 48);
+            self.asm.mov_rr64(Reg::R8, Reg::Rcx);
+            self.asm.shr_ri64(Reg::R8, 48);
+            self.asm.cmp_ri32(Reg::Rdx, TAG_INT32_U32);
+            self.asm.jcc(Cond::E, a_i32);
+            self.asm.sub_ri32(Reg::Rdx, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::Rdx, 5);
+            self.asm.jcc(Cond::Be, non_num);
+            self.asm.movq_xr(Xmm::Xmm0, Reg::Rax);
+            self.asm.jmp(a_ok);
+            self.asm.bind(a_i32);
+            self.asm.cvtsi2sd_r32(Xmm::Xmm0, Reg::Rax);
+            self.asm.bind(a_ok);
+            self.asm.cmp_ri32(Reg::R8, TAG_INT32_U32);
+            self.asm.jcc(Cond::E, b_i32);
+            self.asm.sub_ri32(Reg::R8, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::R8, 5);
+            self.asm.jcc(Cond::Be, non_num);
+            self.asm.movq_xr(Xmm::Xmm1, Reg::Rcx);
+            self.asm.jmp(b_ok);
+            self.asm.bind(b_i32);
+            self.asm.cvtsi2sd_r32(Xmm::Xmm1, Reg::Rcx);
+            self.asm.bind(b_ok);
+            self.asm.divsd(Xmm::Xmm0, Xmm::Xmm1);
+            self.asm.call(self.helper_box_f64);
+            self.asm.jmp(store);
+            self.asm.bind(non_num);
+            self.emit_tramp_num_bin(JIT_NUM_DIV);
+            self.asm.bind(store);
+            self.asm.mov_mr64(Reg::R14, -8, Reg::Rax);
+        } else {
+            self.asm.call(self.helper_load_f64_pair);
+            self.asm.divsd(Xmm::Xmm0, Xmm::Xmm1);
+            self.asm.call(self.helper_box_f64);
+            self.asm.mov_mr64(Reg::R14, -8, Reg::Rax);
+        }
     }
 
     fn emit_mod(&mut self) {
+        let slow = self.asm.new_label();
+        let store = self.asm.new_label();
         self.emit_pop_binary();
         self.asm.mov_rr64(Reg::Rdx, Reg::Rax);
         self.asm.shr_ri64(Reg::Rdx, 48);
         self.asm.mov_rr64(Reg::R8, Reg::Rcx);
         self.asm.shr_ri64(Reg::R8, 48);
         self.asm.cmp_ri32(Reg::Rdx, TAG_INT32_U32);
-        self.asm.jcc(Cond::Ne, self.deopt);
+        self.asm.jcc(Cond::Ne, slow);
         self.asm.cmp_ri32(Reg::R8, TAG_INT32_U32);
-        self.asm.jcc(Cond::Ne, self.deopt);
+        self.asm.jcc(Cond::Ne, slow);
         self.asm.test_rr32(Reg::Rax, Reg::Rax);
-        self.asm.jcc(Cond::S, self.deopt);
+        self.asm.jcc(Cond::S, slow);
         self.asm.test_rr32(Reg::Rcx, Reg::Rcx);
-        self.asm.jcc(Cond::E, self.deopt);
+        self.asm.jcc(Cond::E, slow);
         self.asm.cdq();
         self.asm.idiv_r32(Reg::Rcx);
         self.asm.mov_rr32(Reg::Rax, Reg::Rdx);
         self.asm.or_rr64(Reg::Rax, Reg::R15);
+        self.asm.jmp(store);
+
+        self.asm.bind(slow);
+        if self.ctx_mode {
+            self.emit_tramp_num_bin(JIT_NUM_MOD);
+        } else {
+            let non_num = self.asm.new_label();
+            self.asm.cmp_ri32(Reg::Rdx, TAG_INT32_U32);
+            self.asm.jcc(Cond::E, non_num);
+            self.asm.sub_ri32(Reg::Rdx, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::Rdx, 5);
+            self.asm.jcc(Cond::Be, self.deopt);
+            self.asm.bind(non_num);
+            let b_ok = self.asm.new_label();
+            self.asm.cmp_ri32(Reg::R8, TAG_INT32_U32);
+            self.asm.jcc(Cond::E, b_ok);
+            self.asm.sub_ri32(Reg::R8, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::R8, 5);
+            self.asm.jcc(Cond::Be, self.deopt);
+            self.asm.bind(b_ok);
+            self.emit_pure_bin_call(pure_helper_mod);
+        }
+        self.asm.bind(store);
+        self.asm.mov_mr64(Reg::R14, -8, Reg::Rax);
+    }
+
+    fn emit_pow(&mut self) {
+        self.emit_pop_binary();
+        if self.ctx_mode {
+            self.emit_tramp_num_bin(JIT_NUM_POW);
+        } else {
+            self.asm.mov_rr64(Reg::Rdx, Reg::Rax);
+            self.asm.shr_ri64(Reg::Rdx, 48);
+            self.asm.mov_rr64(Reg::R8, Reg::Rcx);
+            self.asm.shr_ri64(Reg::R8, 48);
+            let a_ok = self.asm.new_label();
+            self.asm.cmp_ri32(Reg::Rdx, TAG_INT32_U32);
+            self.asm.jcc(Cond::E, a_ok);
+            self.asm.sub_ri32(Reg::Rdx, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::Rdx, 5);
+            self.asm.jcc(Cond::Be, self.deopt);
+            self.asm.bind(a_ok);
+            let b_ok = self.asm.new_label();
+            self.asm.cmp_ri32(Reg::R8, TAG_INT32_U32);
+            self.asm.jcc(Cond::E, b_ok);
+            self.asm.sub_ri32(Reg::R8, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::R8, 5);
+            self.asm.jcc(Cond::Be, self.deopt);
+            self.asm.bind(b_ok);
+            self.emit_pure_bin_call(pure_helper_pow);
+        }
         self.asm.mov_mr64(Reg::R14, -8, Reg::Rax);
     }
 
@@ -1085,13 +1589,27 @@ impl Compiler {
         self.asm.jmp(store);
 
         self.asm.bind(slow);
-        self.asm.sub_ri32(Reg::Rdx, TAG_SPECIAL_U32);
-        self.asm.cmp_ri32(Reg::Rdx, 5);
-        self.asm.jcc(Cond::Be, self.deopt);
-        self.asm.mov_ri64(Reg::Rcx, VAL_SIGN_MASK);
-        self.asm.xor_rr64(Reg::Rax, Reg::Rcx);
-        self.asm.movq_xr(Xmm::Xmm0, Reg::Rax);
-        self.asm.call(self.helper_box_f64);
+        if self.ctx_mode {
+            let non_num = self.asm.new_label();
+            self.asm.sub_ri32(Reg::Rdx, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::Rdx, 5);
+            self.asm.jcc(Cond::Be, non_num);
+            self.asm.mov_ri64(Reg::Rcx, VAL_SIGN_MASK);
+            self.asm.xor_rr64(Reg::Rax, Reg::Rcx);
+            self.asm.movq_xr(Xmm::Xmm0, Reg::Rax);
+            self.asm.call(self.helper_box_f64);
+            self.asm.jmp(store);
+            self.asm.bind(non_num);
+            self.emit_tramp_num_unary(JIT_NUM_NEG);
+        } else {
+            self.asm.sub_ri32(Reg::Rdx, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::Rdx, 5);
+            self.asm.jcc(Cond::Be, self.deopt);
+            self.asm.mov_ri64(Reg::Rcx, VAL_SIGN_MASK);
+            self.asm.xor_rr64(Reg::Rax, Reg::Rcx);
+            self.asm.movq_xr(Xmm::Xmm0, Reg::Rax);
+            self.asm.call(self.helper_box_f64);
+        }
 
         self.asm.bind(store);
         self.asm.mov_mr64(Reg::R14, -8, Reg::Rax);
@@ -1104,33 +1622,61 @@ impl Compiler {
         self.asm.shr_ri64(Reg::Rdx, 48);
         self.asm.cmp_ri32(Reg::Rdx, TAG_INT32_U32);
         self.asm.jcc(Cond::E, done);
-        self.asm.sub_ri32(Reg::Rdx, TAG_SPECIAL_U32);
-        self.asm.cmp_ri32(Reg::Rdx, 5);
-        self.asm.jcc(Cond::Be, self.deopt);
+        if self.ctx_mode {
+            let non_num = self.asm.new_label();
+            self.asm.sub_ri32(Reg::Rdx, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::Rdx, 5);
+            self.asm.jcc(Cond::Be, non_num);
+            self.asm.jmp(done);
+            self.asm.bind(non_num);
+            self.emit_tramp_num_unary(JIT_NUM_POS);
+            self.asm.mov_mr64(Reg::R14, -8, Reg::Rax);
+        } else {
+            self.asm.sub_ri32(Reg::Rdx, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::Rdx, 5);
+            self.asm.jcc(Cond::Be, self.deopt);
+        }
         self.asm.bind(done);
     }
 
     fn emit_bit_not(&mut self) {
+        let slow = self.asm.new_label();
+        let store = self.asm.new_label();
         self.asm.mov_rm64(Reg::Rax, Reg::R14, -8);
         self.asm.mov_rr64(Reg::Rdx, Reg::Rax);
         self.asm.shr_ri64(Reg::Rdx, 48);
         self.asm.cmp_ri32(Reg::Rdx, TAG_INT32_U32);
-        self.asm.jcc(Cond::Ne, self.deopt);
+        self.asm.jcc(Cond::Ne, slow);
         self.asm.not_r32(Reg::Rax);
         self.asm.or_rr64(Reg::Rax, Reg::R15);
+        self.asm.jmp(store);
+        self.asm.bind(slow);
+        if self.ctx_mode {
+            self.emit_tramp_num_unary(JIT_NUM_BIT_NOT);
+        } else {
+            self.asm.sub_ri32(Reg::Rdx, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::Rdx, 5);
+            self.asm.jcc(Cond::Be, self.deopt);
+            self.emit_pure_unary_call(pure_helper_to_i32);
+            self.asm.not_r32(Reg::Rax);
+            self.asm.or_rr64(Reg::Rax, Reg::R15);
+        }
+        self.asm.bind(store);
         self.asm.mov_mr64(Reg::R14, -8, Reg::Rax);
     }
 
     fn emit_bit_binary(&mut self, op: BitOp) {
+        let slow = self.asm.new_label();
+        let store = self.asm.new_label();
         self.emit_pop_binary();
         self.asm.mov_rr64(Reg::Rdx, Reg::Rax);
         self.asm.shr_ri64(Reg::Rdx, 48);
         self.asm.mov_rr64(Reg::R8, Reg::Rcx);
         self.asm.shr_ri64(Reg::R8, 48);
         self.asm.cmp_ri32(Reg::Rdx, TAG_INT32_U32);
-        self.asm.jcc(Cond::Ne, self.deopt);
+        self.asm.jcc(Cond::Ne, slow);
         self.asm.cmp_ri32(Reg::R8, TAG_INT32_U32);
-        self.asm.jcc(Cond::Ne, self.deopt);
+        self.asm.jcc(Cond::Ne, slow);
 
         match op {
             BitOp::And => self.asm.and_rr32(Reg::Rax, Reg::Rcx),
@@ -1140,10 +1686,58 @@ impl Compiler {
             BitOp::Shr => self.asm.sar_r32_cl(Reg::Rax),
         }
         self.asm.or_rr64(Reg::Rax, Reg::R15);
+        self.asm.jmp(store);
+
+        self.asm.bind(slow);
+        if self.ctx_mode {
+            let code = match op {
+                BitOp::And => JIT_NUM_BIT_AND,
+                BitOp::Or => JIT_NUM_BIT_OR,
+                BitOp::Xor => JIT_NUM_BIT_XOR,
+                BitOp::Shl => JIT_NUM_SHL,
+                BitOp::Shr => JIT_NUM_SHR,
+            };
+            self.emit_tramp_num_bin(code);
+        } else {
+            let a_ok = self.asm.new_label();
+            self.asm.cmp_ri32(Reg::Rdx, TAG_INT32_U32);
+            self.asm.jcc(Cond::E, a_ok);
+            self.asm.sub_ri32(Reg::Rdx, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::Rdx, 5);
+            self.asm.jcc(Cond::Be, self.deopt);
+            self.asm.bind(a_ok);
+            let b_ok = self.asm.new_label();
+            self.asm.cmp_ri32(Reg::R8, TAG_INT32_U32);
+            self.asm.jcc(Cond::E, b_ok);
+            self.asm.sub_ri32(Reg::R8, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::R8, 5);
+            self.asm.jcc(Cond::Be, self.deopt);
+            self.asm.bind(b_ok);
+            // Convert both numeric operands via pure_helper_to_i32 (preserving second in stack slot).
+            self.asm.mov_rr64(Reg::Rdx, Reg::Rcx);
+            self.asm.mov_mr64(Reg::R14, 0, Reg::Rdx);
+            self.emit_pure_unary_call(pure_helper_to_i32);
+            self.asm.mov_rr64(Reg::R9, Reg::Rax);
+            self.asm.mov_rm64(Reg::Rax, Reg::R14, 0);
+            self.asm.mov_mr64(Reg::R14, 0, Reg::R9);
+            self.emit_pure_unary_call(pure_helper_to_i32);
+            self.asm.mov_rr64(Reg::Rcx, Reg::Rax);
+            self.asm.mov_rm64(Reg::Rax, Reg::R14, 0);
+            match op {
+                BitOp::And => self.asm.and_rr32(Reg::Rax, Reg::Rcx),
+                BitOp::Or => self.asm.or_rr32(Reg::Rax, Reg::Rcx),
+                BitOp::Xor => self.asm.xor_rr32(Reg::Rax, Reg::Rcx),
+                BitOp::Shl => self.asm.shl_r32_cl(Reg::Rax),
+                BitOp::Shr => self.asm.sar_r32_cl(Reg::Rax),
+            }
+            self.asm.or_rr64(Reg::Rax, Reg::R15);
+        }
+        self.asm.bind(store);
         self.asm.mov_mr64(Reg::R14, -8, Reg::Rax);
     }
 
     fn emit_ushr(&mut self) {
+        let slow = self.asm.new_label();
         let to_f64 = self.asm.new_label();
         let store = self.asm.new_label();
 
@@ -1153,9 +1747,9 @@ impl Compiler {
         self.asm.mov_rr64(Reg::R8, Reg::Rcx);
         self.asm.shr_ri64(Reg::R8, 48);
         self.asm.cmp_ri32(Reg::Rdx, TAG_INT32_U32);
-        self.asm.jcc(Cond::Ne, self.deopt);
+        self.asm.jcc(Cond::Ne, slow);
         self.asm.cmp_ri32(Reg::R8, TAG_INT32_U32);
-        self.asm.jcc(Cond::Ne, self.deopt);
+        self.asm.jcc(Cond::Ne, slow);
 
         self.asm.shr_r32_cl(Reg::Rax);
         self.asm.test_rr32(Reg::Rax, Reg::Rax);
@@ -1166,6 +1760,14 @@ impl Compiler {
         self.asm.bind(to_f64);
         self.asm.cvtsi2sd_r64(Xmm::Xmm0, Reg::Rax);
         self.asm.movq_rx(Reg::Rax, Xmm::Xmm0);
+        self.asm.jmp(store);
+
+        self.asm.bind(slow);
+        if self.ctx_mode {
+            self.emit_tramp_num_bin(JIT_NUM_USHR);
+        } else {
+            self.asm.jmp(self.deopt);
+        }
 
         self.asm.bind(store);
         self.asm.mov_mr64(Reg::R14, -8, Reg::Rax);
@@ -1181,6 +1783,8 @@ impl Compiler {
     fn emit_strict_eq(&mut self, negate: bool) {
         let slow = self.asm.new_label();
         let not_both_num = self.asm.new_label();
+        let check_str_cmp = self.asm.new_label();
+        let cmp_f64 = self.asm.new_label();
         let box_bool = self.asm.new_label();
 
         self.emit_pop_binary();
@@ -1199,26 +1803,49 @@ impl Compiler {
         self.asm.jmp(box_bool);
 
         self.asm.bind(slow);
-        // Fast path: two interned short strings (`TAG_ATOM`) are strictly equal iff
-        // their raw 64-bit NaN-boxed representations match (`StringInterner::intern`).
-        let not_both_atom = self.asm.new_label();
-        self.asm.cmp_ri32(Reg::Rdx, TAG_ATOM_U32);
-        self.asm.jcc(Cond::Ne, not_both_atom);
-        self.asm.cmp_ri32(Reg::R8, TAG_ATOM_U32);
-        self.asm.jcc(Cond::E, not_both_num);
-        self.asm.bind(not_both_atom);
-
+        // Fast path: identical bits for any non-float tag (except NaN, which is never tagged)
+        // means strict equality is TRUE.
+        let diff_bits = self.asm.new_label();
+        let not_gc_atom = self.asm.new_label();
+        self.asm.cmp_rr64(Reg::Rax, Reg::Rcx);
+        self.asm.jcc(Cond::Ne, diff_bits);
+        // Same bits: if tagged (`TAG_SPECIAL..=TAG_ATOM`), always equal.
         self.asm.mov_rr32(Reg::R9, Reg::Rdx);
-        self.asm.sub_ri32(Reg::R9, TAG_GCREF_U32);
-        self.asm.cmp_ri32(Reg::R9, 1);
-        self.asm.jcc(Cond::Be, self.deopt);
+        self.asm.sub_ri32(Reg::R9, TAG_SPECIAL_U32);
+        self.asm.cmp_ri32(Reg::R9, 5);
+        self.asm.jcc(Cond::A, cmp_f64);
+        self.asm.mov_al_imm8(if negate { 0 } else { 1 });
+        self.asm.jmp(box_bool);
 
-        self.asm.mov_rr32(Reg::R9, Reg::R8);
-        self.asm.sub_ri32(Reg::R9, TAG_GCREF_U32);
-        self.asm.cmp_ri32(Reg::R9, 1);
-        self.asm.jcc(Cond::Be, self.deopt);
+        self.asm.bind(diff_bits);
+        // Different bits: only distinct (GcRef, GcRef), (GcRef, Atom), or (Atom, GcRef)
+        // can still be equal due to heap-allocated strings.
+        let a_is_gc_or_atom = self.asm.new_label();
+        let b_is_gc_or_atom = self.asm.new_label();
+        self.asm.cmp_ri32(Reg::Rdx, TAG_GCREF_U32);
+        self.asm.jcc(Cond::E, a_is_gc_or_atom);
+        self.asm.cmp_ri32(Reg::Rdx, TAG_ATOM_U32);
+        self.asm.jcc(Cond::E, a_is_gc_or_atom);
+        self.asm.jmp(not_gc_atom);
 
-        // Check if `a` is non-number (tagged and != TAG_INT32).
+        self.asm.bind(a_is_gc_or_atom);
+        self.asm.cmp_ri32(Reg::R8, TAG_GCREF_U32);
+        self.asm.jcc(Cond::E, check_str_cmp);
+        self.asm.cmp_ri32(Reg::R8, TAG_ATOM_U32);
+        self.asm.jcc(Cond::E, b_is_gc_or_atom);
+        // `a` is GcRef/Atom and `b` is neither GcRef nor Atom -> NEVER equal (e.g. obj === null!).
+        self.asm.mov_al_imm8(if negate { 1 } else { 0 });
+        self.asm.jmp(box_bool);
+
+        self.asm.bind(b_is_gc_or_atom);
+        // Two distinct Atoms are never equal; (GcRef, Atom) needs string content compare.
+        self.asm.cmp_ri32(Reg::Rdx, TAG_GCREF_U32);
+        self.asm.jcc(Cond::E, check_str_cmp);
+        self.asm.mov_al_imm8(if negate { 1 } else { 0 });
+        self.asm.jmp(box_bool);
+
+        self.asm.bind(not_gc_atom);
+        // Check if `a` is non-number tagged (Special/Symbol/Node).
         let a_is_num = self.asm.new_label();
         self.asm.cmp_ri32(Reg::Rdx, TAG_INT32_U32);
         self.asm.jcc(Cond::E, a_is_num);
@@ -1227,7 +1854,7 @@ impl Compiler {
         self.asm.jcc(Cond::Be, not_both_num);
         self.asm.bind(a_is_num);
 
-        // Check if `b` is non-number (tagged and != TAG_INT32).
+        // Check if `b` is non-number tagged (Special/Symbol/Node/GcRef/Atom).
         let b_is_num = self.asm.new_label();
         self.asm.cmp_ri32(Reg::R8, TAG_INT32_U32);
         self.asm.jcc(Cond::E, b_is_num);
@@ -1236,6 +1863,7 @@ impl Compiler {
         self.asm.jcc(Cond::Be, not_both_num);
         self.asm.bind(b_is_num);
 
+        self.asm.bind(cmp_f64);
         self.asm.call(self.helper_load_f64_pair);
         self.asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
         if negate {
@@ -1248,6 +1876,18 @@ impl Compiler {
             self.asm.and_al_dl();
         }
         self.asm.jmp(box_bool);
+
+        self.asm.bind(check_str_cmp);
+        if self.ctx_mode {
+            self.emit_tramp_cmp(if negate {
+                JIT_CMP_STRICT_NE
+            } else {
+                JIT_CMP_STRICT_EQ
+            });
+            self.asm.jmp(box_bool);
+        } else {
+            self.asm.jmp(self.deopt);
+        }
 
         self.asm.bind(not_both_num);
         self.asm.cmp_rr64(Reg::Rax, Reg::Rcx);
@@ -1315,16 +1955,61 @@ impl Compiler {
         self.asm.jmp(box_bool);
 
         self.asm.bind(check_nums);
-        self.asm.call(self.helper_load_f64_pair);
-        self.asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
-        if negate {
-            self.asm.setcc_al(Cond::Ne);
-            self.asm.setcc_dl(Cond::P);
-            self.asm.or_al_dl();
+        if self.ctx_mode {
+            let non_num = self.asm.new_label();
+            let a_i32 = self.asm.new_label();
+            let a_ok = self.asm.new_label();
+            let b_i32 = self.asm.new_label();
+            let b_ok = self.asm.new_label();
+            self.asm.mov_rr64(Reg::Rdx, Reg::Rax);
+            self.asm.shr_ri64(Reg::Rdx, 48);
+            self.asm.mov_rr64(Reg::R8, Reg::Rcx);
+            self.asm.shr_ri64(Reg::R8, 48);
+            self.asm.cmp_ri32(Reg::Rdx, TAG_INT32_U32);
+            self.asm.jcc(Cond::E, a_i32);
+            self.asm.sub_ri32(Reg::Rdx, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::Rdx, 5);
+            self.asm.jcc(Cond::Be, non_num);
+            self.asm.movq_xr(Xmm::Xmm0, Reg::Rax);
+            self.asm.jmp(a_ok);
+            self.asm.bind(a_i32);
+            self.asm.cvtsi2sd_r32(Xmm::Xmm0, Reg::Rax);
+            self.asm.bind(a_ok);
+            self.asm.cmp_ri32(Reg::R8, TAG_INT32_U32);
+            self.asm.jcc(Cond::E, b_i32);
+            self.asm.sub_ri32(Reg::R8, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::R8, 5);
+            self.asm.jcc(Cond::Be, non_num);
+            self.asm.movq_xr(Xmm::Xmm1, Reg::Rcx);
+            self.asm.jmp(b_ok);
+            self.asm.bind(b_i32);
+            self.asm.cvtsi2sd_r32(Xmm::Xmm1, Reg::Rcx);
+            self.asm.bind(b_ok);
+            self.asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+            if negate {
+                self.asm.setcc_al(Cond::Ne);
+                self.asm.setcc_dl(Cond::P);
+                self.asm.or_al_dl();
+            } else {
+                self.asm.setcc_al(Cond::E);
+                self.asm.setcc_dl(Cond::Np);
+                self.asm.and_al_dl();
+            }
+            self.asm.jmp(box_bool);
+            self.asm.bind(non_num);
+            self.emit_tramp_cmp(if negate { JIT_CMP_NE } else { JIT_CMP_EQ });
         } else {
-            self.asm.setcc_al(Cond::E);
-            self.asm.setcc_dl(Cond::Np);
-            self.asm.and_al_dl();
+            self.asm.call(self.helper_load_f64_pair);
+            self.asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+            if negate {
+                self.asm.setcc_al(Cond::Ne);
+                self.asm.setcc_dl(Cond::P);
+                self.asm.or_al_dl();
+            } else {
+                self.asm.setcc_al(Cond::E);
+                self.asm.setcc_dl(Cond::Np);
+                self.asm.and_al_dl();
+            }
         }
 
         self.asm.bind(box_bool);
@@ -1357,24 +2042,79 @@ impl Compiler {
         self.asm.jmp(box_bool);
 
         self.asm.bind(slow);
-        self.asm.call(self.helper_load_f64_pair);
-        // Swap operands for Lt/Le so `seta`/`setae` check CF==0 (always false on NaN).
-        match op {
-            RelOp::Lt => {
-                self.asm.ucomisd(Xmm::Xmm1, Xmm::Xmm0);
-                self.asm.setcc_al(Cond::A);
+        if self.ctx_mode {
+            let non_num = self.asm.new_label();
+            let a_i32 = self.asm.new_label();
+            let a_ok = self.asm.new_label();
+            let b_i32 = self.asm.new_label();
+            let b_ok = self.asm.new_label();
+            self.asm.cmp_ri32(Reg::Rdx, TAG_INT32_U32);
+            self.asm.jcc(Cond::E, a_i32);
+            self.asm.sub_ri32(Reg::Rdx, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::Rdx, 5);
+            self.asm.jcc(Cond::Be, non_num);
+            self.asm.movq_xr(Xmm::Xmm0, Reg::Rax);
+            self.asm.jmp(a_ok);
+            self.asm.bind(a_i32);
+            self.asm.cvtsi2sd_r32(Xmm::Xmm0, Reg::Rax);
+            self.asm.bind(a_ok);
+            self.asm.cmp_ri32(Reg::R8, TAG_INT32_U32);
+            self.asm.jcc(Cond::E, b_i32);
+            self.asm.sub_ri32(Reg::R8, TAG_SPECIAL_U32);
+            self.asm.cmp_ri32(Reg::R8, 5);
+            self.asm.jcc(Cond::Be, non_num);
+            self.asm.movq_xr(Xmm::Xmm1, Reg::Rcx);
+            self.asm.jmp(b_ok);
+            self.asm.bind(b_i32);
+            self.asm.cvtsi2sd_r32(Xmm::Xmm1, Reg::Rcx);
+            self.asm.bind(b_ok);
+            match op {
+                RelOp::Lt => {
+                    self.asm.ucomisd(Xmm::Xmm1, Xmm::Xmm0);
+                    self.asm.setcc_al(Cond::A);
+                }
+                RelOp::Le => {
+                    self.asm.ucomisd(Xmm::Xmm1, Xmm::Xmm0);
+                    self.asm.setcc_al(Cond::Ae);
+                }
+                RelOp::Gt => {
+                    self.asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+                    self.asm.setcc_al(Cond::A);
+                }
+                RelOp::Ge => {
+                    self.asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+                    self.asm.setcc_al(Cond::Ae);
+                }
             }
-            RelOp::Le => {
-                self.asm.ucomisd(Xmm::Xmm1, Xmm::Xmm0);
-                self.asm.setcc_al(Cond::Ae);
-            }
-            RelOp::Gt => {
-                self.asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
-                self.asm.setcc_al(Cond::A);
-            }
-            RelOp::Ge => {
-                self.asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
-                self.asm.setcc_al(Cond::Ae);
+            self.asm.jmp(box_bool);
+            self.asm.bind(non_num);
+            let cmp_code = match op {
+                RelOp::Lt => JIT_CMP_LT,
+                RelOp::Le => JIT_CMP_LE,
+                RelOp::Gt => JIT_CMP_GT,
+                RelOp::Ge => JIT_CMP_GE,
+            };
+            self.emit_tramp_cmp(cmp_code);
+        } else {
+            self.asm.call(self.helper_load_f64_pair);
+            // Swap operands for Lt/Le so `seta`/`setae` check CF==0 (always false on NaN).
+            match op {
+                RelOp::Lt => {
+                    self.asm.ucomisd(Xmm::Xmm1, Xmm::Xmm0);
+                    self.asm.setcc_al(Cond::A);
+                }
+                RelOp::Le => {
+                    self.asm.ucomisd(Xmm::Xmm1, Xmm::Xmm0);
+                    self.asm.setcc_al(Cond::Ae);
+                }
+                RelOp::Gt => {
+                    self.asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+                    self.asm.setcc_al(Cond::A);
+                }
+                RelOp::Ge => {
+                    self.asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+                    self.asm.setcc_al(Cond::Ae);
+                }
             }
         }
 
@@ -1419,14 +2159,46 @@ impl Compiler {
         self.asm.sub_ri64(Reg::R14, 8);
     }
 
+    fn emit_jump_nullish_undef(&mut self, target: Label) {
+        let fallthrough = self.asm.new_label();
+        self.asm.mov_rm64(Reg::Rax, Reg::R14, -8);
+        self.asm.mov_ri64(Reg::Rcx, VAL_UNDEFINED);
+        self.asm.sub_rr64(Reg::Rax, Reg::Rcx);
+        self.asm.cmp_ri64(Reg::Rax, 1);
+        self.asm.jcc(Cond::A, fallthrough);
+        self.asm.mov_mr64(Reg::R14, -8, Reg::Rcx);
+        self.asm.jmp(target);
+        self.asm.bind(fallthrough);
+    }
+
     fn emit_loop_check(&mut self) {
-        self.asm.mov_rm64(Reg::Rax, Reg::R13, 0);
-        self.asm.sub_ri64(Reg::Rax, 1);
-        self.asm.jcc(Cond::B, self.deopt);
-        self.asm.mov_mr64(Reg::R13, 0, Reg::Rax);
+        if self.ctx_mode {
+            let ok = self.asm.new_label();
+            self.asm.mov_rm64(Reg::Rcx, Reg::R13, OFF_STEP_BUDGET);
+            self.asm.mov_rm64(Reg::Rax, Reg::Rcx, 0);
+            self.asm.sub_ri64(Reg::Rax, 1);
+            self.asm.jcc(Cond::Ae, ok);
+            self.asm.mov_rr64(Reg::Rcx, Reg::R13);
+            self.emit_tramp_call(OFF_TRAMP_LOOP_SAFEPOINT, true, 0);
+            let done = self.asm.new_label();
+            self.asm.jmp(done);
+            self.asm.bind(ok);
+            self.asm.mov_mr64(Reg::Rcx, 0, Reg::Rax);
+            self.asm.bind(done);
+        } else {
+            self.asm.mov_rm64(Reg::Rax, Reg::R13, 0);
+            self.asm.sub_ri64(Reg::Rax, 1);
+            self.asm.jcc(Cond::B, self.deopt);
+            self.asm.mov_mr64(Reg::R13, 0, Reg::Rax);
+        }
     }
 
     fn emit_helpers(&mut self, frame_bytes: i32) {
+        // Error landing pad (Stage 2 non-restarting unwind) -> returns JIT_ERR_SENTINEL.
+        self.asm.bind(self.err_exit);
+        self.asm.mov_ri64(Reg::Rax, JIT_ERR_SENTINEL);
+        self.asm.jmp(self.epilogue);
+
         // Deopt landing pad -> returns JIT_DEOPT_SENTINEL via shared epilogue.
         self.asm.bind(self.deopt);
         self.asm.mov_ri64(Reg::Rax, JIT_DEOPT_SENTINEL);
@@ -1517,16 +2289,46 @@ impl Compiler {
         self.asm.jcc(Cond::E, t_true);
         self.asm.cmp_ri32(Reg::Rdx, TAG_NODE_U32);
         self.asm.jcc(Cond::E, t_true);
-        self.asm.cmp_ri32(Reg::Rdx, TAG_GCREF_U32);
-        self.asm.jcc(Cond::E, self.deopt);
-        self.asm.cmp_ri32(Reg::Rdx, TAG_ATOM_U32);
-        self.asm.jcc(Cond::E, self.deopt);
-        self.asm.movq_xr(Xmm::Xmm0, Reg::Rax);
-        self.asm.xorpd(Xmm::Xmm1, Xmm::Xmm1);
-        self.asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
-        self.asm.setcc_al(Cond::Ne);
-        self.asm.test_al_al();
-        self.asm.ret();
+        if self.ctx_mode {
+            let t_gc = self.asm.new_label();
+            let t_atom = self.asm.new_label();
+            self.asm.cmp_ri32(Reg::Rdx, TAG_GCREF_U32);
+            self.asm.jcc(Cond::E, t_gc);
+            self.asm.cmp_ri32(Reg::Rdx, TAG_ATOM_U32);
+            self.asm.jcc(Cond::E, t_atom);
+            self.asm.movq_xr(Xmm::Xmm0, Reg::Rax);
+            self.asm.xorpd(Xmm::Xmm1, Xmm::Xmm1);
+            self.asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+            self.asm.setcc_al(Cond::Ne);
+            self.asm.test_al_al();
+            self.asm.ret();
+
+            self.asm.bind(t_gc);
+            // Inside helper_is_truthy, rsp%16==8 due to internal `call`, so pad 8 + 32 shadow = 40.
+            self.asm.mov_rr64(Reg::Rdx, Reg::Rax);
+            self.asm.mov_rr64(Reg::Rcx, Reg::R13);
+            self.emit_tramp_call(OFF_TRAMP_IS_TRUTHY_GC, false, 8);
+            self.asm.test_al_al();
+            self.asm.ret();
+
+            self.asm.bind(t_atom);
+            self.asm.mov_rm64(Reg::Rcx, Reg::R13, OFF_EMPTY_ATOM);
+            self.asm.cmp_rr64(Reg::Rax, Reg::Rcx);
+            self.asm.setcc_al(Cond::Ne);
+            self.asm.test_al_al();
+            self.asm.ret();
+        } else {
+            self.asm.cmp_ri32(Reg::Rdx, TAG_GCREF_U32);
+            self.asm.jcc(Cond::E, self.deopt);
+            self.asm.cmp_ri32(Reg::Rdx, TAG_ATOM_U32);
+            self.asm.jcc(Cond::E, self.deopt);
+            self.asm.movq_xr(Xmm::Xmm0, Reg::Rax);
+            self.asm.xorpd(Xmm::Xmm1, Xmm::Xmm1);
+            self.asm.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+            self.asm.setcc_al(Cond::Ne);
+            self.asm.test_al_al();
+            self.asm.ret();
+        }
 
         self.asm.bind(t_i32);
         self.asm.test_rr32(Reg::Rax, Reg::Rax);
@@ -1548,11 +2350,19 @@ impl Compiler {
 }
 
 pub fn compile_chunk(chunk: &BytecodeChunk) -> Option<JitCode> {
+    compile_chunk_impl(chunk, false)
+}
+
+pub fn compile_chunk_ctx(chunk: &BytecodeChunk) -> Option<JitCode> {
+    compile_chunk_impl(chunk, true)
+}
+
+fn compile_chunk_impl(chunk: &BytecodeChunk, ctx_mode: bool) -> Option<JitCode> {
     if !cfg!(all(target_arch = "x86_64", target_os = "windows")) {
         return None;
     }
 
-    let analysis = analyze_chunk(chunk)?;
+    let analysis = analyze_chunk(chunk, ctx_mode)?;
     let code_len = chunk.code.len();
 
     // 6 callee-saved pushes = 48 bytes; entry rsp is 16k+8, so frame_bytes % 16 == 8 keeps 16-byte alignment.
@@ -1560,10 +2370,12 @@ pub fn compile_chunk(chunk: &BytecodeChunk) -> Option<JitCode> {
     let stack_bytes = ((analysis.max_stack.max(1) * 8) + 15) & !15;
     let frame_bytes = i32::try_from(stack_bytes + 8).ok()?;
 
-    let mut compiler = Compiler::new(code_len);
+    let mut compiler = Compiler::new(code_len, ctx_mode);
     let ip_labels: Vec<Label> = (0..=code_len).map(|_| compiler.asm.new_label()).collect();
 
-    // Win64 prologue: save callee-saved GP regs, bind args (rcx=locals, rdx=consts, r8=step_budget).
+    // Win64 prologue: save callee-saved GP regs.
+    // Pure mode: rcx=locals, rdx=consts, r8=step_budget.
+    // Ctx mode:  rcx=ctx (*mut JitRuntimeCtx).
     compiler.asm.push(Reg::Rbx);
     compiler.asm.push(Reg::Rbp);
     compiler.asm.push(Reg::R12);
@@ -1572,16 +2384,28 @@ pub fn compile_chunk(chunk: &BytecodeChunk) -> Option<JitCode> {
     compiler.asm.push(Reg::R15);
     compiler.asm.sub_ri64(Reg::Rsp, frame_bytes);
     compiler.asm.mov_rr64(Reg::Rbp, Reg::Rsp);
-    compiler.asm.mov_rr64(Reg::Rbx, Reg::Rcx);
-    compiler.asm.mov_rr64(Reg::R12, Reg::Rdx);
-    compiler.asm.mov_rr64(Reg::R13, Reg::R8);
+    if ctx_mode {
+        compiler.asm.mov_rr64(Reg::R13, Reg::Rcx);
+        compiler.asm.mov_rm64(Reg::Rbx, Reg::R13, OFF_LOCALS);
+        compiler.asm.mov_rm64(Reg::R12, Reg::R13, OFF_CONSTS);
+        compiler.asm.mov_mr64(Reg::R13, OFF_STACK_BASE, Reg::Rbp);
+        compiler.asm.mov_mr64(Reg::R13, OFF_SP_VAL, Reg::Rbp);
+    } else {
+        compiler.asm.mov_rr64(Reg::Rbx, Reg::Rcx);
+        compiler.asm.mov_rr64(Reg::R12, Reg::Rdx);
+        compiler.asm.mov_rr64(Reg::R13, Reg::R8);
+    }
     compiler.asm.mov_rr64(Reg::R14, Reg::Rsp);
     compiler.asm.mov_ri64(Reg::R15, TAG_INT32);
 
     for (ip, &op) in chunk.code.iter().enumerate() {
         compiler.asm.bind(ip_labels[ip]);
         let Some(depth) = analysis.depths[ip] else {
-            compiler.asm.jmp(compiler.deopt);
+            compiler.asm.jmp(if ctx_mode && analysis.has_side_effects {
+                compiler.err_exit
+            } else {
+                compiler.deopt
+            });
             continue;
         };
 
@@ -1608,6 +2432,10 @@ pub fn compile_chunk(chunk: &BytecodeChunk) -> Option<JitCode> {
             }
             Op::LoadI32(v) => {
                 compiler.asm.mov_ri64(Reg::Rax, Value::from_i32(v).raw_bits());
+                compiler.emit_push_rax();
+            }
+            Op::LoadThis if ctx_mode => {
+                compiler.asm.mov_rm64(Reg::Rax, Reg::R13, OFF_THIS_VAL);
                 compiler.emit_push_rax();
             }
             Op::Pop => {
@@ -1638,10 +2466,17 @@ pub fn compile_chunk(chunk: &BytecodeChunk) -> Option<JitCode> {
             Op::Mul => compiler.emit_arith(ArithOp::Mul),
             Op::Div => compiler.emit_div(),
             Op::Mod => compiler.emit_mod(),
+            Op::Pow => compiler.emit_pow(),
             Op::Neg => compiler.emit_neg(),
             Op::Pos => compiler.emit_pos(),
             Op::Not => compiler.emit_not(),
             Op::BitNot => compiler.emit_bit_not(),
+            Op::TypeOf if ctx_mode => {
+                compiler.asm.mov_rm64(Reg::Rdx, Reg::R14, -8);
+                compiler.asm.mov_rr64(Reg::Rcx, Reg::R13);
+                compiler.emit_tramp_call(OFF_TRAMP_TYPEOF, true, 0);
+                compiler.asm.mov_mr64(Reg::R14, -8, Reg::Rax);
+            }
             Op::Void => {
                 compiler.asm.mov_ri64(Reg::Rax, VAL_UNDEFINED);
                 compiler.asm.mov_mr64(Reg::R14, -8, Reg::Rax);
@@ -1684,6 +2519,121 @@ pub fn compile_chunk(chunk: &BytecodeChunk) -> Option<JitCode> {
                 let target = resolve_target(ip, off, code_len)?;
                 compiler.emit_jump_not_nullish_keep(ip_labels[target]);
             }
+            Op::JumpIfNullishUndef(off) => {
+                let target = resolve_target(ip, off, code_len)?;
+                compiler.emit_jump_nullish_undef(ip_labels[target]);
+            }
+            Op::GetPropIC(atom_raw, ic_idx) if ctx_mode => {
+                let packed = (atom_raw as u64) | ((ic_idx as u64) << 32);
+                compiler.asm.mov_rm64(Reg::R8, Reg::R14, -8);
+                compiler.asm.mov_ri64(Reg::Rdx, packed);
+                compiler.asm.mov_rr64(Reg::Rcx, Reg::R13);
+                compiler.emit_tramp_call(OFF_TRAMP_GET_PROP_IC, true, 0);
+                compiler.asm.mov_mr64(Reg::R14, -8, Reg::Rax);
+            }
+            Op::GetPropOptIC(atom_raw, ic_idx) if ctx_mode => {
+                let packed = (atom_raw as u64) | ((ic_idx as u64) << 32);
+                compiler.asm.mov_rm64(Reg::R8, Reg::R14, -8);
+                compiler.asm.mov_ri64(Reg::Rdx, packed);
+                compiler.asm.mov_rr64(Reg::Rcx, Reg::R13);
+                compiler.emit_tramp_call(OFF_TRAMP_GET_PROP_OPT_IC, true, 0);
+                compiler.asm.mov_mr64(Reg::R14, -8, Reg::Rax);
+            }
+            Op::SetPropIC(atom_raw, ic_idx) if ctx_mode => {
+                let packed = (atom_raw as u64) | ((ic_idx as u64) << 32);
+                compiler.asm.mov_rm64(Reg::R9, Reg::R14, -8);
+                compiler.asm.mov_rm64(Reg::R8, Reg::R14, -16);
+                compiler.asm.mov_ri64(Reg::Rdx, packed);
+                compiler.asm.mov_rr64(Reg::Rcx, Reg::R13);
+                compiler.emit_tramp_call(OFF_TRAMP_SET_PROP_IC, true, 0);
+                compiler.asm.mov_rm64(Reg::Rax, Reg::R14, -8);
+                compiler.asm.sub_ri64(Reg::R14, 8);
+                compiler.asm.mov_mr64(Reg::R14, -8, Reg::Rax);
+            }
+            Op::GetElem if ctx_mode => {
+                compiler.asm.mov_rm64(Reg::R8, Reg::R14, -8);
+                compiler.asm.mov_rm64(Reg::Rdx, Reg::R14, -16);
+                compiler.asm.mov_rr64(Reg::Rcx, Reg::R13);
+                compiler.emit_tramp_call(OFF_TRAMP_GET_ELEM, true, 0);
+                compiler.asm.sub_ri64(Reg::R14, 8);
+                compiler.asm.mov_mr64(Reg::R14, -8, Reg::Rax);
+            }
+            Op::SetElem if ctx_mode => {
+                compiler.asm.mov_rm64(Reg::R9, Reg::R14, -8);
+                compiler.asm.mov_rm64(Reg::R8, Reg::R14, -16);
+                compiler.asm.mov_rm64(Reg::Rdx, Reg::R14, -24);
+                compiler.asm.mov_rr64(Reg::Rcx, Reg::R13);
+                compiler.emit_tramp_call(OFF_TRAMP_SET_ELEM, true, 0);
+                compiler.asm.mov_rm64(Reg::Rax, Reg::R14, -8);
+                compiler.asm.sub_ri64(Reg::R14, 16);
+                compiler.asm.mov_mr64(Reg::R14, -8, Reg::Rax);
+            }
+            Op::LoadUpvalue(idx) if ctx_mode => {
+                compiler.asm.mov_ri64(Reg::Rdx, idx as u64);
+                compiler.asm.mov_rr64(Reg::Rcx, Reg::R13);
+                compiler.emit_tramp_call(OFF_TRAMP_LOAD_UPVALUE, true, 0);
+                compiler.emit_push_rax();
+            }
+            Op::StoreUpvalue(idx) if ctx_mode => {
+                compiler.asm.mov_rm64(Reg::R8, Reg::R14, -8);
+                compiler.asm.mov_ri64(Reg::Rdx, idx as u64);
+                compiler.asm.mov_rr64(Reg::Rcx, Reg::R13);
+                compiler.emit_tramp_call(OFF_TRAMP_STORE_UPVALUE, true, 0);
+            }
+            Op::LoadGlobal(atom_raw) if ctx_mode => {
+                compiler.asm.mov_ri64(Reg::Rdx, atom_raw as u64);
+                compiler.asm.mov_rr64(Reg::Rcx, Reg::R13);
+                compiler.emit_tramp_call(OFF_TRAMP_LOAD_GLOBAL, true, 0);
+                compiler.emit_push_rax();
+            }
+            Op::StoreGlobal(atom_raw) if ctx_mode => {
+                compiler.asm.mov_rm64(Reg::R8, Reg::R14, -8);
+                compiler.asm.mov_ri64(Reg::Rdx, atom_raw as u64);
+                compiler.asm.mov_rr64(Reg::Rcx, Reg::R13);
+                compiler.emit_tramp_call(OFF_TRAMP_STORE_GLOBAL, true, 0);
+            }
+            Op::NewObject if ctx_mode => {
+                compiler.asm.mov_rr64(Reg::Rcx, Reg::R13);
+                compiler.emit_tramp_call(OFF_TRAMP_NEW_OBJECT, true, 0);
+                compiler.emit_push_rax();
+            }
+            Op::NewArray(count) if ctx_mode => {
+                let bytes = (count as i32) * 8;
+                compiler.asm.lea_rm(Reg::R8, Reg::R14, -bytes);
+                compiler.asm.mov_ri64(Reg::Rdx, count as u64);
+                compiler.asm.mov_rr64(Reg::Rcx, Reg::R13);
+                compiler.emit_tramp_call(OFF_TRAMP_NEW_ARRAY, true, 0);
+                if bytes > 0 {
+                    compiler.asm.sub_ri64(Reg::R14, bytes);
+                }
+                compiler.emit_push_rax();
+            }
+            Op::CreateClosure(child_chunk_id) if ctx_mode => {
+                compiler.asm.mov_ri64(Reg::Rdx, child_chunk_id as u64);
+                compiler.asm.mov_rr64(Reg::Rcx, Reg::R13);
+                compiler.emit_tramp_call(OFF_TRAMP_CREATE_CLOSURE, true, 0);
+                compiler.emit_push_rax();
+            }
+            Op::Call(argc) if ctx_mode => {
+                let bytes = ((argc as i32) + 1) * 8;
+                compiler.asm.lea_rm(Reg::R8, Reg::R14, -bytes);
+                compiler.asm.mov_ri64(Reg::Rdx, argc as u64);
+                compiler.asm.mov_rr64(Reg::Rcx, Reg::R13);
+                compiler.emit_tramp_call(OFF_TRAMP_CALL, true, 0);
+                compiler.asm.sub_ri64(Reg::R14, bytes);
+                compiler.emit_push_rax();
+            }
+            Op::CallMethodIC(atom_raw, ic_idx, argc) if ctx_mode => {
+                let packed = (atom_raw as u64) | ((ic_idx as u64) << 32);
+                let bytes = ((argc as i32) + 1) * 8;
+                compiler.asm.lea_rm(Reg::R9, Reg::R14, -bytes);
+                compiler.asm.mov_ri64(Reg::R8, argc as u64);
+                compiler.asm.mov_ri64(Reg::Rdx, packed);
+                compiler.asm.mov_rr64(Reg::Rcx, Reg::R13);
+                compiler.emit_tramp_call(OFF_TRAMP_CALL_METHOD_IC, true, 0);
+                compiler.asm.sub_ri64(Reg::R14, bytes);
+                compiler.emit_push_rax();
+            }
             Op::LoopCheck => compiler.emit_loop_check(),
             Op::Return => {
                 if depth > 0 {
@@ -1709,6 +2659,8 @@ pub fn compile_chunk(chunk: &BytecodeChunk) -> Option<JitCode> {
     Some(JitCode {
         mem,
         local_count: analysis.local_count,
+        uses_ctx: ctx_mode,
+        has_side_effects: analysis.has_side_effects,
     })
 }
 
@@ -2147,7 +3099,10 @@ mod tests {
             .expect("deopt fallback should succeed");
         assert_eq!(heap.get_str(concat), Some("hello-42"));
         let (_, _, deopts_after_str) = vm.jit_stats();
-        assert_eq!(deopts_after_str, 1, "expected exactly 1 deopt on string add");
+        assert_eq!(
+            deopts_after_str, 1,
+            "Stage-1 JIT deopts on string add to VM fallback"
+        );
 
         // 2. Infinite loop hits LoopCheck budget -> deopt -> VmError::BudgetExceeded without hanging.
         let inf_id = compile_fn(
@@ -2193,9 +3148,10 @@ mod tests {
             "expected BudgetExceeded on infinite loop in JIT, got {spin_res:?}"
         );
         let (_, _, deopts_after_spin) = vm.jit_stats();
-        assert!(
-            deopts_after_spin > deopts_before_spin,
-            "expected JIT budget deopt counter to increment"
+        assert_eq!(
+            deopts_after_spin,
+            deopts_before_spin + 1,
+            "Stage-1 JIT deopts on budget exhaustion and reports BudgetExceeded"
         );
 
         // 3. Mod negative-dividend / zero-divisor & string-truthiness deopt parity.
@@ -2488,11 +3444,164 @@ mod tests {
             vm.execute_chunk(&mut heap, &mut pool, &mut host, strict_eq_id, Value::UNDEFINED, &[a_script, heap_script]).unwrap(),
             Value::TRUE
         );
-        // Mixed TAG_ATOM vs number in loose equality must safely deopt (`"42" == 42`).
+        // Mixed TAG_ATOM vs number in loose equality handled via trampoline (`"42" == 42`).
         assert_eq!(
             vm.execute_chunk(&mut heap, &mut pool, &mut host, loose_eq_id, Value::UNDEFINED, &[a_42, Value::from_i32(42)]).unwrap(),
             Value::TRUE
         );
-        assert!(vm.jit_stats().2 >= 2);
+        assert_eq!(vm.jit_stats().2, 2, "Stage-1 JIT safely deopts on mixed atom/heap and atom/number equality");
+    }
+
+    #[test]
+    fn phase10c_jit_stage1_stage2_and_side_effect_once_on_throw() {
+        let mut heap = GcHeap::new();
+        let mut pool = ChunkPool::new();
+        let mut vm = Vm::new();
+        let mut host = BenchHost::new(2_000_000);
+
+        // Stage-1 fixes: obj === null, if (obj), Pow, negative Mod, f64 bitwise, LoadThis, TypeOf.
+        let k_counter = heap.interner.intern("counter");
+        let k_throw = heap.interner.intern("throwMe");
+        host.globals.insert(k_counter, Value::from_i32(0));
+
+        let eq_null_id = compile_fn(
+            &mut heap,
+            &mut pool,
+            "function f(o) { return o === null ? 1 : (o ? 2 : 3); }",
+        );
+        let obj = Value::from_gc(heap.alloc_object(None));
+        let empty_atom = Value::from_atom(heap.atoms.empty);
+        for _ in 0..(JIT_TIER_UP_THRESHOLD + 2) {
+            assert_eq!(
+                vm.execute_chunk(&mut heap, &mut pool, &mut host, eq_null_id, Value::UNDEFINED, &[obj])
+                    .unwrap(),
+                Value::from_i32(2)
+            );
+            assert_eq!(
+                vm.execute_chunk(&mut heap, &mut pool, &mut host, eq_null_id, Value::UNDEFINED, &[Value::NULL])
+                    .unwrap(),
+                Value::from_i32(1)
+            );
+            assert_eq!(
+                vm.execute_chunk(&mut heap, &mut pool, &mut host, eq_null_id, Value::UNDEFINED, &[empty_atom])
+                    .unwrap(),
+                Value::from_i32(3)
+            );
+        }
+
+        let math_id = compile_fn(
+            &mut heap,
+            &mut pool,
+            "function m(a, b) { return (a ** 3) + (-7 % 3) + ((b | 0)); }",
+        );
+        for _ in 0..(JIT_TIER_UP_THRESHOLD + 2) {
+            let r = vm
+                .execute_chunk(
+                    &mut heap,
+                    &mut pool,
+                    &mut host,
+                    math_id,
+                    Value::UNDEFINED,
+                    &[Value::from_i32(2), Value::from_f64(3.9)],
+                )
+                .unwrap();
+            assert_eq!(r, Value::from_i32(8 - 1 + 3));
+        }
+
+        // Stage-2: NewObject, SetPropIC, GetPropIC, NewArray, GetElem, LoadThis, Call, TypeOf.
+        let deopts_before_stage2 = vm.jit_stats().2;
+        let stage2_id = compile_fn(
+            &mut heap,
+            &mut pool,
+            r#"
+            function s2(x) {
+                let o = { v: x };
+                let arr = [o.v, 10, 20];
+                o.v = arr[0] + arr[2] + this.base;
+                return typeof o === "object" ? o.v : -1;
+            }
+            "#,
+        );
+        let this_obj = heap.alloc_object(None);
+        let k_base = heap.interner.intern("base");
+        heap.set_prop_with_meta(this_obj, k_base, Value::from_i32(5));
+        for _ in 0..(JIT_TIER_UP_THRESHOLD + 2) {
+            let r = vm
+                .execute_chunk(
+                    &mut heap,
+                    &mut pool,
+                    &mut host,
+                    stage2_id,
+                    Value::from_gc(this_obj),
+                    &[Value::from_i32(7)],
+                )
+                .unwrap();
+            assert_eq!(r, Value::from_i32(32));
+        }
+
+        // Side-effect-exactly-once on exception unwind (must NEVER restart from ip = 0!).
+        let throw_fn_id = compile_fn(
+            &mut heap,
+            &mut pool,
+            "function throwMe() { let o = null; return o.boom; }",
+        );
+        let throw_cl = heap.alloc_closure(super::super::gc::GcClosure {
+            chunk_id: throw_fn_id,
+            upvalues: Vec::new(),
+            name: k_throw,
+            arity: 0,
+            is_arrow: false,
+            is_strict: true,
+            props: None,
+        });
+        host.globals.insert(k_throw, Value::from_gc(throw_cl));
+
+        let side_eff_id = compile_fn(
+            &mut heap,
+            &mut pool,
+            r#"
+            function se(shouldThrow) {
+                counter = counter + 1;
+                if (shouldThrow) {
+                    throwMe();
+                }
+                return counter;
+            }
+            "#,
+        );
+        for _ in 0..(JIT_TIER_UP_THRESHOLD + 2) {
+            let _ = vm
+                .execute_chunk(
+                    &mut heap,
+                    &mut pool,
+                    &mut host,
+                    side_eff_id,
+                    Value::UNDEFINED,
+                    &[Value::FALSE],
+                )
+                .unwrap();
+        }
+        let before = host.globals[&k_counter].as_i32().unwrap();
+        let err = vm.execute_chunk(
+            &mut heap,
+            &mut pool,
+            &mut host,
+            side_eff_id,
+            Value::UNDEFINED,
+            &[Value::TRUE],
+        );
+        assert!(err.is_err(), "expected exception unwind");
+        let after = host.globals[&k_counter].as_i32().unwrap();
+        assert_eq!(
+            after,
+            before + 1,
+            "side effect executed {0} times instead of exactly once on JIT unwind!",
+            after - before
+        );
+        assert_eq!(
+            vm.jit_stats().2,
+            deopts_before_stage2,
+            "expected 0 deopts across Stage-2 chunks"
+        );
     }
 }

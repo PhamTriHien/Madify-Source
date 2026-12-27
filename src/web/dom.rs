@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+use std::sync::{Arc, RwLock};
 
 use crate::web::html;
 use crate::web::url::ParsedUrl;
@@ -22,8 +24,8 @@ impl AtomId {
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct AtomTable {
-    map: HashMap<String, AtomId>,
-    strings: Vec<String>,
+    map: HashMap<Arc<str>, AtomId>,
+    strings: Vec<Arc<str>>,
 }
 
 #[allow(dead_code)]
@@ -36,9 +38,9 @@ impl AtomTable {
             return id;
         }
         let id = AtomId((self.strings.len() + 1) as u32);
-        let owned = s.to_string();
-        self.strings.push(owned.clone());
-        self.map.insert(owned, id);
+        let shared: Arc<str> = Arc::from(s);
+        self.strings.push(Arc::clone(&shared));
+        self.map.insert(shared, id);
         id
     }
 
@@ -58,7 +60,7 @@ impl AtomTable {
     pub fn as_str(&self, id: AtomId) -> &str {
         id.0.checked_sub(1)
             .and_then(|idx| self.strings.get(idx as usize))
-            .map(String::as_str)
+            .map(AsRef::as_ref)
             .unwrap_or("")
     }
 }
@@ -207,7 +209,7 @@ pub enum NodeKind {
     Document,
     Fragment,
     ShadowRoot { host: NodeId, open: bool },
-    Element(ElemData),
+    Element(Box<ElemData>),
     Text(String),
     Comment(String),
 }
@@ -284,6 +286,10 @@ pub struct Document {
     pub canvases: HashMap<NodeId, CanvasBuffer>,
     pub file_inputs: HashMap<NodeId, Vec<SelectedFile>>,
     pub template_contents: HashMap<NodeId, NodeId>,
+    pub defined_custom_tags: HashSet<String>,
+    pub doc_adopted_sheets: Vec<Arc<RwLock<String>>>,
+    pub shadow_adopted_sheets: HashMap<NodeId, Vec<Arc<RwLock<String>>>>,
+    pub adopted_sheets_ver: u64,
     #[allow(dead_code)]
     pub atoms: AtomTable,
     #[allow(dead_code)]
@@ -320,6 +326,10 @@ impl Document {
             canvases: HashMap::new(),
             file_inputs: HashMap::new(),
             template_contents: HashMap::new(),
+            defined_custom_tags: HashSet::new(),
+            doc_adopted_sheets: Vec::new(),
+            shadow_adopted_sheets: HashMap::new(),
+            adopted_sheets_ver: 0,
             atoms: AtomTable::default(),
             pending_style_invals: Vec::new(),
             full_restyle_needed: true,
@@ -391,7 +401,7 @@ impl Document {
         }
     }
 
-    fn owning_shadow_root(&self, mut id: NodeId) -> Option<(NodeId, NodeId)> {
+    pub(crate) fn owning_shadow_root(&self, mut id: NodeId) -> Option<(NodeId, NodeId)> {
         let mut steps = 0usize;
         while steps < self.nodes.len() {
             steps += 1;
@@ -493,6 +503,44 @@ impl Document {
         }
         self.pending_style_invals.clear();
         self.full_restyle_needed = false;
+    }
+
+    pub fn mark_custom_tag_defined(&mut self, tag: &str) {
+        let low = tag.to_ascii_lowercase();
+        if self.defined_custom_tags.insert(low) {
+            self.record_style_inval(StyleInval::FullRestyle);
+            self.mark_subtree_style_dirty(self.root);
+            self.mutation_ver = self.mutation_ver.wrapping_add(1);
+        }
+    }
+
+    pub fn bump_adopted_sheets_ver(&mut self) {
+        self.adopted_sheets_ver = self.adopted_sheets_ver.wrapping_add(1);
+        self.mutation_ver = self.mutation_ver.wrapping_add(1);
+        self.record_style_inval(StyleInval::FullRestyle);
+        self.mark_subtree_style_dirty(self.root);
+    }
+
+    pub fn set_doc_adopted_sheets(&mut self, sheets: Vec<Arc<RwLock<String>>>) {
+        self.doc_adopted_sheets = sheets;
+        self.bump_adopted_sheets_ver();
+    }
+
+    pub fn set_shadow_adopted_sheets(&mut self, sr: NodeId, sheets: Vec<Arc<RwLock<String>>>) {
+        let host = match self.nodes.get(sr.0).map(|n| &n.kind) {
+            Some(NodeKind::ShadowRoot { host, .. }) => *host,
+            _ => return,
+        };
+        if sheets.is_empty() {
+            self.shadow_adopted_sheets.remove(&sr);
+        } else {
+            self.shadow_adopted_sheets.insert(sr, sheets);
+        }
+        self.adopted_sheets_ver = self.adopted_sheets_ver.wrapping_add(1);
+        self.mutation_ver = self.mutation_ver.wrapping_add(1);
+        self.record_style_inval(StyleInval::Tree(host));
+        self.mark_subtree_style_dirty(sr);
+        self.mark_style_dirty(host);
     }
 
     #[allow(dead_code)]
@@ -603,7 +651,7 @@ impl Document {
                 norm_attrs.push((lk, v));
             }
         }
-        let id = self.alloc_node(NodeKind::Element(ElemData {
+        let id = self.alloc_node(NodeKind::Element(Box::new(ElemData {
             tag: tag.to_ascii_lowercase(),
             ns: None,
             attrs: norm_attrs,
@@ -614,7 +662,7 @@ impl Document {
             id_atom: None,
             class_atoms: Vec::new(),
             elem_bloom: 0,
-        }));
+        })));
         self.sync_elem_atoms(id);
         id
     }
@@ -626,7 +674,7 @@ impl Document {
         } else {
             tag.to_ascii_lowercase()
         };
-        let id = self.alloc_node(NodeKind::Element(ElemData {
+        let id = self.alloc_node(NodeKind::Element(Box::new(ElemData {
             tag: stored_tag,
             ns: ns_opt,
             attrs: Vec::new(),
@@ -637,7 +685,7 @@ impl Document {
             id_atom: None,
             class_atoms: Vec::new(),
             elem_bloom: 0,
-        }));
+        })));
         self.sync_elem_atoms(id);
         id
     }
@@ -1549,6 +1597,25 @@ impl Document {
             self.nodes[new_id.0].children.push(child);
             self.nodes[new_id.0].dirty |= DIRTY_CHILD_STYLE | DIRTY_CHILD_LAYOUT;
         }
+        if let Some(&src_frag) = src.template_contents.get(&id) {
+            let dst_frag = self.template_content_id(new_id);
+            for &c in &src.nodes[src_frag.0].children {
+                let child = self.import_subtree(src, c);
+                self.nodes[child.0].parent = Some(dst_frag);
+                self.nodes[dst_frag.0].children.push(child);
+                self.nodes[dst_frag.0].dirty |= DIRTY_CHILD_STYLE | DIRTY_CHILD_LAYOUT;
+            }
+        }
+        if let Some((src_sr, open)) = src.shadow_root_of(id) {
+            if let Some(dst_sr) = self.attach_shadow(new_id, open) {
+                for &c in &src.nodes[src_sr.0].children {
+                    let child = self.import_subtree(src, c);
+                    self.nodes[child.0].parent = Some(dst_sr);
+                    self.nodes[dst_sr.0].children.push(child);
+                    self.nodes[dst_sr.0].dirty |= DIRTY_CHILD_STYLE | DIRTY_CHILD_LAYOUT;
+                }
+            }
+        }
         new_id
     }
 
@@ -1582,7 +1649,11 @@ impl Document {
         out
     }
 
-    pub fn serialize_svg_xml_styled(&self, id: NodeId, styles: &[crate::web::css::ComputedStyle]) -> String {
+    pub fn serialize_svg_xml_styled(
+        &self,
+        id: NodeId,
+        styles: &[Rc<crate::web::css::ComputedStyle>],
+    ) -> String {
         let root_hex = styles
             .get(id.0)
             .map(|s| s.color.to_hex())
@@ -1686,7 +1757,7 @@ impl Document {
     fn svg_subtree_has_visible_descendant(
         &self,
         id: NodeId,
-        styles: &[crate::web::css::ComputedStyle],
+        styles: &[Rc<crate::web::css::ComputedStyle>],
         depth: usize,
     ) -> bool {
         if depth >= MAX_DOM_REC_DEPTH {
@@ -1725,7 +1796,7 @@ impl Document {
         id: NodeId,
         is_root: bool,
         in_defs: bool,
-        styles: &[crate::web::css::ComputedStyle],
+        styles: &[Rc<crate::web::css::ComputedStyle>],
         root_hex: &str,
         override_color: Option<&str>,
         need_xlink_ns: bool,
@@ -1952,7 +2023,7 @@ impl Document {
                 if is_paintable && override_color.is_none() {
                     if let Some(st) = styles.get(id.0) {
                         if !has_fill_attr && !emitted_attrs.contains(&"fill") {
-                            if let Some(ref css_fill) = st.svg_fill {
+                            if let Some(css_fill) = st.svg_fill() {
                                 let is_cc = css_fill.trim().eq_ignore_ascii_case("currentcolor");
                                 let resolved = replace_current_color(css_fill, &cur_hex);
                                 let (paint, alpha) = crate::web::css::split_svg_paint(&resolved);
@@ -1977,7 +2048,7 @@ impl Document {
                             }
                         }
                         if !has_stroke_attr && !emitted_attrs.contains(&"stroke") {
-                            if let Some(ref css_stroke) = st.svg_stroke {
+                            if let Some(css_stroke) = st.svg_stroke() {
                                 let is_cc = css_stroke.trim().eq_ignore_ascii_case("currentcolor");
                                 let resolved = replace_current_color(css_stroke, &cur_hex);
                                 let (paint, alpha) = crate::web::css::split_svg_paint(&resolved);
@@ -2463,6 +2534,14 @@ impl Document {
                 }
             }
         }
+        if let Some(adopted) = self.shadow_adopted_sheets.get(&sr) {
+            for sheet in adopted {
+                let css = sheet.read().unwrap_or_else(|e| e.into_inner());
+                if !css.trim().is_empty() {
+                    out.push(css.clone());
+                }
+            }
+        }
         out
     }
 
@@ -2857,7 +2936,8 @@ impl Document {
         } else {
             let next_depth = depth + 1;
             let prev_is_host = chain[len - 2].1.pseudos.iter().any(|p| {
-                p == "host" || p.starts_with("host(") || p.starts_with("host-context(")
+                let name = p.split('(').next().unwrap_or(p);
+                name.eq_ignore_ascii_case("host") || name.eq_ignore_ascii_case("host-context")
             });
             match comb.unwrap_or(' ') {
                 '>' => self.nodes[id.0].parent.is_some_and(|p| {
@@ -3655,7 +3735,12 @@ impl Document {
                 false
             }
             "open" => matches!(e.tag.as_str(), "details" | "dialog") && e.get_attr("open").is_some(),
-            "defined" => !e.tag.contains('-'),
+            "defined" => {
+                !e.tag.contains('-')
+                    || self.defined_custom_tags.contains(&e.tag)
+                    || (e.tag.bytes().any(|b| b.is_ascii_uppercase())
+                        && self.defined_custom_tags.contains(&e.tag.to_ascii_lowercase()))
+            }
             "read-write" => self.is_read_write(id),
             "read-only" => !self.is_read_write(id),
             "required" => is_form_constraint_field(e) && e.get_attr("required").is_some(),
@@ -4155,6 +4240,7 @@ pub struct CompiledSelector {
     pub key: SelectorKey,
     pub pseudo_el: Option<String>,
     pub pseudo_arg: Option<String>,
+    pub sub_pseudo_el: Option<String>,
     pub ancestor_bloom: u64,
     pub sel_flags: u16,
 }
@@ -4240,7 +4326,7 @@ fn compute_selector_flags(parts: &[(Option<char>, SimpleCompound)], depth: usize
 }
 
 fn compile_single_selector(raw: &str) -> Option<CompiledSelector> {
-    let (base, pseudo_el, pseudo_arg) = strip_compiled_pseudo_element(raw)?;
+    let (base, pseudo_el, pseudo_arg, sub_pseudo_el) = strip_compiled_pseudo_element(raw)?;
     let parts = parse_selector_chain(base.trim())?;
     let (_, last) = parts.last()?;
     let key = if let Some(ref id) = last.id {
@@ -4288,6 +4374,7 @@ fn compile_single_selector(raw: &str) -> Option<CompiledSelector> {
         key,
         pseudo_el,
         pseudo_arg,
+        sub_pseudo_el,
         ancestor_bloom,
         sel_flags,
     })
@@ -4327,7 +4414,12 @@ pub(crate) fn compile_selector_list_with_raw<'a>(
 #[allow(dead_code)]
 fn strip_compiled_pseudo_element(
     raw: &str,
-) -> Option<(std::borrow::Cow<'_, str>, Option<String>, Option<String>)> {
+) -> Option<(
+    std::borrow::Cow<'_, str>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+)> {
     let bytes = raw.as_bytes();
     let mut quote: Option<u8> = None;
     let mut parens = 0i32;
@@ -4407,9 +4499,44 @@ fn strip_compiled_pseudo_element(
                         }
                     }
                     if end != bytes.len() {
+                        if name == "slotted" {
+                            let tail = &raw[end..];
+                            let (tail_base, tail_pseudo_el, _tail_arg, tail_sub) =
+                                strip_compiled_pseudo_element(tail)?;
+                            if tail_sub.is_some() {
+                                return None;
+                            }
+                            let sub_pseudo_el = match tail_pseudo_el.as_deref() {
+                                None => None,
+                                Some("before") | Some("after") | Some("placeholder") => {
+                                    tail_pseudo_el
+                                }
+                                Some(_) => return None,
+                            };
+                            let tail_qual = tail_base.trim();
+                            if !tail_qual.is_empty() && tail_qual != "*" {
+                                let merged = match pseudo_arg.as_deref() {
+                                    Some(inner) => split_selector_list(inner)
+                                        .into_iter()
+                                        .map(|s| s.trim())
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| format!("{s}{tail_qual}"))
+                                        .collect::<Vec<_>>()
+                                        .join(", "),
+                                    None => format!("*{tail_qual}"),
+                                };
+                                pseudo_arg = (!merged.is_empty()).then_some(merged);
+                            }
+                            return Some((
+                                pseudo_el_base(&raw[..i]),
+                                Some(name),
+                                pseudo_arg,
+                                sub_pseudo_el,
+                            ));
+                        }
                         return None;
                     }
-                    return Some((pseudo_el_base(&raw[..i]), Some(name), pseudo_arg));
+                    return Some((pseudo_el_base(&raw[..i]), Some(name), pseudo_arg, None));
                 }
                 last_single_colon = Some(i);
             }
@@ -4428,10 +4555,11 @@ fn strip_compiled_pseudo_element(
                 pseudo_el_base(&raw[..pos]),
                 Some(tail.to_ascii_lowercase()),
                 None,
+                None,
             ));
         }
     }
-    Some((std::borrow::Cow::Borrowed(raw), None, None))
+    Some((std::borrow::Cow::Borrowed(raw), None, None, None))
 }
 
 #[allow(dead_code)]
@@ -6885,5 +7013,76 @@ mod tests {
         assert!(sr_xml.contains("M1 1h20v20z"), "shadow <use> symbol path missing: {sr_xml}");
         assert!(sr_xml.contains("<use ") && sr_xml.contains("fill=\"#224466\""), "<use> must receive CSS fill: {sr_xml}");
         assert!(!sr_xml.contains("pointer-events"), "root HTML layout CSS stripped: {sr_xml}");
+    }
+
+    #[test]
+    fn track10_dom_compaction_defined_import_adopted_and_slotted() {
+        assert!(
+            std::mem::size_of::<Node>() <= 96,
+            "Node size {} exceeds 96 bytes",
+            std::mem::size_of::<Node>()
+        );
+
+        let mut atoms = AtomTable::default();
+        let a1 = atoms.intern("div");
+        let a2 = atoms.intern("div");
+        assert_eq!(a1, a2);
+        assert_eq!(atoms.as_str(a1), "div");
+
+        let mut doc = Document::new();
+        let body = doc.create_element("body", vec![]);
+        doc.append_child(doc.root, body);
+        let ce = doc.create_element("my-widget", vec![]);
+        doc.append_child(body, ce);
+        assert!(!doc.matches_selector(ce, ":defined"));
+        doc.mark_custom_tag_defined("MY-WIDGET");
+        assert!(doc.matches_selector(ce, ":defined"));
+
+        let mut src = Document::new();
+        let wrap = src.create_element("div", vec![]);
+        src.append_child(src.root, wrap);
+        let host = src.create_element("card-el", vec![]);
+        src.append_child(wrap, host);
+        let sr = src.attach_shadow(host, true).unwrap();
+        let sr_span = src.create_element("span", vec![("class".into(), "inner".into())]);
+        src.append_child(sr, sr_span);
+        let tmpl = src.create_element("template", vec![]);
+        src.append_child(wrap, tmpl);
+        let frag = src.template_content_id(tmpl);
+        let tmpl_p = src.create_element("p", vec![]);
+        src.append_child(frag, tmpl_p);
+
+        let imported = doc.import_subtree(&src, wrap);
+        doc.append_child(body, imported);
+        let imp_host = doc.query_selector(imported, "card-el").unwrap();
+        let (imp_sr, imp_open) = doc.shadow_root_of(imp_host).expect("shadow root imported");
+        assert!(imp_open);
+        assert!(doc.query_selector(imp_sr, "span.inner").is_some());
+        let imp_tmpl = doc.query_selector(imported, "template").unwrap();
+        let imp_frag = doc.template_contents.get(&imp_tmpl).copied().expect("template content imported");
+        assert!(doc.query_selector(imp_frag, "p").is_some());
+
+        let v0 = doc.adopted_sheets_ver;
+        let sheet = Arc::new(RwLock::new(".inner { color: #ff0000; }".to_string()));
+        doc.set_shadow_adopted_sheets(imp_sr, vec![Arc::clone(&sheet)]);
+        assert!(doc.adopted_sheets_ver > v0);
+        assert_eq!(doc.shadow_styles(imp_sr), vec![".inner { color: #ff0000; }"]);
+
+        let sels = compile_selector_list("::slotted(span):hover, ::slotted(div, span):not([hidden]), ::slotted(*)::before");
+        assert_eq!(sels.len(), 3);
+        assert_eq!(sels[0].pseudo_el.as_deref(), Some("slotted"));
+        assert_eq!(sels[0].pseudo_arg.as_deref(), Some("span:hover"));
+        assert_eq!(sels[0].sub_pseudo_el, None);
+        assert_eq!(sels[1].pseudo_arg.as_deref(), Some("div:not([hidden]), span:not([hidden])"));
+        assert_eq!(sels[2].pseudo_arg.as_deref(), Some("*"));
+        assert_eq!(sels[2].sub_pseudo_el.as_deref(), Some("before"));
+
+        let host_sels = compile_selector_list(":HOST(.active) > .item");
+        assert_eq!(host_sels.len(), 1);
+        let sr_item = doc.create_element("div", vec![("class".into(), "item".into())]);
+        let dst_sr = doc.attach_shadow(ce, true).unwrap();
+        doc.set_attr(ce, "class", "active");
+        doc.append_child(dst_sr, sr_item);
+        assert!(doc.matches_compiled(sr_item, &host_sels[0], &MatchState::default()));
     }
 }

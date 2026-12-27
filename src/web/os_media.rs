@@ -223,10 +223,15 @@ struct MediaSharedState {
     first_frame_ready: AtomicBool,
     time_update_seq: AtomicU64,
     last_time_update_seq: AtomicU64,
+    wake_ui: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl MediaSharedState {
     fn new() -> Self {
+        Self::with_wake(None)
+    }
+
+    fn with_wake(wake_ui: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         Self {
             state: AtomicU32::new(0),
             ended: AtomicBool::new(false),
@@ -236,6 +241,18 @@ impl MediaSharedState {
             first_frame_ready: AtomicBool::new(false),
             time_update_seq: AtomicU64::new(0),
             last_time_update_seq: AtomicU64::new(0),
+            wake_ui: Mutex::new(wake_ui),
+        }
+    }
+
+    fn invoke_wake_ui(&self) {
+        let cb = self
+            .wake_ui
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(wake) = cb {
+            wake();
         }
     }
 }
@@ -301,6 +318,12 @@ impl MseBufferState {
     pub fn is_ended(&self) -> bool {
         self.ended.load(Ordering::Acquire)
             || self.ready_state.load(Ordering::Acquire) == MF_MSE_READY_ENDED.0 as u32
+    }
+
+    #[allow(dead_code)]
+    pub fn is_open_or_ended(&self) -> bool {
+        let st = self.ready_state.load(Ordering::Acquire);
+        st == MF_MSE_READY_OPEN.0 as u32 || st == MF_MSE_READY_ENDED.0 as u32
     }
 
     #[allow(dead_code)]
@@ -443,10 +466,12 @@ mod com_impl {
 
     impl IMFMediaEngineNotify_Impl for MediaEngineNotify_Impl {
         fn EventNotify(&self, event: u32, param1: usize, param2: u32) -> windows_core::Result<()> {
+            let mut should_wake = false;
             match MF_MEDIA_ENGINE_EVENT(event as i32) {
                 MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA | MF_MEDIA_ENGINE_EVENT_CANPLAY => {
                     self.state.ended.store(false, Ordering::Release);
                     self.state.mediaitem_set.store(true, Ordering::Release);
+                    should_wake = true;
                 }
                 MF_MEDIA_ENGINE_EVENT_PLAY | MF_MEDIA_ENGINE_EVENT_SEEKED => {
                     self.state.ended.store(false, Ordering::Release);
@@ -456,17 +481,20 @@ mod com_impl {
                     self.state
                         .state
                         .store(MFP_MEDIAPLAYER_STATE_PLAYING, Ordering::Release);
+                    should_wake = true;
                 }
                 MF_MEDIA_ENGINE_EVENT_PAUSE => {
                     self.state
                         .state
                         .store(MFP_MEDIAPLAYER_STATE_PAUSED, Ordering::Release);
+                    should_wake = true;
                 }
                 MF_MEDIA_ENGINE_EVENT_ENDED => {
                     self.state.ended.store(true, Ordering::Release);
                     self.state
                         .state
                         .store(MFP_MEDIAPLAYER_STATE_PAUSED, Ordering::Release);
+                    should_wake = true;
                 }
                 MF_MEDIA_ENGINE_EVENT_ERROR => {
                     let code = if param2 != 0 {
@@ -477,14 +505,20 @@ mod com_impl {
                         E_FAIL.0
                     };
                     self.state.last_error.store(code, Ordering::Release);
+                    should_wake = true;
                 }
                 MF_MEDIA_ENGINE_EVENT_TIMEUPDATE => {
                     self.state.time_update_seq.fetch_add(1, Ordering::Release);
+                    should_wake = true;
                 }
                 MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY => {
                     self.state.first_frame_ready.store(true, Ordering::Release);
+                    should_wake = true;
                 }
                 _ => {}
+            }
+            if should_wake {
+                self.state.invoke_wake_ui();
             }
             Ok(())
         }
@@ -981,7 +1015,16 @@ impl MfEngineBackend {
         true
     }
 
-    fn sync_bounds(&self, x: i32, y: i32, w: i32, h: i32, visible: bool, video_hwnd: Option<HWND>) {
+    fn sync_bounds(
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        visible: bool,
+        clip: Option<(f32, f32, f32, f32)>,
+        video_hwnd: Option<HWND>,
+    ) {
         self.bounds_rect.set((x, y, w, h, visible));
         if self.windowless_swapchain {
             if let (Some(dcomp), Some(visual)) = (self.dcomp.as_ref(), self.video_visual.as_ref())
@@ -1000,13 +1043,8 @@ impl MfEngineBackend {
                     self.try_bind_swapchain_surface();
                     let _ = unsafe { visual.SetOffsetX2(x as f32) };
                     let _ = unsafe { visual.SetOffsetY2(y as f32) };
-                    let clip = D2D_RECT_F {
-                        left: 0.0,
-                        top: 0.0,
-                        right: w as f32,
-                        bottom: h as f32,
-                    };
-                    let _ = unsafe { visual.SetClip2(&clip) };
+                    let clip_rect = compute_video_clip_rect(x, y, w, h, clip);
+                    let _ = unsafe { visual.SetClip2(&clip_rect) };
                 } else {
                     let empty = D2D_RECT_F {
                         left: 0.0,
@@ -1135,9 +1173,57 @@ struct MseSession {
     state: Arc<MseBufferState>,
 }
 
+fn compute_video_clip_rect(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    clip: Option<(f32, f32, f32, f32)>,
+) -> D2D_RECT_F {
+    let w_f = w.max(0) as f32;
+    let h_f = h.max(0) as f32;
+    match clip {
+        Some((cl, ct, cr, cb)) => {
+            let left = (cl - x as f32).clamp(0.0, w_f);
+            let top = (ct - y as f32).clamp(0.0, h_f);
+            let right = (cr - x as f32).clamp(left, w_f);
+            let bottom = (cb - y as f32).clamp(top, h_f);
+            D2D_RECT_F {
+                left,
+                top,
+                right,
+                bottom,
+            }
+        }
+        None => D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: w_f,
+            bottom: h_f,
+        },
+    }
+}
+
+fn mse_op_allows_ended(op: &PendingMseOp) -> bool {
+    matches!(
+        op,
+        PendingMseOp::AppendBuffer { .. }
+            | PendingMseOp::RemoveRange { .. }
+            | PendingMseOp::SetTimestampOffset { .. }
+            | PendingMseOp::SetMode { .. }
+            | PendingMseOp::SetAppendWindow { .. }
+            | PendingMseOp::SetDuration { .. }
+    )
+}
+
 impl MseSession {
     fn is_open(&self) -> bool {
         unsafe { self.mse.GetReadyState() == MF_MSE_READY_OPEN }
+    }
+
+    fn is_open_or_ended(&self) -> bool {
+        let st = unsafe { self.mse.GetReadyState() };
+        st == MF_MSE_READY_OPEN || st == MF_MSE_READY_ENDED
     }
 
     fn current_duration(&self) -> f64 {
@@ -1217,7 +1303,7 @@ impl MseSession {
         if !exists {
             return Err(());
         }
-        if !self.is_open() {
+        if !self.is_open() && !(self.is_open_or_ended() && mse_op_allows_ended(op)) {
             return Ok(false);
         }
         match op {
@@ -1512,7 +1598,7 @@ impl MseSession {
     }
 
     fn drain_pending_ops(&self) {
-        if !self.is_open() {
+        if !self.is_open_or_ended() {
             return;
         }
         let mut queue = std::mem::take(&mut *self.pending_ops.borrow_mut());
@@ -1526,11 +1612,13 @@ impl MseSession {
         while let Some(op) = queue.pop_front() {
             match op.sb_id() {
                 None => {
+                    let state_ready = self.is_open()
+                        || (self.is_open_or_ended() && mse_op_allows_ended(&op));
                     if session_barrier
                         || !remaining.is_empty()
                         || !blocked_sbs.is_empty()
                         || self.any_buffer_updating()
-                        || !self.is_open()
+                        || !state_ready
                     {
                         session_barrier = true;
                         remaining.push_back(op);
@@ -1668,7 +1756,7 @@ impl MseSession {
         self.drain_pending_ops();
         let has_sb = self.ensure_active_buffer(sb_id)?;
         let op = PendingMseOp::AppendBuffer { sb_id, bytes };
-        if self.is_open()
+        if self.is_open_or_ended()
             && has_sb
             && !self.has_pending_for(sb_id)
             && !self.sb_is_updating(sb_id)
@@ -1687,7 +1775,7 @@ impl MseSession {
         self.drain_pending_ops();
         let has_sb = self.ensure_active_buffer(sb_id)?;
         let op = PendingMseOp::RemoveRange { sb_id, start, end };
-        if self.is_open()
+        if self.is_open_or_ended()
             && has_sb
             && !self.has_pending_for(sb_id)
             && !self.sb_is_updating(sb_id)
@@ -1715,7 +1803,7 @@ impl MseSession {
         self.drain_pending_ops();
         let has_sb = self.ensure_active_buffer(sb_id)?;
         let op = PendingMseOp::SetMode { sb_id, mode };
-        if self.is_open()
+        if self.is_open_or_ended()
             && has_sb
             && !self.has_pending_for(sb_id)
             && !self.sb_is_updating(sb_id)
@@ -1734,7 +1822,7 @@ impl MseSession {
         self.drain_pending_ops();
         let has_sb = self.ensure_active_buffer(sb_id)?;
         let op = PendingMseOp::SetTimestampOffset { sb_id, offset };
-        if self.is_open()
+        if self.is_open_or_ended()
             && has_sb
             && !self.has_pending_for(sb_id)
             && !self.sb_is_updating(sb_id)
@@ -1753,7 +1841,7 @@ impl MseSession {
         self.drain_pending_ops();
         let has_sb = self.ensure_active_buffer(sb_id)?;
         let op = PendingMseOp::SetAppendWindow { sb_id, start, end };
-        if self.is_open()
+        if self.is_open_or_ended()
             && has_sb
             && !self.has_pending_for(sb_id)
             && !self.sb_is_updating(sb_id)
@@ -1771,7 +1859,7 @@ impl MseSession {
         }
         self.drain_pending_ops();
         let op = PendingMseOp::SetDuration { duration };
-        if self.is_open() && !self.has_any_pending() && !self.any_buffer_updating() {
+        if self.is_open_or_ended() && !self.has_any_pending() && !self.any_buffer_updating() {
             self.exec_op(op).map(|_| ()).map_err(|(_, _, msg)| msg)
         } else {
             self.pending_ops.borrow_mut().push_back(op);
@@ -2354,7 +2442,7 @@ impl MediaPlayer {
         autoplay: bool,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, String> {
-        let mse_state = Arc::new(MseBufferState::with_wake(wake));
+        let mse_state = Arc::new(MseBufferState::with_wake(wake.clone()));
         let (mse, mse_notify) = create_mse_object(Arc::clone(&mse_state))?;
 
         let mse_unk: IUnknown = mse
@@ -2366,7 +2454,7 @@ impl MediaPlayer {
         }
         .into();
 
-        let shared = Arc::new(MediaSharedState::new());
+        let shared = Arc::new(MediaSharedState::with_wake(wake));
         let (mut mf, video_hwnd) = match MfEngineBackend::create(
             parent,
             Arc::clone(&shared),
@@ -2777,12 +2865,30 @@ impl MediaPlayer {
         }
     }
 
-    pub fn sync_bounds(&self, x: i32, y: i32, w: i32, h: i32, visible: bool) {
+    pub fn video_visual(&self) -> Option<&IDCompositionVisual> {
+        self.mf_engine
+            .as_ref()
+            .and_then(|mf| mf.video_visual.as_ref())
+    }
+
+    pub fn set_wake_ui(&self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.shared.wake_ui.lock().unwrap_or_else(|e| e.into_inner()) = wake;
+    }
+
+    pub fn sync_bounds_clipped(
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        visible: bool,
+        clip: Option<(f32, f32, f32, f32)>,
+    ) {
         if self.is_pip() {
             return;
         }
         if let Some(mf) = self.mf_engine.as_ref() {
-            mf.sync_bounds(x, y, w, h, visible, self.video_hwnd);
+            mf.sync_bounds(x, y, w, h, visible, clip, self.video_hwnd);
             return;
         }
         let Some(vh) = self.video_hwnd else {
@@ -2982,7 +3088,7 @@ impl MediaPlayer {
         if let Some(mf) = self.mf_engine.as_ref() {
             if mf.windowless_swapchain {
                 let (x, y, w, h, vis) = mf.bounds_rect.get();
-                mf.sync_bounds(x, y, w, h, vis, self.video_hwnd);
+                mf.sync_bounds(x, y, w, h, vis, None, self.video_hwnd);
                 return;
             }
         }
@@ -3491,5 +3597,52 @@ mod tests {
         assert!(!player.take_time_update());
 
         player.shutdown();
+    }
+
+    #[test]
+    fn mse_reopen_in_ended_and_clip_rect_and_wake_ui() {
+        let state = MseBufferState::new();
+        assert!(!state.is_open());
+        assert!(!state.is_ended());
+        assert!(!state.is_open_or_ended());
+
+        state.notify_open();
+        assert!(state.is_open());
+        assert!(state.is_open_or_ended());
+
+        state.notify_ended();
+        assert!(!state.is_open());
+        assert!(state.is_ended());
+        assert!(state.is_open_or_ended());
+
+        state.notify_close();
+        assert!(!state.is_open_or_ended());
+
+        assert!(mse_op_allows_ended(&PendingMseOp::AppendBuffer { sb_id: 1, bytes: vec![] }));
+        assert!(mse_op_allows_ended(&PendingMseOp::RemoveRange { sb_id: 1, start: 0.0, end: 1.0 }));
+        assert!(mse_op_allows_ended(&PendingMseOp::SetTimestampOffset { sb_id: 1, offset: 0.5 }));
+        assert!(mse_op_allows_ended(&PendingMseOp::SetMode { sb_id: 1, mode: MseAppendMode::Sequence }));
+        assert!(mse_op_allows_ended(&PendingMseOp::SetAppendWindow { sb_id: 1, start: 0.0, end: 2.0 }));
+        assert!(mse_op_allows_ended(&PendingMseOp::SetDuration { duration: 10.0 }));
+        assert!(!mse_op_allows_ended(&PendingMseOp::AddSourceBuffer { sb_id: 1 }));
+        assert!(!mse_op_allows_ended(&PendingMseOp::RemoveSourceBuffer { sb_id: 1 }));
+        assert!(!mse_op_allows_ended(&PendingMseOp::Abort { sb_id: 1 }));
+        assert!(!mse_op_allows_ended(&PendingMseOp::EndOfStream { err: MseEndError::None }));
+
+        let full = compute_video_clip_rect(100, 50, 320, 180, None);
+        assert_eq!((full.left, full.top, full.right, full.bottom), (0.0, 0.0, 320.0, 180.0));
+        let partial = compute_video_clip_rect(100, 50, 320, 180, Some((120.0, 70.0, 300.0, 200.0)));
+        assert_eq!((partial.left, partial.top, partial.right, partial.bottom), (20.0, 20.0, 200.0, 150.0));
+        let clamped = compute_video_clip_rect(100, 50, 320, 180, Some((0.0, 0.0, 900.0, 900.0)));
+        assert_eq!((clamped.left, clamped.top, clamped.right, clamped.bottom), (0.0, 0.0, 320.0, 180.0));
+
+        let shared = MediaSharedState::new();
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_cb = Arc::clone(&hits);
+        *shared.wake_ui.lock().unwrap() = Some(Arc::new(move || {
+            hits_cb.fetch_add(1, Ordering::Release);
+        }));
+        shared.invoke_wake_ui();
+        assert_eq!(hits.load(Ordering::Acquire), 1);
     }
 }

@@ -1,7 +1,7 @@
 use crate::gfx::{Image, PbgraImage};
 use crate::web::css::{
-    parse_color, BackgroundImage, BgPos, BgRepeat, BgSize, Color, ComputedStyle, FilterOp,
-    GradientStop, ObjectFit, Overflow, Position, SizeVal, TextDeco, Visibility,
+    parse_color, BackgroundImage, BgPos, BgRepeat, BgSize, Color, FilterOp, GradientStop,
+    ObjectFit, Overflow, Position, SizeVal, TextDeco, Visibility,
 };
 use crate::web::display_list::{
     argb_from_rgb, DisplayList, DisplayRecorder, TextAlign, TextFontSpec,
@@ -597,6 +597,7 @@ struct PaintEnv<'a> {
     scroll_y: f32,
     canvases: Option<&'a HashMap<NodeId, CanvasBuffer>>,
     media_states: Option<&'a HashMap<NodeId, (bool, f64, f64, bool)>>,
+    active_video_nodes: Option<&'a HashSet<NodeId>>,
     caret: Option<&'a InputCaret>,
     selection_2d: Option<TextSel>,
     ime_preedit: Option<&'a str>,
@@ -604,9 +605,14 @@ struct PaintEnv<'a> {
 }
 
 #[inline]
-fn push_box_clip(rec: &mut DisplayRecorder, x: f32, y: f32, w: f32, h: f32, radius: f32) -> bool {
-    if radius > 0.0 {
-        rec.push_clip_round_rect(x, y, w, h, radius);
+fn any_radius(radii: [f32; 4]) -> bool {
+    radii.iter().any(|&r| r > 0.001)
+}
+
+#[inline]
+fn push_box_clip(rec: &mut DisplayRecorder, x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) -> bool {
+    if any_radius(radii) {
+        rec.push_clip_round_rect(x, y, w, h, radii);
         true
     } else {
         rec.push_clip_rect(x, y, w, h);
@@ -633,6 +639,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn record_page_v2(
     root: &LayoutBox,
@@ -651,6 +658,45 @@ pub fn record_page_v2(
     canvases: Option<&HashMap<NodeId, CanvasBuffer>>,
     media_states: Option<&HashMap<NodeId, (bool, f64, f64, bool)>>,
 ) -> DisplayList {
+    record_page_v2_with_videos(
+        root,
+        images,
+        vw,
+        vh,
+        scroll_x,
+        scroll_y,
+        total_w,
+        total_h,
+        overlay,
+        find_bar,
+        quick_tip,
+        paper_rgb,
+        fonts,
+        canvases,
+        media_states,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_page_v2_with_videos(
+    root: &LayoutBox,
+    images: &HashMap<String, Rc<Image>>,
+    vw: i32,
+    vh: i32,
+    scroll_x: f32,
+    scroll_y: f32,
+    total_w: f32,
+    total_h: f32,
+    overlay: &PaintOverlay<'_>,
+    find_bar: Option<&FindOverlay<'_>>,
+    quick_tip: Option<&QuickTip<'_>>,
+    paper_rgb: u32,
+    fonts: &mut FontCache,
+    canvases: Option<&HashMap<NodeId, CanvasBuffer>>,
+    media_states: Option<&HashMap<NodeId, (bool, f64, f64, bool)>>,
+    active_video_nodes: Option<&HashSet<NodeId>>,
+) -> DisplayList {
     let bg = if root.style.background.is_visible() {
         root.style.background.rgb()
     } else {
@@ -666,6 +712,7 @@ pub fn record_page_v2(
         scroll_y,
         canvases,
         media_states,
+        active_video_nodes,
         caret: overlay.caret.as_ref(),
         selection_2d: overlay.selection_2d,
         ime_preedit: overlay.ime_preedit,
@@ -708,7 +755,7 @@ pub fn record_page_v2(
                 y0,
                 x1 - x0,
                 y1 - y0,
-                2.0,
+                [2.0; 4],
                 if active { 0xccff_9800 } else { 0x88ff_e066 },
             );
         }
@@ -756,7 +803,7 @@ fn paint_chrome_overlays(
         let top = (thumb_y + 2) as f32;
         let bottom = (thumb_y + thumb_h - 2).min(track_h) as f32;
         if bottom > top {
-            rec.fill_rounded_rect((vw - 8) as f32, top, 6.0, bottom - top, 3.0, 0x5588_8888);
+            rec.fill_rounded_rect((vw - 8) as f32, top, 6.0, bottom - top, [3.0; 4], 0x5588_8888);
         }
     }
     if has_h {
@@ -768,7 +815,7 @@ fn paint_chrome_overlays(
         let left = (thumb_x + 2) as f32;
         let right = (thumb_x + thumb_w - 2).min(track_w) as f32;
         if right > left {
-            rec.fill_rounded_rect(left, (vh - 8) as f32, right - left, 6.0, 3.0, 0x5588_8888);
+            rec.fill_rounded_rect(left, (vh - 8) as f32, right - left, 6.0, [3.0; 4], 0x5588_8888);
         }
     }
 
@@ -777,15 +824,6 @@ fn paint_chrome_overlays(
     }
     if let Some(tip) = quick_tip {
         draw_quick_tip(rec, tip, vw, vh, fonts);
-    }
-}
-
-#[inline]
-fn effective_border_radius(st: &ComputedStyle, w: f32, h: f32) -> f32 {
-    if let Some(pct) = st.border_radius_pct {
-        (w.min(h) * pct / 100.0).max(0.0)
-    } else {
-        st.border_radius.max(0.0)
     }
 }
 
@@ -856,7 +894,7 @@ fn expand_unclipped_desc_bounds(
             w: child.rect.w,
             h: child.rect.h,
         };
-        let child_tf = if !child.style.transform.is_empty() {
+        let child_tf = if !child.style.transform().is_empty() {
             let local = Mat2D::for_box(child_sr, &child.style);
             Some(match parent_tf {
                 Some(pm) => pm.mul(local),
@@ -931,7 +969,7 @@ fn paint_box(
     depth: usize,
 ) {
     let (folded_filter_opacity, active_filters): (f32, Option<&[FilterOp]>) =
-        match b.style.filters.as_slice() {
+        match b.style.filters() {
             [] => (1.0, None),
             [FilterOp::Opacity(a)] => (
                 if a.is_finite() { a.clamp(0.0, 1.0) } else { 1.0 },
@@ -957,8 +995,8 @@ fn paint_box(
     };
 
     let can_cull = !b.has_special_desc
-        && b.style.transform.is_empty()
-        && b.style.box_shadows.is_empty()
+        && b.style.transform().is_empty()
+        && b.style.box_shadows().is_empty()
         && active_filters.is_none()
         && !is_fixed
         && b.style.position == Position::Static;
@@ -970,8 +1008,8 @@ fn paint_box(
         return;
     }
 
-    let next_tf_cb = has_transform_cb || !b.style.transform.is_empty() || !b.style.filters.is_empty();
-    let mat = (!b.style.transform.is_empty()).then(|| Mat2D::for_box(screen_rect, &b.style));
+    let next_tf_cb = has_transform_cb || !b.style.transform().is_empty() || !b.style.filters().is_empty();
+    let mat = (!b.style.transform().is_empty()).then(|| Mat2D::for_box(screen_rect, &b.style));
     let has_tf = mat.is_some();
     if let Some(m) = mat {
         rec.push_transform(m.0);
@@ -997,7 +1035,7 @@ fn paint_box(
                 &mut budget,
             );
         }
-        for sh in &b.style.box_shadows {
+        for sh in b.style.box_shadows() {
             if !sh.inset && sh.color.a > 0 {
                 let pad = (sh.blur.max(0.0) * 1.5).ceil() + sh.spread.max(0.0);
                 l = l.min(screen_rect.x + sh.offset_x - pad);
@@ -1028,7 +1066,7 @@ fn paint_box(
             let mut t = screen_rect.y;
             let mut r = screen_rect.x + screen_rect.w;
             let mut bot = screen_rect.y + screen_rect.h;
-            for sh in &b.style.box_shadows {
+            for sh in b.style.box_shadows() {
                 if !sh.inset && sh.color.a > 0 {
                     let pad = (sh.blur.max(0.0) * 1.5).ceil() + sh.spread.max(0.0);
                     l = l.min(screen_rect.x + sh.offset_x - pad);
@@ -1120,7 +1158,7 @@ fn paint_stacking_path(
         } else {
             (sx, sy, st + sticky_delta_in_port(anc, sp_top), sp_top)
         };
-        let anc_has_tf = !anc.style.transform.is_empty() || !anc.style.filters.is_empty();
+        let anc_has_tf = !anc.style.transform().is_empty() || !anc.style.filters().is_empty();
         if anc.style.clips_overflow() && (!target_is_fixed || tf_cb || anc_has_tf) {
             let sr = RectF {
                 x: anc.rect.x - eff_sx,
@@ -1128,8 +1166,8 @@ fn paint_stacking_path(
                 w: anc.rect.w,
                 h: anc.rect.h,
             };
-            let rad = effective_border_radius(&anc.style, sr.w, sr.h);
-            pushed_clips.push(push_box_clip(rec, sr.x, sr.y, sr.w, sr.h, rad));
+            let radii = anc.style.resolve_border_radii(sr.w, sr.h);
+            pushed_clips.push(push_box_clip(rec, sr.x, sr.y, sr.w, sr.h, radii));
             if anc.style.text_overflow_ellipsis {
                 let right = sr.x + sr.w;
                 ell_r = Some(ell_r.map_or(right, |prev| prev.min(right)));
@@ -1219,11 +1257,12 @@ pub(crate) fn normalize_gradient_stops(stops: &[GradientStop]) -> Vec<(f32, u32,
     out
 }
 
-fn paint_box_shadows(rec: &mut DisplayRecorder, b: &LayoutBox, sr: RectF, rad: f32, inset: bool) {
-    if sr.w <= 0.0 || sr.h <= 0.0 || b.style.box_shadows.is_empty() {
+fn paint_box_shadows(rec: &mut DisplayRecorder, b: &LayoutBox, sr: RectF, radii: [f32; 4], inset: bool) {
+    let shadows = b.style.box_shadows();
+    if sr.w <= 0.0 || sr.h <= 0.0 || shadows.is_empty() {
         return;
     }
-    for sh in b.style.box_shadows.iter().rev() {
+    for sh in shadows.iter().rev() {
         if sh.inset != inset || sh.color.a == 0 {
             continue;
         }
@@ -1232,7 +1271,7 @@ fn paint_box_shadows(rec: &mut DisplayRecorder, b: &LayoutBox, sr: RectF, rad: f
             sr.y,
             sr.w,
             sr.h,
-            rad,
+            radii,
             sh.offset_x,
             sh.offset_y,
             sh.blur.max(0.0),
@@ -1247,7 +1286,7 @@ fn draw_pbgra_image_fitted(
     rec: &mut DisplayRecorder,
     pbgra: Arc<PbgraImage>,
     sr: RectF,
-    rad: f32,
+    radii: [f32; 4],
     fit: ObjectFit,
 ) {
     if sr.w <= 0.0 || sr.h <= 0.0 {
@@ -1256,7 +1295,7 @@ fn draw_pbgra_image_fitted(
     let iw = pbgra.w as f32;
     let ih = pbgra.h as f32;
     if iw <= 0.0 || ih <= 0.0 || fit == ObjectFit::Fill {
-        rec.draw_image(pbgra, sr.x, sr.y, sr.w, sr.h, rad);
+        rec.draw_image(pbgra, sr.x, sr.y, sr.w, sr.h, radii);
         return;
     }
     let (dw, dh) = match fit {
@@ -1281,19 +1320,19 @@ fn draw_pbgra_image_fitted(
     };
     let dx = sr.x + (sr.w - dw) * 0.5;
     let dy = sr.y + (sr.h - dh) * 0.5;
-    let is_round = push_box_clip(rec, sr.x, sr.y, sr.w, sr.h, rad);
-    rec.draw_image(pbgra, dx, dy, dw.max(1.0), dh.max(1.0), 0.0);
+    let is_round = push_box_clip(rec, sr.x, sr.y, sr.w, sr.h, radii);
+    rec.draw_image(pbgra, dx, dy, dw.max(1.0), dh.max(1.0), [0.0; 4]);
     pop_box_clip(rec, is_round);
 }
 
-fn draw_image_fitted(rec: &mut DisplayRecorder, img: &Image, sr: RectF, rad: f32, fit: ObjectFit) {
+fn draw_image_fitted(rec: &mut DisplayRecorder, img: &Image, sr: RectF, radii: [f32; 4], fit: ObjectFit) {
     if sr.w <= 0.0 || sr.h <= 0.0 {
         return;
     }
     let Some(pbgra) = img.pbgra_data() else {
         return;
     };
-    draw_pbgra_image_fitted(rec, pbgra, sr, rad, fit);
+    draw_pbgra_image_fitted(rec, pbgra, sr, radii, fit);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1301,7 +1340,7 @@ fn paint_bg_url(
     rec: &mut DisplayRecorder,
     img: &Image,
     sr: RectF,
-    rad: f32,
+    radii: [f32; 4],
     size: BgSize,
     repeat: BgRepeat,
     pos_x: BgPos,
@@ -1360,10 +1399,10 @@ fn paint_bg_url(
         };
     let right = sr.x + sr.w;
     let bottom = sr.y + sr.h;
-    let is_round = push_box_clip(rec, sr.x, sr.y, sr.w, sr.h, rad);
+    let is_round = push_box_clip(rec, sr.x, sr.y, sr.w, sr.h, radii);
     match repeat {
         BgRepeat::NoRepeat => {
-            rec.draw_image(pbgra, ox, oy, tw, th, 0.0);
+            rec.draw_image(pbgra, ox, oy, tw, th, [0.0; 4]);
         }
         BgRepeat::RepeatX => {
             let mut x = ox;
@@ -1372,7 +1411,7 @@ fn paint_bg_url(
             }
             let mut n = 0;
             while x < right && n < 256 {
-                rec.draw_image(Arc::clone(&pbgra), x, oy, tw, th, 0.0);
+                rec.draw_image(Arc::clone(&pbgra), x, oy, tw, th, [0.0; 4]);
                 x += tw;
                 n += 1;
             }
@@ -1384,7 +1423,7 @@ fn paint_bg_url(
             }
             let mut n = 0;
             while y < bottom && n < 256 {
-                rec.draw_image(Arc::clone(&pbgra), ox, y, tw, th, 0.0);
+                rec.draw_image(Arc::clone(&pbgra), ox, y, tw, th, [0.0; 4]);
                 y += th;
                 n += 1;
             }
@@ -1403,7 +1442,7 @@ fn paint_bg_url(
                 let mut x = start_x;
                 let mut nx = 0;
                 while x < right && nx < 256 {
-                    rec.draw_image(Arc::clone(&pbgra), x, y, tw, th, 0.0);
+                    rec.draw_image(Arc::clone(&pbgra), x, y, tw, th, [0.0; 4]);
                     x += tw;
                     nx += 1;
                 }
@@ -1420,12 +1459,12 @@ fn paint_background_image(
     env: &PaintEnv<'_>,
     b: &LayoutBox,
     sr: RectF,
-    rad: f32,
+    radii: [f32; 4],
 ) {
     if sr.w <= 0.0 || sr.h <= 0.0 {
         return;
     }
-    match &b.style.background_image {
+    match b.style.background_image() {
         BackgroundImage::None => {}
         BackgroundImage::Url(url) => {
             if let Some(img) = env.images.get(url) {
@@ -1433,11 +1472,11 @@ fn paint_background_image(
                     rec,
                     img,
                     sr,
-                    rad,
-                    b.style.background_size,
+                    radii,
+                    b.style.background_size(),
                     b.style.background_repeat,
-                    b.style.bg_pos_x,
-                    b.style.bg_pos_y,
+                    b.style.bg_pos_x(),
+                    b.style.bg_pos_y(),
                 );
             }
         }
@@ -1450,7 +1489,7 @@ fn paint_background_image(
                 .into_iter()
                 .map(|(p, rgb, a)| (p, ((a as u32) << 24) | (rgb & 0x00FF_FFFF)))
                 .collect();
-            rec.linear_gradient(sr.x, sr.y, sr.w, sr.h, rad, *angle_deg, argb_stops);
+            rec.linear_gradient(sr.x, sr.y, sr.w, sr.h, radii, *angle_deg, argb_stops);
         }
         BackgroundImage::RadialGradient { stops } => {
             let norm = normalize_gradient_stops(stops);
@@ -1461,7 +1500,7 @@ fn paint_background_image(
                 .into_iter()
                 .map(|(p, rgb, a)| (p, ((a as u32) << 24) | (rgb & 0x00FF_FFFF)))
                 .collect();
-            rec.radial_gradient(sr.x, sr.y, sr.w, sr.h, rad, argb_stops);
+            rec.radial_gradient(sr.x, sr.y, sr.w, sr.h, radii, argb_stops);
         }
     }
 }
@@ -1518,20 +1557,25 @@ fn draw_video_box(
     controls: bool,
     fit: ObjectFit,
     sr: RectF,
-    rad: f32,
+    radii: [f32; 4],
     fonts: &FontCache,
 ) {
     if sr.w <= 0.0 || sr.h <= 0.0 {
         return;
     }
-    if rad > 0.0 {
-        rec.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, rad, 0xff10_1014);
+    let has_active_video = env.active_video_nodes.is_some_and(|s| s.contains(&node));
+    if has_active_video {
+        rec.punch_video_hole(sr.x, sr.y, sr.w, sr.h, radii);
     } else {
-        rec.fill_rect(sr.x, sr.y, sr.w, sr.h, 0xff10_1014);
-    }
-    if let Some(poster_url) = poster {
-        if let Some(img) = env.images.get(poster_url) {
-            draw_image_fitted(rec, img, sr, rad, fit);
+        if any_radius(radii) {
+            rec.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, radii, 0xff10_1014);
+        } else {
+            rec.fill_rect(sr.x, sr.y, sr.w, sr.h, 0xff10_1014);
+        }
+        if let Some(poster_url) = poster {
+            if let Some(img) = env.images.get(poster_url) {
+                draw_image_fitted(rec, img, sr, radii, fit);
+            }
         }
     }
     if !controls {
@@ -1556,11 +1600,11 @@ fn draw_video_box(
     let track_l = sr.x + 36.0;
     let track_r = (bar_right - right_icons_w - time_w - 8.0).max(track_l + 16.0);
     let track_w = track_r - track_l;
-    rec.fill_rounded_rect(track_l, cy - 2.0, track_w, 4.0, 2.0, 0x66ff_ffff);
+    rec.fill_rounded_rect(track_l, cy - 2.0, track_w, 4.0, [2.0; 4], 0x66ff_ffff);
     let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
     let fill_w = (track_w as f64 * frac) as f32;
     if fill_w > 0.0 {
-        rec.fill_rounded_rect(track_l, cy - 2.0, fill_w.min(track_w), 4.0, 2.0, 0xff4f_8cff);
+        rec.fill_rounded_rect(track_l, cy - 2.0, fill_w.min(track_w), 4.0, [2.0; 4], 0xff4f_8cff);
     }
 
     if time_w > 0.0 {
@@ -1594,7 +1638,7 @@ fn draw_video_box(
     );
     if sr.w >= 180.0 {
         let fx = bar_right - 16.0;
-        rec.stroke_rounded_rect(fx - 5.0, cy - 4.0, 10.0, 8.0, 1.0, 1.0, 0xffe8_e8f0);
+        rec.stroke_rounded_rect(fx - 5.0, cy - 4.0, 10.0, 8.0, [1.0; 4], 1.0, 0xffe8_e8f0);
     }
 }
 
@@ -1609,8 +1653,8 @@ fn draw_audio_box(
         return;
     }
     let pill_rad = (sr.h * 0.5).min(20.0);
-    rec.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, pill_rad, 0xff1e_1e26);
-    rec.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, pill_rad, 1.0, 0xff3a_3a46);
+    rec.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, [pill_rad; 4], 0xff1e_1e26);
+    rec.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, [pill_rad; 4], 1.0, 0xff3a_3a46);
     let (playing, pos, dur, muted) = env
         .media_states
         .and_then(|m| m.get(&node).copied())
@@ -1624,11 +1668,11 @@ fn draw_audio_box(
     let track_r = (right - 34.0 - time_w).max(track_l + 12.0);
     if sr.w >= 80.0 {
         let track_w = track_r - track_l;
-        rec.fill_rounded_rect(track_l, cy - 2.0, track_w, 4.0, 2.0, 0x55ff_ffff);
+        rec.fill_rounded_rect(track_l, cy - 2.0, track_w, 4.0, [2.0; 4], 0x55ff_ffff);
         let frac = if dur > 0.0 { (pos / dur).clamp(0.0, 1.0) } else { 0.0 };
         let fill_w = (track_w as f64 * frac) as f32;
         if fill_w > 0.0 {
-            rec.fill_rounded_rect(track_l, cy - 2.0, fill_w.min(track_w), 4.0, 2.0, 0xff4f_8cff);
+            rec.fill_rounded_rect(track_l, cy - 2.0, fill_w.min(track_w), 4.0, [2.0; 4], 0xff4f_8cff);
         }
     }
     if time_w > 0.0 {
@@ -1674,7 +1718,7 @@ fn paint_box_contents(
     if depth > MAX_PAINT_DEPTH {
         return;
     }
-    let rad = effective_border_radius(&b.style, sr.w, sr.h);
+    let radii = b.style.resolve_border_radii(sr.w, sr.h);
     let self_visible = b.style.visibility == Visibility::Visible;
     let is_bg_box = !matches!(
         b.kind,
@@ -1683,19 +1727,19 @@ fn paint_box_contents(
 
     if self_visible {
         if is_bg_box {
-            paint_box_shadows(rec, b, sr, rad, false);
+            paint_box_shadows(rec, b, sr, radii, false);
             if b.style.has_mask_image {
-                if let Some(url) = b.style.mask_image.as_deref() {
+                if let Some(url) = b.style.mask_image() {
                     if b.style.background.is_visible() {
                         if let Some(img) = env.images.get(url) {
                             if let Some(tinted) =
                                 fonts.tinted_mask_image(url, img, b.style.background)
                             {
-                                let fit = match b.style.background_size {
+                                let fit = match b.style.background_size() {
                                     BgSize::Cover => ObjectFit::Cover,
                                     _ => ObjectFit::Contain,
                                 };
-                                draw_pbgra_image_fitted(rec, tinted, sr, rad, fit);
+                                draw_pbgra_image_fitted(rec, tinted, sr, radii, fit);
                             }
                         }
                     }
@@ -1703,15 +1747,15 @@ fn paint_box_contents(
             } else {
                 if b.style.background.is_visible() {
                     let argb = b.style.background.argb();
-                    if rad > 0.0 {
-                        rec.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, rad, argb);
+                    if any_radius(radii) {
+                        rec.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, radii, argb);
                     } else {
                         rec.fill_rect(sr.x, sr.y, sr.w, sr.h, argb);
                     }
                 }
-                paint_background_image(rec, env, b, sr, rad);
+                paint_background_image(rec, env, b, sr, radii);
             }
-            paint_box_shadows(rec, b, sr, rad, true);
+            paint_box_shadows(rec, b, sr, radii, true);
         }
 
         let bw = &b.style.border_width;
@@ -1737,24 +1781,17 @@ fn paint_box_contents(
             let uniform_c = ct == cr && ct == cb_col && ct == cl;
             if all_pos && uniform_w && uniform_c {
                 let t = bw.top.round().max(1.0);
-                rec.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, rad, t, ct);
+                rec.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, radii, t, ct);
             } else {
-                if bw.top > 0.0 && (ct >> 24) > 0 {
-                    let t = bw.top.round().max(1.0);
-                    rec.fill_rect(sr.x, sr.y, sr.w, t, ct);
-                }
-                if bw.bottom > 0.0 && (cb_col >> 24) > 0 {
-                    let t = bw.bottom.round().max(1.0);
-                    rec.fill_rect(sr.x, sr.y + sr.h - t, sr.w, t, cb_col);
-                }
-                if bw.left > 0.0 && (cl >> 24) > 0 {
-                    let t = bw.left.round().max(1.0);
-                    rec.fill_rect(sr.x, sr.y, t, sr.h, cl);
-                }
-                if bw.right > 0.0 && (cr >> 24) > 0 {
-                    let t = bw.right.round().max(1.0);
-                    rec.fill_rect(sr.x + sr.w - t, sr.y, t, sr.h, cr);
-                }
+                rec.stroke_border_sides(
+                    sr.x,
+                    sr.y,
+                    sr.w,
+                    sr.h,
+                    [bw.top, bw.right, bw.bottom, bw.left],
+                    [ct, cr, cb_col, cl],
+                    radii,
+                );
             }
         }
 
@@ -1834,9 +1871,9 @@ fn paint_box_contents(
             }
             BoxKind::Image { src, alt, .. } => {
                 if let Some(img) = env.images.get(src) {
-                    draw_image_fitted(rec, img, sr, rad, b.style.object_fit);
+                    draw_image_fitted(rec, img, sr, radii, b.style.object_fit);
                 } else if !alt.trim().is_empty() {
-                    rec.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, 3.0, 1.0, 0xffcc_ccd2);
+                    rec.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, [3.0; 4], 1.0, 0xffcc_ccd2);
                     let spec = build_font_spec(
                         &fonts.webfonts,
                         &[],
@@ -1902,14 +1939,15 @@ fn paint_box_contents(
                         let eff_sh = if *sh > 0 { *sh } else { sub_list.height };
                         let sx = if eff_sw > 0 { iw / eff_sw as f32 } else { 1.0 };
                         let sy = if eff_sh > 0 { ih / eff_sh as f32 } else { 1.0 };
-                        rec.sub_list(ix, iy, iw, ih, rad, sx, sy, Arc::clone(sub_list));
+                        rec.sub_list(ix, iy, iw, ih, radii, sx, sy, Arc::clone(sub_list));
                     }
                 } else {
+                    let fb_radii = if any_radius(radii) { radii } else { [2.0; 4] };
                     if !b.style.background.is_visible() && iw > 0.0 && ih > 0.0 {
-                        rec.fill_rounded_rect(ix, iy, iw, ih, rad.max(2.0), 0xfff6_f7f9);
+                        rec.fill_rounded_rect(ix, iy, iw, ih, fb_radii, 0xfff6_f7f9);
                     }
                     if !has_border {
-                        rec.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, rad.max(2.0), 1.0, 0xffc8_cdd5);
+                        rec.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, fb_radii, 1.0, 0xffc8_cdd5);
                     }
                 }
             }
@@ -1922,7 +1960,7 @@ fn paint_box_contents(
                     *controls,
                     b.style.object_fit,
                     sr,
-                    rad,
+                    radii,
                     fonts,
                 );
             }
@@ -1941,7 +1979,7 @@ fn paint_box_contents(
                     *multiline,
                     *input_kind,
                     sr,
-                    rad,
+                    radii,
                     fonts,
                 );
             }
@@ -1952,7 +1990,7 @@ fn paint_box_contents(
                     } else {
                         0xffef_eff2
                     };
-                    let br = rad.max(4.0);
+                    let br = if any_radius(radii) { radii } else { [4.0; 4] };
                     rec.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, br, bg);
                     rec.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, br, 1.0, 0xff9a_9aa4);
                 }
@@ -1986,10 +2024,10 @@ fn paint_box_contents(
                 let sy = sr.y + 2.0;
                 let edge = if *checked { 0xff0b_57d0 } else { 0xff77_7780 };
                 if *radio {
-                    rec.fill_rounded_rect(sx, sy, 14.0, 14.0, 7.0, 0xffff_ffff);
-                    rec.stroke_rounded_rect(sx, sy, 14.0, 14.0, 7.0, 1.0, edge);
+                    rec.fill_rounded_rect(sx, sy, 14.0, 14.0, [7.0; 4], 0xffff_ffff);
+                    rec.stroke_rounded_rect(sx, sy, 14.0, 14.0, [7.0; 4], 1.0, edge);
                     if *checked {
-                        rec.fill_rounded_rect(sx + 3.0, sy + 3.0, 8.0, 8.0, 4.0, 0xff0b_57d0);
+                        rec.fill_rounded_rect(sx + 3.0, sy + 3.0, 8.0, 8.0, [4.0; 4], 0xff0b_57d0);
                     }
                 } else {
                     rec.fill_rounded_rect(
@@ -1997,10 +2035,10 @@ fn paint_box_contents(
                         sy,
                         14.0,
                         14.0,
-                        3.0,
+                        [3.0; 4],
                         if *checked { 0xff0b_57d0 } else { 0xffff_ffff },
                     );
-                    rec.stroke_rounded_rect(sx, sy, 14.0, 14.0, 3.0, 1.0, edge);
+                    rec.stroke_rounded_rect(sx, sy, 14.0, 14.0, [3.0; 4], 1.0, edge);
                     if *checked {
                         let spec = build_font_spec(
                             &fonts.webfonts,
@@ -2030,8 +2068,8 @@ fn paint_box_contents(
                 }
             }
             BoxKind::Select { selected_label } => {
-                rec.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, 4.0, 0xffff_ffff);
-                rec.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, 4.0, 1.0, 0xff88_8892);
+                rec.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, [4.0; 4], 0xffff_ffff);
+                rec.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, [4.0; 4], 1.0, 0xff88_8892);
                 let spec = build_font_spec(
                     &fonts.webfonts,
                     &b.style.font_family,
@@ -2090,7 +2128,7 @@ fn paint_box_contents(
     // CSS Overflow Level 3 §3.1: overflow on the root box (depth == 0) propagates to the viewport
     // and must never clip descendants against a zero-height normal-flow body box.
     let clip_state = if depth > 0 && b.style.clips_overflow() && !b.children.is_empty() {
-        Some(push_box_clip(rec, sr.x, sr.y, sr.w, sr.h, rad))
+        Some(push_box_clip(rec, sr.x, sr.y, sr.w, sr.h, radii))
     } else {
         None
     };
@@ -2209,7 +2247,7 @@ fn paint_box_contents(
             let top = sr.y + thumb_y + 2.0;
             let bottom = (sr.y + thumb_y + thumb_h - 2.0).min(sr.y + track_h);
             if bottom > top {
-                rec.fill_rounded_rect(box_right - 7.0, top, 5.0, bottom - top, 2.0, 0x6688_8888);
+                rec.fill_rounded_rect(box_right - 7.0, top, 5.0, bottom - top, [2.0; 4], 0x6688_8888);
             }
         }
         if has_h {
@@ -2221,7 +2259,7 @@ fn paint_box_contents(
             let left = sr.x + thumb_x + 2.0;
             let right = (sr.x + thumb_x + thumb_w - 2.0).min(sr.x + track_w);
             if right > left {
-                rec.fill_rounded_rect(left, sr.y + sr.h - 7.0, right - left, 5.0, 2.0, 0x6688_8888);
+                rec.fill_rounded_rect(left, sr.y + sr.h - 7.0, right - left, 5.0, [2.0; 4], 0x6688_8888);
             }
         }
     }
@@ -2251,8 +2289,8 @@ fn draw_find_bar(
     let bar_r = vw - right_pad;
     let bar_b = bar_t + bar_h;
 
-    rec.fill_rounded_rect(bar_l as f32, bar_t as f32, bar_w as f32, bar_h as f32, 6.0, 0xf5ff_ffff);
-    rec.stroke_rounded_rect(bar_l as f32, bar_t as f32, bar_w as f32, bar_h as f32, 6.0, 1.0, 0xffd0_d7de);
+    rec.fill_rounded_rect(bar_l as f32, bar_t as f32, bar_w as f32, bar_h as f32, [6.0; 4], 0xf5ff_ffff);
+    rec.stroke_rounded_rect(bar_l as f32, bar_t as f32, bar_w as f32, bar_h as f32, [6.0; 4], 1.0, 0xffd0_d7de);
 
     let pre = ime_preedit.filter(|s| !s.is_empty());
     let sample = if fb.query.is_empty() { pre.unwrap_or("") } else { fb.query };
@@ -2476,13 +2514,13 @@ fn draw_quick_tip(
         (y + 3) as f32,
         bw as f32,
         bh as f32,
-        8.0,
+        [8.0; 4],
         if tip.dark { 0x6600_0000 } else { 0x2600_0000 },
     );
-    rec.fill_rounded_rect(x as f32, y as f32, bw as f32, bh as f32, 8.0, bg);
-    rec.stroke_rounded_rect(x as f32, y as f32, bw as f32, bh as f32, 8.0, 1.0, border);
+    rec.fill_rounded_rect(x as f32, y as f32, bw as f32, bh as f32, [8.0; 4], bg);
+    rec.stroke_rounded_rect(x as f32, y as f32, bw as f32, bh as f32, [8.0; 4], 1.0, border);
 
-    rec.push_clip_round_rect(x as f32, y as f32, bw as f32, bh as f32, 8.0);
+    rec.push_clip_round_rect(x as f32, y as f32, bw as f32, bh as f32, [8.0; 4]);
     let mut cy = y + pad_y;
     let lx = x + pad_x;
     let text_w = (bw - pad_x * 2).max(0) as f32;
@@ -3217,7 +3255,7 @@ fn draw_input_box(
     multiline: bool,
     input_kind: u8,
     sr: RectF,
-    rad: f32,
+    radii: [f32; 4],
     fonts: &FontCache,
 ) {
     let r_left = sr.x.round() as i32;
@@ -3250,7 +3288,7 @@ fn draw_input_box(
             (cy - 3) as f32,
             (track_r - track_l) as f32,
             6.0,
-            3.0,
+            [3.0; 4],
             0xffd0_d7de,
         );
         let thumb_cx = track_l + ((track_r - track_l) as f32 * ratio).round() as i32;
@@ -3261,7 +3299,7 @@ fn draw_input_box(
                 (cy - 3) as f32,
                 (fill_r - track_l) as f32,
                 6.0,
-                3.0,
+                [3.0; 4],
                 0xff0b_57d0,
             );
         }
@@ -3273,7 +3311,7 @@ fn draw_input_box(
                 (knob_t - 2) as f32,
                 (thumb_d + 4) as f32,
                 (thumb_d + 4) as f32,
-                (thumb_r + 2) as f32,
+                [(thumb_r + 2) as f32; 4],
                 0x330b_57d0,
             );
         }
@@ -3282,7 +3320,7 @@ fn draw_input_box(
             knob_t as f32,
             thumb_d as f32,
             thumb_d as f32,
-            thumb_r as f32,
+            [thumb_r as f32; 4],
             0xff0b_57d0,
         );
         rec.stroke_rounded_rect(
@@ -3290,7 +3328,7 @@ fn draw_input_box(
             knob_t as f32,
             thumb_d as f32,
             thumb_d as f32,
-            thumb_r as f32,
+            [thumb_r as f32; 4],
             1.0,
             0xffff_ffff,
         );
@@ -3298,25 +3336,29 @@ fn draw_input_box(
     }
 
     if input_kind == 2 {
-        let border = if focused { 0xff0b_57d0 } else { 0xff88_8892 };
-        let cr = rad.max(4.0);
-        rec.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, cr, 0xffff_ffff);
-        rec.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, cr, if focused { 2.0 } else { 1.0 }, border);
+        let cr = if any_radius(radii) { radii } else { [4.0; 4] };
+        let bw = &b.style.border_width;
+        let has_border = bw.top > 0.0 || bw.right > 0.0 || bw.bottom > 0.0 || bw.left > 0.0;
+        if focused && has_border {
+            rec.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, cr, 2.0, 0xff0b_57d0);
+        }
         let inset = 4.0;
         let sw = (sr.w - inset * 2.0).max(2.0);
         let sh = (sr.h - inset * 2.0).max(2.0);
         let col = parse_color(value.trim()).unwrap_or(Color::BLACK);
-        let s_rad = (cr - 2.0).max(2.0);
+        let s_rad = cr.map(|r| (r - 2.0).max(2.0));
         rec.fill_rounded_rect(sr.x + inset, sr.y + inset, sw, sh, s_rad, col.argb());
         rec.stroke_rounded_rect(sr.x + inset, sr.y + inset, sw, sh, s_rad, 1.0, 0x2200_0000);
         return;
     }
 
     if input_kind == 3 {
-        let border = if focused { 0xff0b_57d0 } else { 0xff88_8892 };
-        let cr = rad.max(4.0);
-        rec.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, cr, 0xffff_ffff);
-        rec.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, cr, if focused { 2.0 } else { 1.0 }, border);
+        let cr = if any_radius(radii) { radii } else { [4.0; 4] };
+        let bw = &b.style.border_width;
+        let has_border = bw.top > 0.0 || bw.right > 0.0 || bw.bottom > 0.0 || bw.left > 0.0;
+        if focused && has_border {
+            rec.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, cr, 2.0, 0xff0b_57d0);
+        }
         rec.push_clip_rect(
             (r_left + 1) as f32,
             (r_top + 1) as f32,
@@ -3349,7 +3391,7 @@ fn draw_input_box(
             btn_t as f32,
             (btn_r - btn_l) as f32,
             (btn_b - btn_t) as f32,
-            pill_rad,
+            [pill_rad; 4],
             0xffef_f1f5,
         );
         rec.stroke_rounded_rect(
@@ -3357,7 +3399,7 @@ fn draw_input_box(
             btn_t as f32,
             (btn_r - btn_l) as f32,
             (btn_b - btn_t) as f32,
-            pill_rad,
+            [pill_rad; 4],
             1.0,
             0xffb8_bec8,
         );
@@ -3379,7 +3421,7 @@ fn draw_input_box(
             .strip_prefix("Choose File · ")
             .filter(|s| !s.is_empty());
         let (name_text, name_col) = match fname {
-            Some(f) => (f, Color { r: 24, g: 28, b: 36, a: 255 }.argb()),
+            Some(f) => (f, b.style.color.argb()),
             None => ("No file chosen", Color { r: 120, g: 124, b: 134, a: 255 }.argb()),
         };
         let name_l = btn_r + 8;
@@ -3414,9 +3456,13 @@ fn draw_input_box(
         return;
     }
 
-    let border = if focused { 0xff0b_57d0 } else { 0xff88_8892 };
-    rec.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, 4.0, 0xffff_ffff);
-    rec.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, 4.0, if focused { 2.0 } else { 1.0 }, border);
+    // Background, border, and per-corner border-radius are already painted by paint_box_contents
+    // from the element's computed CSS (with UA defaults in css.rs). Only add a focus ring when focused.
+    let bw = &b.style.border_width;
+    let has_border = bw.top > 0.0 || bw.right > 0.0 || bw.bottom > 0.0 || bw.left > 0.0;
+    if focused && has_border {
+        rec.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, radii, 2.0, 0xff0b_57d0);
+    }
 
     let masked = if password && !value.is_empty() {
         Some("•".repeat(value.chars().count()))
@@ -3446,7 +3492,7 @@ fn draw_input_box(
     let fg = if showing_placeholder {
         ph_col.argb()
     } else {
-        Color::BLACK.argb()
+        b.style.color.argb()
     };
     let font_sample = if let Some(pre) = ime_pre {
         if disp.is_empty() { pre } else { disp }
@@ -3781,12 +3827,12 @@ mod tests {
 
     #[test]
     fn pass4_wave1b_input_caret_wrap_scroll_and_radius_pct() {
+        use crate::web::css::{ComputedStyle, CssCornerRadius};
         let mut st = ComputedStyle::default();
-        st.border_radius_pct = Some(50.0);
-        assert!((effective_border_radius(&st, 80.0, 40.0) - 20.0).abs() < 0.01);
-        st.border_radius_pct = None;
-        st.border_radius = 12.0;
-        assert!((effective_border_radius(&st, 80.0, 40.0) - 12.0).abs() < 0.01);
+        st.border_radii = [CssCornerRadius::Pct(50.0); 4];
+        assert!((st.resolve_border_radii(80.0, 40.0)[0] - 20.0).abs() < 0.01);
+        st.border_radii = [CssCornerRadius::Px(12.0); 4];
+        assert!((st.resolve_border_radii(80.0, 40.0)[0] - 12.0).abs() < 0.01);
 
         let long = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
         let end_idx = long.chars().count();
@@ -4458,10 +4504,75 @@ mod tests {
     }
 
     #[test]
+    fn phase10_video_hole_asymmetric_border_and_input_author_styles() {
+        let html = r##"<!doctype html>
+        <html><body style="margin:0;padding:0;background:#ffffff;">
+            <video id="vid" style="display:block;width:200px;height:100px;border-radius:16px 0 0 16px;"></video>
+            <div id="pill" style="width:120px;height:40px;border-radius:20px 0 0 20px;border-top:2px solid #ff0000;border-bottom:2px solid #ff0000;border-left:2px solid #ff0000;border-right:0;"></div>
+            <input id="inp" type="text" value="Hello" style="width:160px;height:32px;background:transparent;border:none;color:#12ab34;">
+        </body></html>"##;
+        let doc = crate::web::html::parse_html(html);
+        let vid = doc.get_element_by_id("vid").unwrap();
+        let styles = crate::web::css::compute_styles(&doc, &[], false, 400.0, 300.0, None, None);
+        let imgs = HashMap::new();
+        let scrolls = HashMap::new();
+        let mut fonts = FontCache::default();
+        let (root, total_h) = {
+            let metrics = fonts.metrics();
+            crate::web::layout::build_layout_ng(
+                &doc, &styles, 400.0, 300.0, 1.0, None, &metrics, &imgs, &scrolls, None, None, None,
+            )
+        };
+        let mut active_videos = HashSet::new();
+        active_videos.insert(vid);
+        let iframes = HashMap::new();
+        let overlay = PaintOverlay {
+            selection_2d: None,
+            find_matches: &[],
+            find_cur: 0,
+            caret: None,
+            ime_preedit: None,
+            iframes: &iframes,
+        };
+        let dl = record_page_v2_with_videos(
+            &root, &HashMap::new(), 400, 300, 0.0, 0.0, 400.0, total_h,
+            &overlay, None, None, 0xffffff, &mut fonts, None, None, Some(&active_videos),
+        );
+
+        let has_hole = dl.cmds.iter().any(|c| matches!(
+            c,
+            DisplayCmd::PunchVideoHole { w, h, radii, .. }
+                if (*w - 200.0).abs() < 1.0 && (*h - 100.0).abs() < 1.0 && (radii[0] - 16.0).abs() < 0.5 && radii[1] == 0.0
+        ));
+        assert!(has_hole, "active video must emit PunchVideoHole with per-corner radii");
+
+        let has_border_sides = dl.cmds.iter().any(|c| matches!(
+            c,
+            DisplayCmd::StrokeBorderSides { widths, radii, .. }
+                if widths[1] == 0.0 && widths[3] > 0.0 && (radii[0] - 20.0).abs() < 0.5 && radii[1] == 0.0
+        ));
+        assert!(has_border_sides, "asymmetric rounded border with border-right:0 must emit StrokeBorderSides");
+
+        let has_hardcoded_input_white = dl.cmds.iter().any(|c| matches!(
+            c,
+            DisplayCmd::FillRoundedRect { y, w, h, color: 0xffff_ffff, .. }
+                if *y >= 139.0 && (*w - 160.0).abs() < 1.0 && (*h - 32.0).abs() < 1.0
+        ));
+        assert!(!has_hardcoded_input_white, "input with background:transparent must not be overwritten white");
+
+        let has_author_input_text_col = dl.cmds.iter().any(|c| matches!(
+            c,
+            DisplayCmd::DrawText { text, color, .. }
+                if text == "Hello" && *color == 0xff12_ab34
+        ));
+        assert!(has_author_input_text_col, "input text must use author computed color");
+    }
+
+    #[test]
     fn phase9_paint_filter_recording_opacity_folding_and_weight_metrics() {
         fn set_filters_for_node(b: &mut LayoutBox, target: NodeId, filters: Vec<FilterOp>) -> bool {
             if b.node == target {
-                b.style.filters = filters;
+                Rc::make_mut(&mut b.style).rare_mut().filters = filters;
                 return true;
             }
             for ch in &mut b.children {

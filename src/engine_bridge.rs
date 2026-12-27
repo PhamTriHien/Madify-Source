@@ -295,7 +295,7 @@ pub enum MediaUiOp {
     SetMute(NodeId, bool),
     SetVolume(NodeId, f32),
     SetRate(NodeId, f32),
-    SyncBounds(Vec<(NodeId, i32, i32, i32, i32, bool)>),
+    SyncBounds(Vec<(NodeId, i32, i32, i32, i32, bool, Option<(f32, f32, f32, f32)>)>),
     EnterPip(NodeId),
     ExitPip(NodeId),
     Remove(NodeId),
@@ -707,6 +707,8 @@ pub struct UiTabState {
     pub media_players: HashMap<NodeId, MediaPlayer>,
     media_meta: HashMap<NodeId, MediaMeta>,
     pending_mse_events: HashMap<NodeId, Vec<MseEvent>>,
+    attached_video_visuals: HashMap<NodeId, u64>,
+    last_visual_gen: u64,
     last_surface_size: (u32, u32),
 }
 
@@ -726,7 +728,16 @@ impl UiTabState {
             media_players: HashMap::new(),
             media_meta: HashMap::new(),
             pending_mse_events: HashMap::new(),
+            attached_video_visuals: HashMap::new(),
+            last_visual_gen: 0,
             last_surface_size: (0, 0),
+        }
+    }
+
+    fn detach_player_visual(&mut self, node: NodeId, player: &MediaPlayer) {
+        self.attached_video_visuals.remove(&node);
+        if let (Some(surface), Some(vis)) = (self.gpu_surface.as_ref(), player.video_visual()) {
+            let _ = surface.detach_child_visual(vis);
         }
     }
 
@@ -792,18 +803,36 @@ impl UiTabState {
         if presented {
             let resized = self.last_surface_size != (init_w, init_h);
             self.last_surface_size = (init_w, init_h);
-            if (surface_recreated || resized) && !self.media_players.is_empty() {
+            let vgen = self.gpu_surface.as_ref().map_or(0, GpuSurface::visual_gen);
+            let visual_gen_changed = vgen != self.last_visual_gen;
+            if visual_gen_changed {
+                self.last_visual_gen = vgen;
+                self.attached_video_visuals.clear();
+            }
+            if (surface_recreated || resized || visual_gen_changed) && !self.media_players.is_empty()
+            {
                 if let Some(surface) = self.gpu_surface.as_ref() {
+                    let mut reattached = false;
                     for (&node, player) in self.media_players.iter_mut() {
-                        if self.media_meta.get(&node).map_or(true, |m| m.has_video) {
-                            let _ = player.attach_dcomp_surface(surface);
+                        if self.media_meta.get(&node).map_or(true, |m| m.has_video)
+                            && vgen != 0
+                            && self.attached_video_visuals.get(&node) != Some(&vgen)
+                            && player.attach_dcomp_surface(surface)
+                        {
+                            self.attached_video_visuals.insert(node, vgen);
+                            reattached = true;
                         }
+                    }
+                    if reattached && visual_gen_changed {
+                        let _ = surface.commit_dcomp();
                     }
                 }
             }
         } else {
             self.gpu_surface = None;
             self.last_surface_size = (0, 0);
+            self.last_visual_gen = 0;
+            self.attached_video_visuals.clear();
             if let Some(hdc) = dc {
                 if let Some((pw, ph, pbgra)) = gpu::render_display_list_to_pbgra(dl, wf) {
                     unsafe {
@@ -821,16 +850,22 @@ impl UiTabState {
     pub fn shutdown_media(&mut self) {
         self.media_meta.clear();
         self.pending_mse_events.clear();
+        self.attached_video_visuals.clear();
+        let surface = self.gpu_surface.as_ref();
         for (_, mut mp) in self.media_players.drain() {
+            if let (Some(surface), Some(vis)) = (surface, mp.video_visual()) {
+                let _ = surface.detach_child_visual(vis);
+            }
             mp.shutdown();
         }
     }
 
     pub fn close(&mut self) {
-        self.gpu_surface = None;
-        self.last_surface_size = (0, 0);
         self.committed = None;
         self.shutdown_media();
+        self.gpu_surface = None;
+        self.last_surface_size = (0, 0);
+        self.last_visual_gen = 0;
     }
 }
 
@@ -885,6 +920,8 @@ pub fn release_tab_surface(hwnd_key: usize) {
         if tab.gpu_surface.is_some() || tab.committed.is_some() {
             tab.gpu_surface = None;
             tab.last_surface_size = (0, 0);
+            tab.last_visual_gen = 0;
+            tab.attached_video_visuals.clear();
             tab.committed = None;
         }
     });
@@ -1215,14 +1252,25 @@ fn install_or_fail_media_player(
             let mut pending = Some(player);
             let displaced = with_ui_tab_mut(hwnd_key, |tab| {
                 let mut player = pending.take().unwrap();
+                let old = tab.media_players.remove(&node);
+                if let Some(ref prev) = old {
+                    tab.detach_player_visual(node, prev);
+                }
                 if meta.has_video {
                     if let Some(surface) = tab.gpu_surface.as_ref() {
-                        let _ = player.attach_dcomp_surface(surface);
+                        let vgen = surface.visual_gen();
+                        if vgen != 0
+                            && tab.attached_video_visuals.get(&node) != Some(&vgen)
+                            && player.attach_dcomp_surface(surface)
+                        {
+                            tab.attached_video_visuals.insert(node, vgen);
+                        }
                     }
                 }
                 tab.media_meta.insert(node, meta);
                 tab.pending_mse_events.remove(&node);
-                tab.media_players.insert(node, player)
+                tab.media_players.insert(node, player);
+                old
             })
             .flatten();
             if let Some(mut old) = displaced {
@@ -1236,7 +1284,11 @@ fn install_or_fail_media_player(
             let old = with_ui_tab_mut(hwnd_key, |tab| {
                 tab.media_meta.remove(&node);
                 tab.pending_mse_events.remove(&node);
-                tab.media_players.remove(&node)
+                let removed = tab.media_players.remove(&node);
+                if let Some(ref prev) = removed {
+                    tab.detach_player_visual(node, prev);
+                }
+                removed
             })
             .flatten();
             if let Some(mut mp) = old {
@@ -1306,6 +1358,10 @@ fn apply_media_ops(
                     continue;
                 };
                 let player = MediaPlayer::open(hwnd, &url, has_video, autoplay).ok();
+                if let Some(ref p) = player {
+                    let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(wake_ui_for_mse);
+                    p.set_wake_ui(Some(wake_cb));
+                }
                 let meta = MediaMeta {
                     has_video,
                     muted,
@@ -1331,6 +1387,10 @@ fn apply_media_ops(
                 };
                 let ext_hint = mime_to_ext_hint(&mime);
                 let player = MediaPlayer::open_bytes(hwnd, &bytes, ext_hint, has_video, autoplay);
+                if let Some(ref p) = player {
+                    let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(wake_ui_for_mse);
+                    p.set_wake_ui(Some(wake_cb));
+                }
                 let meta = MediaMeta {
                     has_video,
                     muted,
@@ -1472,9 +1532,9 @@ fn apply_media_ops(
             }
             MediaUiOp::SyncBounds(bounds) => {
                 let _ = with_ui_tab(hwnd_key, |tab| {
-                    for (node, x, y, w, h, visible) in bounds {
+                    for (node, x, y, w, h, visible, clip) in bounds {
                         if let Some(mp) = tab.media_players.get(&node) {
-                            mp.sync_bounds(x, y, w, h, visible);
+                            mp.sync_bounds_clipped(x, y, w, h, visible, clip);
                         }
                     }
                 });
@@ -1497,7 +1557,11 @@ fn apply_media_ops(
                 let old = with_ui_tab_mut(hwnd_key, |tab| {
                     tab.media_meta.remove(&node);
                     tab.pending_mse_events.remove(&node);
-                    tab.media_players.remove(&node)
+                    let removed = tab.media_players.remove(&node);
+                    if let Some(ref prev) = removed {
+                        tab.detach_player_visual(node, prev);
+                    }
+                    removed
                 })
                 .flatten();
                 if let Some(mut mp) = old {
@@ -1508,7 +1572,17 @@ fn apply_media_ops(
                 let drained: Vec<MediaPlayer> = with_ui_tab_mut(hwnd_key, |tab| {
                     tab.media_meta.clear();
                     tab.pending_mse_events.clear();
-                    tab.media_players.drain().map(|(_, mp)| mp).collect()
+                    tab.attached_video_visuals.clear();
+                    let surface = tab.gpu_surface.as_ref();
+                    tab.media_players
+                        .drain()
+                        .map(|(_, mp)| {
+                            if let (Some(surface), Some(vis)) = (surface, mp.video_visual()) {
+                                let _ = surface.detach_child_visual(vis);
+                            }
+                            mp
+                        })
+                        .collect()
                 })
                 .unwrap_or_default();
                 for mut mp in drained {
@@ -1552,7 +1626,12 @@ pub fn poll_ui_media(worker_tx: &mpsc::Sender<WorkerCmd>) -> bool {
                 if (mediaitem_set || first_frame_ready) && meta.has_video {
                     mp.update_video();
                     if let Some(surface) = tab.gpu_surface.as_ref() {
-                        let _ = mp.attach_dcomp_surface(surface);
+                        let vgen = surface.visual_gen();
+                        if vgen != 0 && tab.attached_video_visuals.get(&node) != Some(&vgen) {
+                            if mp.attach_dcomp_surface(surface) {
+                                tab.attached_video_visuals.insert(node, vgen);
+                            }
+                        }
                     }
                 }
                 let mut mse_events = tab
