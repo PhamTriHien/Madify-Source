@@ -337,6 +337,8 @@ pub enum GridTrack {
     Pct(f32),
     Fr(f32),
     Auto,
+    MinContent,
+    MaxContent,
     MinMax(Box<GridTrack>, Box<GridTrack>),
     AutoFill(Box<GridTrack>),
     AutoFit(Box<GridTrack>),
@@ -778,6 +780,9 @@ pub struct ComputedStyle {
     pub container_type: ContainerType,
     pub container_name: Option<String>,
     pub uses_container_units: bool,
+    pub placeholder_color: Option<Color>,
+    pub placeholder_opacity: f32,
+    pub placeholder_visibility: Visibility,
 }
 
 impl Default for ComputedStyle {
@@ -880,6 +885,9 @@ impl Default for ComputedStyle {
             container_type: ContainerType::Normal,
             container_name: None,
             uses_container_units: false,
+            placeholder_color: None,
+            placeholder_opacity: 1.0,
+            placeholder_visibility: Visibility::Visible,
         }
     }
 }
@@ -1110,6 +1118,7 @@ pub enum ParsedDecl {
 pub(crate) enum PseudoEl {
     Before,
     After,
+    Placeholder,
     Slotted,
     Part,
     Other,
@@ -1673,7 +1682,7 @@ fn supports_condition_matches(cond: &str, depth: usize) -> bool {
             && compiled.iter().all(|c| {
                 matches!(
                     c.pseudo_el.as_deref(),
-                    None | Some("before") | Some("after") | Some("slotted") | Some("part")
+                    None | Some("before") | Some("after") | Some("placeholder") | Some("slotted") | Some("part")
                 )
             });
     }
@@ -1773,6 +1782,7 @@ fn compile_rule_selectors(selectors: &[String]) -> Vec<CompiledRuleSel> {
                 None => None,
                 Some("before") => Some(PseudoEl::Before),
                 Some("after") => Some(PseudoEl::After),
+                Some("placeholder") => Some(PseudoEl::Placeholder),
                 Some("slotted") => Some(PseudoEl::Slotted),
                 Some("part") => Some(PseudoEl::Part),
                 Some(_) => Some(PseudoEl::Other),
@@ -3476,8 +3486,9 @@ pub fn ua_stylesheet() -> CssSheet {
         header, footer, nav, main, section, article, aside, blockquote, pre,
         form, fieldset, figure, figcaption, hr,
         dialog, details, search, menu, address, hgroup { display: block; }
+        center { display: block; text-align: center; }
         head, script, style, meta, link, title, template, noscript { display: none; }
-        table { display: table; }
+        table { display: table; text-align: left; }
         tr { display: table-row; }
         td, th { display: table-cell; padding: 4px 8px; }
         th { font-weight: bold; }
@@ -4405,6 +4416,7 @@ pub struct CompiledStyleIndex {
     pub(crate) normal: OwnedRuleBucket,
     pub(crate) before: OwnedRuleBucket,
     pub(crate) after: OwnedRuleBucket,
+    pub(crate) placeholder: OwnedRuleBucket,
     pub(crate) host_rules: Vec<OwnedIndexedRule>,
     pub(crate) slotted_rules: Vec<OwnedIndexedRule>,
     pub(crate) part_rules: Vec<OwnedIndexedRule>,
@@ -4799,6 +4811,10 @@ impl CompiledStyleIndex {
                 unlayered,
                 ..OwnedRuleBucket::default()
             },
+            placeholder: OwnedRuleBucket {
+                unlayered,
+                ..OwnedRuleBucket::default()
+            },
             container_rules: OwnedRuleBucket {
                 unlayered,
                 ..OwnedRuleBucket::default()
@@ -4895,6 +4911,12 @@ impl CompiledStyleIndex {
                         Some(PseudoEl::After) => {
                             if origin != 0 && !is_container {
                                 idx.after.insert(&csel.sel.key, ir);
+                                record_selector_parts_invalidations(&mut idx, &csel.sel.parts, false, 0);
+                            }
+                        }
+                        Some(PseudoEl::Placeholder) => {
+                            if origin != 0 && !is_container {
+                                idx.placeholder.insert(&csel.sel.key, ir);
                                 record_selector_parts_invalidations(&mut idx, &csel.sel.parts, false, 0);
                             }
                         }
@@ -5149,6 +5171,9 @@ fn style_paint_changed(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || (old.opacity - new.opacity).abs() > 1e-4
         || old.svg_fill != new.svg_fill
         || old.svg_stroke != new.svg_stroke
+        || old.placeholder_color != new.placeholder_color
+        || (old.placeholder_opacity - new.placeholder_opacity).abs() > 1e-4
+        || old.placeholder_visibility != new.placeholder_visibility
 }
 
 #[allow(dead_code)]
@@ -5595,6 +5620,21 @@ pub fn eval_container_rules_for_node(
     apply_decl_batch(&mut st, &ua_normal, parent_style, dark, root_fs, vw, vh, eff_cw, eff_ch);
     apply_presentational_attrs(doc, id, &mut st);
     apply_decl_batch(&mut st, &after_pres, parent_style, dark, root_fs, vw, vh, eff_cw, eff_ch);
+    apply_placeholder_style(
+        doc,
+        id,
+        e,
+        index,
+        state,
+        anc_bloom,
+        dark,
+        root_fs,
+        vw,
+        vh,
+        eff_cw,
+        eff_ch,
+        &mut st,
+    );
     propagate_html_canvas_bg(doc, e, doc.nodes[id.0].parent, parent_style, &mut st);
     if is_non_rendered_tag(&e.tag) {
         st.display = Display::None;
@@ -5958,7 +5998,10 @@ fn compute_pseudo_subtree_with_index(
                             PseudoEl::After => {
                                 out.after.insert(id, st);
                             }
-                            PseudoEl::Slotted | PseudoEl::Part | PseudoEl::Other => {}
+                            PseudoEl::Placeholder
+                            | PseudoEl::Slotted
+                            | PseudoEl::Part
+                            | PseudoEl::Other => {}
                         }
                     }
                 }
@@ -6340,6 +6383,21 @@ fn compute_subtree_with_index(
                     apply_decl_batch(&mut st, &ua_normal, parent_style, dark, root_fs, vw, vh, vw, vh);
                     apply_presentational_attrs(doc, id, &mut st);
                     apply_decl_batch(&mut st, &after_pres, parent_style, dark, root_fs, vw, vh, vw, vh);
+                    apply_placeholder_style(
+                        doc,
+                        id,
+                        e,
+                        index,
+                        &match_state,
+                        anc_bloom,
+                        dark,
+                        root_fs,
+                        vw,
+                        vh,
+                        vw,
+                        vh,
+                        &mut st,
+                    );
                     propagate_html_canvas_bg(doc, e, parent_id, parent_style, &mut st);
                 }
                 st
@@ -6512,6 +6570,65 @@ fn propagate_html_canvas_bg(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_placeholder_style(
+    doc: &Document,
+    id: NodeId,
+    e: &ElemData,
+    index: &CompiledStyleIndex,
+    match_state: &MatchState,
+    anc_bloom: u64,
+    dark: bool,
+    root_fs: f32,
+    vw: f32,
+    vh: f32,
+    cw: f32,
+    ch: f32,
+    st: &mut ComputedStyle,
+) {
+    if !matches!(e.tag.as_str(), "input" | "textarea") || index.placeholder.is_empty() {
+        return;
+    }
+    let mut seen_classes: Vec<&str> = Vec::new();
+    let mut ph_matched: Vec<MatchedDecl> = Vec::new();
+    index.placeholder.collect_matches(
+        &index.sheets,
+        doc,
+        id,
+        e,
+        match_state,
+        anc_bloom,
+        None,
+        DeclSource::Main,
+        &mut seen_classes,
+        &mut ph_matched,
+    );
+    if ph_matched.is_empty() {
+        return;
+    }
+    ph_matched.sort_by_key(|m| (m.key, m.order));
+    let default_ph_color = Color { r: 130, g: 130, b: 140, a: 255 };
+    let mut ph_st = ComputedStyle::inherit_from(st);
+    ph_st.color = default_ph_color;
+    ph_st.opacity = 1.0;
+    ph_st.visibility = Visibility::Visible;
+    let mut ph_decls: Vec<&Decl> = Vec::with_capacity(ph_matched.len());
+    for &m in &ph_matched {
+        let d = &index.sheets[m.sheet_idx as usize].rules[m.rule_idx as usize].1.decls
+            [m.decl_idx as usize];
+        if d.prop.starts_with("--") {
+            insert_custom_var(&mut ph_st.vars, &st.vars, &d.prop, &d.val);
+        }
+        ph_decls.push(d);
+    }
+    apply_decl_batch(&mut ph_st, &ph_decls, st, dark, root_fs, vw, vh, cw, ch);
+    if ph_st.color != default_ph_color || ph_decls.iter().any(|d| d.prop == "color") {
+        st.placeholder_color = Some(ph_st.color);
+    }
+    st.placeholder_opacity = ph_st.opacity.clamp(0.0, 1.0);
+    st.placeholder_visibility = ph_st.visibility;
+}
+
 fn apply_presentational_attrs(doc: &Document, id: NodeId, st: &mut ComputedStyle) {
     let Some(e) = doc.elem(id) else { return };
     if let Some(bg) = e.get_attr("bgcolor") {
@@ -6540,6 +6657,43 @@ fn apply_presentational_attrs(doc: &Document, id: NodeId, st: &mut ComputedStyle
             .filter(|v| v.is_finite())
         {
             st.height = SizeVal::Px(h);
+        }
+    }
+    if matches!(e.tag.as_str(), "table" | "td" | "th")
+        && st.width == SizeVal::Auto
+        && st.width_calc.is_none()
+    {
+        if let Some(raw_w) = e.get_attr("width").map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(pct) = raw_w
+                .strip_suffix('%')
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+            {
+                st.width = SizeVal::Pct(pct);
+            } else {
+                let num = strip_suffix_ascii_ci(raw_w, "px").unwrap_or(raw_w).trim();
+                if let Some(px) = num.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0) {
+                    st.width = SizeVal::Px(px);
+                }
+            }
+        }
+    }
+    if matches!(e.tag.as_str(), "td" | "th") {
+        let mut cur = doc.nodes[id.0].parent;
+        while let Some(anc) = cur {
+            if let Some(ae) = doc.elem(anc) {
+                if ae.tag == "table" {
+                    if let Some(cp) = ae.get_attr("cellpadding").and_then(|v| {
+                        let t = v.trim();
+                        let num = strip_suffix_ascii_ci(t, "px").unwrap_or(t).trim();
+                        num.parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0)
+                    }) {
+                        st.padding = Edges { top: cp, right: cp, bottom: cp, left: cp };
+                    }
+                    break;
+                }
+            }
+            cur = doc.nodes[anc.0].parent;
         }
     }
 }
@@ -9416,6 +9570,12 @@ fn parse_single_or_minmax_track(tok: &str, em: f32, rem: f32, vw: f32, vh: f32) 
 }
 
 fn parse_single_track(tok: &str, em: f32, rem: f32, vw: f32, vh: f32) -> GridTrack {
+    match tok.trim() {
+        "min-content" => return GridTrack::MinContent,
+        "max-content" => return GridTrack::MaxContent,
+        "auto" => return GridTrack::Auto,
+        _ => {}
+    }
     if let Some(n) = tok
         .strip_suffix("fr")
         .and_then(|s| s.trim().parse::<f32>().ok())
@@ -13818,5 +13978,115 @@ mod tests {
         let styles_override = compute_styles(&doc, &[override_sheet], true, 1280.0, 800.0, None, None);
         assert_eq!(styles_override[body_id.0].background, parse_color("#223344").unwrap());
         assert_eq!(styles_override[body_id.0].color, white);
+    }
+
+    #[test]
+    fn phase7b_grid_min_max_content_placeholder_and_table_attrs() {
+        assert!(supports_condition_matches("selector(input::placeholder)", 0));
+        let mut doc = html::parse_html(
+            r#"<!doctype html><html><body>
+                <div id="g" class="grid"></div>
+                <input id="q" class="search" placeholder="Search">
+                <center id="ctr">
+                    <table id="tbl" width="85%" cellpadding="0">
+                        <tr>
+                            <td id="c1" width="18">1.</td>
+                            <td id="c2" style="padding: 10px;">Title</td>
+                        </tr>
+                    </table>
+                    <table id="tbl2" cellpadding="4">
+                        <tr><td id="c3">Cell</td></tr>
+                    </table>
+                </center>
+            </body></html>"#,
+        );
+        let sheet = parse_css(
+            r#"
+            .grid {
+                display: grid;
+                grid-template-columns: min-content minmax(0, max-content) minmax(min-content, 1fr) max-content;
+            }
+            .search {
+                --ph: #336699;
+                color: #111111;
+            }
+            .search::placeholder {
+                color: var(--ph);
+                opacity: 0.75;
+            }
+            .search:focus::placeholder {
+                opacity: 0;
+                visibility: hidden;
+            }
+            "#,
+        );
+        let index = CompiledStyleIndex::build(&[Rc::new(sheet)], false, 1280.0, 800.0);
+        let mut styles = Vec::new();
+        let none_state = MatchState { hovered: None, focused: None, active: None };
+        let _ = compute_styles_incremental(
+            &mut doc,
+            &index,
+            false,
+            1280.0,
+            800.0,
+            None,
+            None,
+            None,
+            none_state,
+            &mut styles,
+        );
+
+        let g = doc.get_element_by_id("g").unwrap();
+        assert_eq!(
+            styles[g.0].grid_template_cols,
+            vec![
+                GridTrack::MinContent,
+                GridTrack::MinMax(Box::new(GridTrack::Px(0.0)), Box::new(GridTrack::MaxContent)),
+                GridTrack::MinMax(Box::new(GridTrack::MinContent), Box::new(GridTrack::Fr(1.0))),
+                GridTrack::MaxContent,
+            ]
+        );
+
+        let q = doc.get_element_by_id("q").unwrap();
+        assert_eq!(styles[q.0].color, parse_color("#111111").unwrap());
+        assert_eq!(styles[q.0].placeholder_color, Some(parse_color("#336699").unwrap()));
+        assert!((styles[q.0].placeholder_opacity - 0.75).abs() < 1e-4);
+        assert_eq!(styles[q.0].placeholder_visibility, Visibility::Visible);
+
+        let inc = compute_styles_incremental(
+            &mut doc,
+            &index,
+            false,
+            1280.0,
+            800.0,
+            None,
+            Some(q),
+            None,
+            none_state,
+            &mut styles,
+        );
+        assert_eq!(inc.layout_dirty_nodes, 0, "focus::placeholder must be paint-only");
+        assert_eq!(styles[q.0].color, parse_color("#111111").unwrap());
+        assert!((styles[q.0].placeholder_opacity - 0.0).abs() < 1e-4);
+        assert_eq!(styles[q.0].placeholder_visibility, Visibility::Hidden);
+
+        let ctr = doc.get_element_by_id("ctr").unwrap();
+        assert_eq!(styles[ctr.0].display, Display::Block);
+        assert_eq!(styles[ctr.0].text_align, TextAlign::Center);
+
+        let tbl = doc.get_element_by_id("tbl").unwrap();
+        assert_eq!(styles[tbl.0].width, SizeVal::Pct(85.0));
+        assert_eq!(styles[tbl.0].text_align, TextAlign::Left);
+
+        let c1 = doc.get_element_by_id("c1").unwrap();
+        assert_eq!(styles[c1.0].width, SizeVal::Px(18.0));
+        assert_eq!(styles[c1.0].padding, Edges { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 });
+        assert_eq!(styles[c1.0].text_align, TextAlign::Left);
+
+        let c2 = doc.get_element_by_id("c2").unwrap();
+        assert_eq!(styles[c2.0].padding, Edges { top: 10.0, right: 10.0, bottom: 10.0, left: 10.0 });
+
+        let c3 = doc.get_element_by_id("c3").unwrap();
+        assert_eq!(styles[c3.0].padding, Edges { top: 4.0, right: 4.0, bottom: 4.0, left: 4.0 });
     }
 }

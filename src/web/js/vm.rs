@@ -10,7 +10,7 @@ use super::jit_x64::{
 };
 use super::value::{AtomId, GcRef, Value};
 
-const MAX_VM_FRAMES: usize = 64;
+const MAX_VM_FRAMES: usize = 256;
 const BUDGET_BATCH_STRIDE: usize = 64;
 const MAX_ARRAY_AUTO_EXTEND: usize = 1_048_576;
 const MAX_STR_DEPTH: usize = 64;

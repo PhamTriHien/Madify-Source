@@ -88,7 +88,7 @@ pub use crate::web::net::DlOp;
 
 pub const TIMER_LOOP_ID: usize = 6;
 const TICK_ENGINE_BUDGET_MS: u64 = 24;
-const PAGE_JS_EXEC_BUDGET_MS: u64 = 4000;
+const PAGE_JS_EXEC_BUDGET_MS: u64 = 10_000;
 const MAX_PAGE_STYLESHEETS: usize = 64;
 const MAX_SUBFRAME_STYLESHEETS: usize = 24;
 const MAX_PAGE_MODULES: usize = 96;
@@ -21037,7 +21037,7 @@ mod tests {
     #[test]
     fn phase6b_dynamic_import_referrer_and_self_import_module_graph() {
         crate::gfx::startup();
-        assert_eq!(PAGE_JS_EXEC_BUDGET_MS, 4000);
+        assert_eq!(PAGE_JS_EXEC_BUDGET_MS, 10_000);
 
         let mut js = JsEngine::new(None, "https://cdn.example/index.html", None, None);
         let mut mg = ModuleGraph::default();

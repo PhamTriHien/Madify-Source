@@ -35,11 +35,11 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
 
-const MAX_STEPS: usize = 8_000_000;
+const MAX_STEPS: usize = 40_000_000;
 #[cfg(debug_assertions)]
 const MAX_DEPTH: usize = 64;
 #[cfg(not(debug_assertions))]
-const MAX_DEPTH: usize = 256;
+const MAX_DEPTH: usize = 512;
 const MAX_MICROTASKS: usize = 50_000;
 const MAX_JSON_DEPTH: usize = 64;
 const MAX_REPEAT_BYTES: usize = 16 * 1024 * 1024;
@@ -1217,12 +1217,15 @@ pub struct Intrinsics {
     pub hash_change_event_proto: Rc<RefCell<JsObject>>,
     pub storage_event_proto: Rc<RefCell<JsObject>>,
     pub promise_rejection_event_proto: Rc<RefCell<JsObject>>,
+    pub error_event_proto: Rc<RefCell<JsObject>>,
     pub event_target_proto: Rc<RefCell<JsObject>>,
     pub node_proto: Rc<RefCell<JsObject>>,
     pub element_proto: Rc<RefCell<JsObject>>,
     pub html_element_proto: Rc<RefCell<JsObject>>,
     pub svg_element_proto: Rc<RefCell<JsObject>>,
+    pub document_proto: Rc<RefCell<JsObject>>,
     pub document_fragment_proto: Rc<RefCell<JsObject>>,
+    pub shadow_root_proto: Rc<RefCell<JsObject>>,
     pub html_media_element_proto: Rc<RefCell<JsObject>>,
     pub dom_tag_protos: HashMap<&'static str, Rc<RefCell<JsObject>>>,
 }
@@ -1240,16 +1243,19 @@ impl Intrinsics {
         let hash_change_event_proto = JsObject::with_proto(event_proto.clone());
         let storage_event_proto = JsObject::with_proto(event_proto.clone());
         let promise_rejection_event_proto = JsObject::with_proto(event_proto.clone());
+        let error_event_proto = JsObject::with_proto(event_proto.clone());
         let event_target_proto = JsObject::with_proto(object_proto.clone());
         let node_proto = JsObject::with_proto(event_target_proto.clone());
         let element_proto = JsObject::with_proto(node_proto.clone());
         let html_element_proto = JsObject::with_proto(element_proto.clone());
         let svg_element_proto = JsObject::with_proto(element_proto.clone());
+        let document_proto = JsObject::with_proto(node_proto.clone());
         let document_fragment_proto = JsObject::with_proto(node_proto.clone());
+        let shadow_root_proto = JsObject::with_proto(document_fragment_proto.clone());
         let html_media_element_proto = JsObject::with_proto(html_element_proto.clone());
         let mut dom_tag_protos = HashMap::new();
         for tag in [
-            "form", "input", "meta", "a", "button", "template", "li", "iframe",
+            "form", "input", "meta", "a", "button", "template", "slot", "li", "iframe",
             "div", "span", "img", "canvas", "script", "style", "textarea", "select",
         ] {
             dom_tag_protos.insert(tag, JsObject::with_proto(html_element_proto.clone()));
@@ -1295,13 +1301,16 @@ impl Intrinsics {
             hash_change_event_proto,
             storage_event_proto,
             promise_rejection_event_proto,
+            error_event_proto,
             object_proto,
             event_target_proto,
             node_proto,
             element_proto,
             html_element_proto,
             svg_element_proto,
+            document_proto,
             document_fragment_proto,
+            shadow_root_proto,
             html_media_element_proto,
             dom_tag_protos,
         }
@@ -3515,7 +3524,8 @@ pub struct JsCtx {
     pub out_actions: Vec<OutAction>,
     pub layout_bridge: Option<Rc<RefCell<LayoutBridge>>>,
     pub listeners: HashMap<(NodeId, String), Vec<EventListener>>,
-    pub node_expandos: HashMap<NodeId, HashMap<String, JsVal>>,
+    pub node_expandos: HashMap<NodeId, Rc<RefCell<JsObject>>>,
+    pub(crate) node_proto_overrides: HashMap<NodeId, Option<Rc<RefCell<JsObject>>>>,
     pub ext_listeners: HashMap<String, Vec<JsVal>>,
     pub ext_ports: HashMap<u64, JsVal>,
     win_obj: Option<Rc<RefCell<JsObject>>>,
@@ -3545,6 +3555,7 @@ pub struct JsCtx {
     timers: BTreeMap<u64, JsTimer>,
     next_timer_id: u64,
     pub last_error: Option<String>,
+    in_error_dispatch: bool,
     ev_prevent: bool,
     ev_stop: bool,
     steps: usize,
@@ -3599,6 +3610,8 @@ impl JsCtx {
         self.shadow_adopted_sheets.clear();
         self.listeners.clear();
         self.node_expandos.clear();
+        self.node_proto_overrides.clear();
+        self.in_error_dispatch = false;
         self.ext_listeners.clear();
         self.ext_ports.clear();
         self.win_obj = None;
@@ -3862,6 +3875,7 @@ impl JsEngine {
             layout_bridge: None,
             listeners: HashMap::new(),
             node_expandos: HashMap::new(),
+            node_proto_overrides: HashMap::new(),
             ext_listeners: HashMap::new(),
             ext_ports: HashMap::new(),
             win_obj: None,
@@ -3891,6 +3905,7 @@ impl JsEngine {
             timers: BTreeMap::new(),
             next_timer_id: 1,
             last_error: None,
+            in_error_dispatch: false,
             ev_prevent: false,
             ev_stop: false,
             steps: 0,
@@ -3973,16 +3988,41 @@ impl JsEngine {
             self.ctx.deadline = Some(Instant::now() + Duration::from_millis(self.ctx.exec_budget_ms.max(10)));
         }
         let run = (|| -> Result<JsVal, String> {
-            let tokens = lex_spanned_with_deadline(source, 0, self.ctx.deadline)?;
-            let stmts = Parser::with_source(tokens, source).with_deadline(self.ctx.deadline).parse_program()?;
+            let tokens = match lex_spanned_with_deadline(source, 0, self.ctx.deadline) {
+                Ok(t) => t,
+                Err(e) => {
+                    let je = parse_err_to_js_err(&self.ctx, e.clone());
+                    report_uncaught_error(&mut self.ctx, &je);
+                    return Err(e);
+                }
+            };
+            let stmts = match Parser::with_source(tokens, source).with_deadline(self.ctx.deadline).parse_program() {
+                Ok(s) => s,
+                Err(e) => {
+                    let je = parse_err_to_js_err(&self.ctx, e.clone());
+                    report_uncaught_error(&mut self.ctx, &je);
+                    return Err(e);
+                }
+            };
+            if prev_dl.is_none() {
+                self.ctx.deadline = Some(Instant::now() + Duration::from_millis(self.ctx.exec_budget_ms.max(10)));
+            }
             hoist_decls(&self.global, &stmts, None);
-            let res = exec_block(&mut self.ctx, &self.global, &stmts, None).map(|f| match f {
+            let this_val = self.ctx.win_obj.clone().map(JsVal::Obj).unwrap_or(JsVal::Undef);
+            let res = exec_block_with_this(&mut self.ctx, &self.global, &stmts, this_val, None).map(|f| match f {
                 Flow::Return(v) | Flow::None(v) => v,
                 _ => JsVal::Undef,
             });
+            let out = match res {
+                Ok(v) => Ok(v),
+                Err(err) => {
+                    report_uncaught_error(&mut self.ctx, &err);
+                    Err(err.message())
+                }
+            };
             self.drain_microtasks();
             self.flush_mutations();
-            res.map_err(|e| e.message())
+            out
         })();
         self.ctx.deadline = prev_dl;
         run
@@ -4738,7 +4778,37 @@ impl JsEngine {
     }
 
     pub fn set_ready_state(&mut self, state: &str) {
+        if self.ctx.ready_state == state {
+            return;
+        }
         self.ctx.ready_state = state.to_string();
+        let Some(doc_root) = self.ctx.doc.as_ref().map(|d| d.borrow().root) else {
+            return;
+        };
+        self.ctx.ev_prevent = false;
+        self.ctx.ev_stop = false;
+        self.ctx.steps = 0;
+        self.ctx.depth = 0;
+        let prev_dl = self.ctx.deadline;
+        if prev_dl.is_none() {
+            self.ctx.deadline = Some(Instant::now() + Duration::from_millis(self.ctx.exec_budget_ms.max(10)));
+        }
+        let ts = self.ctx.start_instant.elapsed().as_secs_f64() * 1000.0;
+        let ev = JsObject::with_proto(self.ctx.protos.event_proto.clone());
+        {
+            let mut ep = ev.borrow_mut();
+            ep.props.insert("type".into(), JsVal::Str("readystatechange".into()));
+            ep.props.insert("bubbles".into(), JsVal::Bool(false));
+            ep.props.insert("cancelable".into(), JsVal::Bool(false));
+            ep.props.insert("defaultPrevented".into(), JsVal::Bool(false));
+            ep.props.insert("eventPhase".into(), JsVal::Num(0.0));
+            ep.props.insert("isTrusted".into(), JsVal::Bool(true));
+            ep.props.insert("timeStamp".into(), JsVal::Num(ts));
+        }
+        dispatch_node_event_obj(&mut self.ctx, doc_root, &ev);
+        self.drain_microtasks();
+        self.flush_mutations();
+        self.ctx.deadline = prev_dl;
     }
 
     pub fn dispatch_window_event(&mut self, ev_type: &str) {
@@ -5660,9 +5730,9 @@ pub fn extract_module_imports(source: &str) -> Result<Vec<String>, String> {
                     }
                 }
             }
-            can_regex = matches!(
+            can_regex = !prev_dot && matches!(
                 word,
-                "return" | "throw" | "case" | "in" | "of" | "new" | "typeof" | "void" | "delete" | "await" | "yield" | "else" | "do" | "instanceof" | "default"
+                "return" | "throw" | "case" | "in" | "new" | "typeof" | "void" | "delete" | "await" | "yield" | "else" | "do" | "instanceof" | "default"
             );
             next_brace_is_block = !prev_dot && matches!(word, "else" | "do" | "try" | "finally" | "static");
             at_stmt_start = !prev_dot && matches!(word, "else" | "do");
@@ -6183,7 +6253,9 @@ fn make_native_class(
         private_setters: HashMap::new(),
         private_static_methods: HashMap::new(),
     });
-    cls.prototype.borrow_mut().ctor_weak = Some(Rc::downgrade(&cls));
+    if cls.prototype.borrow().ctor_weak.is_none() {
+        cls.prototype.borrow_mut().ctor_weak = Some(Rc::downgrade(&cls));
+    }
     cls.statics.borrow_mut().owner_cls = Some(Rc::downgrade(&cls));
     cls
 }
@@ -8035,7 +8107,7 @@ fn inline_handler_for(ctx: &JsCtx, nid: NodeId, doc_root: Option<NodeId>, win_va
     } else if doc_root == Some(nid) {
         match doc_val { JsVal::Obj(o) => o.borrow().props.get(on_prop).cloned(), _ => None }
     } else {
-        ctx.node_expandos.get(&nid).and_then(|m| m.get(on_prop)).cloned()
+        node_own_obj_existing(ctx, nid).and_then(|o| o.borrow().props.get(on_prop).cloned())
     };
     raw.filter(is_callable)
 }
@@ -8443,6 +8515,74 @@ fn dispatch_event_on(ctx: &mut JsCtx, this: &JsVal, ev_val: JsVal) -> bool {
         return !ev_obj.borrow().props.get("defaultPrevented").is_some_and(JsVal::is_truthy);
     }
     true
+}
+
+fn report_uncaught_error(ctx: &mut JsCtx, err: &JsErr) {
+    if ctx.in_error_dispatch {
+        return;
+    }
+    if let JsErr::Internal(msg) = err {
+        if msg == "script time limit exceeded" || msg == "script step limit exceeded" {
+            return;
+        }
+    }
+    ctx.in_error_dispatch = true;
+    let prev_depth = ctx.depth;
+    if ctx.depth >= MAX_DEPTH.saturating_sub(4) {
+        ctx.depth = 0;
+    }
+    let msg = err.message();
+    let err_val = err.to_js_with_proto(&ctx.protos.error_proto);
+    let win_val = ctx.win_obj.clone().map(JsVal::Obj).unwrap_or(JsVal::Undef);
+    let ts = ctx.start_instant.elapsed().as_secs_f64() * 1000.0;
+    let ev = JsObject::with_proto(ctx.protos.error_event_proto.clone());
+    {
+        let mut ep = ev.borrow_mut();
+        ep.props.insert("type".into(), JsVal::Str("error".into()));
+        ep.props.insert("message".into(), JsVal::Str(msg.clone()));
+        ep.props.insert("filename".into(), JsVal::Str(String::new()));
+        ep.props.insert("lineno".into(), JsVal::Num(0.0));
+        ep.props.insert("colno".into(), JsVal::Num(0.0));
+        ep.props.insert("error".into(), err_val.clone());
+        ep.props.insert("bubbles".into(), JsVal::Bool(false));
+        ep.props.insert("cancelable".into(), JsVal::Bool(true));
+        ep.props.insert("defaultPrevented".into(), JsVal::Bool(false));
+        ep.props.insert("eventPhase".into(), JsVal::Num(2.0));
+        ep.props.insert("isTrusted".into(), JsVal::Bool(true));
+        ep.props.insert("timeStamp".into(), JsVal::Num(ts));
+        ep.props.insert("target".into(), win_val.clone());
+        ep.props.insert("currentTarget".into(), win_val.clone());
+        ep.props.insert("__madify_stop_immediate".into(), JsVal::Bool(false));
+    }
+    if let Some(on_err) = inline_handler_for(ctx, WINDOW_NODE_ID, None, &win_val, &JsVal::Undef, "onerror") {
+        let res = call_val(
+            ctx,
+            &on_err,
+            win_val.clone(),
+            vec![
+                JsVal::Str(msg),
+                JsVal::Str(String::new()),
+                JsVal::Num(0.0),
+                JsVal::Num(0.0),
+                err_val,
+            ],
+        );
+        if matches!(res, Ok(JsVal::Bool(true))) {
+            ev.borrow_mut().props.insert("defaultPrevented".into(), JsVal::Bool(true));
+        }
+    }
+    let key = (WINDOW_NODE_ID, "error".to_string());
+    let listeners = ctx.listeners.get(&key).cloned().unwrap_or_default();
+    if let Some(list) = ctx.listeners.get_mut(&key) {
+        list.retain(|e| !e.once);
+    }
+    if !listeners.is_empty() && !ev.borrow().props.get("__madify_stop_immediate").is_some_and(JsVal::is_truthy) {
+        let mut passive_flag = false;
+        invoke_listener_list(ctx, &listeners, &win_val, &ev, &mut passive_flag, Some(&key), None);
+    }
+    ev.borrow_mut().props.insert("currentTarget".into(), JsVal::Null);
+    ctx.depth = prev_depth;
+    ctx.in_error_dispatch = false;
 }
 
 fn make_dom_rect(obj_proto: &Rc<RefCell<JsObject>>, x: f64, y: f64, w: f64, h: f64) -> JsVal {
@@ -8952,7 +9092,9 @@ fn is_builtin_dom_or_object_proto(protos: &Intrinsics, p: &Rc<RefCell<JsObject>>
     Rc::ptr_eq(p, &protos.html_element_proto)
         || Rc::ptr_eq(p, &protos.element_proto)
         || Rc::ptr_eq(p, &protos.svg_element_proto)
+        || Rc::ptr_eq(p, &protos.document_proto)
         || Rc::ptr_eq(p, &protos.document_fragment_proto)
+        || Rc::ptr_eq(p, &protos.shadow_root_proto)
         || Rc::ptr_eq(p, &protos.html_media_element_proto)
         || Rc::ptr_eq(p, &protos.node_proto)
         || Rc::ptr_eq(p, &protos.event_target_proto)
@@ -8972,6 +9114,7 @@ fn html_dom_class_matches_tag(dom_class: &str, tag: &str) -> bool {
         "HTMLAnchorElement" => tag == "a",
         "HTMLButtonElement" => tag == "button",
         "HTMLTemplateElement" => tag == "template",
+        "HTMLSlotElement" => tag == "slot",
         "HTMLLIElement" => tag == "li",
         "HTMLIFrameElement" => tag == "iframe",
         "HTMLDivElement" => tag == "div",
@@ -8999,9 +9142,59 @@ fn dom_proto_for_doc_node(db: &Document, id: NodeId, protos: &Intrinsics) -> Rc<
                 protos.html_element_proto.clone()
             }
         }
-        Some(NodeKind::Fragment | NodeKind::ShadowRoot { .. }) => protos.document_fragment_proto.clone(),
+        Some(NodeKind::Document) => protos.document_proto.clone(),
+        Some(NodeKind::ShadowRoot { .. }) => protos.shadow_root_proto.clone(),
+        Some(NodeKind::Fragment) => protos.document_fragment_proto.clone(),
         _ => protos.node_proto.clone(),
     }
+}
+
+fn proto_chain_includes(start: &Rc<RefCell<JsObject>>, target: &Rc<RefCell<JsObject>>) -> bool {
+    let mut cur = Some(start.clone());
+    let mut guard = 0usize;
+    while let Some(c) = cur {
+        if Rc::ptr_eq(&c, target) {
+            return true;
+        }
+        if guard > 64 {
+            break;
+        }
+        guard += 1;
+        cur = c.borrow().proto.clone();
+    }
+    false
+}
+
+fn set_obj_proto_setter(
+    ctx: &mut JsCtx,
+    start: &Rc<RefCell<JsObject>>,
+    prop: &str,
+    this_val: JsVal,
+    val: JsVal,
+) -> Result<bool, JsErr> {
+    let setter = {
+        let mut cur = Some(start.clone());
+        let mut found = None;
+        let mut guard = 0usize;
+        while let Some(c) = cur {
+            if guard > 64 {
+                break;
+            }
+            guard += 1;
+            let g = c.borrow();
+            if let Some(st) = g.setters.get(prop).cloned() {
+                found = Some(st);
+                break;
+            }
+            cur = g.proto.clone();
+        }
+        found
+    };
+    if let Some(st) = setter {
+        let _ = call_val(ctx, &JsVal::Func(st), this_val, vec![val])?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn dom_proto_for_node(ctx: &JsCtx, id: NodeId) -> Rc<RefCell<JsObject>> {
@@ -9197,13 +9390,17 @@ fn collect_subtree_custom_elems(db: &Document, root: NodeId, custom_elements: &H
     let mut out = Vec::new();
     let mut stack = vec![root];
     while let Some(nid) = stack.pop() {
+        let mut is_template = false;
         if let Some(el) = db.elem(nid) {
+            is_template = el.tag == "template";
             if let Some(def) = custom_elements.get(&el.tag) {
                 out.push((nid, def.ctor.clone()));
             }
         }
-        for ch in db.children_of(nid).into_iter().rev() {
-            stack.push(ch);
+        if !is_template {
+            for ch in db.children_of(nid).into_iter().rev() {
+                stack.push(ch);
+            }
         }
         if let Some((sr_id, _)) = db.shadow_root_of(nid) {
             stack.push(sr_id);
@@ -9216,19 +9413,37 @@ fn collect_subtree_elems_by_tag(db: &Document, root: NodeId, tag: &str) -> Vec<N
     let mut out = Vec::new();
     let mut stack = vec![root];
     while let Some(nid) = stack.pop() {
+        let mut is_template = false;
         if let Some(el) = db.elem(nid) {
+            is_template = el.tag == "template";
             if el.tag == tag {
                 out.push(nid);
             }
         }
-        for ch in db.children_of(nid).into_iter().rev() {
-            stack.push(ch);
+        if !is_template {
+            for ch in db.children_of(nid).into_iter().rev() {
+                stack.push(ch);
+            }
         }
         if let Some((sr_id, _)) = db.shadow_root_of(nid) {
             stack.push(sr_id);
         }
     }
     out
+}
+
+fn upgrade_custom_elem_subtree(ctx: &mut JsCtx, root: NodeId) {
+    if ctx.custom_elements.is_empty() {
+        return;
+    }
+    let Some(doc_rc) = ctx.doc.clone() else { return };
+    let hits = {
+        let db = doc_rc.borrow();
+        collect_subtree_custom_elems(&db, root, &ctx.custom_elements)
+    };
+    for (nid, _) in hits {
+        upgrade_custom_elem_node(ctx, nid);
+    }
 }
 
 fn upgrade_custom_elem_node(ctx: &mut JsCtx, nid: NodeId) {
@@ -9247,8 +9462,11 @@ fn upgrade_custom_elem_node(ctx: &mut JsCtx, nid: NodeId) {
     if !ctx.upgraded_custom_elems.insert(nid) {
         return;
     }
+    ctx.node_proto_overrides.remove(&nid);
     ctx.upgrading_nodes.push(nid);
-    let _ = call_val_with_target(ctx, &def_ctor, JsVal::Node(nid), Vec::new(), def_ctor.clone());
+    if let Err(err) = call_val_with_target(ctx, &def_ctor, JsVal::Node(nid), Vec::new(), def_ctor.clone()) {
+        report_uncaught_error(ctx, &err);
+    }
     ctx.upgrading_nodes.pop();
     let watched = if !observed_attrs.is_empty() {
         observed_attrs
@@ -9283,12 +9501,14 @@ fn upgrade_custom_elem_node(ctx: &mut JsCtx, nid: NodeId) {
                 JsVal::Node(nid),
             ) {
                 for (attr_name, cur_val) in existing_attrs {
-                    let _ = call_val(
+                    if let Err(err) = call_val(
                         ctx,
                         &cb,
                         JsVal::Node(nid),
                         vec![JsVal::Str(attr_name), JsVal::Null, JsVal::Str(cur_val)],
-                    );
+                    ) {
+                        report_uncaught_error(ctx, &err);
+                    }
                 }
             }
         }
@@ -9306,7 +9526,9 @@ fn notify_custom_elem_connected(ctx: &mut JsCtx, id: NodeId) {
     for (nid, def_ctor) in hits {
         upgrade_custom_elem_node(ctx, nid);
         if let Some(f) = lookup_custom_elem_callback(ctx, &def_ctor, "connectedCallback", JsVal::Node(nid)) {
-            let _ = call_val(ctx, &f, JsVal::Node(nid), Vec::new());
+            if let Err(err) = call_val(ctx, &f, JsVal::Node(nid), Vec::new()) {
+                report_uncaught_error(ctx, &err);
+            }
         }
     }
 }
@@ -9319,8 +9541,13 @@ fn notify_custom_elem_disconnected(ctx: &mut JsCtx, id: NodeId) {
         collect_subtree_custom_elems(&db, id, &ctx.custom_elements)
     };
     for (nid, def_ctor) in hits {
+        if !ctx.upgraded_custom_elems.contains(&nid) {
+            continue;
+        }
         if let Some(f) = lookup_custom_elem_callback(ctx, &def_ctor, "disconnectedCallback", JsVal::Node(nid)) {
-            let _ = call_val(ctx, &f, JsVal::Node(nid), Vec::new());
+            if let Err(err) = call_val(ctx, &f, JsVal::Node(nid), Vec::new()) {
+                report_uncaught_error(ctx, &err);
+            }
         }
     }
 }
@@ -9334,7 +9561,9 @@ fn notify_custom_elem_attr_changed(ctx: &mut JsCtx, id: NodeId, name: &str, old_
     if let Some(f) = lookup_custom_elem_callback(ctx, &def_ctor, "attributeChangedCallback", JsVal::Node(id)) {
         let ov = old_val.map(JsVal::Str).unwrap_or(JsVal::Null);
         let nv = new_val.map(JsVal::Str).unwrap_or(JsVal::Null);
-        let _ = call_val(ctx, &f, JsVal::Node(id), vec![JsVal::Str(name.to_string()), ov, nv]);
+        if let Err(err) = call_val(ctx, &f, JsVal::Node(id), vec![JsVal::Str(name.to_string()), ov, nv]) {
+            report_uncaught_error(ctx, &err);
+        }
     }
 }
 
@@ -9920,7 +10149,15 @@ fn extra_doc_get_prop(ctx: &JsCtx, doc: &Rc<RefCell<Document>>, id: NodeId, prop
             let d = doc.clone();
             nf(move |_, _, a| {
                 let k = a.first().map(JsVal::to_str_val).unwrap_or_default();
-                Ok(JsVal::Bool(d.borrow().get_attr(id, &k).is_some()))
+                let has = d.borrow().get_attr(id, &k).is_some();
+                Ok(JsVal::Bool(has))
+            })
+        }
+        "hasAttributes" => {
+            let d = doc.clone();
+            nf(move |_, _, _| {
+                let has = d.borrow().elem(id).is_some_and(|e| !e.attrs.is_empty());
+                Ok(JsVal::Bool(has))
             })
         }
         "classList" => make_class_list_obj(ctx, doc.clone(), id),
@@ -12407,6 +12644,14 @@ fn own_enum_keys(o: &Rc<RefCell<JsObject>>) -> Vec<String> {
     keys
 }
 
+fn node_own_obj_existing(ctx: &JsCtx, id: NodeId) -> Option<Rc<RefCell<JsObject>>> {
+    ctx.node_expandos.get(&id).cloned()
+}
+
+fn node_own_obj_or_init(ctx: &mut JsCtx, id: NodeId) -> Rc<RefCell<JsObject>> {
+    ctx.node_expandos.entry(id).or_insert_with(JsObject::new).clone()
+}
+
 fn define_prop_on_target(c: &mut JsCtx, target: &JsVal, key: &JsVal, desc: &Rc<RefCell<JsObject>>) -> bool {
     match (target, key) {
         (JsVal::Obj(o), JsVal::Symbol(sid, _)) => {
@@ -12488,6 +12733,19 @@ fn define_prop_on_target(c: &mut JsCtx, target: &JsVal, key: &JsVal, desc: &Rc<R
             }
             true
         }
+        (JsVal::Node(id), JsVal::Symbol(sid, _)) => {
+            let own_obj = node_own_obj_or_init(c, *id);
+            if let Some(v) = desc.borrow().props.get("value") {
+                own_obj.borrow_mut().sym_props.insert(*sid, v.clone());
+            }
+            true
+        }
+        (JsVal::Node(id), k) => {
+            let ks = k.to_str_val();
+            let own_obj = node_own_obj_or_init(c, *id);
+            apply_prop_descriptor(&own_obj, &ks, desc);
+            true
+        }
         _ => false,
     }
 }
@@ -12514,6 +12772,9 @@ fn proto_of_val(ctx: &JsCtx, v: &JsVal) -> Result<Option<Rc<RefCell<JsObject>>>,
         JsVal::Map(_) => Ok(Some(ctx.protos.map_proto.clone())),
         JsVal::Set(_) => Ok(Some(ctx.protos.set_proto.clone())),
         JsVal::Node(id) => {
+            if let Some(ov) = ctx.node_proto_overrides.get(id) {
+                return Ok(ov.clone());
+            }
             if let Some(ce_proto) = custom_elem_proto_for_node(ctx, *id) {
                 return Ok(Some(ce_proto));
             }
@@ -12648,6 +12909,90 @@ fn eval_code_in(ctx: &mut JsCtx, code_arg: JsVal, env: &EnvRef, this_val: JsVal,
     })
 }
 
+fn js_sort_items(ctx: &mut JsCtx, items: &mut Vec<JsVal>, cmp_arg: Option<&JsVal>) -> Result<(), JsErr> {
+    let cmp = match cmp_arg {
+        None | Some(JsVal::Undef) => None,
+        Some(v) if is_callable(v) => Some(v),
+        Some(_) => {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                ctx.protos.error_proto.clone(),
+                "TypeError",
+                "The comparison function must be either a function or undefined",
+            )));
+        }
+    };
+    let total = items.len();
+    if total <= 1 {
+        return Ok(());
+    }
+    let mut defined = Vec::with_capacity(total);
+    let mut undef_count = 0usize;
+    for v in items.drain(..) {
+        if matches!(v, JsVal::Undef) {
+            undef_count += 1;
+        } else {
+            defined.push(v);
+        }
+    }
+    let n = defined.len();
+    if n > 1 {
+        if let Some(cmp_fn) = cmp {
+            let mut src = defined;
+            let mut dst = vec![JsVal::Undef; n];
+            let mut width = 1usize;
+            while width < n {
+                let mut lo = 0usize;
+                while lo < n {
+                    let mid = (lo + width).min(n);
+                    let hi = (lo + 2 * width).min(n);
+                    let (mut i, mut j, mut k) = (lo, mid, lo);
+                    while i < mid && j < hi {
+                        let ord = call_val(
+                            ctx,
+                            cmp_fn,
+                            JsVal::Undef,
+                            vec![src[i].clone(), src[j].clone()],
+                        )?
+                        .to_num();
+                        if ord > 0.0 {
+                            dst[k] = src[j].clone();
+                            j += 1;
+                        } else {
+                            dst[k] = src[i].clone();
+                            i += 1;
+                        }
+                        k += 1;
+                    }
+                    while i < mid {
+                        dst[k] = src[i].clone();
+                        i += 1;
+                        k += 1;
+                    }
+                    while j < hi {
+                        dst[k] = src[j].clone();
+                        j += 1;
+                        k += 1;
+                    }
+                    lo += 2 * width;
+                }
+                std::mem::swap(&mut src, &mut dst);
+                width = width.saturating_mul(2);
+            }
+            defined = src;
+        } else {
+            let mut keyed: Vec<(String, JsVal)> = defined
+                .into_iter()
+                .map(|v| (v.to_str_val(), v))
+                .collect();
+            keyed.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            defined = keyed.into_iter().map(|(_, v)| v).collect();
+        }
+    }
+    items.extend(defined);
+    items.resize(items.len() + undef_count, JsVal::Undef);
+    Ok(())
+}
+
 fn install_core_protos(protos: &Intrinsics) {
     // Object.prototype
     {
@@ -12694,6 +13039,16 @@ fn install_core_protos(protos: &Intrinsics) {
                     let ks = k.to_str_val();
                     let g = cls.statics.borrow();
                     ks == "prototype" || ks == "name" || g.props.contains_key(&ks) || g.getters.contains_key(&ks) || g.setters.contains_key(&ks)
+                }
+                (JsVal::Node(id), JsVal::Symbol(sid, _)) => {
+                    node_own_obj_existing(c, *id).is_some_and(|o| o.borrow().sym_props.contains_key(sid))
+                }
+                (JsVal::Node(id), k) => {
+                    let ks = k.to_str_val();
+                    node_own_obj_existing(c, *id).is_some_and(|o| {
+                        let g = o.borrow();
+                        g.props.contains_key(&ks) || g.getters.contains_key(&ks) || g.setters.contains_key(&ks)
+                    })
                 }
                 _ => false,
             };
@@ -12743,6 +13098,10 @@ fn install_core_protos(protos: &Intrinsics) {
                     (g.props.contains_key(&k) || g.getters.contains_key(&k) || g.setters.contains_key(&k)) && !k.starts_with("__madify_") && !g.non_enum.contains(&k)
                 }
                 JsVal::Arr(ar) => k.parse::<usize>().is_ok_and(|i| i < ar.borrow().elems.len()) || ar.borrow().get_prop(&k).is_some(),
+                JsVal::Node(id) => node_own_obj_existing(c, id).is_some_and(|o| {
+                    let g = o.borrow();
+                    (g.props.contains_key(&k) || g.getters.contains_key(&k) || g.setters.contains_key(&k)) && !k.starts_with("__madify_") && !g.non_enum.contains(&k)
+                }),
                 _ => false,
             };
             Ok(JsVal::Bool(en))
@@ -12765,6 +13124,7 @@ fn install_core_protos(protos: &Intrinsics) {
                     set_proto_checked(&own_obj, np)?;
                 }
                 JsVal::Class(cls) => set_proto_checked(&cls.statics, np)?,
+                JsVal::Node(id) => { c.node_proto_overrides.insert(id, np); }
                 _ => {}
             }
             Ok(JsVal::Undef)
@@ -13138,18 +13498,7 @@ fn install_core_protos(protos: &Intrinsics) {
         set_non_enum(ap, "sort", nf(|c, this, args| {
             let JsVal::Arr(a) = &this else { return Ok(this) };
             let mut items = a.borrow().elems.clone();
-            if let Some(cmp) = args.first().filter(|v| matches!(v, JsVal::Func(_))) {
-                let n = items.len();
-                for i in 0..n {
-                    for j in i + 1..n {
-                        if call_val(c, cmp, JsVal::Undef, vec![items[i].clone(), items[j].clone()])?.to_num() > 0.0 {
-                            items.swap(i, j);
-                        }
-                    }
-                }
-            } else {
-                items.sort_by_key(JsVal::to_str_val);
-            }
+            js_sort_items(c, &mut items, args.first())?;
             a.borrow_mut().elems = items;
             Ok(this)
         }));
@@ -13195,18 +13544,7 @@ fn install_core_protos(protos: &Intrinsics) {
         }));
         set_non_enum(ap, "toSorted", nf(move |c, this, args| {
             let mut items = read_elems(c, &this)?;
-            if let Some(cmp) = args.first().filter(|v| matches!(v, JsVal::Func(_) | JsVal::Class(_))) {
-                let n = items.len();
-                for i in 0..n {
-                    for j in i + 1..n {
-                        if call_val(c, cmp, JsVal::Undef, vec![items[i].clone(), items[j].clone()])?.to_num() > 0.0 {
-                            items.swap(i, j);
-                        }
-                    }
-                }
-            } else {
-                items.sort_by_key(JsVal::to_str_val);
-            }
+            js_sort_items(c, &mut items, args.first())?;
             Ok(js_arr(items))
         }));
         set_non_enum(ap, "toSpliced", nf(move |c, this, args| {
@@ -13274,6 +13612,8 @@ fn install_core_protos(protos: &Intrinsics) {
     // String.prototype
     {
         let sp = &protos.string_proto;
+        set_non_enum(sp, "toString", nf(|_, this, _| Ok(JsVal::Str(this.to_str_val()))));
+        set_non_enum(sp, "valueOf", nf(|_, this, _| Ok(JsVal::Str(this.to_str_val()))));
         set_non_enum(sp, "toUpperCase", nf(|_, this, _| Ok(JsVal::Str(this.to_str_val().to_uppercase()))));
         set_non_enum(sp, "toLowerCase", nf(|_, this, _| Ok(JsVal::Str(this.to_str_val().to_lowercase()))));
         set_non_enum(sp, "trim", nf(|_, this, _| Ok(JsVal::Str(this.to_str_val().trim().to_string()))));
@@ -14351,6 +14691,1974 @@ fn make_iframe_content_window(ctx: &JsCtx, id: NodeId) -> JsVal {
     JsVal::Obj(cw)
 }
 
+fn set_dom_accessor(
+    obj: &Rc<RefCell<JsObject>>,
+    key: &str,
+    get: impl Fn(&mut JsCtx, JsVal, Vec<JsVal>) -> Result<JsVal, JsErr> + 'static,
+    set: Option<Rc<JsFunc>>,
+) {
+    let mut g = obj.borrow_mut();
+    g.props.remove(key);
+    g.non_enum.remove(key);
+    g.getters.insert(key.to_string(), Rc::new(JsFunc::Native(Rc::new(get))));
+    if let Some(s) = set {
+        g.setters.insert(key.to_string(), s);
+    } else {
+        g.setters.remove(key);
+    }
+}
+
+fn dom_illegal_invocation(ctx: &JsCtx) -> JsErr {
+    JsErr::Throw(make_error_obj_with_proto(
+        ctx.protos.error_proto.clone(),
+        "TypeError",
+        "Illegal invocation",
+    ))
+}
+
+fn resolve_dom_doc(ctx: &JsCtx, val: &JsVal) -> Result<(Rc<RefCell<Document>>, NodeId, bool), JsErr> {
+    match val {
+        JsVal::Node(id) => {
+            let d = ctx.doc.clone().ok_or_else(|| dom_illegal_invocation(ctx))?;
+            Ok((d, *id, true))
+        }
+        JsVal::Obj(o) => {
+            let g = o.borrow();
+            if let Some((d, id)) = g.extra_doc.clone() {
+                return Ok((d, id, false));
+            }
+            if g.props.contains_key("__madify_doc") {
+                let d = ctx.doc.clone().ok_or_else(|| dom_illegal_invocation(ctx))?;
+                let root = d.borrow().root;
+                return Ok((d, root, true));
+            }
+            Err(dom_illegal_invocation(ctx))
+        }
+        _ => Err(dom_illegal_invocation(ctx)),
+    }
+}
+
+fn wrap_dom_node(ctx: &JsCtx, doc: &Rc<RefCell<Document>>, id: NodeId, is_main: bool) -> JsVal {
+    if is_main {
+        JsVal::Node(id)
+    } else {
+        make_extra_doc_obj(doc.clone(), id, &ctx.protos)
+    }
+}
+
+fn import_node_between_docs(dst: &mut Document, src: &Document, src_id: NodeId, deep: bool) -> NodeId {
+    fn inner(dst: &mut Document, src: &Document, src_id: NodeId, deep: bool, depth: usize) -> NodeId {
+        let Some(node) = src.nodes.get(src_id.0) else {
+            return dst.create_document_fragment();
+        };
+        let new_id = match &node.kind {
+            NodeKind::Document | NodeKind::Fragment | NodeKind::ShadowRoot { .. } => {
+                dst.create_document_fragment()
+            }
+            NodeKind::Element(e) => {
+                let nid = if let Some(ns) = e.ns.as_deref() {
+                    let id = dst.create_element_ns(Some(ns), &e.tag);
+                    if let Some(d_el) = dst.elem_mut(id) {
+                        d_el.attrs = e.attrs.clone();
+                        d_el.value = e.value.clone();
+                        d_el.checked = e.checked;
+                    }
+                    id
+                } else {
+                    let id = dst.create_element(&e.tag, e.attrs.clone());
+                    if let Some(d_el) = dst.elem_mut(id) {
+                        d_el.value = e.value.clone();
+                        d_el.checked = e.checked;
+                    }
+                    id
+                };
+                dst.sync_elem_atoms(nid);
+                nid
+            }
+            NodeKind::Text(t) => dst.create_text(t),
+            NodeKind::Comment(c) => dst.create_comment(c),
+        };
+        if deep && depth < 512 {
+            for &ch in &src.nodes[src_id.0].children {
+                let cloned = inner(dst, src, ch, true, depth + 1);
+                dst.append_child(new_id, cloned);
+            }
+            if let Some(&src_tpl) = src.template_contents.get(&src_id) {
+                let dst_tpl = dst.template_content_id(new_id);
+                for &ch in &src.nodes[src_tpl.0].children {
+                    let cloned = inner(dst, src, ch, true, depth + 1);
+                    dst.append_child(dst_tpl, cloned);
+                }
+            }
+        }
+        new_id
+    }
+    let prev_log = dst.mutation_logging;
+    dst.mutation_logging = false;
+    let out = inner(dst, src, src_id, deep, 0);
+    dst.mutation_logging = prev_log;
+    out
+}
+
+fn resolve_child_for_doc(
+    ctx: &mut JsCtx,
+    dst_doc: &Rc<RefCell<Document>>,
+    dst_is_main: bool,
+    val: &JsVal,
+) -> Option<NodeId> {
+    match val {
+        JsVal::Node(cid) => {
+            if dst_is_main {
+                Some(*cid)
+            } else {
+                let main_d = ctx.doc.clone()?;
+                if Rc::ptr_eq(&main_d, dst_doc) {
+                    Some(*cid)
+                } else {
+                    notify_custom_elem_disconnected(ctx, *cid);
+                    main_d.borrow_mut().remove_node(*cid);
+                    Some(import_node_between_docs(&mut dst_doc.borrow_mut(), &main_d.borrow(), *cid, true))
+                }
+            }
+        }
+        JsVal::Obj(o) => {
+            let (src_d, src_id) = o.borrow().extra_doc.clone()?;
+            if Rc::ptr_eq(&src_d, dst_doc) {
+                Some(src_id)
+            } else {
+                src_d.borrow_mut().remove_node(src_id);
+                Some(import_node_between_docs(&mut dst_doc.borrow_mut(), &src_d.borrow(), src_id, true))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn resolve_same_doc_node(dst_doc: &Rc<RefCell<Document>>, dst_is_main: bool, val: &JsVal) -> Option<NodeId> {
+    match val {
+        JsVal::Node(id) if dst_is_main => Some(*id),
+        JsVal::Obj(o) => {
+            let (src_d, src_id) = o.borrow().extra_doc.clone()?;
+            if Rc::ptr_eq(&src_d, dst_doc) { Some(src_id) } else { None }
+        }
+        _ => None,
+    }
+}
+
+fn sync_style_attr_in(c: &JsCtx, d: &Rc<RefCell<Document>>, id: NodeId, is_main: bool, obj: &Rc<RefCell<JsObject>>) {
+    if is_main {
+        sync_style_attr(c, id, obj);
+    } else {
+        let css_str: String = obj
+            .borrow()
+            .props
+            .iter()
+            .filter(|(k, v)| !k.starts_with("__madify_") && !matches!(v, JsVal::Func(_)))
+            .map(|(k, v)| format!("{}:{};", css_prop_name(k), v.to_str_val()))
+            .collect();
+        if css_str.is_empty() {
+            d.borrow_mut().remove_attr(id, "style");
+        } else {
+            d.borrow_mut().set_attr(id, "style", &css_str);
+        }
+    }
+}
+
+fn make_node_style_obj(ctx: &JsCtx, doc: &Rc<RefCell<Document>>, id: NodeId, is_main: bool) -> JsVal {
+    let st_o = make_obj_ctx(ctx);
+    {
+        let mut sp = st_o.borrow_mut();
+        if is_main {
+            sp.props.insert("__madify_style_node".into(), JsVal::Num(id.0 as f64));
+        }
+        if let Some(raw) = doc.borrow().get_attr(id, "style") {
+            for decl in crate::web::css::parse_decls(raw) {
+                sp.props.insert(css_prop_key(&decl.prop), JsVal::Str(decl.val));
+            }
+        }
+    }
+    let w1 = Rc::downgrade(&st_o);
+    let w2 = Rc::downgrade(&st_o);
+    let w3 = Rc::downgrade(&st_o);
+    let w4 = Rc::downgrade(&st_o);
+    let d1 = doc.clone();
+    let d3 = doc.clone();
+    let d4 = doc.clone();
+    let d5 = doc.clone();
+    let mut sp = st_o.borrow_mut();
+    sp.props.insert("setProperty".into(), nf(move |c, _, a| {
+        let Some(o) = w1.upgrade() else { return Ok(JsVal::Undef) };
+        let key = css_prop_key(&a.first().map(JsVal::to_str_val).unwrap_or_default());
+        let val = a.get(1).map(JsVal::to_str_val).unwrap_or_default();
+        {
+            let mut g = o.borrow_mut();
+            if val.is_empty() { g.props.remove(&key); } else { g.props.insert(key, JsVal::Str(val)); }
+        }
+        sync_style_attr_in(c, &d1, id, is_main, &o);
+        Ok(JsVal::Undef)
+    }));
+    sp.props.insert("getPropertyValue".into(), nf(move |_, _, a| {
+        let Some(o) = w2.upgrade() else { return Ok(JsVal::Str(String::new())) };
+        let key = css_prop_key(&a.first().map(JsVal::to_str_val).unwrap_or_default());
+        let v = o.borrow().props.get(&key).filter(|v| !matches!(v, JsVal::Func(_))).map(JsVal::to_str_val).unwrap_or_default();
+        Ok(JsVal::Str(v))
+    }));
+    sp.props.insert("removeProperty".into(), nf(move |c, _, a| {
+        let Some(o) = w3.upgrade() else { return Ok(JsVal::Str(String::new())) };
+        let key = css_prop_key(&a.first().map(JsVal::to_str_val).unwrap_or_default());
+        let old = o.borrow_mut().props.remove(&key).filter(|v| !matches!(v, JsVal::Func(_))).map(|v| v.to_str_val()).unwrap_or_default();
+        sync_style_attr_in(c, &d3, id, is_main, &o);
+        Ok(JsVal::Str(old))
+    }));
+    sp.getters.insert("cssText".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        Ok(JsVal::Str(d4.borrow().get_attr(id, "style").map(String::from).unwrap_or_default()))
+    }))));
+    sp.setters.insert("cssText".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
+        let Some(o) = w4.upgrade() else { return Ok(JsVal::Undef) };
+        let raw = a.first().map(JsVal::to_str_val).unwrap_or_default();
+        {
+            let mut g = o.borrow_mut();
+            g.props.retain(|k, v| k.starts_with("__madify_") || matches!(v, JsVal::Func(_)));
+            for decl in crate::web::css::parse_decls(&raw) {
+                g.props.insert(css_prop_key(&decl.prop), JsVal::Str(decl.val));
+            }
+        }
+        sync_style_attr_in(c, &d5, id, is_main, &o);
+        Ok(JsVal::Undef)
+    }))));
+    drop(sp);
+    JsVal::Obj(st_o)
+}
+
+fn make_node_dataset_obj(ctx: &JsCtx, doc: &Rc<RefCell<Document>>, id: NodeId, is_main: bool) -> JsVal {
+    let ds = make_obj_ctx(ctx);
+    if is_main {
+        ds.borrow_mut().props.insert("__madify_dataset_node".into(), JsVal::Num(id.0 as f64));
+    }
+    if let Some(e) = doc.borrow().elem(id) {
+        let mut dg = ds.borrow_mut();
+        for (k, v) in &e.attrs {
+            if let Some(rest) = k.strip_prefix("data-") {
+                dg.props.insert(kebab_to_camel(rest), JsVal::Str(v.clone()));
+            }
+        }
+    }
+    JsVal::Obj(ds)
+}
+
+fn make_named_node_map(ctx: &JsCtx, doc: &Rc<RefCell<Document>>, id: NodeId, is_main: bool) -> JsVal {
+    let attrs: Vec<(String, String)> = doc.borrow().elem(id).map(|e| e.attrs.clone()).unwrap_or_default();
+    let owner = wrap_dom_node(ctx, doc, id, is_main);
+    let mut list = Vec::with_capacity(attrs.len());
+    for (k, v) in &attrs {
+        let ao = make_obj_ctx(ctx);
+        {
+            let mut ag = ao.borrow_mut();
+            ag.props.insert("name".into(), JsVal::Str(k.clone()));
+            ag.props.insert("localName".into(), JsVal::Str(k.clone()));
+            ag.props.insert("value".into(), JsVal::Str(v.clone()));
+            ag.props.insert("namespaceURI".into(), JsVal::Null);
+            ag.props.insert("ownerElement".into(), owner.clone());
+            ag.props.insert("nodeType".into(), JsVal::Num(2.0));
+            ag.props.insert("nodeName".into(), JsVal::Str(k.clone()));
+            ag.props.insert("nodeValue".into(), JsVal::Str(v.clone()));
+            ag.props.insert("specified".into(), JsVal::Bool(true));
+        }
+        list.push(JsVal::Obj(ao));
+    }
+    let arr = JsArray::from_vec(list);
+    let arr_w1 = Rc::downgrade(&arr);
+    let arr_w2 = Rc::downgrade(&arr);
+    {
+        let mut ag = arr.borrow_mut();
+        ag.set_prop("item".into(), nf(move |_, _, a| {
+            let Some(ar) = arr_w1.upgrade() else { return Ok(JsVal::Null) };
+            let idx = a.first().map_or(-1.0, JsVal::to_num);
+            if !idx.is_finite() || idx < 0.0 { return Ok(JsVal::Null); }
+            let v = ar.borrow().elems.get(idx as usize).cloned().unwrap_or(JsVal::Null);
+            Ok(v)
+        }));
+        ag.set_prop("getNamedItem".into(), nf(move |_, _, a| {
+            let Some(ar) = arr_w2.upgrade() else { return Ok(JsVal::Null) };
+            let name = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            let found = ar.borrow().elems.iter().find(|v| {
+                if let JsVal::Obj(o) = v {
+                    o.borrow().props.get("name").is_some_and(|n| n.to_str_val().eq_ignore_ascii_case(&name))
+                } else {
+                    false
+                }
+            }).cloned();
+            Ok(found.unwrap_or(JsVal::Null))
+        }));
+    }
+    JsVal::Arr(arr)
+}
+
+fn dom_set_outer_html(ctx: &mut JsCtx, doc: &Rc<RefCell<Document>>, id: NodeId, is_main: bool, markup: &str) {
+    let Some(parent) = doc.borrow().parent_of(id) else { return };
+    let (ctx_tag, ctx_ns) = fragment_context_for_node(&doc.borrow(), parent);
+    let nodes = {
+        let mut db = doc.borrow_mut();
+        import_parsed_fragment(&mut db, markup, &ctx_tag, ctx_ns.as_deref())
+    };
+    for &n in &nodes {
+        doc.borrow_mut().insert_before(parent, n, Some(id));
+    }
+    if is_main {
+        notify_custom_elem_disconnected(ctx, id);
+    }
+    doc.borrow_mut().remove_node(id);
+    if is_main {
+        for n in nodes {
+            notify_custom_elem_connected(ctx, n);
+        }
+    }
+}
+
+fn js_to_u32(v: &JsVal) -> u32 {
+    let n = v.to_num();
+    if !n.is_finite() || n == 0.0 {
+        0
+    } else {
+        n.trunc().rem_euclid(4_294_967_296.0) as u32
+    }
+}
+
+struct TreeWalkerState {
+    doc: Rc<RefCell<Document>>,
+    is_main: bool,
+    root_id: NodeId,
+    root_val: JsVal,
+    current_id: NodeId,
+    current_val: JsVal,
+    what_to_show: u32,
+    filter: JsVal,
+    active: bool,
+}
+
+fn tw_wrap_node(ctx: &JsCtx, state: &TreeWalkerState, id: NodeId) -> JsVal {
+    if id == state.root_id {
+        state.root_val.clone()
+    } else {
+        wrap_dom_node(ctx, &state.doc, id, state.is_main)
+    }
+}
+
+fn tw_filter_node(ctx: &mut JsCtx, state: &Rc<RefCell<TreeWalkerState>>, nid: NodeId) -> Result<u32, JsErr> {
+    check_budget(ctx)?;
+    let (doc, is_main, root_id, root_val, what_to_show, filter, active) = {
+        let s = state.borrow();
+        (
+            s.doc.clone(),
+            s.is_main,
+            s.root_id,
+            s.root_val.clone(),
+            s.what_to_show,
+            s.filter.clone(),
+            s.active,
+        )
+    };
+    if active {
+        return Err(JsErr::Throw(make_error_obj_with_proto(
+            ctx.protos.error_proto.clone(),
+            "InvalidStateError",
+            "TreeWalker filter is already active",
+        )));
+    }
+    let node_type: u32 = doc.borrow().nodes.get(nid.0).map(|n| match &n.kind {
+        NodeKind::Element(_) => 1,
+        NodeKind::Text(_) => 3,
+        NodeKind::Comment(_) => 8,
+        NodeKind::Document => 9,
+        NodeKind::Fragment | NodeKind::ShadowRoot { .. } => 11,
+    }).unwrap_or(0);
+    let bit = 1u32.checked_shl(node_type.saturating_sub(1)).unwrap_or(0);
+    if (what_to_show & bit) == 0 {
+        return Ok(3); // FILTER_SKIP
+    }
+    if matches!(filter, JsVal::Null | JsVal::Undef) {
+        return Ok(1); // FILTER_ACCEPT
+    }
+    let node_val = if nid == root_id {
+        root_val
+    } else {
+        wrap_dom_node(ctx, &doc, nid, is_main)
+    };
+    state.borrow_mut().active = true;
+    let res = if is_callable(&filter) {
+        call_val(ctx, &filter, JsVal::Undef, vec![node_val])
+    } else if matches!(filter, JsVal::Obj(_) | JsVal::Proxy(_)) {
+        match get_prop(ctx, &filter, "acceptNode") {
+            Ok(acc) if is_callable(&acc) => call_val(ctx, &acc, filter, vec![node_val]),
+            Ok(_) => Err(JsErr::Throw(make_error_obj_with_proto(
+                ctx.protos.error_proto.clone(),
+                "TypeError",
+                "TreeWalker filter object has no callable acceptNode method",
+            ))),
+            Err(e) => Err(e),
+        }
+    } else {
+        Ok(JsVal::Num(1.0))
+    };
+    state.borrow_mut().active = false;
+    Ok(js_to_u32(&res?))
+}
+
+fn tw_set_current(ctx: &JsCtx, state: &Rc<RefCell<TreeWalkerState>>, nid: NodeId) -> JsVal {
+    let mut s = state.borrow_mut();
+    let val = tw_wrap_node(ctx, &s, nid);
+    s.current_id = nid;
+    s.current_val = val.clone();
+    val
+}
+
+fn tw_traverse_children(ctx: &mut JsCtx, state: &Rc<RefCell<TreeWalkerState>>, first: bool) -> Result<JsVal, JsErr> {
+    let (doc, root_id, cur_id) = {
+        let s = state.borrow();
+        (s.doc.clone(), s.root_id, s.current_id)
+    };
+    let child_edge = |id: NodeId| -> Option<NodeId> {
+        let kids = doc.borrow().children_of(id);
+        if first { kids.first().copied() } else { kids.last().copied() }
+    };
+    let sib_edge = |id: NodeId| -> Option<NodeId> {
+        let db = doc.borrow();
+        if first { db.next_sibling(id) } else { db.prev_sibling(id) }
+    };
+    let mut node = child_edge(cur_id);
+    while let Some(n) = node {
+        let res = tw_filter_node(ctx, state, n)?;
+        if res == 1 {
+            return Ok(tw_set_current(ctx, state, n));
+        }
+        if res == 3 {
+            if let Some(ch) = child_edge(n) {
+                node = Some(ch);
+                continue;
+            }
+        }
+        let mut next = None;
+        let mut scan = Some(n);
+        while let Some(sc) = scan {
+            if let Some(sib) = sib_edge(sc) {
+                next = Some(sib);
+                break;
+            }
+            let parent = doc.borrow().parent_of(sc);
+            if parent.is_none() || parent == Some(root_id) || parent == Some(cur_id) {
+                break;
+            }
+            scan = parent;
+        }
+        node = next;
+    }
+    Ok(JsVal::Null)
+}
+
+fn tw_traverse_siblings(ctx: &mut JsCtx, state: &Rc<RefCell<TreeWalkerState>>, next_dir: bool) -> Result<JsVal, JsErr> {
+    let (doc, root_id, mut node) = {
+        let s = state.borrow();
+        (s.doc.clone(), s.root_id, s.current_id)
+    };
+    if node == root_id {
+        return Ok(JsVal::Null);
+    }
+    let child_edge = |id: NodeId| -> Option<NodeId> {
+        let kids = doc.borrow().children_of(id);
+        if next_dir { kids.first().copied() } else { kids.last().copied() }
+    };
+    let sib_edge = |id: NodeId| -> Option<NodeId> {
+        let db = doc.borrow();
+        if next_dir { db.next_sibling(id) } else { db.prev_sibling(id) }
+    };
+    loop {
+        let mut sibling = sib_edge(node);
+        while let Some(s) = sibling {
+            node = s;
+            let res = tw_filter_node(ctx, state, node)?;
+            if res == 1 {
+                return Ok(tw_set_current(ctx, state, node));
+            }
+            sibling = child_edge(node);
+            if res == 2 || sibling.is_none() {
+                sibling = sib_edge(node);
+            }
+        }
+        let Some(parent) = doc.borrow().parent_of(node) else {
+            return Ok(JsVal::Null);
+        };
+        if parent == root_id {
+            return Ok(JsVal::Null);
+        }
+        if tw_filter_node(ctx, state, parent)? == 1 {
+            return Ok(JsVal::Null);
+        }
+        node = parent;
+    }
+}
+
+fn make_tree_walker(ctx: &mut JsCtx, args: Vec<JsVal>) -> Result<JsVal, JsErr> {
+    let Some(root_val) = args.first().cloned() else {
+        return Err(JsErr::Throw(make_error_obj_with_proto(
+            ctx.protos.error_proto.clone(),
+            "TypeError",
+            "Failed to execute 'createTreeWalker': 1 argument required",
+        )));
+    };
+    let (doc, root_id, is_main) = resolve_dom_doc(ctx, &root_val)?;
+    let what_to_show = args
+        .get(1)
+        .filter(|v| !matches!(v, JsVal::Undef))
+        .map_or(0xFFFF_FFFFu32, js_to_u32);
+    let filter = args
+        .get(2)
+        .filter(|v| !matches!(v, JsVal::Undef))
+        .cloned()
+        .unwrap_or(JsVal::Null);
+    let state = Rc::new(RefCell::new(TreeWalkerState {
+        doc,
+        is_main,
+        root_id,
+        root_val: root_val.clone(),
+        current_id: root_id,
+        current_val: root_val,
+        what_to_show,
+        filter,
+        active: false,
+    }));
+    let tw = make_obj_ctx(ctx);
+    {
+        let mut g = tw.borrow_mut();
+        let s = state.clone();
+        g.getters.insert("root".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            Ok(s.borrow().root_val.clone())
+        }))));
+        let s = state.clone();
+        g.getters.insert("whatToShow".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            Ok(JsVal::Num(s.borrow().what_to_show as f64))
+        }))));
+        let s = state.clone();
+        g.getters.insert("filter".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            Ok(s.borrow().filter.clone())
+        }))));
+        let s = state.clone();
+        g.getters.insert("currentNode".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            Ok(s.borrow().current_val.clone())
+        }))));
+        let s = state.clone();
+        g.setters.insert("currentNode".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
+            let Some(nv) = a.first().cloned() else {
+                return Err(dom_illegal_invocation(c));
+            };
+            let (_, nid, _) = resolve_dom_doc(c, &nv)?;
+            let mut st = s.borrow_mut();
+            st.current_id = nid;
+            st.current_val = nv;
+            Ok(JsVal::Undef)
+        }))));
+        let s = state.clone();
+        g.props.insert("parentNode".into(), nf(move |c, _, _| {
+            let (doc, root_id, mut node) = {
+                let st = s.borrow();
+                (st.doc.clone(), st.root_id, st.current_id)
+            };
+            while node != root_id {
+                let Some(parent) = doc.borrow().parent_of(node) else { break };
+                node = parent;
+                if tw_filter_node(c, &s, node)? == 1 {
+                    return Ok(tw_set_current(c, &s, node));
+                }
+            }
+            Ok(JsVal::Null)
+        }));
+        let s = state.clone();
+        g.props.insert("firstChild".into(), nf(move |c, _, _| tw_traverse_children(c, &s, true)));
+        let s = state.clone();
+        g.props.insert("lastChild".into(), nf(move |c, _, _| tw_traverse_children(c, &s, false)));
+        let s = state.clone();
+        g.props.insert("nextSibling".into(), nf(move |c, _, _| tw_traverse_siblings(c, &s, true)));
+        let s = state.clone();
+        g.props.insert("previousSibling".into(), nf(move |c, _, _| tw_traverse_siblings(c, &s, false)));
+        let s = state.clone();
+        g.props.insert("previousNode".into(), nf(move |c, _, _| {
+            let (doc, root_id, mut node) = {
+                let st = s.borrow();
+                (st.doc.clone(), st.root_id, st.current_id)
+            };
+            while node != root_id {
+                let mut sibling = doc.borrow().prev_sibling(node);
+                while let Some(sib) = sibling {
+                    node = sib;
+                    let mut res = tw_filter_node(c, &s, node)?;
+                    while res != 2 {
+                        let lc = doc.borrow().children_of(node).last().copied();
+                        let Some(child) = lc else { break };
+                        node = child;
+                        res = tw_filter_node(c, &s, node)?;
+                    }
+                    if res == 1 {
+                        return Ok(tw_set_current(c, &s, node));
+                    }
+                    sibling = doc.borrow().prev_sibling(node);
+                }
+                if node == root_id {
+                    return Ok(JsVal::Null);
+                }
+                let Some(parent) = doc.borrow().parent_of(node) else {
+                    return Ok(JsVal::Null);
+                };
+                node = parent;
+                if tw_filter_node(c, &s, node)? == 1 {
+                    return Ok(tw_set_current(c, &s, node));
+                }
+            }
+            Ok(JsVal::Null)
+        }));
+        let s = state;
+        g.props.insert("nextNode".into(), nf(move |c, _, _| {
+            let (doc, root_id, mut node) = {
+                let st = s.borrow();
+                (st.doc.clone(), st.root_id, st.current_id)
+            };
+            let mut res = 1u32;
+            loop {
+                while res != 2 {
+                    let fc = doc.borrow().children_of(node).first().copied();
+                    let Some(child) = fc else { break };
+                    node = child;
+                    res = tw_filter_node(c, &s, node)?;
+                    if res == 1 {
+                        return Ok(tw_set_current(c, &s, node));
+                    }
+                }
+                let mut temp = Some(node);
+                let mut found_sib = None;
+                while let Some(t) = temp {
+                    if t == root_id {
+                        return Ok(JsVal::Null);
+                    }
+                    let (ns, par) = {
+                        let db = doc.borrow();
+                        (db.next_sibling(t), db.parent_of(t))
+                    };
+                    if let Some(s_id) = ns {
+                        found_sib = Some(s_id);
+                        break;
+                    }
+                    temp = par;
+                }
+                let Some(ns) = found_sib else {
+                    return Ok(JsVal::Null);
+                };
+                node = ns;
+                res = tw_filter_node(c, &s, node)?;
+                if res == 1 {
+                    return Ok(tw_set_current(c, &s, node));
+                }
+            }
+        }));
+    }
+    Ok(JsVal::Obj(tw))
+}
+
+fn make_dom_implementation(protos: &Intrinsics) -> JsVal {
+    let imp = JsObject::with_proto(protos.object_proto.clone());
+    {
+        let mut g = imp.borrow_mut();
+        g.props.insert("hasFeature".into(), nf(|_, _, _| Ok(JsVal::Bool(true))));
+        g.props.insert("createHTMLDocument".into(), nf(|c, _, a| {
+            let mut doc = Document::new();
+            let html_id = doc.create_element("html", Vec::new());
+            let head_id = doc.create_element("head", Vec::new());
+            if let Some(title_arg) = a.first().filter(|v| !matches!(v, JsVal::Undef)) {
+                let title_id = doc.create_element("title", Vec::new());
+                let txt = doc.create_text(&title_arg.to_str_val());
+                doc.append_child(title_id, txt);
+                doc.append_child(head_id, title_id);
+            }
+            let body_id = doc.create_element("body", Vec::new());
+            doc.append_child(html_id, head_id);
+            doc.append_child(html_id, body_id);
+            doc.append_child(doc.root, html_id);
+            let root = doc.root;
+            let doc_rc = Rc::new(RefCell::new(doc));
+            Ok(make_extra_doc_obj(doc_rc, root, &c.protos))
+        }));
+    }
+    JsVal::Obj(imp)
+}
+
+fn install_dom_prototypes(protos: &Intrinsics) {
+    // --- Node.prototype ---
+    let np = &protos.node_proto;
+    set_non_enum(np, "appendChild", nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let Some(child_val) = a.first() else { return Ok(JsVal::Undef) };
+        let Some(ch) = resolve_child_for_doc(c, &doc, is_main, child_val) else { return Ok(JsVal::Undef) };
+        let inserted = if is_main { collect_nodes_to_notify(&doc.borrow(), ch) } else { Vec::new() };
+        doc.borrow_mut().append_child(id, ch);
+        if is_main {
+            for nid in inserted { notify_custom_elem_connected(c, nid); }
+        }
+        Ok(wrap_dom_node(c, &doc, ch, is_main))
+    }));
+    set_non_enum(np, "insertBefore", nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let Some(new_val) = a.first() else { return Ok(JsVal::Undef) };
+        let Some(nc) = resolve_child_for_doc(c, &doc, is_main, new_val) else { return Ok(JsVal::Undef) };
+        let ref_n = a.get(1).and_then(|v| resolve_same_doc_node(&doc, is_main, v));
+        let inserted = if is_main { collect_nodes_to_notify(&doc.borrow(), nc) } else { Vec::new() };
+        doc.borrow_mut().insert_before(id, nc, ref_n);
+        if is_main {
+            for nid in inserted { notify_custom_elem_connected(c, nid); }
+        }
+        Ok(wrap_dom_node(c, &doc, nc, is_main))
+    }));
+    set_non_enum(np, "removeChild", nf(|c, this, a| {
+        let (doc, _id, is_main) = resolve_dom_doc(c, &this)?;
+        let Some(child_val) = a.first() else { return Ok(JsVal::Undef) };
+        let Some(ch) = resolve_same_doc_node(&doc, is_main, child_val) else { return Ok(JsVal::Undef) };
+        if is_main { notify_custom_elem_disconnected(c, ch); }
+        doc.borrow_mut().remove_node(ch);
+        Ok(wrap_dom_node(c, &doc, ch, is_main))
+    }));
+    set_non_enum(np, "replaceChild", nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let (Some(new_val), Some(old_val)) = (a.first(), a.get(1)) else { return Ok(JsVal::Undef) };
+        let Some(nc) = resolve_child_for_doc(c, &doc, is_main, new_val) else { return Ok(JsVal::Undef) };
+        let Some(oc) = resolve_same_doc_node(&doc, is_main, old_val) else { return Ok(JsVal::Undef) };
+        let inserted = if is_main { collect_nodes_to_notify(&doc.borrow(), nc) } else { Vec::new() };
+        doc.borrow_mut().replace_child(id, nc, oc);
+        if is_main {
+            notify_custom_elem_disconnected(c, oc);
+            for nid in inserted { notify_custom_elem_connected(c, nid); }
+        }
+        Ok(wrap_dom_node(c, &doc, oc, is_main))
+    }));
+    set_non_enum(np, "cloneNode", nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let deep = a.first().is_some_and(JsVal::is_truthy);
+        let cloned = doc.borrow_mut().clone_node(id, deep);
+        if is_main {
+            upgrade_custom_elem_subtree(c, cloned);
+        }
+        Ok(wrap_dom_node(c, &doc, cloned, is_main))
+    }));
+    set_non_enum(np, "contains", nf(|c, this, a| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let Some(other_val) = a.first() else { return Ok(JsVal::Bool(false)) };
+        let Ok((other_doc, other_id, _)) = resolve_dom_doc(c, other_val) else {
+            return Ok(JsVal::Bool(false));
+        };
+        if !Rc::ptr_eq(&doc, &other_doc) {
+            return Ok(JsVal::Bool(false));
+        }
+        let hit = is_node_descendant_or_self(&doc.borrow(), id, other_id);
+        Ok(JsVal::Bool(hit))
+    }));
+    set_non_enum(np, "hasChildNodes", nf(|c, this, _| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let has = !doc.borrow().children_of(id).is_empty();
+        Ok(JsVal::Bool(has))
+    }));
+    set_non_enum(np, "normalize", nf(|c, this, _| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        normalize_node_tree(&mut doc.borrow_mut(), id);
+        Ok(JsVal::Undef)
+    }));
+    set_non_enum(np, "isSameNode", nf(|c, this, a| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let Some(other_val) = a.first() else { return Ok(JsVal::Bool(false)) };
+        let Ok((other_doc, other_id, _)) = resolve_dom_doc(c, other_val) else {
+            return Ok(JsVal::Bool(false));
+        };
+        Ok(JsVal::Bool(Rc::ptr_eq(&doc, &other_doc) && id == other_id))
+    }));
+    set_non_enum(np, "isEqualNode", nf(|c, this, a| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let Some(other_val) = a.first() else { return Ok(JsVal::Bool(false)) };
+        let Ok((other_doc, other_id, _)) = resolve_dom_doc(c, other_val) else {
+            return Ok(JsVal::Bool(false));
+        };
+        let same = if Rc::ptr_eq(&doc, &other_doc) {
+            if id == other_id {
+                true
+            } else {
+                let db = doc.borrow();
+                db.outer_html(id) == db.outer_html(other_id)
+            }
+        } else {
+            doc.borrow().outer_html(id) == other_doc.borrow().outer_html(other_id)
+        };
+        Ok(JsVal::Bool(same))
+    }));
+    set_non_enum(np, "getRootNode", nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let composed = match a.first() {
+            Some(v @ (JsVal::Obj(_) | JsVal::Proxy(_))) => get_prop(c, v, "composed")?.is_truthy(),
+            _ => false,
+        };
+        let (cur, is_doc_root) = {
+            let db = doc.borrow();
+            let mut cur = id;
+            let mut guard = 0usize;
+            while guard < 512 {
+                guard += 1;
+                if composed {
+                    if let Some(NodeKind::ShadowRoot { host, .. }) = db.nodes.get(cur.0).map(|n| &n.kind) {
+                        cur = *host;
+                        continue;
+                    }
+                }
+                match db.parent_of(cur) {
+                    Some(p) => cur = p,
+                    None => break,
+                }
+            }
+            (cur, cur == db.root)
+        };
+        if is_doc_root {
+            if is_main {
+                Ok(c.global.borrow().get("document").unwrap_or(JsVal::Node(cur)))
+            } else {
+                Ok(make_extra_doc_obj(doc, cur, &c.protos))
+            }
+        } else {
+            Ok(wrap_dom_node(c, &doc, cur, is_main))
+        }
+    }));
+
+    set_dom_accessor(np, "parentNode", |c, this, _| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let p = doc.borrow().parent_of(id);
+        Ok(p.map(|pid| wrap_dom_node(c, &doc, pid, is_main)).unwrap_or(JsVal::Null))
+    }, None);
+    set_dom_accessor(np, "parentElement", |c, this, _| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let p = {
+            let db = doc.borrow();
+            match db.parent_of(id) {
+                Some(pid) if matches!(db.nodes.get(pid.0).map(|n| &n.kind), Some(NodeKind::Element(_))) => Some(pid),
+                _ => None,
+            }
+        };
+        Ok(p.map(|pid| wrap_dom_node(c, &doc, pid, is_main)).unwrap_or(JsVal::Null))
+    }, None);
+    set_dom_accessor(np, "childNodes", |c, this, _| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let kids = doc.borrow().children_of(id);
+        Ok(js_arr(kids.into_iter().map(|cid| wrap_dom_node(c, &doc, cid, is_main)).collect()))
+    }, None);
+    set_dom_accessor(np, "firstChild", |c, this, _| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let f = doc.borrow().children_of(id).first().copied();
+        Ok(f.map(|cid| wrap_dom_node(c, &doc, cid, is_main)).unwrap_or(JsVal::Null))
+    }, None);
+    set_dom_accessor(np, "lastChild", |c, this, _| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let l = doc.borrow().children_of(id).last().copied();
+        Ok(l.map(|cid| wrap_dom_node(c, &doc, cid, is_main)).unwrap_or(JsVal::Null))
+    }, None);
+    set_dom_accessor(np, "nextSibling", |c, this, _| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let n = doc.borrow().next_sibling(id);
+        Ok(n.map(|cid| wrap_dom_node(c, &doc, cid, is_main)).unwrap_or(JsVal::Null))
+    }, None);
+    set_dom_accessor(np, "previousSibling", |c, this, _| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let p = doc.borrow().prev_sibling(id);
+        Ok(p.map(|cid| wrap_dom_node(c, &doc, cid, is_main)).unwrap_or(JsVal::Null))
+    }, None);
+    set_dom_accessor(np, "nodeType", |c, this, _| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let nt = doc.borrow().nodes.get(id.0).map(|n| match &n.kind {
+            NodeKind::Document => 9,
+            NodeKind::Fragment | NodeKind::ShadowRoot { .. } => 11,
+            NodeKind::Element(_) => 1,
+            NodeKind::Text(_) => 3,
+            NodeKind::Comment(_) => 8,
+        }).unwrap_or(0);
+        Ok(JsVal::Num(nt as f64))
+    }, None);
+    set_dom_accessor(np, "nodeName", |c, this, _| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let nn = doc.borrow().nodes.get(id.0).map(|n| match &n.kind {
+            NodeKind::Document => "#document".to_string(),
+            NodeKind::Fragment | NodeKind::ShadowRoot { .. } => "#document-fragment".to_string(),
+            NodeKind::Element(e) => e.tag.to_ascii_uppercase(),
+            NodeKind::Text(_) => "#text".to_string(),
+            NodeKind::Comment(_) => "#comment".to_string(),
+        }).unwrap_or_default();
+        Ok(JsVal::Str(nn))
+    }, None);
+    set_dom_accessor(
+        np,
+        "nodeValue",
+        |c, this, _| {
+            let (doc, id, _) = resolve_dom_doc(c, &this)?;
+            let v = doc.borrow().nodes.get(id.0).and_then(|n| match &n.kind {
+                NodeKind::Text(t) | NodeKind::Comment(t) => Some(JsVal::Str(t.clone())),
+                _ => None,
+            }).unwrap_or(JsVal::Null);
+            Ok(v)
+        },
+        Some(Rc::new(JsFunc::Native(Rc::new(|c, this, a| {
+            let (doc, id, _) = resolve_dom_doc(c, &this)?;
+            let val = a.first().filter(|v| !matches!(v, JsVal::Null | JsVal::Undef)).map(JsVal::to_str_val).unwrap_or_default();
+            doc.borrow_mut().set_text_data(id, &val);
+            Ok(JsVal::Undef)
+        })))),
+    );
+    set_dom_accessor(
+        np,
+        "textContent",
+        |c, this, _| {
+            let (doc, id, _) = resolve_dom_doc(c, &this)?;
+            let tc = doc.borrow().text_content(id);
+            Ok(JsVal::Str(tc))
+        },
+        Some(Rc::new(JsFunc::Native(Rc::new(|c, this, a| {
+            let (doc, id, _) = resolve_dom_doc(c, &this)?;
+            let s = a.first().filter(|v| !matches!(v, JsVal::Null | JsVal::Undef)).map(JsVal::to_str_val).unwrap_or_default();
+            let is_leaf = doc.borrow().nodes.get(id.0).is_some_and(|n| matches!(n.kind, NodeKind::Text(_) | NodeKind::Comment(_)));
+            if is_leaf {
+                doc.borrow_mut().set_text_data(id, &s);
+            } else {
+                doc.borrow_mut().set_text_content(id, &s);
+            }
+            Ok(JsVal::Undef)
+        })))),
+    );
+    set_dom_accessor(np, "ownerDocument", |c, this, _| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let is_doc_node = doc.borrow().nodes.get(id.0).is_some_and(|n| matches!(n.kind, NodeKind::Document));
+        if is_doc_node {
+            return Ok(JsVal::Null);
+        }
+        if is_main {
+            Ok(c.global.borrow().get("document").unwrap_or(JsVal::Null))
+        } else {
+            let root = doc.borrow().root;
+            Ok(make_extra_doc_obj(doc, root, &c.protos))
+        }
+    }, None);
+    set_dom_accessor(np, "isConnected", |c, this, _| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let conn = is_node_connected(&doc.borrow(), id);
+        Ok(JsVal::Bool(conn))
+    }, None);
+
+    // --- Element.prototype ---
+    let ep = &protos.element_proto;
+    let matches_fn = nf(|c, this, a| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let sel = a.first().map(JsVal::to_str_val).unwrap_or_default();
+        let m = doc.borrow().matches_selector(id, &sel);
+        Ok(JsVal::Bool(m))
+    });
+    set_non_enum(ep, "matches", matches_fn.clone());
+    set_non_enum(ep, "webkitMatchesSelector", matches_fn);
+    set_non_enum(ep, "closest", nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let sel = a.first().map(JsVal::to_str_val).unwrap_or_default();
+        let hit = {
+            let db = doc.borrow();
+            let mut cur = Some(id);
+            let mut found = None;
+            while let Some(n) = cur {
+                if db.matches_selector(n, &sel) {
+                    found = Some(n);
+                    break;
+                }
+                cur = db.parent_of(n);
+            }
+            found
+        };
+        Ok(hit.map(|n| wrap_dom_node(c, &doc, n, is_main)).unwrap_or(JsVal::Null))
+    }));
+    let qs_fn = nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let sel = a.first().map(JsVal::to_str_val).unwrap_or_default();
+        let hit = doc.borrow().query_selector(id, &sel);
+        Ok(hit.map(|n| wrap_dom_node(c, &doc, n, is_main)).unwrap_or(JsVal::Null))
+    });
+    let qsa_fn = nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let sel = a.first().map(JsVal::to_str_val).unwrap_or_default();
+        let list = doc.borrow().query_selector_all(id, &sel);
+        Ok(js_arr(list.into_iter().map(|n| wrap_dom_node(c, &doc, n, is_main)).collect()))
+    });
+    let get_by_tag_fn = nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let tag = a.first().map(JsVal::to_str_val).unwrap_or_default();
+        let list = doc.borrow().get_elements_by_tag_name(id, &tag);
+        Ok(js_arr(list.into_iter().map(|n| wrap_dom_node(c, &doc, n, is_main)).collect()))
+    });
+    let get_by_cls_fn = nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let cls = a.first().map(JsVal::to_str_val).unwrap_or_default();
+        let list = doc.borrow().get_elements_by_class_name(id, &cls);
+        Ok(js_arr(list.into_iter().map(|n| wrap_dom_node(c, &doc, n, is_main)).collect()))
+    });
+    let append_fn = nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        for arg in a {
+            let child = match resolve_child_for_doc(c, &doc, is_main, &arg) {
+                Some(nid) => nid,
+                None => doc.borrow_mut().create_text(&arg.to_str_val()),
+            };
+            let inserted = if is_main { collect_nodes_to_notify(&doc.borrow(), child) } else { Vec::new() };
+            doc.borrow_mut().append_child(id, child);
+            if is_main {
+                for nid in inserted { notify_custom_elem_connected(c, nid); }
+            }
+        }
+        Ok(JsVal::Undef)
+    });
+    let prepend_fn = nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let first = doc.borrow().children_of(id).first().copied();
+        for arg in a {
+            let child = match resolve_child_for_doc(c, &doc, is_main, &arg) {
+                Some(nid) => nid,
+                None => doc.borrow_mut().create_text(&arg.to_str_val()),
+            };
+            let inserted = if is_main { collect_nodes_to_notify(&doc.borrow(), child) } else { Vec::new() };
+            doc.borrow_mut().insert_before(id, child, first);
+            if is_main {
+                for nid in inserted { notify_custom_elem_connected(c, nid); }
+            }
+        }
+        Ok(JsVal::Undef)
+    });
+    let replace_children_fn = nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        if is_main {
+            let old = doc.borrow().children_of(id);
+            for ch in old { notify_custom_elem_disconnected(c, ch); }
+        }
+        doc.borrow_mut().clear_children(id);
+        for arg in a {
+            let child = match resolve_child_for_doc(c, &doc, is_main, &arg) {
+                Some(nid) => nid,
+                None => doc.borrow_mut().create_text(&arg.to_str_val()),
+            };
+            let inserted = if is_main { collect_nodes_to_notify(&doc.borrow(), child) } else { Vec::new() };
+            doc.borrow_mut().append_child(id, child);
+            if is_main {
+                for nid in inserted { notify_custom_elem_connected(c, nid); }
+            }
+        }
+        Ok(JsVal::Undef)
+    });
+
+    set_non_enum(ep, "querySelector", qs_fn.clone());
+    set_non_enum(ep, "querySelectorAll", qsa_fn.clone());
+    set_non_enum(ep, "getElementsByTagName", get_by_tag_fn.clone());
+    set_non_enum(ep, "getElementsByClassName", get_by_cls_fn.clone());
+    set_non_enum(ep, "getAttribute", nf(|c, this, a| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let k = a.first().map(JsVal::to_str_val).unwrap_or_default();
+        let v = doc.borrow().get_attr(id, &k).map(|s| JsVal::Str(s.into())).unwrap_or(JsVal::Null);
+        Ok(v)
+    }));
+    set_non_enum(ep, "setAttribute", nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        if let (Some(k), Some(v)) = (a.first(), a.get(1)) {
+            let ks = k.to_str_val();
+            let vs = v.to_str_val();
+            let old = doc.borrow().get_attr(id, &ks).map(String::from);
+            doc.borrow_mut().set_attr(id, &ks, &vs);
+            if is_main {
+                notify_custom_elem_attr_changed(c, id, &ks, old, Some(vs));
+            }
+        }
+        Ok(JsVal::Undef)
+    }));
+    set_non_enum(ep, "removeAttribute", nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        if let Some(k) = a.first() {
+            let ks = k.to_str_val();
+            let old = doc.borrow().get_attr(id, &ks).map(String::from);
+            doc.borrow_mut().remove_attr(id, &ks);
+            if is_main && old.is_some() {
+                notify_custom_elem_attr_changed(c, id, &ks, old, None);
+            }
+        }
+        Ok(JsVal::Undef)
+    }));
+    set_non_enum(ep, "hasAttribute", nf(|c, this, a| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let k = a.first().map(JsVal::to_str_val).unwrap_or_default();
+        let has = doc.borrow().get_attr(id, &k).is_some();
+        Ok(JsVal::Bool(has))
+    }));
+    set_non_enum(ep, "hasAttributes", nf(|c, this, _| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let has = doc.borrow().elem(id).is_some_and(|e| !e.attrs.is_empty());
+        Ok(JsVal::Bool(has))
+    }));
+    set_non_enum(ep, "toggleAttribute", nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let Some(name) = a.first().map(JsVal::to_str_val) else { return Ok(JsVal::Bool(false)) };
+        let old = doc.borrow().get_attr(id, &name).map(String::from);
+        let has = old.is_some();
+        let target = match a.get(1).filter(|v| !matches!(v, JsVal::Undef)) {
+            Some(f) => f.is_truthy(),
+            None => !has,
+        };
+        if target {
+            if !has {
+                doc.borrow_mut().set_attr(id, &name, "");
+                if is_main { notify_custom_elem_attr_changed(c, id, &name, None, Some(String::new())); }
+            }
+        } else if has {
+            doc.borrow_mut().remove_attr(id, &name);
+            if is_main { notify_custom_elem_attr_changed(c, id, &name, old, None); }
+        }
+        Ok(JsVal::Bool(target))
+    }));
+    set_non_enum(ep, "getAttributeNames", nf(|c, this, _| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let names = doc.borrow().elem(id)
+            .map(|e| e.attrs.iter().map(|(k, _)| JsVal::Str(k.clone())).collect())
+            .unwrap_or_default();
+        Ok(js_arr(names))
+    }));
+    set_non_enum(ep, "attachShadow", nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let mode = match a.first() {
+            Some(v @ (JsVal::Obj(_) | JsVal::Proxy(_))) => get_prop(c, v, "mode")?.to_str_val(),
+            _ => return Err(JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "TypeError",
+                "attachShadow requires an init dictionary",
+            ))),
+        };
+        let open = mode == "open";
+        let attached = doc.borrow_mut().attach_shadow(id, open);
+        match attached {
+            Some(sr_id) => Ok(wrap_dom_node(c, &doc, sr_id, is_main)),
+            None => Err(JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "NotSupportedError",
+                "Shadow root cannot be attached",
+            ))),
+        }
+    }));
+    set_non_enum(ep, "append", append_fn.clone());
+    set_non_enum(ep, "prepend", prepend_fn.clone());
+    set_non_enum(ep, "replaceChildren", replace_children_fn.clone());
+    set_non_enum(ep, "remove", nf(|c, this, _| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        if is_main { notify_custom_elem_disconnected(c, id); }
+        doc.borrow_mut().remove_node(id);
+        Ok(JsVal::Undef)
+    }));
+    set_non_enum(ep, "before", nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let Some(parent) = doc.borrow().parent_of(id) else { return Ok(JsVal::Undef) };
+        for arg in a {
+            let child = match resolve_child_for_doc(c, &doc, is_main, &arg) {
+                Some(nid) => nid,
+                None => doc.borrow_mut().create_text(&arg.to_str_val()),
+            };
+            let inserted = if is_main { collect_nodes_to_notify(&doc.borrow(), child) } else { Vec::new() };
+            doc.borrow_mut().insert_before(parent, child, Some(id));
+            if is_main {
+                for nid in inserted { notify_custom_elem_connected(c, nid); }
+            }
+        }
+        Ok(JsVal::Undef)
+    }));
+    set_non_enum(ep, "after", nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let (parent, next) = {
+            let db = doc.borrow();
+            let Some(p) = db.parent_of(id) else { return Ok(JsVal::Undef) };
+            (p, db.next_sibling(id))
+        };
+        for arg in a {
+            let child = match resolve_child_for_doc(c, &doc, is_main, &arg) {
+                Some(nid) => nid,
+                None => doc.borrow_mut().create_text(&arg.to_str_val()),
+            };
+            let inserted = if is_main { collect_nodes_to_notify(&doc.borrow(), child) } else { Vec::new() };
+            doc.borrow_mut().insert_before(parent, child, next);
+            if is_main {
+                for nid in inserted { notify_custom_elem_connected(c, nid); }
+            }
+        }
+        Ok(JsVal::Undef)
+    }));
+    set_non_enum(ep, "replaceWith", nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let Some(parent) = doc.borrow().parent_of(id) else { return Ok(JsVal::Undef) };
+        for arg in a {
+            let child = match resolve_child_for_doc(c, &doc, is_main, &arg) {
+                Some(nid) => nid,
+                None => doc.borrow_mut().create_text(&arg.to_str_val()),
+            };
+            let inserted = if is_main { collect_nodes_to_notify(&doc.borrow(), child) } else { Vec::new() };
+            doc.borrow_mut().insert_before(parent, child, Some(id));
+            if is_main {
+                for nid in inserted { notify_custom_elem_connected(c, nid); }
+            }
+        }
+        if is_main { notify_custom_elem_disconnected(c, id); }
+        doc.borrow_mut().remove_node(id);
+        Ok(JsVal::Undef)
+    }));
+    set_non_enum(ep, "insertAdjacentHTML", nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let pos = a.first().map(JsVal::to_str_val).unwrap_or_default().to_ascii_lowercase();
+        let markup = a.get(1).map(JsVal::to_str_val).unwrap_or_default();
+        let ctx_node = match pos.as_str() {
+            "beforebegin" | "afterend" => match doc.borrow().parent_of(id) {
+                Some(p) => p,
+                None => return Ok(JsVal::Undef),
+            },
+            "afterbegin" | "beforeend" => id,
+            _ => {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "SyntaxError",
+                    "Invalid position in insertAdjacentHTML",
+                )));
+            }
+        };
+        let (ctx_tag, ctx_ns) = fragment_context_for_node(&doc.borrow(), ctx_node);
+        let nodes = {
+            let mut db = doc.borrow_mut();
+            import_parsed_fragment(&mut db, &markup, &ctx_tag, ctx_ns.as_deref())
+        };
+        match pos.as_str() {
+            "beforebegin" => {
+                let parent = doc.borrow().parent_of(id);
+                if let Some(parent) = parent {
+                    for n in nodes {
+                        doc.borrow_mut().insert_before(parent, n, Some(id));
+                        if is_main { notify_custom_elem_connected(c, n); }
+                    }
+                }
+            }
+            "afterbegin" => {
+                let first = doc.borrow().children_of(id).first().copied();
+                for n in nodes {
+                    doc.borrow_mut().insert_before(id, n, first);
+                    if is_main { notify_custom_elem_connected(c, n); }
+                }
+            }
+            "beforeend" => {
+                for n in nodes {
+                    doc.borrow_mut().append_child(id, n);
+                    if is_main { notify_custom_elem_connected(c, n); }
+                }
+            }
+            "afterend" => {
+                let parent_next = {
+                    let db = doc.borrow();
+                    db.parent_of(id).map(|p| (p, db.next_sibling(id)))
+                };
+                if let Some((parent, next)) = parent_next {
+                    for n in nodes {
+                        doc.borrow_mut().insert_before(parent, n, next);
+                        if is_main { notify_custom_elem_connected(c, n); }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(JsVal::Undef)
+    }));
+    set_non_enum(ep, "insertAdjacentElement", nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let pos = a.first().map(JsVal::to_str_val).unwrap_or_default().to_ascii_lowercase();
+        let Some(el_val) = a.get(1) else {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "TypeError",
+                "Failed to execute 'insertAdjacentElement': parameter 2 is not of type 'Element'",
+            )));
+        };
+        let Some(el_id) = resolve_child_for_doc(c, &doc, is_main, el_val) else {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "TypeError",
+                "Failed to execute 'insertAdjacentElement': parameter 2 is not of type 'Element'",
+            )));
+        };
+        let inserted = if is_main { collect_nodes_to_notify(&doc.borrow(), el_id) } else { Vec::new() };
+        match pos.as_str() {
+            "beforebegin" => {
+                let Some(parent) = doc.borrow().parent_of(id) else { return Ok(JsVal::Null) };
+                doc.borrow_mut().insert_before(parent, el_id, Some(id));
+            }
+            "afterbegin" => {
+                let first = doc.borrow().children_of(id).first().copied();
+                doc.borrow_mut().insert_before(id, el_id, first);
+            }
+            "beforeend" => {
+                doc.borrow_mut().append_child(id, el_id);
+            }
+            "afterend" => {
+                let Some(parent) = doc.borrow().parent_of(id) else { return Ok(JsVal::Null) };
+                let next = doc.borrow().next_sibling(id);
+                doc.borrow_mut().insert_before(parent, el_id, next);
+            }
+            _ => {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "SyntaxError",
+                    "Invalid position in insertAdjacentElement",
+                )));
+            }
+        }
+        if is_main {
+            for nid in inserted { notify_custom_elem_connected(c, nid); }
+        }
+        Ok(wrap_dom_node(c, &doc, el_id, is_main))
+    }));
+    set_non_enum(ep, "insertAdjacentText", nf(|c, this, a| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let pos = a.first().map(JsVal::to_str_val).unwrap_or_default().to_ascii_lowercase();
+        let text = a.get(1).map(JsVal::to_str_val).unwrap_or_default();
+        let tn = doc.borrow_mut().create_text(&text);
+        match pos.as_str() {
+            "beforebegin" => {
+                let parent = doc.borrow().parent_of(id);
+                if let Some(parent) = parent {
+                    doc.borrow_mut().insert_before(parent, tn, Some(id));
+                }
+            }
+            "afterbegin" => {
+                let first = doc.borrow().children_of(id).first().copied();
+                doc.borrow_mut().insert_before(id, tn, first);
+            }
+            "beforeend" => {
+                doc.borrow_mut().append_child(id, tn);
+            }
+            "afterend" => {
+                let parent_next = {
+                    let db = doc.borrow();
+                    db.parent_of(id).map(|p| (p, db.next_sibling(id)))
+                };
+                if let Some((parent, next)) = parent_next {
+                    doc.borrow_mut().insert_before(parent, tn, next);
+                }
+            }
+            _ => {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "SyntaxError",
+                    "Invalid position in insertAdjacentText",
+                )));
+            }
+        }
+        Ok(JsVal::Undef)
+    }));
+    set_non_enum(ep, "getBoundingClientRect", nf(|c, this, _| {
+        let (_doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let (x, y, w, h) = if is_main {
+            c.layout_bridge.as_ref().map(|b_rc| {
+                let b = b_rc.borrow();
+                if let Some(&(sx, sy, sw, sh)) = b.screen_rects.get(&id) {
+                    (sx as f64, sy as f64, sw as f64, sh as f64)
+                } else {
+                    b.node_rects.get(&id).map_or((0.0, 0.0, 0.0, 0.0), |r| {
+                        ((r.x - b.scroll_x) as f64, (r.y - b.scroll_y) as f64, r.w as f64, r.h as f64)
+                    })
+                }
+            }).unwrap_or((0.0, 0.0, 0.0, 0.0))
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
+        Ok(make_dom_rect(&c.protos.object_proto, x, y, w, h))
+    }));
+    set_non_enum(ep, "getClientRects", nf(|c, this, _| {
+        let (_doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        if !is_main {
+            return Ok(js_arr_empty());
+        }
+        let rect_opt = c.layout_bridge.as_ref().and_then(|b_rc| {
+            let b = b_rc.borrow();
+            if let Some(&(sx, sy, sw, sh)) = b.screen_rects.get(&id) {
+                Some((sx as f64, sy as f64, sw as f64, sh as f64))
+            } else {
+                b.node_rects.get(&id).map(|r| {
+                    ((r.x - b.scroll_x) as f64, (r.y - b.scroll_y) as f64, r.w as f64, r.h as f64)
+                })
+            }
+        });
+        match rect_opt {
+            Some((x, y, w, h)) if w > 0.0 || h > 0.0 => Ok(js_arr(vec![make_dom_rect(&c.protos.object_proto, x, y, w, h)])),
+            _ => Ok(js_arr_empty()),
+        }
+    }));
+
+    let install_parent_node_accessors = |proto: &Rc<RefCell<JsObject>>| {
+        set_dom_accessor(proto, "children", |c, this, _| {
+            let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+            let list = doc.borrow().element_children_of(id);
+            Ok(js_arr(list.into_iter().map(|n| wrap_dom_node(c, &doc, n, is_main)).collect()))
+        }, None);
+        set_dom_accessor(proto, "firstElementChild", |c, this, _| {
+            let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+            let hit = doc.borrow().element_children_of(id).first().copied();
+            Ok(hit.map(|n| wrap_dom_node(c, &doc, n, is_main)).unwrap_or(JsVal::Null))
+        }, None);
+        set_dom_accessor(proto, "lastElementChild", |c, this, _| {
+            let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+            let hit = doc.borrow().element_children_of(id).last().copied();
+            Ok(hit.map(|n| wrap_dom_node(c, &doc, n, is_main)).unwrap_or(JsVal::Null))
+        }, None);
+        set_dom_accessor(proto, "childElementCount", |c, this, _| {
+            let (doc, id, _) = resolve_dom_doc(c, &this)?;
+            let cnt = doc.borrow().element_children_of(id).len() as f64;
+            Ok(JsVal::Num(cnt))
+        }, None);
+    };
+    install_parent_node_accessors(ep);
+
+    set_dom_accessor(ep, "nextElementSibling", |c, this, _| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let hit = doc.borrow().next_element_sibling(id);
+        Ok(hit.map(|n| wrap_dom_node(c, &doc, n, is_main)).unwrap_or(JsVal::Null))
+    }, None);
+    set_dom_accessor(ep, "previousElementSibling", |c, this, _| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let hit = doc.borrow().prev_element_sibling(id);
+        Ok(hit.map(|n| wrap_dom_node(c, &doc, n, is_main)).unwrap_or(JsVal::Null))
+    }, None);
+    set_dom_accessor(
+        ep,
+        "id",
+        |c, this, _| {
+            let (doc, id, _) = resolve_dom_doc(c, &this)?;
+            let v = doc.borrow().get_attr(id, "id").unwrap_or("").into();
+            Ok(JsVal::Str(v))
+        },
+        Some(Rc::new(JsFunc::Native(Rc::new(|c, this, a| {
+            let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+            let vs = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            let old = doc.borrow().get_attr(id, "id").map(String::from);
+            doc.borrow_mut().set_attr(id, "id", &vs);
+            if is_main { notify_custom_elem_attr_changed(c, id, "id", old, Some(vs)); }
+            Ok(JsVal::Undef)
+        })))),
+    );
+    set_dom_accessor(
+        ep,
+        "className",
+        |c, this, _| {
+            let (doc, id, _) = resolve_dom_doc(c, &this)?;
+            let v = doc.borrow().get_attr(id, "class").unwrap_or("").into();
+            Ok(JsVal::Str(v))
+        },
+        Some(Rc::new(JsFunc::Native(Rc::new(|c, this, a| {
+            let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+            let vs = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            let old = doc.borrow().get_attr(id, "class").map(String::from);
+            doc.borrow_mut().set_attr(id, "class", &vs);
+            if is_main { notify_custom_elem_attr_changed(c, id, "class", old, Some(vs)); }
+            Ok(JsVal::Undef)
+        })))),
+    );
+    set_dom_accessor(ep, "classList", |c, this, _| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        Ok(make_class_list_obj(c, doc, id))
+    }, None);
+    set_dom_accessor(ep, "tagName", |c, this, _| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let v = doc.borrow().elem(id).map(|e| e.tag.to_ascii_uppercase()).unwrap_or_default();
+        Ok(JsVal::Str(v))
+    }, None);
+    set_dom_accessor(ep, "localName", |c, this, _| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let v = doc.borrow().elem(id).map(|e| e.tag.clone()).unwrap_or_default();
+        Ok(JsVal::Str(v))
+    }, None);
+    set_dom_accessor(
+        ep,
+        "innerHTML",
+        |c, this, _| {
+            let (doc, id, _) = resolve_dom_doc(c, &this)?;
+            let db = doc.borrow();
+            let target = if db.elem(id).is_some_and(|e| e.tag == "template") {
+                db.template_contents.get(&id).copied().unwrap_or(id)
+            } else {
+                id
+            };
+            Ok(JsVal::Str(db.inner_html(target)))
+        },
+        Some(Rc::new(JsFunc::Native(Rc::new(|c, this, a| {
+            let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+            let html = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            let is_tpl = doc.borrow().elem(id).is_some_and(|e| e.tag == "template");
+            let target = if is_tpl {
+                doc.borrow_mut().template_content_id(id)
+            } else {
+                id
+            };
+            doc.borrow_mut().set_inner_html(target, &html);
+            if is_main {
+                let kids = doc.borrow().children_of(target);
+                for ch in kids { notify_custom_elem_connected(c, ch); }
+            }
+            Ok(JsVal::Undef)
+        })))),
+    );
+    set_dom_accessor(
+        ep,
+        "outerHTML",
+        |c, this, _| {
+            let (doc, id, _) = resolve_dom_doc(c, &this)?;
+            let oh = doc.borrow().outer_html(id);
+            Ok(JsVal::Str(oh))
+        },
+        Some(Rc::new(JsFunc::Native(Rc::new(|c, this, a| {
+            let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+            let markup = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            dom_set_outer_html(c, &doc, id, is_main, &markup);
+            Ok(JsVal::Undef)
+        })))),
+    );
+    set_dom_accessor(
+        ep,
+        "slot",
+        |c, this, _| {
+            let (doc, id, _) = resolve_dom_doc(c, &this)?;
+            let v = doc.borrow().get_attr(id, "slot").unwrap_or("").into();
+            Ok(JsVal::Str(v))
+        },
+        Some(Rc::new(JsFunc::Native(Rc::new(|c, this, a| {
+            let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+            let vs = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            let old = doc.borrow().get_attr(id, "slot").map(String::from);
+            doc.borrow_mut().set_attr(id, "slot", &vs);
+            if is_main { notify_custom_elem_attr_changed(c, id, "slot", old, Some(vs)); }
+            Ok(JsVal::Undef)
+        })))),
+    );
+    set_dom_accessor(ep, "shadowRoot", |c, this, _| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let sr = match doc.borrow().shadow_root_of(id) {
+            Some((sr_id, true)) => Some(sr_id),
+            _ => None,
+        };
+        Ok(sr.map(|sid| wrap_dom_node(c, &doc, sid, is_main)).unwrap_or(JsVal::Null))
+    }, None);
+    set_dom_accessor(ep, "attributes", |c, this, _| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        Ok(make_named_node_map(c, &doc, id, is_main))
+    }, None);
+
+    // --- HTMLElement.prototype ---
+    let hp = &protos.html_element_proto;
+    set_non_enum(hp, "focus", nf(|c, this, _| {
+        let (_doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        if is_main {
+            if let Some(b) = &c.layout_bridge { b.borrow_mut().focused_node = Some(id); }
+            c.out_actions.push(OutAction::Focus(Some(id)));
+        }
+        Ok(JsVal::Undef)
+    }));
+    set_non_enum(hp, "blur", nf(|c, this, _| {
+        let (_doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        if is_main {
+            if let Some(b) = &c.layout_bridge {
+                let mut br = b.borrow_mut();
+                if br.focused_node == Some(id) { br.focused_node = None; }
+            }
+            c.out_actions.push(OutAction::Focus(None));
+        }
+        Ok(JsVal::Undef)
+    }));
+    set_non_enum(hp, "click", nf(|c, this, _| {
+        let (_doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        if is_main {
+            let ts = c.start_instant.elapsed().as_secs_f64() * 1000.0;
+            let ev = JsObject::with_proto(c.protos.mouse_event_proto.clone());
+            {
+                let mut evp = ev.borrow_mut();
+                evp.props.insert("type".into(), JsVal::Str("click".into()));
+                evp.props.insert("bubbles".into(), JsVal::Bool(true));
+                evp.props.insert("cancelable".into(), JsVal::Bool(true));
+                evp.props.insert("composed".into(), JsVal::Bool(true));
+                evp.props.insert("isTrusted".into(), JsVal::Bool(false));
+                evp.props.insert("timeStamp".into(), JsVal::Num(ts));
+            }
+            dispatch_node_event_obj(c, id, &ev);
+        }
+        Ok(JsVal::Undef)
+    }));
+    set_dom_accessor(
+        hp,
+        "hidden",
+        |c, this, _| {
+            let (doc, id, _) = resolve_dom_doc(c, &this)?;
+            let hid = doc.borrow().get_attr(id, "hidden").is_some();
+            Ok(JsVal::Bool(hid))
+        },
+        Some(Rc::new(JsFunc::Native(Rc::new(|c, this, a| {
+            let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+            let on = a.first().is_some_and(JsVal::is_truthy);
+            let old = doc.borrow().get_attr(id, "hidden").map(String::from);
+            if on {
+                doc.borrow_mut().set_attr(id, "hidden", "");
+                if is_main { notify_custom_elem_attr_changed(c, id, "hidden", old, Some(String::new())); }
+            } else {
+                doc.borrow_mut().remove_attr(id, "hidden");
+                if is_main && old.is_some() { notify_custom_elem_attr_changed(c, id, "hidden", old, None); }
+            }
+            Ok(JsVal::Undef)
+        })))),
+    );
+    set_dom_accessor(
+        hp,
+        "tabIndex",
+        |c, this, _| {
+            let (doc, id, _) = resolve_dom_doc(c, &this)?;
+            let db = doc.borrow();
+            if let Some(raw) = db.get_attr(id, "tabindex") {
+                if let Ok(n) = raw.trim().parse::<i32>() {
+                    return Ok(JsVal::Num(n as f64));
+                }
+            }
+            let focusable = db.elem(id).is_some_and(|e| {
+                matches!(e.tag.as_str(), "button" | "input" | "select" | "textarea" | "iframe")
+                    || (e.tag == "a" && e.get_attr("href").is_some())
+            });
+            Ok(JsVal::Num(if focusable { 0.0 } else { -1.0 }))
+        },
+        Some(Rc::new(JsFunc::Native(Rc::new(|c, this, a| {
+            let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+            let n = a.first().map_or(0.0, JsVal::to_num);
+            let v = if n.is_finite() { n.trunc() as i32 } else { 0 };
+            let vs = v.to_string();
+            let old = doc.borrow().get_attr(id, "tabindex").map(String::from);
+            doc.borrow_mut().set_attr(id, "tabindex", &vs);
+            if is_main { notify_custom_elem_attr_changed(c, id, "tabindex", old, Some(vs)); }
+            Ok(JsVal::Undef)
+        })))),
+    );
+    set_dom_accessor(hp, "style", |c, this, _| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        Ok(make_node_style_obj(c, &doc, id, is_main))
+    }, None);
+    set_dom_accessor(
+        hp,
+        "innerText",
+        |c, this, _| {
+            let (doc, id, _) = resolve_dom_doc(c, &this)?;
+            let tc = doc.borrow().text_content(id);
+            Ok(JsVal::Str(tc))
+        },
+        Some(Rc::new(JsFunc::Native(Rc::new(|c, this, a| {
+            let (doc, id, _) = resolve_dom_doc(c, &this)?;
+            let s = a.first().filter(|v| !matches!(v, JsVal::Null | JsVal::Undef)).map(JsVal::to_str_val).unwrap_or_default();
+            let is_leaf = doc.borrow().nodes.get(id.0).is_some_and(|n| matches!(n.kind, NodeKind::Text(_) | NodeKind::Comment(_)));
+            if is_leaf {
+                doc.borrow_mut().set_text_data(id, &s);
+            } else {
+                doc.borrow_mut().set_text_content(id, &s);
+            }
+            Ok(JsVal::Undef)
+        })))),
+    );
+    set_dom_accessor(
+        hp,
+        "title",
+        |c, this, _| {
+            let (doc, id, _) = resolve_dom_doc(c, &this)?;
+            let v = doc.borrow().get_attr(id, "title").unwrap_or("").into();
+            Ok(JsVal::Str(v))
+        },
+        Some(Rc::new(JsFunc::Native(Rc::new(|c, this, a| {
+            let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+            let vs = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            let old = doc.borrow().get_attr(id, "title").map(String::from);
+            doc.borrow_mut().set_attr(id, "title", &vs);
+            if is_main { notify_custom_elem_attr_changed(c, id, "title", old, Some(vs)); }
+            Ok(JsVal::Undef)
+        })))),
+    );
+    set_dom_accessor(hp, "dataset", |c, this, _| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        Ok(make_node_dataset_obj(c, &doc, id, is_main))
+    }, None);
+
+    // --- HTMLTemplateElement.prototype ---
+    if let Some(tpl_proto) = protos.dom_tag_protos.get("template") {
+        set_dom_accessor(tpl_proto, "content", |c, this, _| {
+            let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+            let frag_id = doc.borrow_mut().template_content_id(id);
+            Ok(wrap_dom_node(c, &doc, frag_id, is_main))
+        }, None);
+    }
+
+    // --- HTMLSlotElement.prototype ---
+    if let Some(slot_proto) = protos.dom_tag_protos.get("slot") {
+        set_dom_accessor(
+            slot_proto,
+            "name",
+            |c, this, _| {
+                let (doc, id, _) = resolve_dom_doc(c, &this)?;
+                let v = doc.borrow().get_attr(id, "name").unwrap_or("").into();
+                Ok(JsVal::Str(v))
+            },
+            Some(Rc::new(JsFunc::Native(Rc::new(|c, this, a| {
+                let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+                let vs = a.first().map(JsVal::to_str_val).unwrap_or_default();
+                let old = doc.borrow().get_attr(id, "name").map(String::from);
+                doc.borrow_mut().set_attr(id, "name", &vs);
+                if is_main { notify_custom_elem_attr_changed(c, id, "name", old, Some(vs)); }
+                Ok(JsVal::Undef)
+            })))),
+        );
+        set_non_enum(slot_proto, "assignedNodes", nf(|c, this, a| {
+            let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+            let flatten = parse_slot_flatten_opt(c, a.first())?;
+            let nodes = doc.borrow().assigned_nodes(id, flatten);
+            Ok(js_arr(nodes.into_iter().map(|n| wrap_dom_node(c, &doc, n, is_main)).collect()))
+        }));
+        set_non_enum(slot_proto, "assignedElements", nf(|c, this, a| {
+            let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+            let flatten = parse_slot_flatten_opt(c, a.first())?;
+            let elems = doc.borrow().assigned_elements(id, flatten);
+            Ok(js_arr(elems.into_iter().map(|n| wrap_dom_node(c, &doc, n, is_main)).collect()))
+        }));
+    }
+
+    // --- DocumentFragment.prototype ---
+    let dfp = &protos.document_fragment_proto;
+    set_non_enum(dfp, "querySelector", qs_fn.clone());
+    set_non_enum(dfp, "querySelectorAll", qsa_fn.clone());
+    set_non_enum(dfp, "getElementById", nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let target_id = a.first().map(JsVal::to_str_val).unwrap_or_default();
+        let hit = {
+            let db = doc.borrow();
+            db.iter_elements(id)
+                .into_iter()
+                .find(|&n| db.elem(n).and_then(|e| e.id()) == Some(target_id.as_str()))
+        };
+        Ok(hit.map(|n| wrap_dom_node(c, &doc, n, is_main)).unwrap_or(JsVal::Null))
+    }));
+    set_non_enum(dfp, "append", append_fn);
+    set_non_enum(dfp, "prepend", prepend_fn);
+    set_non_enum(dfp, "replaceChildren", replace_children_fn);
+    install_parent_node_accessors(dfp);
+
+    // --- ShadowRoot.prototype ---
+    let srp = &protos.shadow_root_proto;
+    set_dom_accessor(srp, "host", |c, this, _| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let host = match doc.borrow().nodes.get(id.0).map(|n| &n.kind) {
+            Some(NodeKind::ShadowRoot { host, .. }) => Some(*host),
+            _ => None,
+        };
+        Ok(host.map(|h| wrap_dom_node(c, &doc, h, is_main)).unwrap_or(JsVal::Null))
+    }, None);
+    set_dom_accessor(srp, "mode", |c, this, _| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let m = match doc.borrow().nodes.get(id.0).map(|n| &n.kind) {
+            Some(NodeKind::ShadowRoot { open: false, .. }) => "closed",
+            _ => "open",
+        };
+        Ok(JsVal::Str(m.into()))
+    }, None);
+    set_dom_accessor(
+        srp,
+        "innerHTML",
+        |c, this, _| {
+            let (doc, id, _) = resolve_dom_doc(c, &this)?;
+            let ih = doc.borrow().inner_html(id);
+            Ok(JsVal::Str(ih))
+        },
+        Some(Rc::new(JsFunc::Native(Rc::new(|c, this, a| {
+            let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+            let html = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            doc.borrow_mut().set_inner_html(id, &html);
+            if is_main {
+                let kids = doc.borrow().children_of(id);
+                for ch in kids { notify_custom_elem_connected(c, ch); }
+            }
+            Ok(JsVal::Undef)
+        })))),
+    );
+    set_dom_accessor(srp, "activeElement", |c, this, _| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        if is_main {
+            if let Some(fid) = c.layout_bridge.as_ref().and_then(|b| b.borrow().focused_node) {
+                if tree_root_of(&doc.borrow(), fid) == id {
+                    return Ok(JsVal::Node(fid));
+                }
+            }
+        }
+        Ok(JsVal::Null)
+    }, None);
+
+    // --- Document.prototype ---
+    let dp = &protos.document_proto;
+    set_non_enum(dp, "createElement", nf(|c, this, a| {
+        let (doc, _, is_main) = resolve_dom_doc(c, &this)?;
+        let tag = a.first().map(JsVal::to_str_val).unwrap_or_else(|| "div".into());
+        let nid = doc.borrow_mut().create_element(&tag, Vec::new());
+        if is_main {
+            upgrade_custom_elem_node(c, nid);
+        }
+        Ok(wrap_dom_node(c, &doc, nid, is_main))
+    }));
+    set_non_enum(dp, "createElementNS", nf(|c, this, a| {
+        let (doc, _, is_main) = resolve_dom_doc(c, &this)?;
+        let ns = a.first().filter(|v| !matches!(v, JsVal::Null | JsVal::Undef)).map(JsVal::to_str_val);
+        let tag = a.get(1).map(JsVal::to_str_val).unwrap_or_else(|| "div".into());
+        let nid = doc.borrow_mut().create_element_ns(ns.as_deref(), &tag);
+        if is_main && (ns.is_none() || ns.as_deref() == Some("http://www.w3.org/1999/xhtml")) {
+            upgrade_custom_elem_node(c, nid);
+        }
+        Ok(wrap_dom_node(c, &doc, nid, is_main))
+    }));
+    set_non_enum(dp, "createTextNode", nf(|c, this, a| {
+        let (doc, _, is_main) = resolve_dom_doc(c, &this)?;
+        let txt = a.first().map(JsVal::to_str_val).unwrap_or_default();
+        let nid = doc.borrow_mut().create_text(&txt);
+        Ok(wrap_dom_node(c, &doc, nid, is_main))
+    }));
+    set_non_enum(dp, "createComment", nf(|c, this, a| {
+        let (doc, _, is_main) = resolve_dom_doc(c, &this)?;
+        let txt = a.first().map(JsVal::to_str_val).unwrap_or_default();
+        let nid = doc.borrow_mut().create_comment(&txt);
+        Ok(wrap_dom_node(c, &doc, nid, is_main))
+    }));
+    set_non_enum(dp, "createDocumentFragment", nf(|c, this, _| {
+        let (doc, _, is_main) = resolve_dom_doc(c, &this)?;
+        let nid = doc.borrow_mut().create_document_fragment();
+        Ok(wrap_dom_node(c, &doc, nid, is_main))
+    }));
+    set_non_enum(dp, "createTreeWalker", nf(|c, _this, a| make_tree_walker(c, a)));
+    set_non_enum(dp, "importNode", nf(|c, this, a| {
+        let (dst_doc, _, dst_is_main) = resolve_dom_doc(c, &this)?;
+        let Some(node_arg) = a.first() else {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "TypeError",
+                "Failed to execute 'importNode': 1 argument required",
+            )));
+        };
+        let (src_doc, src_id, _) = resolve_dom_doc(c, node_arg)?;
+        let is_doc_node = src_doc.borrow().nodes.get(src_id.0).is_some_and(|n| matches!(n.kind, NodeKind::Document));
+        if is_doc_node {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "NotSupportedError",
+                "Importing a Document node is not supported",
+            )));
+        }
+        let deep = a.get(1).is_some_and(JsVal::is_truthy);
+        let cloned = if Rc::ptr_eq(&dst_doc, &src_doc) {
+            dst_doc.borrow_mut().clone_node(src_id, deep)
+        } else {
+            import_node_between_docs(&mut dst_doc.borrow_mut(), &src_doc.borrow(), src_id, deep)
+        };
+        if dst_is_main {
+            upgrade_custom_elem_subtree(c, cloned);
+        }
+        Ok(wrap_dom_node(c, &dst_doc, cloned, dst_is_main))
+    }));
+    set_non_enum(dp, "adoptNode", nf(|c, this, a| {
+        let (dst_doc, _, dst_is_main) = resolve_dom_doc(c, &this)?;
+        let Some(node_arg) = a.first() else {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "TypeError",
+                "Failed to execute 'adoptNode': 1 argument required",
+            )));
+        };
+        let (src_doc, src_id, src_is_main) = resolve_dom_doc(c, node_arg)?;
+        let is_doc_node = src_doc.borrow().nodes.get(src_id.0).is_some_and(|n| matches!(n.kind, NodeKind::Document));
+        if is_doc_node {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "NotSupportedError",
+                "Adopting a Document node is not supported",
+            )));
+        }
+        if src_is_main {
+            notify_custom_elem_disconnected(c, src_id);
+        }
+        src_doc.borrow_mut().remove_node(src_id);
+        let adopted = if Rc::ptr_eq(&dst_doc, &src_doc) {
+            src_id
+        } else {
+            import_node_between_docs(&mut dst_doc.borrow_mut(), &src_doc.borrow(), src_id, true)
+        };
+        Ok(wrap_dom_node(c, &dst_doc, adopted, dst_is_main))
+    }));
+    set_non_enum(dp, "getElementById", nf(|c, this, a| {
+        let (doc, _, is_main) = resolve_dom_doc(c, &this)?;
+        let id = a.first().map(JsVal::to_str_val).unwrap_or_default();
+        let hit = doc.borrow().get_element_by_id(&id);
+        Ok(hit.map(|n| wrap_dom_node(c, &doc, n, is_main)).unwrap_or(JsVal::Null))
+    }));
+    set_non_enum(dp, "querySelector", qs_fn);
+    set_non_enum(dp, "querySelectorAll", qsa_fn);
+    set_non_enum(dp, "getElementsByTagName", get_by_tag_fn);
+    set_non_enum(dp, "getElementsByClassName", get_by_cls_fn);
+
+    set_dom_accessor(dp, "documentElement", |c, this, _| {
+        let (doc, _, is_main) = resolve_dom_doc(c, &this)?;
+        let hit = doc.borrow().document_element();
+        Ok(hit.map(|n| wrap_dom_node(c, &doc, n, is_main)).unwrap_or(JsVal::Null))
+    }, None);
+    set_dom_accessor(dp, "head", |c, this, _| {
+        let (doc, _, is_main) = resolve_dom_doc(c, &this)?;
+        let hit = doc.borrow().head();
+        Ok(hit.map(|n| wrap_dom_node(c, &doc, n, is_main)).unwrap_or(JsVal::Null))
+    }, None);
+    set_dom_accessor(dp, "body", |c, this, _| {
+        let (doc, _, is_main) = resolve_dom_doc(c, &this)?;
+        let hit = doc.borrow().body();
+        Ok(hit.map(|n| wrap_dom_node(c, &doc, n, is_main)).unwrap_or(JsVal::Null))
+    }, None);
+    set_dom_accessor(dp, "activeElement", |c, this, _| {
+        let (doc, _, is_main) = resolve_dom_doc(c, &this)?;
+        if is_main {
+            if let Some(nid) = c.layout_bridge.as_ref().and_then(|b| b.borrow().focused_node) {
+                return Ok(JsVal::Node(nid));
+            }
+        }
+        let body = doc.borrow().body();
+        Ok(body.map(|n| wrap_dom_node(c, &doc, n, is_main)).unwrap_or(JsVal::Null))
+    }, None);
+    set_dom_accessor(
+        dp,
+        "title",
+        |c, this, _| {
+            let (doc, _, _) = resolve_dom_doc(c, &this)?;
+            let t = doc.borrow().title();
+            Ok(JsVal::Str(t))
+        },
+        Some(Rc::new(JsFunc::Native(Rc::new(|c, this, a| {
+            let (doc, _, _) = resolve_dom_doc(c, &this)?;
+            let t = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            doc.borrow_mut().set_title(&t);
+            Ok(JsVal::Undef)
+        })))),
+    );
+    set_dom_accessor(dp, "readyState", |c, this, _| {
+        let (_doc, _, is_main) = resolve_dom_doc(c, &this)?;
+        Ok(JsVal::Str(if is_main { c.ready_state.clone() } else { "complete".into() }))
+    }, None);
+    let dom_impl = make_dom_implementation(protos);
+    set_dom_accessor(dp, "implementation", move |c, this, _| {
+        let _ = resolve_dom_doc(c, &this)?;
+        Ok(dom_impl.clone())
+    }, None);
+    install_parent_node_accessors(dp);
+}
+
 fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     let protos = ctx.protos.clone();
     install_core_protos(&protos);
@@ -14429,26 +16737,8 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         Ok(JsVal::Bool(dispatch_event_on(c, &target, ev)))
     }), false);
 
-    // DOM hierarchy classes
-    set_non_enum(&protos.node_proto, "normalize", nf(|c, this, _| {
-        if let JsVal::Obj(ref o) = this {
-            if let Some((extra_d, nid)) = o.borrow().extra_doc.clone() {
-                normalize_node_tree(&mut extra_d.borrow_mut(), nid);
-                return Ok(JsVal::Undef);
-            }
-        }
-        let target = match this {
-            JsVal::Node(id) => Some(id),
-            JsVal::Obj(ref o) if o.borrow().props.contains_key("__madify_doc") => {
-                c.doc.as_ref().map(|d| d.borrow().root)
-            }
-            _ => None,
-        };
-        if let (Some(id), Some(d)) = (target, c.doc.as_ref()) {
-            normalize_node_tree(&mut d.borrow_mut(), id);
-        }
-        Ok(JsVal::Undef)
-    }));
+    // DOM hierarchy classes & standard prototype methods/accessors
+    install_dom_prototypes(&protos);
     set_non_enum(&protos.element_proto, "scrollTo", nf(|c, this, a| {
         let JsVal::Node(id) = this else {
             return Err(JsErr::Throw(make_error_obj_with_proto(
@@ -14553,6 +16843,38 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     global.borrow_mut().define("Element".into(), JsVal::Class(elem_cls), false);
     global.borrow_mut().define("HTMLElement".into(), JsVal::Class(html_elem_cls), false);
 
+    let node_filter = JsObject::with_proto(protos.object_proto.clone());
+    {
+        let mut nf_g = node_filter.borrow_mut();
+        for (k, v) in [
+            ("SHOW_ALL", 0xFFFF_FFFFu32 as f64),
+            ("SHOW_ELEMENT", 1.0),
+            ("SHOW_ATTRIBUTE", 2.0),
+            ("SHOW_TEXT", 4.0),
+            ("SHOW_CDATA_SECTION", 8.0),
+            ("SHOW_PROCESSING_INSTRUCTION", 64.0),
+            ("SHOW_COMMENT", 128.0),
+            ("SHOW_DOCUMENT", 256.0),
+            ("SHOW_DOCUMENT_TYPE", 512.0),
+            ("SHOW_DOCUMENT_FRAGMENT", 1024.0),
+            ("FILTER_ACCEPT", 1.0),
+            ("FILTER_REJECT", 2.0),
+            ("FILTER_SKIP", 3.0),
+        ] {
+            nf_g.props.insert(k.into(), JsVal::Num(v));
+        }
+    }
+    global.borrow_mut().define("NodeFilter".into(), JsVal::Obj(node_filter), false);
+
+    let doc_cls = make_native_class(None, protos.document_proto.clone(), fn_proto, |c, _, _| {
+        let doc = Document::new();
+        let root = doc.root;
+        Ok(make_extra_doc_obj(Rc::new(RefCell::new(doc)), root, &c.protos))
+    });
+    doc_cls.statics.borrow_mut().proto = Some(node_statics.clone());
+    doc_cls.statics.borrow_mut().props.insert("__madify_dom_class".into(), JsVal::Str("Document".into()));
+    global.borrow_mut().define("Document".into(), JsVal::Class(doc_cls), false);
+
     let doc_frag_cls = make_native_class(None, protos.document_fragment_proto.clone(), fn_proto, |c, this, _| {
         if matches!(this, JsVal::Node(_)) {
             return Ok(this);
@@ -14564,7 +16886,18 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     });
     doc_frag_cls.statics.borrow_mut().proto = Some(node_statics);
     doc_frag_cls.statics.borrow_mut().props.insert("__madify_dom_class".into(), JsVal::Str("DocumentFragment".into()));
+    let doc_frag_statics = doc_frag_cls.statics.clone();
     global.borrow_mut().define("DocumentFragment".into(), JsVal::Class(doc_frag_cls), false);
+
+    let shadow_root_cls = make_native_class(None, protos.shadow_root_proto.clone(), fn_proto, |c, this, _| {
+        if matches!(this, JsVal::Node(_)) {
+            return Ok(this);
+        }
+        Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Illegal constructor")))
+    });
+    shadow_root_cls.statics.borrow_mut().proto = Some(doc_frag_statics);
+    shadow_root_cls.statics.borrow_mut().props.insert("__madify_dom_class".into(), JsVal::Str("ShadowRoot".into()));
+    global.borrow_mut().define("ShadowRoot".into(), JsVal::Class(shadow_root_cls), false);
 
     let svg_elem_cls = make_native_class(None, protos.svg_element_proto.clone(), fn_proto, |c, this, _| {
         if matches!(this, JsVal::Node(_)) {
@@ -14600,6 +16933,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         ("HTMLAnchorElement", "a", false),
         ("HTMLButtonElement", "button", false),
         ("HTMLTemplateElement", "template", false),
+        ("HTMLSlotElement", "slot", false),
         ("HTMLLIElement", "li", false),
         ("HTMLIFrameElement", "iframe", false),
         ("HTMLDivElement", "div", false),
@@ -14642,7 +16976,8 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     let eval_rc = Rc::new(JsFunc::Native(Rc::new(|c, _, a| {
         let code = a.into_iter().next().unwrap_or(JsVal::Undef);
         let glob = c.global.clone();
-        eval_code_in(c, code, &glob, JsVal::Undef, None)
+        let this_val = c.win_obj.clone().map(JsVal::Obj).unwrap_or(JsVal::Undef);
+        eval_code_in(c, code, &glob, this_val, None)
     })));
     ctx.eval_fn = Some(eval_rc.clone());
     global.borrow_mut().define("eval".into(), JsVal::Func(eval_rc), false);
@@ -15007,6 +17342,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             "HashChangeEvent" => protos.hash_change_event_proto.clone(),
             "StorageEvent" => protos.storage_event_proto.clone(),
             "PromiseRejectionEvent" => protos.promise_rejection_event_proto.clone(),
+            "ErrorEvent" => protos.error_event_proto.clone(),
             _ => JsObject::with_proto(protos.event_proto.clone()),
         };
         let sub_c = sub_proto.clone();
@@ -15294,6 +17630,10 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 Ok(js_arr(ks.into_iter().map(JsVal::Str).collect()))
             }
             Some(JsVal::Class(cls)) => Ok(js_arr(own_enum_keys(&cls.statics).into_iter().map(JsVal::Str).collect())),
+            Some(JsVal::Node(id)) => {
+                let ks = node_own_obj_existing(c, *id).map(|o| own_enum_keys(&o)).unwrap_or_default();
+                Ok(js_arr(ks.into_iter().map(JsVal::Str).collect()))
+            }
             Some(JsVal::Arr(arr)) => {
                 let g = arr.borrow();
                 let mut keys: Vec<JsVal> = (0..g.elems.len()).map(|i| JsVal::Str(i.to_string())).collect();
@@ -15340,6 +17680,16 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 }
                 Ok(js_arr(keys.into_iter().map(JsVal::Str).collect()))
             }
+            Some(JsVal::Node(id)) => {
+                let mut keys = Vec::new();
+                if let Some(own_obj) = node_own_obj_existing(c, *id) {
+                    let g = own_obj.borrow();
+                    for k in g.props.keys().chain(g.getters.keys()).chain(g.setters.keys()) {
+                        if !k.starts_with("__madify_") && !keys.contains(k) { keys.push(k.clone()); }
+                    }
+                }
+                Ok(js_arr(keys.into_iter().map(JsVal::Str).collect()))
+            }
             Some(JsVal::Arr(arr)) => {
                 let mut keys: Vec<JsVal> = (0..arr.borrow().elems.len()).map(|i| JsVal::Str(i.to_string())).collect();
                 keys.push(JsVal::Str("length".into()));
@@ -15355,6 +17705,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             Some(JsVal::Func(f)) => Ok(js_arr(func_own_obj_existing(c, f).map(|o| o.borrow().sym_props.keys().map(|&id| JsVal::Symbol(id, None)).collect()).unwrap_or_default())),
             Some(JsVal::Class(cls)) => Ok(js_arr(cls.statics.borrow().sym_props.keys().map(|&id| JsVal::Symbol(id, None)).collect())),
             Some(JsVal::Arr(ar)) => Ok(js_arr(ar.borrow().sym_props.as_ref().map(|m| m.keys().map(|&id| JsVal::Symbol(id, None)).collect()).unwrap_or_default())),
+            Some(JsVal::Node(id)) => Ok(js_arr(node_own_obj_existing(c, *id).map(|o| o.borrow().sym_props.keys().map(|&sid| JsVal::Symbol(sid, None)).collect()).unwrap_or_default())),
             _ => Ok(js_arr_empty()),
         }));
         op.props.insert("values".into(), nf(|c, _, a| match a.first() {
@@ -15380,6 +17731,15 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 let mut out = Vec::with_capacity(keys.len());
                 for k in keys {
                     out.push(get_obj_prop(c, &cls.statics, &k, JsVal::Class(cls.clone()))?);
+                }
+                Ok(js_arr(out))
+            }
+            Some(JsVal::Node(id)) => {
+                let Some(own_obj) = node_own_obj_existing(c, *id) else { return Ok(js_arr_empty()) };
+                let keys = own_enum_keys(&own_obj);
+                let mut out = Vec::with_capacity(keys.len());
+                for k in keys {
+                    out.push(get_obj_prop(c, &own_obj, &k, JsVal::Node(*id))?);
                 }
                 Ok(js_arr(out))
             }
@@ -15415,6 +17775,16 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 }
                 Ok(js_arr(out))
             }
+            Some(JsVal::Node(id)) => {
+                let Some(own_obj) = node_own_obj_existing(c, *id) else { return Ok(js_arr_empty()) };
+                let keys = own_enum_keys(&own_obj);
+                let mut out = Vec::with_capacity(keys.len());
+                for k in keys {
+                    let v = get_obj_prop(c, &own_obj, &k, JsVal::Node(*id))?;
+                    out.push(js_arr(vec![JsVal::Str(k), v]));
+                }
+                Ok(js_arr(out))
+            }
             Some(JsVal::Arr(arr)) => {
                 let elems = arr.borrow().elems.clone();
                 Ok(js_arr(elems.into_iter().enumerate().map(|(i, v)| js_arr(vec![JsVal::Str(i.to_string()), v])).collect()))
@@ -15423,7 +17793,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         }));
         op.props.insert("assign".into(), nf(|c, _, a| {
             let dst = match a.first().cloned() {
-                Some(v @ (JsVal::Obj(_) | JsVal::Func(_) | JsVal::Class(_) | JsVal::Arr(_) | JsVal::Proxy(_))) => v,
+                Some(v @ (JsVal::Obj(_) | JsVal::Func(_) | JsVal::Class(_) | JsVal::Arr(_) | JsVal::Node(_) | JsVal::Proxy(_))) => v,
                 _ => return Ok(JsVal::Obj(make_obj_ctx(c))),
             };
             let copy_from_obj = |c: &mut JsCtx, dst: &JsVal, s: &Rc<RefCell<JsObject>>, recv: JsVal| -> Result<(), JsErr> {
@@ -15447,6 +17817,11 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                         }
                     }
                     JsVal::Class(cls) => copy_from_obj(c, &dst, &cls.statics, src.clone())?,
+                    JsVal::Node(id) => {
+                        if let Some(s) = node_own_obj_existing(c, *id) {
+                            copy_from_obj(c, &dst, &s, src.clone())?;
+                        }
+                    }
                     JsVal::Arr(arr) => {
                         let (elems, extra): (Vec<JsVal>, Vec<(String, JsVal)>) = {
                             let g = arr.borrow();
@@ -15623,6 +17998,17 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 let g = ar.borrow();
                 Ok(JsVal::Bool(ks == "length" || ks.parse::<usize>().is_ok_and(|i| i < g.elems.len()) || g.get_prop(&ks).is_some()))
             }
+            (Some(JsVal::Node(id)), Some(JsVal::Symbol(sid, _))) => {
+                Ok(JsVal::Bool(node_own_obj_existing(c, *id).is_some_and(|o| o.borrow().sym_props.contains_key(sid))))
+            }
+            (Some(JsVal::Node(id)), Some(k)) => {
+                let ks = k.to_str_val();
+                let has = node_own_obj_existing(c, *id).is_some_and(|o| {
+                    let g = o.borrow();
+                    g.props.contains_key(&ks) || g.getters.contains_key(&ks) || g.setters.contains_key(&ks)
+                });
+                Ok(JsVal::Bool(has))
+            }
             _ => Ok(JsVal::Bool(false)),
         }));
         op.props.insert("getPrototypeOf".into(), nf(|c, _, a| match a.first() {
@@ -15651,6 +18037,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                     Ok(target)
                 }
                 JsVal::Class(cls) => { set_proto_checked(&cls.statics, new_proto)?; Ok(target) }
+                JsVal::Node(id) => { c.node_proto_overrides.insert(*id, new_proto); Ok(target) }
                 _ => Ok(target),
             }
         }));
@@ -16352,7 +18739,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     });
     global.borrow_mut().define("WeakSet".into(), JsVal::Class(ws_cls), false);
 
-    let proxy_cls = make_native_class(Some("Proxy"), protos.object_proto.clone(), fn_proto, |c, _, a| {
+    let proxy_cls = make_native_class(Some("Proxy"), JsObject::new(), fn_proto, |c, _, a| {
         let (Some(target), Some(JsVal::Obj(handler))) = (a.first().cloned(), a.get(1).cloned()) else {
             return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Cannot create proxy with a non-object as target or handler")));
         };
@@ -16457,6 +18844,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                     Ok(JsVal::Bool(set_proto_checked(&own_obj, new_proto).is_ok()))
                 }
                 JsVal::Class(cls) => Ok(JsVal::Bool(set_proto_checked(&cls.statics, new_proto).is_ok())),
+                JsVal::Node(id) => { c.node_proto_overrides.insert(*id, new_proto); Ok(JsVal::Bool(true)) }
                 _ => Ok(JsVal::Bool(false)),
             }
         }));
@@ -16664,7 +19052,9 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     }));
     global.borrow_mut().define("CSS".into(), JsVal::Obj(css_obj), false);
 
-    let img_cls = make_native_class(None, protos.html_element_proto.clone(), fn_proto, |c, _, a| {
+    let img_proto = protos.dom_tag_protos.get("img").cloned()
+        .unwrap_or_else(|| JsObject::with_proto(protos.html_element_proto.clone()));
+    let img_cls = make_native_class(None, img_proto, fn_proto, |c, _, a| {
         if let Some(d) = &c.doc {
             let id = d.borrow_mut().create_element("img", Vec::new());
             if let Some(w) = a.first().filter(|v| !matches!(v, JsVal::Undef)) {
@@ -16685,7 +19075,9 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     });
     global.borrow_mut().define("Image".into(), JsVal::Class(img_cls), false);
 
-    let audio_cls = make_native_class(None, protos.html_element_proto.clone(), fn_proto, |c, _, a| {
+    let audio_proto = protos.dom_tag_protos.get("audio").cloned()
+        .unwrap_or_else(|| JsObject::with_proto(protos.html_element_proto.clone()));
+    let audio_cls = make_native_class(None, audio_proto, fn_proto, |c, _, a| {
         if let Some(d) = &c.doc {
             let id = d.borrow_mut().create_element("audio", Vec::new());
             if let Some(src) = a.first().filter(|v| !matches!(v, JsVal::Undef)) {
@@ -16731,7 +19123,9 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     });
     global.borrow_mut().define("Audio".into(), JsVal::Class(audio_cls), false);
 
-    let option_cls = make_native_class(None, protos.html_element_proto.clone(), fn_proto, |c, _, a| {
+    let option_proto = protos.dom_tag_protos.get("option").cloned()
+        .unwrap_or_else(|| JsObject::with_proto(protos.html_element_proto.clone()));
+    let option_cls = make_native_class(None, option_proto, fn_proto, |c, _, a| {
         let text = a.first().filter(|v| !matches!(v, JsVal::Undef)).map(JsVal::to_str_val).unwrap_or_default();
         let val = a.get(1).filter(|v| !matches!(v, JsVal::Undef)).map(JsVal::to_str_val).unwrap_or_else(|| text.clone());
         let selected = a.get(3).is_some_and(JsVal::is_truthy);
@@ -18394,7 +20788,9 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                     };
                     if connected {
                         if let Some(f) = lookup_custom_elem_callback(c, &ctor, "connectedCallback", JsVal::Node(nid)) {
-                            let _ = call_val(c, &f, JsVal::Node(nid), Vec::new());
+                            if let Err(err) = call_val(c, &f, JsVal::Node(nid), Vec::new()) {
+                                report_uncaught_error(c, &err);
+                            }
                         }
                     }
                 }
@@ -18601,11 +20997,10 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     global.borrow_mut().define("location".into(), JsVal::Obj(loc.clone()), false);
 
     if ctx.doc.is_some() {
-        let doc_obj = JsObject::with_proto(protos.node_proto.clone());
+        let doc_obj = JsObject::with_proto(protos.document_proto.clone());
         {
             let mut dp = doc_obj.borrow_mut();
             dp.props.insert("__madify_doc".into(), JsVal::Bool(true));
-            dp.getters.insert("readyState".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| Ok(JsVal::Str(c.ready_state.clone()))))));
             dp.getters.insert("URL".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| Ok(JsVal::Str(c.page_url.clone()))))));
             dp.getters.insert("documentURI".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| Ok(JsVal::Str(c.page_url.clone()))))));
             let doc_domain: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
@@ -18626,15 +21021,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             dp.props.insert("referrer".into(), JsVal::Str(String::new()));
             dp.props.insert("characterSet".into(), JsVal::Str("UTF-8".into()));
             dp.props.insert("compatMode".into(), JsVal::Str("CSS1Compat".into()));
-            dp.props.insert("nodeType".into(), JsVal::Num(9.0));
-            dp.props.insert("nodeName".into(), JsVal::Str("#document".into()));
             dp.props.insert("currentScript".into(), JsVal::Null);
-            dp.getters.insert("activeElement".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
-                if let Some(nid) = c.layout_bridge.as_ref().and_then(|b| b.borrow().focused_node) {
-                    return Ok(JsVal::Node(nid));
-                }
-                Ok(c.doc.as_ref().and_then(|d| d.borrow().body()).map(JsVal::Node).unwrap_or(JsVal::Null))
-            }))));
             dp.getters.insert("scrollingElement".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
                 Ok(c.doc.as_ref().and_then(|d| d.borrow().document_element()).map(JsVal::Node).unwrap_or(JsVal::Null))
             }))));
@@ -18671,10 +21058,6 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 *doc_adopted.borrow_mut() = next;
                 Ok(JsVal::Undef)
             }))));
-            dp.props.insert("contains".into(), nf(|c, _, a| {
-                let Some(JsVal::Node(other)) = a.first() else { return Ok(JsVal::Bool(false)) };
-                Ok(JsVal::Bool(c.doc.as_ref().is_some_and(|d| { let db = d.borrow(); is_node_descendant_or_self(&db, db.root, *other) })))
-            }));
             dp.props.insert("write".into(), nf(|c, _, a| {
                 let html_s: String = a.iter().map(JsVal::to_str_val).collect();
                 if let Some(d) = &c.doc {
@@ -18701,57 +21084,6 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 let p = c.new_promise();
                 c.resolve_promise(&p, JsVal::Undef);
                 Ok(JsVal::Promise(p))
-            }));
-            dp.props.insert("getElementById".into(), nf(|c, _, a| {
-                let id = a.first().map(JsVal::to_str_val).unwrap_or_default();
-                Ok(c.doc.as_ref().and_then(|d| d.borrow().get_element_by_id(&id)).map(JsVal::Node).unwrap_or(JsVal::Null))
-            }));
-            dp.props.insert("querySelector".into(), nf(|c, _, a| {
-                let sel = a.first().map(JsVal::to_str_val).unwrap_or_default();
-                Ok(c.doc.as_ref().and_then(|d| { let db = d.borrow(); db.query_selector(db.root, &sel) }).map(JsVal::Node).unwrap_or(JsVal::Null))
-            }));
-            dp.props.insert("querySelectorAll".into(), nf(|c, _, a| {
-                let sel = a.first().map(JsVal::to_str_val).unwrap_or_default();
-                let list = c.doc.as_ref().map(|d| { let db = d.borrow(); db.query_selector_all(db.root, &sel).into_iter().map(JsVal::Node).collect() }).unwrap_or_default();
-                Ok(js_arr(list))
-            }));
-            dp.props.insert("getElementsByTagName".into(), nf(|c, _, a| {
-                let tag = a.first().map(JsVal::to_str_val).unwrap_or_default();
-                let list = c.doc.as_ref().map(|d| { let db = d.borrow(); db.get_elements_by_tag_name(db.root, &tag).into_iter().map(JsVal::Node).collect() }).unwrap_or_default();
-                Ok(js_arr(list))
-            }));
-            dp.props.insert("getElementsByClassName".into(), nf(|c, _, a| {
-                let cls = a.first().map(JsVal::to_str_val).unwrap_or_default();
-                let list = c.doc.as_ref().map(|d| { let db = d.borrow(); db.get_elements_by_class_name(db.root, &cls).into_iter().map(JsVal::Node).collect() }).unwrap_or_default();
-                Ok(js_arr(list))
-            }));
-            dp.props.insert("createElement".into(), nf(|c, _, a| {
-                let tag = a.first().map(JsVal::to_str_val).unwrap_or_else(|| "div".into());
-                let Some(d) = c.doc.clone() else { return Ok(JsVal::Null) };
-                let nid = d.borrow_mut().create_element(&tag, Vec::new());
-                upgrade_custom_elem_node(c, nid);
-                Ok(JsVal::Node(nid))
-            }));
-            dp.props.insert("createElementNS".into(), nf(|c, _, a| {
-                let ns = a.first().filter(|v| !matches!(v, JsVal::Null | JsVal::Undef)).map(JsVal::to_str_val);
-                let tag = a.get(1).map(JsVal::to_str_val).unwrap_or_else(|| "div".into());
-                let Some(d) = c.doc.clone() else { return Ok(JsVal::Null) };
-                let nid = d.borrow_mut().create_element_ns(ns.as_deref(), &tag);
-                if ns.is_none() || ns.as_deref() == Some("http://www.w3.org/1999/xhtml") {
-                    upgrade_custom_elem_node(c, nid);
-                }
-                Ok(JsVal::Node(nid))
-            }));
-            dp.props.insert("createTextNode".into(), nf(|c, _, a| {
-                let txt = a.first().map(JsVal::to_str_val).unwrap_or_default();
-                Ok(c.doc.as_ref().map(|d| JsVal::Node(d.borrow_mut().create_text(&txt))).unwrap_or(JsVal::Null))
-            }));
-            dp.props.insert("createComment".into(), nf(|c, _, a| {
-                let txt = a.first().map(JsVal::to_str_val).unwrap_or_default();
-                Ok(c.doc.as_ref().map(|d| JsVal::Node(d.borrow_mut().create_comment(&txt))).unwrap_or(JsVal::Null))
-            }));
-            dp.props.insert("createDocumentFragment".into(), nf(|c, _, _| {
-                Ok(c.doc.as_ref().map(|d| JsVal::Node(d.borrow_mut().create_document_fragment())).unwrap_or(JsVal::Null))
             }));
             dp.props.insert("createRange".into(), nf(|c, _, _| {
                 Ok(make_range_obj(c, None))
@@ -24010,6 +26342,13 @@ fn get_own_prop_desc(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<JsV
                 return Ok(JsVal::Obj(desc));
             }
         }
+        (JsVal::Node(id), _) => {
+            if let Some(own_obj) = node_own_obj_existing(ctx, *id) {
+                if let Some(desc) = obj_own_prop_desc(ctx, &own_obj, key) {
+                    return Ok(desc);
+                }
+            }
+        }
         _ => {}
     }
     Ok(JsVal::Undef)
@@ -24064,6 +26403,25 @@ fn own_keys_of(ctx: &mut JsCtx, target: &JsVal) -> Result<Vec<JsVal>, JsErr> {
             }
             if let Some(syms) = &g.sym_props {
                 for &sid in syms.keys() { out.push(JsVal::Symbol(sid, None)); }
+            }
+            Ok(out)
+        }
+        JsVal::Node(id) => {
+            let mut out = Vec::new();
+            if let Some(own_obj) = node_own_obj_existing(ctx, *id) {
+                let g = own_obj.borrow();
+                for k in g.props.keys().filter(|k| !k.starts_with("__madify_")) {
+                    out.push(JsVal::Str(k.clone()));
+                }
+                for k in g.getters.keys().chain(g.setters.keys()) {
+                    let kv = JsVal::Str(k.clone());
+                    if !k.starts_with("__madify_") && !out.iter().any(|x| strict_eq(x, &kv)) {
+                        out.push(kv);
+                    }
+                }
+                for &sid in g.sym_props.keys() {
+                    out.push(JsVal::Symbol(sid, None));
+                }
             }
             Ok(out)
         }
@@ -26553,6 +28911,181 @@ fn format_intl_datetime_args(args: &[JsVal], ms: f64, mode: DateLocaleMode) -> S
     )
 }
 
+fn canonicalize_bcp47_tag(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.starts_with('-') || raw.ends_with('-') {
+        return None;
+    }
+    if !raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return None;
+    }
+    let subtags: Vec<&str> = raw.split('-').collect();
+    let first = *subtags.first()?;
+    if !((2..=3).contains(&first.len()) || (5..=8).contains(&first.len()))
+        || !first.bytes().all(|b| b.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(subtags.len());
+    parts.push(first.to_ascii_lowercase());
+    let mut in_ext = false;
+    let mut in_private = false;
+    let mut ext_has_subtag = false;
+    let mut seen_script = false;
+    let mut seen_region = false;
+    let mut extlang_count = 0usize;
+    let mut seen_singletons: HashSet<char> = HashSet::new();
+    let mut seen_variants: HashSet<String> = HashSet::new();
+    for &sub in &subtags[1..] {
+        if sub.is_empty() || sub.len() > 8 {
+            return None;
+        }
+        if sub.len() == 1 {
+            if in_private {
+                ext_has_subtag = true;
+                parts.push(sub.to_ascii_lowercase());
+            } else {
+                if in_ext && !ext_has_subtag {
+                    return None;
+                }
+                let ch = sub.chars().next()?.to_ascii_lowercase();
+                if ch == 'x' {
+                    in_private = true;
+                } else if !seen_singletons.insert(ch) {
+                    return None;
+                }
+                in_ext = true;
+                ext_has_subtag = false;
+                parts.push(ch.to_string());
+            }
+        } else if in_ext {
+            ext_has_subtag = true;
+            parts.push(sub.to_ascii_lowercase());
+        } else if sub.len() == 4
+            && sub.bytes().all(|b| b.is_ascii_alphabetic())
+            && !seen_script
+            && !seen_region
+            && seen_variants.is_empty()
+        {
+            seen_script = true;
+            let mut chars = sub.chars();
+            let mut titled = String::with_capacity(4);
+            if let Some(c0) = chars.next() {
+                titled.push(c0.to_ascii_uppercase());
+            }
+            for c in chars {
+                titled.push(c.to_ascii_lowercase());
+            }
+            parts.push(titled);
+        } else if !seen_region
+            && seen_variants.is_empty()
+            && ((sub.len() == 2 && sub.bytes().all(|b| b.is_ascii_alphabetic()))
+                || (sub.len() == 3 && sub.bytes().all(|b| b.is_ascii_digit())))
+        {
+            seen_region = true;
+            parts.push(sub.to_ascii_uppercase());
+        } else if sub.len() == 3
+            && sub.bytes().all(|b| b.is_ascii_alphabetic())
+            && !seen_script
+            && !seen_region
+            && seen_variants.is_empty()
+            && extlang_count < 3
+        {
+            extlang_count += 1;
+            parts.push(sub.to_ascii_lowercase());
+        } else if (5..=8).contains(&sub.len())
+            || (sub.len() == 4 && sub.as_bytes()[0].is_ascii_digit())
+        {
+            let low = sub.to_ascii_lowercase();
+            if !seen_variants.insert(low.clone()) {
+                return None;
+            }
+            parts.push(low);
+        } else {
+            return None;
+        }
+    }
+    if in_ext && !ext_has_subtag {
+        return None;
+    }
+    Some(parts.join("-"))
+}
+
+fn push_intl_locale_tag(
+    ctx: &JsCtx,
+    raw: &str,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<JsVal>,
+) -> Result<(), JsErr> {
+    let Some(canon) = canonicalize_bcp47_tag(raw) else {
+        return Err(JsErr::Throw(make_error_obj_with_proto(
+            ctx.protos.error_proto.clone(),
+            "RangeError",
+            &format!("Incorrect locale information provided: {raw}"),
+        )));
+    };
+    if seen.insert(canon.clone()) {
+        out.push(JsVal::Str(canon));
+    }
+    Ok(())
+}
+
+fn intl_supported_locales_of(ctx: &mut JsCtx, args: Vec<JsVal>) -> Result<JsVal, JsErr> {
+    if let Some(opt) = args.get(1) {
+        if matches!(opt, JsVal::Null) {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                ctx.protos.error_proto.clone(),
+                "TypeError",
+                "Cannot convert null to object",
+            )));
+        }
+        if !matches!(opt, JsVal::Undef) {
+            let lm = get_prop(ctx, opt, "localeMatcher")?;
+            if !matches!(lm, JsVal::Undef) {
+                let s = lm.to_str_val();
+                if s != "lookup" && s != "best fit" {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        ctx.protos.error_proto.clone(),
+                        "RangeError",
+                        &format!("Value {s} out of range for localeMatcher"),
+                    )));
+                }
+            }
+        }
+    }
+    let Some(locales_arg) = args.first() else {
+        return Ok(js_arr_empty());
+    };
+    if matches!(locales_arg, JsVal::Undef) {
+        return Ok(js_arr_empty());
+    }
+    if matches!(locales_arg, JsVal::Null) {
+        return Err(JsErr::Throw(make_error_obj_with_proto(
+            ctx.protos.error_proto.clone(),
+            "TypeError",
+            "Cannot convert null to object",
+        )));
+    }
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if let JsVal::Str(s) = locales_arg {
+        push_intl_locale_tag(ctx, s, &mut seen, &mut out)?;
+        return Ok(js_arr(out));
+    }
+    let items = iter_or_array_like_ctx(ctx, locales_arg)?;
+    for item in items {
+        if !matches!(item, JsVal::Str(_) | JsVal::Obj(_) | JsVal::Arr(_) | JsVal::Proxy(_)) {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                ctx.protos.error_proto.clone(),
+                "TypeError",
+                "Language ID should be string or object",
+            )));
+        }
+        let raw = item.to_str_val();
+        push_intl_locale_tag(ctx, &raw, &mut seen, &mut out)?;
+    }
+    Ok(js_arr(out))
+}
+
 fn install_intl(global: &EnvRef, protos: &Intrinsics) {
     let intl = JsObject::with_proto(protos.object_proto.clone());
     let fn_proto = &protos.function_proto;
@@ -26615,6 +29148,7 @@ fn install_intl(global: &EnvRef, protos: &Intrinsics) {
         }));
         Ok(JsVal::Obj(o))
     });
+    set_non_enum(&nf_cls.statics, "supportedLocalesOf", nf(|c, _, a| intl_supported_locales_of(c, a)));
     intl.borrow_mut().props.insert("NumberFormat".into(), JsVal::Class(nf_cls));
 
     // Intl.DateTimeFormat
@@ -26681,6 +29215,7 @@ fn install_intl(global: &EnvRef, protos: &Intrinsics) {
         }));
         Ok(JsVal::Obj(o))
     });
+    set_non_enum(&dtf_cls.statics, "supportedLocalesOf", nf(|c, _, a| intl_supported_locales_of(c, a)));
     intl.borrow_mut().props.insert("DateTimeFormat".into(), JsVal::Class(dtf_cls));
 
     // Intl.Collator
@@ -26720,6 +29255,7 @@ fn install_intl(global: &EnvRef, protos: &Intrinsics) {
         }));
         Ok(JsVal::Obj(o))
     });
+    set_non_enum(&col_cls.statics, "supportedLocalesOf", nf(|c, _, a| intl_supported_locales_of(c, a)));
     intl.borrow_mut().props.insert("Collator".into(), JsVal::Class(col_cls));
 
     // Intl.PluralRules
@@ -26762,6 +29298,7 @@ fn install_intl(global: &EnvRef, protos: &Intrinsics) {
         }));
         Ok(JsVal::Obj(o))
     });
+    set_non_enum(&pr_cls.statics, "supportedLocalesOf", nf(|c, _, a| intl_supported_locales_of(c, a)));
     intl.borrow_mut().props.insert("PluralRules".into(), JsVal::Class(pr_cls));
 
     // Intl.RelativeTimeFormat
@@ -26822,6 +29359,7 @@ fn install_intl(global: &EnvRef, protos: &Intrinsics) {
         }));
         Ok(JsVal::Obj(o))
     });
+    set_non_enum(&rtf_cls.statics, "supportedLocalesOf", nf(|c, _, a| intl_supported_locales_of(c, a)));
     intl.borrow_mut().props.insert("RelativeTimeFormat".into(), JsVal::Class(rtf_cls));
 
     // Intl.ListFormat
@@ -26864,6 +29402,7 @@ fn install_intl(global: &EnvRef, protos: &Intrinsics) {
         }));
         Ok(JsVal::Obj(o))
     });
+    set_non_enum(&lf_cls.statics, "supportedLocalesOf", nf(|c, _, a| intl_supported_locales_of(c, a)));
     intl.borrow_mut().props.insert("ListFormat".into(), JsVal::Class(lf_cls));
 
     // Intl.Segmenter
@@ -26930,6 +29469,7 @@ fn install_intl(global: &EnvRef, protos: &Intrinsics) {
         }));
         Ok(JsVal::Obj(o))
     });
+    set_non_enum(&seg_cls.statics, "supportedLocalesOf", nf(|c, _, a| intl_supported_locales_of(c, a)));
     intl.borrow_mut().props.insert("Segmenter".into(), JsVal::Class(seg_cls));
 
     global.borrow_mut().define("Intl".into(), JsVal::Obj(intl), false);
@@ -27212,15 +29752,26 @@ fn lex_spanned_at_depth(src: &str, base: usize, template_depth: usize, deadline:
             i += 1;
             let mut pat = String::new();
             let mut in_cls = false;
+            let mut terminated = false;
             while i < chars.len() {
                 let c = chars[i].1;
+                if is_line_term(c) {
+                    return Err("SyntaxError: Unterminated regular expression".into());
+                }
                 if c == '\\' && i + 1 < chars.len() {
-                    pat.push(c); pat.push(chars[i + 1].1); i += 2; continue;
+                    let esc = chars[i + 1].1;
+                    if is_line_term(esc) {
+                        return Err("SyntaxError: Unterminated regular expression".into());
+                    }
+                    pat.push(c); pat.push(esc); i += 2; continue;
                 }
                 if c == '[' { in_cls = true; }
                 else if c == ']' { in_cls = false; }
-                else if c == '/' && !in_cls { i += 1; break; }
+                else if c == '/' && !in_cls { i += 1; terminated = true; break; }
                 pat.push(c); i += 1;
+            }
+            if !terminated {
+                return Err("SyntaxError: Unterminated regular expression".into());
             }
             let mut flags = String::new();
             while i < chars.len() && chars[i].1.is_ascii_alphabetic() { flags.push(chars[i].1); i += 1; }
@@ -27347,7 +29898,7 @@ fn lex_spanned_at_depth(src: &str, base: usize, template_depth: usize, deadline:
                     break;
                 }
             }
-            can_regex = matches!(word.as_str(), "return" | "throw" | "case" | "in" | "of" | "new" | "typeof" | "void" | "delete" | "await" | "yield" | "else" | "do" | "instanceof" | "default");
+            can_regex = !prev_dot && matches!(word.as_str(), "return" | "throw" | "case" | "in" | "new" | "typeof" | "void" | "delete" | "await" | "yield" | "else" | "do" | "instanceof" | "default");
             next_brace_is_block = !prev_dot && matches!(word.as_str(), "else" | "do" | "try" | "finally" | "static");
             at_stmt_start = !prev_dot && matches!(word.as_str(), "else" | "do");
             prev_ident = if prev_dot { String::new() } else { word.clone() };
@@ -27649,7 +30200,7 @@ fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: us
             }
             can_regex = !prev_dot && matches!(
                 word.as_str(),
-                "return" | "throw" | "case" | "in" | "of" | "new" | "typeof" | "void" | "delete" | "await" | "yield" | "else" | "do" | "instanceof" | "default"
+                "return" | "throw" | "case" | "in" | "new" | "typeof" | "void" | "delete" | "await" | "yield" | "else" | "do" | "instanceof" | "default"
             );
             next_brace_is_block = !prev_dot && matches!(word.as_str(), "else" | "do" | "try" | "finally" | "static");
             at_stmt_start = !prev_dot && matches!(word.as_str(), "else" | "do");
@@ -28206,7 +30757,10 @@ pub enum CallArg { Val(Expr), Spread(Expr) }
 
 // ---------- PARSER ----------
 
+#[cfg(debug_assertions)]
 const MAX_PARSE_DEPTH: usize = 64;
+#[cfg(not(debug_assertions))]
+const MAX_PARSE_DEPTH: usize = 384;
 const MAX_EXPR_CHAIN: usize = 2_048;
 const PARSE_DEADLINE_STRIDE: usize = 4_096;
 
@@ -28824,17 +31378,42 @@ impl Parser {
     }
 
     fn parse_cond(&mut self) -> Result<Expr, String> {
-        let c = self.parse_binary(1)?;
-        if self.eat_op("?") {
-            let (t, e) = self.with_depth(|this| {
-                let t = this.with_allow_in(true, |this| this.parse_assign())?;
-                this.eat_punct(':');
-                let e = this.parse_assign()?;
-                Ok((t, e))
-            })?;
-            return Ok(Expr::Cond(Box::new(c), Box::new(t), Box::new(e)));
+        let mut cond = self.parse_binary(1)?;
+        if !self.eat_op("?") {
+            return Ok(cond);
         }
-        Ok(c)
+        let mut chain: Vec<(Expr, Expr)> = Vec::new();
+        let tail = loop {
+            self.check_deadline()?;
+            if chain.len() >= MAX_EXPR_CHAIN {
+                return Err("SyntaxError: Maximum expression chain length exceeded".into());
+            }
+            let then_expr = self.with_depth(|this| this.with_allow_in(true, |this| this.parse_assign()))?;
+            self.eat_punct(':');
+            chain.push((cond, then_expr));
+            let next_left = self.parse_binary(1)?;
+            if self.eat_op("?") {
+                cond = next_left;
+                continue;
+            }
+            if let Tok::Op(op) = self.peek().clone() {
+                if matches!(
+                    op.as_str(),
+                    "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&=" | "|=" | "^="
+                        | "<<=" | ">>=" | ">>>=" | "&&=" | "||=" | "??="
+                ) {
+                    self.pos += 1;
+                    let right = self.with_depth(|this| this.parse_assign())?;
+                    break Expr::Assign(op, Box::new(next_left), Box::new(right));
+                }
+            }
+            break next_left;
+        };
+        let mut acc = tail;
+        while let Some((c, t)) = chain.pop() {
+            acc = Expr::Cond(Box::new(c), Box::new(t), Box::new(acc));
+        }
+        Ok(acc)
     }
 
     fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, String> {
@@ -31265,14 +33844,8 @@ fn unwind_async(ctx: &mut JsCtx, task: &mut AsyncTask, mut why: PendingUnwind) -
 enum Flow { None(JsVal), Return(JsVal), Break(Option<String>), Continue(Option<String>) }
 
 fn exec_block(ctx: &mut JsCtx, env: &EnvRef, stmts: &[Stmt], bound_super: Option<Rc<JsClass>>) -> Result<Flow, JsErr> {
-    let mut last = JsVal::Undef;
-    for s in stmts {
-        match exec_stmt(ctx, env, s, JsVal::Undef, bound_super.clone())? {
-            Flow::None(v) => last = v,
-            other => return Ok(other),
-        }
-    }
-    Ok(Flow::None(last))
+    let this_val = ctx.win_obj.clone().map(JsVal::Obj).unwrap_or(JsVal::Undef);
+    exec_block_with_this(ctx, env, stmts, this_val, bound_super)
 }
 
 fn exec_loop(
@@ -31835,6 +34408,27 @@ fn for_in_keys_ctx(ctx: &mut JsCtx, v: &JsVal) -> Vec<JsVal> {
         JsVal::Obj(o) => walk_obj_chain(o.clone()),
         JsVal::Func(f) => func_own_obj_existing(ctx, f).map(walk_obj_chain).unwrap_or_default(),
         JsVal::Class(cls) => walk_obj_chain(cls.statics.clone()),
+        JsVal::Node(id) => {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            if let Some(own_obj) = node_own_obj_existing(ctx, *id) {
+                for k in own_enum_keys(&own_obj) {
+                    if seen.insert(k.clone()) {
+                        out.push(JsVal::Str(k));
+                    }
+                }
+            }
+            if let Ok(Some(p)) = proto_of_val(ctx, v) {
+                for kv in walk_obj_chain(p) {
+                    if let JsVal::Str(ref s) = kv {
+                        if seen.insert(s.clone()) {
+                            out.push(kv);
+                        }
+                    }
+                }
+            }
+            out
+        }
         JsVal::Arr(a) => {
             let g = a.borrow();
             let mut out: Vec<JsVal> = (0..g.elems.len()).map(|i| JsVal::Str(i.to_string())).collect();
@@ -32117,7 +34711,9 @@ fn build_class(ctx: &mut JsCtx, env: &EnvRef, name: &str, super_expr: Option<&Ex
         private_setters,
         private_static_methods,
     });
-    cls.prototype.borrow_mut().ctor_weak = Some(Rc::downgrade(&cls));
+    if cls.prototype.borrow().ctor_weak.is_none() {
+        cls.prototype.borrow_mut().ctor_weak = Some(Rc::downgrade(&cls));
+    }
     cls.statics.borrow_mut().owner_cls = Some(Rc::downgrade(&cls));
     if !name.is_empty() {
         cls_env.borrow_mut().define(name.to_string(), JsVal::Class(cls.clone()), true);
@@ -32530,6 +35126,7 @@ fn eval_expr_obj(ctx: &mut JsCtx, env: &EnvRef, props: &[ObjProp], this_val: JsV
                     JsVal::Obj(s) => Some(s.clone()),
                     JsVal::Func(f) => func_own_obj_existing(ctx, f),
                     JsVal::Class(cls) => Some(cls.statics.clone()),
+                    JsVal::Node(id) => node_own_obj_existing(ctx, *id),
                     _ => None,
                 };
                 if let Some(src) = src_obj {
@@ -32947,9 +35544,20 @@ fn eval_expr(ctx: &mut JsCtx, env: &EnvRef, expr: &Expr, this_val: JsVal, bs: Op
         | Expr::Await(..)
         | Expr::PrivateIn(..)
         | Expr::New(..) => eval_expr_misc(ctx, env, expr, this_val, bs),
-        Expr::Cond(c, t, f) => {
-            if eval_expr(ctx, env, c, this_val.clone(), bs.clone())?.is_truthy() { eval_expr(ctx, env, t, this_val, bs) }
-            else { eval_expr(ctx, env, f, this_val, bs) }
+        Expr::Cond(..) => {
+            let mut cur = expr;
+            loop {
+                match cur {
+                    Expr::Cond(c, t, f) => {
+                        if eval_expr(ctx, env, c, this_val.clone(), bs.clone())?.is_truthy() {
+                            cur = t;
+                        } else {
+                            cur = f;
+                        }
+                    }
+                    other => return eval_expr(ctx, env, other, this_val, bs),
+                }
+            }
         }
         Expr::Seq(es) => {
             let mut last = JsVal::Undef;
@@ -33253,6 +35861,12 @@ fn delete_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<bool,
                 cls.statics.borrow_mut().sym_props.remove(sid);
             }
             JsVal::Arr(a) => { a.borrow_mut().remove_sym(*sid); }
+            JsVal::Node(id) => {
+                if let Some(o) = node_own_obj_existing(ctx, *id) {
+                    if o.borrow().frozen { return Ok(false); }
+                    o.borrow_mut().sym_props.remove(sid);
+                }
+            }
             _ => {}
         }
         return Ok(true);
@@ -33312,7 +35926,13 @@ fn delete_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<bool,
             g.setters.remove(&prop);
         }
         JsVal::Node(id) => {
-            if let Some(m) = ctx.node_expandos.get_mut(id) { m.remove(&prop); }
+            if let Some(o) = node_own_obj_existing(ctx, *id) {
+                if o.borrow().frozen { return Ok(false); }
+                let mut g = o.borrow_mut();
+                g.props.remove(&prop);
+                g.getters.remove(&prop);
+                g.setters.remove(&prop);
+            }
         }
         _ => {}
     }
@@ -33391,6 +36011,19 @@ fn has_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<bool, Js
                 }
                 found
             }
+            JsVal::Node(id) => {
+                if node_own_obj_existing(ctx, *id).is_some_and(|o| o.borrow().sym_props.contains_key(sid)) {
+                    true
+                } else {
+                    let mut cur = proto_of_val(ctx, target)?;
+                    let mut found = false;
+                    while let Some(c) = cur {
+                        if c.borrow().sym_props.contains_key(sid) { found = true; break; }
+                        cur = c.borrow().proto.clone();
+                    }
+                    found
+                }
+            }
             _ => proto_of_val(ctx, target)?.is_some_and(|p| p.borrow().sym_props.contains_key(sid)),
         });
     }
@@ -33416,19 +36049,36 @@ fn has_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<bool, Js
             if prop == "adoptedStyleSheets" && is_shadow_or_doc_node(ctx, *id) {
                 return Ok(true);
             }
-            if ctx.node_expandos.get(id).is_some_and(|m| m.contains_key(&prop)) {
+            if node_own_obj_existing(ctx, *id).is_some_and(|o| {
+                let g = o.borrow();
+                g.props.contains_key(&prop) || g.getters.contains_key(&prop) || g.setters.contains_key(&prop)
+            }) {
                 return Ok(true);
+            }
+            if let Some(ov) = ctx.node_proto_overrides.get(id).cloned() {
+                return match ov {
+                    Some(p) => {
+                        if obj_has_prop_chain(&p, &prop) {
+                            Ok(true)
+                        } else if proto_chain_includes(&p, &ctx.protos.node_proto) {
+                            Ok(!matches!(node_get_prop(ctx, *id, &prop)?, JsVal::Undef))
+                        } else {
+                            Ok(false)
+                        }
+                    }
+                    None => Ok(false),
+                };
             }
             if let Some(ce_proto) = custom_elem_proto_for_node(ctx, *id) {
                 if obj_has_prop_chain(&ce_proto, &prop) {
                     return Ok(true);
                 }
             }
-            if !matches!(node_get_prop(ctx, *id, &prop)?, JsVal::Undef) {
+            let proto = dom_proto_for_node(ctx, *id);
+            if obj_has_prop_chain(&proto, &prop) {
                 return Ok(true);
             }
-            let proto = dom_proto_for_node(ctx, *id);
-            obj_has_prop_chain(&proto, &prop)
+            !matches!(node_get_prop(ctx, *id, &prop)?, JsVal::Undef)
         }
         JsVal::Arr(a) => {
             prop == "length"
@@ -33609,26 +36259,34 @@ fn check_instanceof(ctx: &mut JsCtx, inst: &JsVal, cls: &JsVal) -> Result<bool, 
                 if matched { return Ok(true); }
             }
             if let (JsVal::Node(id), Some(JsVal::Str(dom_tag))) = (inst, target.statics.borrow().props.get("__madify_dom_class").cloned()) {
-                let matched = match dom_tag.as_str() {
-                    "EventTarget" | "Node" => true,
-                    "Element" => ctx.doc.as_ref().is_some_and(|d| d.borrow().elem(*id).is_some()),
-                    "HTMLElement" => ctx.doc.as_ref().is_some_and(|d| {
-                        d.borrow().elem(*id).is_some_and(|e| !is_svg_elem(e.ns.as_deref(), &e.tag))
-                    }),
-                    "SVGElement" => ctx.doc.as_ref().is_some_and(|d| {
-                        d.borrow().elem(*id).is_some_and(|e| is_svg_elem(e.ns.as_deref(), &e.tag))
-                    }),
-                    "DocumentFragment" => ctx.doc.as_ref().is_some_and(|d| {
-                        d.borrow().nodes.get(id.0).is_some_and(|n| matches!(n.kind, NodeKind::Fragment | NodeKind::ShadowRoot { .. }))
-                    }),
-                    "HTMLMediaElement" => ctx.doc.as_ref().is_some_and(|d| {
-                        d.borrow().elem(*id).is_some_and(|e| !is_svg_elem(e.ns.as_deref(), &e.tag) && matches!(e.tag.as_str(), "video" | "audio"))
-                    }),
-                    sub => ctx.doc.as_ref().is_some_and(|d| {
-                        d.borrow().elem(*id).is_some_and(|e| !is_svg_elem(e.ns.as_deref(), &e.tag) && html_dom_class_matches_tag(sub, &e.tag))
-                    }),
-                };
-                if matched { return Ok(true); }
+                if !ctx.node_proto_overrides.contains_key(id) {
+                    let matched = match dom_tag.as_str() {
+                        "EventTarget" | "Node" => true,
+                        "Document" => ctx.doc.as_ref().is_some_and(|d| {
+                            d.borrow().nodes.get(id.0).is_some_and(|n| matches!(n.kind, NodeKind::Document))
+                        }),
+                        "Element" => ctx.doc.as_ref().is_some_and(|d| d.borrow().elem(*id).is_some()),
+                        "HTMLElement" => ctx.doc.as_ref().is_some_and(|d| {
+                            d.borrow().elem(*id).is_some_and(|e| !is_svg_elem(e.ns.as_deref(), &e.tag))
+                        }),
+                        "SVGElement" => ctx.doc.as_ref().is_some_and(|d| {
+                            d.borrow().elem(*id).is_some_and(|e| is_svg_elem(e.ns.as_deref(), &e.tag))
+                        }),
+                        "DocumentFragment" => ctx.doc.as_ref().is_some_and(|d| {
+                            d.borrow().nodes.get(id.0).is_some_and(|n| matches!(n.kind, NodeKind::Fragment | NodeKind::ShadowRoot { .. }))
+                        }),
+                        "ShadowRoot" => ctx.doc.as_ref().is_some_and(|d| {
+                            d.borrow().nodes.get(id.0).is_some_and(|n| matches!(n.kind, NodeKind::ShadowRoot { .. }))
+                        }),
+                        "HTMLMediaElement" => ctx.doc.as_ref().is_some_and(|d| {
+                            d.borrow().elem(*id).is_some_and(|e| !is_svg_elem(e.ns.as_deref(), &e.tag) && matches!(e.tag.as_str(), "video" | "audio"))
+                        }),
+                        sub => ctx.doc.as_ref().is_some_and(|d| {
+                            d.borrow().elem(*id).is_some_and(|e| !is_svg_elem(e.ns.as_deref(), &e.tag) && html_dom_class_matches_tag(sub, &e.tag))
+                        }),
+                    };
+                    if matched { return Ok(true); }
+                }
             }
             target.prototype.clone()
         }
@@ -33969,7 +36627,7 @@ fn get_obj_prop_sym(ctx: &mut JsCtx, obj: &Rc<RefCell<JsObject>>, sym: u64, _thi
     Ok(JsVal::Undef)
 }
 
-fn get_obj_prop(ctx: &mut JsCtx, obj: &Rc<RefCell<JsObject>>, prop: &str, this_val: JsVal) -> Result<JsVal, JsErr> {
+fn get_obj_prop_opt(ctx: &mut JsCtx, obj: &Rc<RefCell<JsObject>>, prop: &str, this_val: JsVal) -> Result<Option<JsVal>, JsErr> {
     let mut cur = Some(obj.clone());
     while let Some(c) = cur {
         let (getter, val, ctor_w, ctor_fn_w, backing_arr, next) = {
@@ -33983,29 +36641,33 @@ fn get_obj_prop(ctx: &mut JsCtx, obj: &Rc<RefCell<JsObject>>, prop: &str, this_v
                 g.proto.clone(),
             )
         };
-        if let Some(gt) = getter { return call_val(ctx, &JsVal::Func(gt), this_val, Vec::new()); }
-        if let Some(v) = val { return Ok(v); }
-        if let Some(cw) = ctor_w.and_then(|w| w.upgrade()) { return Ok(JsVal::Class(cw)); }
-        if let Some(fw) = ctor_fn_w.and_then(|w| w.upgrade()) { return Ok(JsVal::Func(fw)); }
+        if let Some(gt) = getter { return Ok(Some(call_val(ctx, &JsVal::Func(gt), this_val, Vec::new())?)); }
+        if let Some(v) = val { return Ok(Some(v)); }
+        if let Some(cw) = ctor_w.and_then(|w| w.upgrade()) { return Ok(Some(JsVal::Class(cw))); }
+        if let Some(fw) = ctor_fn_w.and_then(|w| w.upgrade()) { return Ok(Some(JsVal::Func(fw))); }
         if let Some(arr) = backing_arr {
             let ag = arr.borrow();
             if prop == "length" {
-                return Ok(JsVal::Num(ag.elems.len() as f64));
+                return Ok(Some(JsVal::Num(ag.elems.len() as f64)));
             }
             if let Ok(idx) = prop.parse::<usize>() {
                 if prop == idx.to_string() {
                     if let Some(v) = ag.elems.get(idx).cloned() {
-                        return Ok(v);
+                        return Ok(Some(v));
                     }
                 }
             }
             if let Some(v) = ag.get_prop(prop).cloned() {
-                return Ok(v);
+                return Ok(Some(v));
             }
         }
         cur = next;
     }
-    Ok(JsVal::Undef)
+    Ok(None)
+}
+
+fn get_obj_prop(ctx: &mut JsCtx, obj: &Rc<RefCell<JsObject>>, prop: &str, this_val: JsVal) -> Result<JsVal, JsErr> {
+    Ok(get_obj_prop_opt(ctx, obj, prop, this_val)?.unwrap_or(JsVal::Undef))
 }
 
 fn get_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<JsVal, JsErr> {
@@ -34028,6 +36690,18 @@ fn get_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<JsVal, J
                 get_obj_prop_sym(ctx, &fp, *sid, target.clone())
             }
             JsVal::Class(cls) => get_obj_prop_sym(ctx, &cls.statics, *sid, target.clone()),
+            JsVal::Node(id) => {
+                if let Some(own_obj) = node_own_obj_existing(ctx, *id) {
+                    if let Some(v) = own_obj.borrow().sym_props.get(sid).cloned() {
+                        return Ok(v);
+                    }
+                }
+                if let Some(p) = proto_of_val(ctx, target)? {
+                    get_obj_prop_sym(ctx, &p, *sid, target.clone())
+                } else {
+                    Ok(JsVal::Undef)
+                }
+            }
             _ => {
                 if let Some(p) = proto_of_val(ctx, target)? {
                     get_obj_prop_sym(ctx, &p, *sid, target.clone())
@@ -34060,6 +36734,12 @@ fn set_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal, val: JsVal) -> Res
                     cls.statics.borrow_mut().sym_props.insert(*sid, val);
                 }
             }
+            JsVal::Node(id) => {
+                let own_obj = node_own_obj_or_init(ctx, *id);
+                if !own_obj.borrow().frozen {
+                    own_obj.borrow_mut().sym_props.insert(*sid, val);
+                }
+            }
             _ => {}
         }
         return Ok(());
@@ -34072,10 +36752,6 @@ fn get_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str) -> Result<JsVal, JsErr>
         JsVal::Proxy(p) => proxy_get(ctx, p, &JsVal::Str(prop.to_string()), target.clone()),
         JsVal::Obj(o) => {
             let extra_doc = o.borrow().extra_doc.clone();
-            if let Some((doc_rc, nid)) = extra_doc {
-                let v = extra_doc_get_prop(ctx, &doc_rc, nid, prop);
-                if !matches!(v, JsVal::Undef) { return Ok(v); }
-            }
             let is_doc = o.borrow().props.contains_key("__madify_doc");
             let is_global = o.borrow().props.contains_key("__madify_global");
             if is_global {
@@ -34095,15 +36771,8 @@ fn get_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str) -> Result<JsVal, JsErr>
                 };
                 if let Some(v) = gv { return Ok(v); }
             }
-            if is_doc {
-                match prop {
-                    "title" => return Ok(JsVal::Str(ctx.doc.as_ref().map(|d| d.borrow().title()).unwrap_or_default())),
-                    "documentElement" => return Ok(ctx.doc.as_ref().and_then(|d| d.borrow().document_element()).map(JsVal::Node).unwrap_or(JsVal::Null)),
-                    "head" => return Ok(ctx.doc.as_ref().and_then(|d| d.borrow().head()).map(JsVal::Node).unwrap_or(JsVal::Null)),
-                    "body" => return Ok(ctx.doc.as_ref().and_then(|d| d.borrow().body()).map(JsVal::Node).unwrap_or(JsVal::Null)),
-                    "cookie" => return Ok(JsVal::Str(ctx.jar.as_ref().map(|j| j.header_for_js(&ctx.page_url)).unwrap_or_default())),
-                    _ => {}
-                }
+            if is_doc && prop == "cookie" {
+                return Ok(JsVal::Str(ctx.jar.as_ref().map(|j| j.header_for_js(&ctx.page_url)).unwrap_or_default()));
             }
             let view = {
                 let g = o.borrow();
@@ -34119,7 +36788,14 @@ fn get_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str) -> Result<JsVal, JsErr>
                     });
                 }
             }
-            get_obj_prop(ctx, o, prop, target.clone())
+            if let Some(v) = get_obj_prop_opt(ctx, o, prop, target.clone())? {
+                return Ok(v);
+            }
+            if let Some((doc_rc, nid)) = extra_doc {
+                let v = extra_doc_get_prop(ctx, &doc_rc, nid, prop);
+                if !matches!(v, JsVal::Undef) { return Ok(v); }
+            }
+            Ok(JsVal::Undef)
         }
         JsVal::Func(f) => {
             if prop == "prototype" {
@@ -34259,18 +36935,50 @@ fn get_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str) -> Result<JsVal, JsErr>
             if prop == "adoptedStyleSheets" && is_shadow_or_doc_node(ctx, *id) {
                 return Ok(ctx.shadow_adopted_sheets.entry(*id).or_insert_with(js_arr_empty).clone());
             }
-            if let Some(v) = ctx.node_expandos.get(id).and_then(|m| m.get(prop)).cloned() {
-                return Ok(v);
+            if let Some(own_obj) = node_own_obj_existing(ctx, *id) {
+                let (getter, has_setter, val) = {
+                    let g = own_obj.borrow();
+                    (
+                        g.getters.get(prop).cloned(),
+                        g.setters.contains_key(prop),
+                        g.props.get(prop).cloned(),
+                    )
+                };
+                if let Some(gt) = getter {
+                    return call_val(ctx, &JsVal::Func(gt), target.clone(), Vec::new());
+                }
+                if has_setter {
+                    return Ok(JsVal::Undef);
+                }
+                if let Some(v) = val {
+                    return Ok(v);
+                }
+            }
+            if let Some(ov) = ctx.node_proto_overrides.get(id).cloned() {
+                return match ov {
+                    Some(ov_proto) => {
+                        if let Some(v) = get_obj_prop_opt(ctx, &ov_proto, prop, target.clone())? {
+                            return Ok(v);
+                        }
+                        if proto_chain_includes(&ov_proto, &ctx.protos.node_proto) {
+                            node_get_prop(ctx, *id, prop)
+                        } else {
+                            Ok(JsVal::Undef)
+                        }
+                    }
+                    None => Ok(JsVal::Undef),
+                };
             }
             if let Some(ce_proto) = custom_elem_proto_for_node(ctx, *id) {
                 if let Some(v) = get_custom_elem_proto_prop(ctx, &ce_proto, prop, target.clone())? {
                     return Ok(v);
                 }
             }
-            let v = node_get_prop(ctx, *id, prop)?;
-            if !matches!(v, JsVal::Undef) { return Ok(v); }
             let proto = dom_proto_for_node(ctx, *id);
-            get_obj_prop(ctx, &proto, prop, target.clone())
+            if let Some(v) = get_obj_prop_opt(ctx, &proto, prop, target.clone())? {
+                return Ok(v);
+            }
+            node_get_prop(ctx, *id, prop)
         }
         JsVal::Promise(_) => {
             let pp = ctx.protos.promise_proto.clone();
@@ -35338,7 +38046,12 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
         }),
         "hasAttribute" => nf(move |c, _, a| {
             let k = a.first().map(JsVal::to_str_val).unwrap_or_default();
-            Ok(JsVal::Bool(c.doc.as_ref().is_some_and(|d| d.borrow().get_attr(id, &k).is_some())))
+            let has = c.doc.as_ref().is_some_and(|d| d.borrow().get_attr(id, &k).is_some());
+            Ok(JsVal::Bool(has))
+        }),
+        "hasAttributes" => nf(move |c, _, _| {
+            let has = c.doc.as_ref().is_some_and(|d| d.borrow().elem(id).is_some_and(|e| !e.attrs.is_empty()));
+            Ok(JsVal::Bool(has))
         }),
         "setAttribute" => nf(move |c, _, a| {
             if let (Some(k), Some(v)) = (a.first(), a.get(1)) {
@@ -35411,7 +38124,10 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
         }),
         "cloneNode" => nf(move |c, _, a| {
             let deep = a.first().is_some_and(JsVal::is_truthy);
-            Ok(c.doc.as_ref().map(|d| JsVal::Node(d.borrow_mut().clone_node(id, deep))).unwrap_or(JsVal::Null))
+            let Some(d) = c.doc.clone() else { return Ok(JsVal::Null) };
+            let cloned = d.borrow_mut().clone_node(id, deep);
+            upgrade_custom_elem_subtree(c, cloned);
+            Ok(JsVal::Node(cloned))
         }),
         "matches" => nf(move |c, _, a| {
             let sel = a.first().map(JsVal::to_str_val).unwrap_or_default();
@@ -35454,77 +38170,8 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
             dispatch_node_event_obj(c, id, &ev);
             Ok(JsVal::Undef)
         }),
-        "style" => {
-            let st_o = make_obj_ctx(ctx);
-            {
-                let mut sp = st_o.borrow_mut();
-                sp.props.insert("__madify_style_node".into(), JsVal::Num(id.0 as f64));
-                if let Some(raw) = doc.borrow().get_attr(id, "style") {
-                    for decl in crate::web::css::parse_decls(raw) {
-                        sp.props.insert(css_prop_key(&decl.prop), JsVal::Str(decl.val));
-                    }
-                }
-            }
-            let w1 = Rc::downgrade(&st_o);
-            let w2 = Rc::downgrade(&st_o);
-            let w3 = Rc::downgrade(&st_o);
-            let w4 = Rc::downgrade(&st_o);
-            let mut sp = st_o.borrow_mut();
-            sp.props.insert("setProperty".into(), nf(move |c, _, a| {
-                let Some(o) = w1.upgrade() else { return Ok(JsVal::Undef) };
-                let key = css_prop_key(&a.first().map(JsVal::to_str_val).unwrap_or_default());
-                let val = a.get(1).map(JsVal::to_str_val).unwrap_or_default();
-                {
-                    let mut g = o.borrow_mut();
-                    if val.is_empty() { g.props.remove(&key); } else { g.props.insert(key, JsVal::Str(val)); }
-                }
-                sync_style_attr(c, id, &o);
-                Ok(JsVal::Undef)
-            }));
-            sp.props.insert("getPropertyValue".into(), nf(move |_, _, a| {
-                let Some(o) = w2.upgrade() else { return Ok(JsVal::Str(String::new())) };
-                let key = css_prop_key(&a.first().map(JsVal::to_str_val).unwrap_or_default());
-                let v = o.borrow().props.get(&key).filter(|v| !matches!(v, JsVal::Func(_))).map(JsVal::to_str_val).unwrap_or_default();
-                Ok(JsVal::Str(v))
-            }));
-            sp.props.insert("removeProperty".into(), nf(move |c, _, a| {
-                let Some(o) = w3.upgrade() else { return Ok(JsVal::Str(String::new())) };
-                let key = css_prop_key(&a.first().map(JsVal::to_str_val).unwrap_or_default());
-                let old = o.borrow_mut().props.remove(&key).filter(|v| !matches!(v, JsVal::Func(_))).map(|v| v.to_str_val()).unwrap_or_default();
-                sync_style_attr(c, id, &o);
-                Ok(JsVal::Str(old))
-            }));
-            sp.getters.insert("cssText".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
-                Ok(JsVal::Str(c.doc.as_ref().and_then(|d| d.borrow().get_attr(id, "style").map(String::from)).unwrap_or_default()))
-            }))));
-            sp.setters.insert("cssText".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
-                let Some(o) = w4.upgrade() else { return Ok(JsVal::Undef) };
-                let raw = a.first().map(JsVal::to_str_val).unwrap_or_default();
-                {
-                    let mut g = o.borrow_mut();
-                    g.props.retain(|k, v| k.starts_with("__madify_") || matches!(v, JsVal::Func(_)));
-                    for decl in crate::web::css::parse_decls(&raw) {
-                        g.props.insert(css_prop_key(&decl.prop), JsVal::Str(decl.val));
-                    }
-                }
-                sync_style_attr(c, id, &o);
-                Ok(JsVal::Undef)
-            }))));
-            drop(sp);
-            JsVal::Obj(st_o)
-        }
-        "dataset" => {
-            let ds = make_obj_ctx(ctx);
-            ds.borrow_mut().props.insert("__madify_dataset_node".into(), JsVal::Num(id.0 as f64));
-            if let Some(e) = doc.borrow().elem(id) {
-                for (k, v) in &e.attrs {
-                    if let Some(rest) = k.strip_prefix("data-") {
-                        ds.borrow_mut().props.insert(kebab_to_camel(rest), JsVal::Str(v.clone()));
-                    }
-                }
-            }
-            JsVal::Obj(ds)
-        }
+        "style" => make_node_style_obj(ctx, doc, id, true),
+        "dataset" => make_node_dataset_obj(ctx, doc, id, true),
         "classList" => make_class_list_obj(ctx, doc.clone(), id),
         "animate" => nf(move |c, this, a| {
             let target_id = match this { JsVal::Node(nid) => nid, _ => id };
@@ -35534,7 +38181,7 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
             let target_id = match this { JsVal::Node(nid) => nid, _ => id };
             run_element_get_animations(c, target_id)
         }),
-        _ => ctx.node_expandos.get(&id).and_then(|m| m.get(prop)).cloned().unwrap_or(JsVal::Undef),
+        _ => node_own_obj_existing(ctx, id).and_then(|o| o.borrow().props.get(prop).cloned()).unwrap_or(JsVal::Undef),
     })
 }
 
@@ -35576,22 +38223,7 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                 }
                 return Ok(());
             }
-            let extra_doc = o.borrow().extra_doc.clone();
-            if let Some((doc_rc, nid)) = extra_doc {
-                match prop {
-                    "textContent" | "innerText" => {
-                        let s = val.to_str_val();
-                        let is_leaf = doc_rc.borrow().nodes.get(nid.0).is_some_and(|n| matches!(n.kind, NodeKind::Text(_) | NodeKind::Comment(_)));
-                        if is_leaf { doc_rc.borrow_mut().set_text_data(nid, &s); } else { doc_rc.borrow_mut().set_text_content(nid, &s); }
-                        return Ok(());
-                    }
-                    "innerHTML" => { doc_rc.borrow_mut().set_inner_html(nid, &val.to_str_val()); return Ok(()); }
-                    "id" => { doc_rc.borrow_mut().set_attr(nid, "id", &val.to_str_val()); return Ok(()); }
-                    "className" => { doc_rc.borrow_mut().set_attr(nid, "class", &val.to_str_val()); return Ok(()); }
-                    _ => {}
-                }
-            }
-            let (is_doc, is_global, style_node, dataset_node, frozen, setter) = {
+            let (is_doc, is_global, style_node, dataset_node, frozen, setter, extra_doc) = {
                 let g = o.borrow();
                 let mut cur_setter = g.setters.get(prop).cloned();
                 if cur_setter.is_none() {
@@ -35609,11 +38241,26 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                     g.props.get("__madify_dataset_node").map(|v| v.to_num() as usize),
                     g.frozen,
                     cur_setter,
+                    g.extra_doc.clone(),
                 )
             };
             if let Some(st) = setter {
                 let _ = call_val(ctx, &JsVal::Func(st), target.clone(), vec![val])?;
                 return Ok(());
+            }
+            if let Some((doc_rc, nid)) = extra_doc {
+                match prop {
+                    "textContent" | "innerText" => {
+                        let s = val.to_str_val();
+                        let is_leaf = doc_rc.borrow().nodes.get(nid.0).is_some_and(|n| matches!(n.kind, NodeKind::Text(_) | NodeKind::Comment(_)));
+                        if is_leaf { doc_rc.borrow_mut().set_text_data(nid, &s); } else { doc_rc.borrow_mut().set_text_content(nid, &s); }
+                        return Ok(());
+                    }
+                    "innerHTML" => { doc_rc.borrow_mut().set_inner_html(nid, &val.to_str_val()); return Ok(()); }
+                    "id" => { doc_rc.borrow_mut().set_attr(nid, "id", &val.to_str_val()); return Ok(()); }
+                    "className" => { doc_rc.borrow_mut().set_attr(nid, "class", &val.to_str_val()); return Ok(()); }
+                    _ => {}
+                }
             }
             if frozen { return Ok(()); }
             if is_global {
@@ -35731,6 +38378,13 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
             Ok(())
         }
         JsVal::Node(id) => {
+            if prop == "__proto__" {
+                if matches!(val, JsVal::Obj(_) | JsVal::Null | JsVal::Func(_) | JsVal::Class(_) | JsVal::Arr(_)) {
+                    let np = val_to_proto_obj(ctx, &val)?;
+                    ctx.node_proto_overrides.insert(*id, np);
+                }
+                return Ok(());
+            }
             if prop == "adoptedStyleSheets" && is_shadow_or_doc_node(ctx, *id) {
                 let next = match &val {
                     JsVal::Arr(arr) => js_arr(arr.borrow().elems.clone()),
@@ -35740,8 +38394,58 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                 ctx.shadow_adopted_sheets.insert(*id, next);
                 return Ok(());
             }
-            if let Some(ce_proto) = custom_elem_proto_for_node(ctx, *id) {
-                if set_custom_elem_proto_setter(ctx, &ce_proto, prop, target.clone(), val.clone())? {
+            if let Some(own_obj) = node_own_obj_existing(ctx, *id) {
+                let (own_setter, has_own_getter, has_own_data, frozen) = {
+                    let g = own_obj.borrow();
+                    (
+                        g.setters.get(prop).cloned(),
+                        g.getters.contains_key(prop),
+                        g.props.contains_key(prop),
+                        g.frozen,
+                    )
+                };
+                if let Some(st) = own_setter {
+                    let _ = call_val(ctx, &JsVal::Func(st), target.clone(), vec![val])?;
+                    return Ok(());
+                }
+                if has_own_getter || frozen {
+                    return Ok(());
+                }
+                if has_own_data {
+                    own_obj.borrow_mut().props.insert(prop.to_string(), val);
+                    return Ok(());
+                }
+            }
+            if let Some(ov) = ctx.node_proto_overrides.get(id).cloned() {
+                match ov {
+                    Some(ov_proto) => {
+                        if set_obj_proto_setter(ctx, &ov_proto, prop, target.clone(), val.clone())? {
+                            return Ok(());
+                        }
+                        if !proto_chain_includes(&ov_proto, &ctx.protos.node_proto) {
+                            let own_obj = node_own_obj_or_init(ctx, *id);
+                            if !own_obj.borrow().frozen {
+                                own_obj.borrow_mut().props.insert(prop.to_string(), val);
+                            }
+                            return Ok(());
+                        }
+                    }
+                    None => {
+                        let own_obj = node_own_obj_or_init(ctx, *id);
+                        if !own_obj.borrow().frozen {
+                            own_obj.borrow_mut().props.insert(prop.to_string(), val);
+                        }
+                        return Ok(());
+                    }
+                }
+            } else {
+                if let Some(ce_proto) = custom_elem_proto_for_node(ctx, *id) {
+                    if set_custom_elem_proto_setter(ctx, &ce_proto, prop, target.clone(), val.clone())? {
+                        return Ok(());
+                    }
+                }
+                let dom_proto = dom_proto_for_node(ctx, *id);
+                if set_obj_proto_setter(ctx, &dom_proto, prop, target.clone(), val.clone())? {
                     return Ok(());
                 }
             }
@@ -36028,7 +38732,12 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                     if let Some(d) = &ctx.doc { d.borrow_mut().set_attr(*id, "class", &vs); }
                     notify_custom_elem_attr_changed(ctx, *id, "class", old, Some(vs));
                 }
-                _ => { ctx.node_expandos.entry(*id).or_default().insert(prop.to_string(), val); }
+                _ => {
+                    let own_obj = node_own_obj_or_init(ctx, *id);
+                    if !own_obj.borrow().frozen {
+                        own_obj.borrow_mut().props.insert(prop.to_string(), val);
+                    }
+                }
             }
             Ok(())
         }
@@ -41940,7 +44649,7 @@ mod tests {
         #[cfg(debug_assertions)]
         assert_eq!(MAX_DEPTH, 64);
         #[cfg(not(debug_assertions))]
-        assert_eq!(MAX_DEPTH, 256);
+        assert_eq!(MAX_DEPTH, 512);
 
         let doc = Rc::new(RefCell::new(html::parse_html(
             r##"<!doctype html><html><head><meta id="m1"><style id="st1"></style><script id="sc1"></script></head><body>
@@ -42401,5 +45110,399 @@ mod tests {
             call_val(&mut eng.ctx, &mod_to_str, mod_fn, Vec::new()).unwrap().to_str_val(),
             "function modFn(x) { return x + 1; }"
         );
+    }
+
+    #[test]
+    fn phase7a_global_this_lexer_sort_intl_treewalker_and_node_proto_descriptors() {
+        let doc = Rc::new(RefCell::new(html::parse_html(
+            "<!doctype html><html><head><title>P7A</title></head><body>\
+            <div id='twroot'>lead<span id='a' class='foo'>t1</span><!--cm--><p id='b' class='skipme'><em>nested</em></p><b id='c'>end</b></div>\
+            <div id='parent'><i id='child1' class='foo' data-k='v1'>c1</i><template id='tpl'><u class='u1'>tu</u></template><slot id='sl' name='s0'></slot></div>\
+            </body></html>",
+        )));
+        let mut eng = JsEngine::new(Some(doc), "https://example.com/", None, None);
+
+        // 1. ECMA-262 Global `this` (classic + strict vs module) & window.onerror + ErrorEvent
+        let r1 = eng.eval(r#""use strict"; [this === window, (0, eval)('"use strict"; this === window')].join(",")"#).unwrap();
+        assert_eq!(r1.to_str_val(), "true,true");
+
+        let mod_ns = eng
+            .eval_module("https://example.com/mod.js", "export const isUndef = (this === undefined);", &HashMap::new())
+            .unwrap();
+        assert_eq!(get_prop(&mut eng.ctx, &mod_ns, "isUndef").unwrap().to_str_val(), "true");
+
+        eng.eval(r#"
+            window.__errLog = [];
+            window.__evLog = [];
+            window.onerror = function(msg, src, line, col, err) {
+                window.__errLog.push(msg + "|" + src + "|" + line + "|" + col + "|" + (err && err.name));
+                throw new Error("nested-in-onerror-must-not-loop");
+            };
+            window.addEventListener("error", function(e) {
+                window.__evLog.push((e instanceof ErrorEvent) + "|" + e.message + "|" + (e.error && e.error.name));
+            });
+        "#).unwrap();
+        let err_res = eng.eval("throw new TypeError('uncaught-boom');");
+        assert!(err_res.is_err());
+        let err_report = eng.eval("window.__errLog.join(';') + '##' + window.__evLog.join(';')").unwrap();
+        assert_eq!(err_report.to_str_val(), "uncaught-boom||0|0|TypeError##true|uncaught-boom|TypeError");
+
+        // Custom element connectedCallback error reports via window.onerror without aborting appendChild
+        let ce_err = eng.eval(r#"
+            window.__errLog = [];
+            class FaultyEl extends HTMLElement {
+                connectedCallback() { throw new RangeError("ce-boom"); }
+            }
+            customElements.define("faulty-el", FaultyEl);
+            const fe = document.createElement("faulty-el");
+            document.body.appendChild(fe);
+            [document.body.contains(fe), window.__errLog.length, window.__errLog[0]].join("|");
+        "#).unwrap();
+        assert_eq!(ce_err.to_str_val(), "true|1|ce-boom||0|0|RangeError");
+        eng.eval("window.onerror = null;").unwrap();
+
+        // 2. Iterative ternary chaining (75 deep) + assignment in else branch
+        let mut chain = String::from("function pick(n) { return ");
+        for i in 0..75 {
+            chain.push_str(&format!("n === {i} ? 'v{i}' : "));
+        }
+        chain.push_str("'fallback'; } let tv = 0; false ? 1 : tv = 7; [pick(0), pick(42), pick(74), pick(99), tv].join(',');");
+        let r2 = eng.eval(&chain).unwrap();
+        assert_eq!(r2.to_str_val(), "v0,v42,v74,fallback,7");
+
+        // 3. Lexer RegExp vs Division (`of / x`, `obj.in / 2`, unterminated regex line terminator)
+        let r3 = eng.eval(r#"
+            const of = 20, x = 4;
+            const obj = { in: 18, default: 12 };
+            const validRe = /abc\ndef/.source;
+            [of / x, obj.in / 2, obj.default / 3, validRe].join("|");
+        "#).unwrap();
+        assert_eq!(r3.to_str_val(), "5|9|4|abc\\ndef");
+        assert!(eng.eval("const bad = /abc\ndef/;").is_err());
+
+        // 4. ES2019 Stable O(n log n) Array.prototype.sort & toSorted on 2,500 items
+        let r4 = eng.eval(r#"
+            const arr = [];
+            for (let i = 0; i < 2500; i++) arr.push({ k: i % 17, idx: i });
+            const sortedCopy = arr.toSorted((a, b) => a.k - b.k);
+            const origUnchanged = arr[0].idx === 0 && arr[1].idx === 1 && arr[17].k === 0;
+            arr.sort((a, b) => a.k - b.k);
+            let stable = true;
+            for (let i = 1; i < arr.length; i++) {
+                if (arr[i].k < arr[i - 1].k || (arr[i].k === arr[i - 1].k && arr[i].idx <= arr[i - 1].idx)) {
+                    stable = false; break;
+                }
+                if (sortedCopy[i].idx !== arr[i].idx) { stable = false; break; }
+            }
+            const defSorted = [3, undefined, 10, 2, undefined].sort();
+            const defOk = defSorted.length === 5 && defSorted[0] === 10 && defSorted[1] === 2 && defSorted[2] === 3 && defSorted[3] === undefined && defSorted[4] === undefined;
+            let cmpErr = "";
+            try { [2, 1].sort(() => { throw new Error("cmp-fail"); }); } catch (e) { cmpErr = e.message; }
+            [origUnchanged, stable, defOk, cmpErr].join("|");
+        "#).unwrap();
+        assert_eq!(r4.to_str_val(), "true|true|true|cmp-fail");
+
+        // 5. ECMA-402 Intl.<Constructor>.supportedLocalesOf on all 7 constructors
+        let r5 = eng.eval(r#"
+            const ctors = [
+                Intl.NumberFormat, Intl.DateTimeFormat, Intl.Collator,
+                Intl.PluralRules, Intl.RelativeTimeFormat, Intl.ListFormat, Intl.Segmenter,
+            ];
+            const allOk = ctors.every(C => {
+                const res = C.supportedLocalesOf(["en-us", "vi-vn", "EN-US"]);
+                return Array.isArray(res) && res.join(",") === "en-US,vi-VN";
+            });
+            const single = Intl.NumberFormat.supportedLocalesOf("zh-hans-cn").join(",");
+            let badErr = "";
+            try { Intl.NumberFormat.supportedLocalesOf(["en_US"]); } catch (e) { badErr = e.name; }
+            [allOk, single, badErr].join("|");
+        "#).unwrap();
+        assert_eq!(r5.to_str_val(), "true|zh-Hans-CN|RangeError");
+
+        // 6. WHATWG DOM NodeFilter, TreeWalker, document.implementation.createHTMLDocument, importNode
+        let r6 = eng.eval(r#"
+            const nfOk = NodeFilter.SHOW_ALL === 0xFFFFFFFF
+                && NodeFilter.SHOW_ELEMENT === 1
+                && NodeFilter.SHOW_TEXT === 4
+                && NodeFilter.SHOW_COMMENT === 128
+                && NodeFilter.FILTER_ACCEPT === 1
+                && NodeFilter.FILTER_REJECT === 2
+                && NodeFilter.FILTER_SKIP === 3;
+            const twRoot = document.getElementById("twroot");
+            const tw = document.createTreeWalker(twRoot, NodeFilter.SHOW_ELEMENT);
+            const fwd = [];
+            while (tw.nextNode()) fwd.push(tw.currentNode.tagName);
+            const bwd = [tw.currentNode.tagName];
+            while (tw.previousNode()) bwd.push(tw.currentNode.tagName);
+            const twRej = document.createTreeWalker(twRoot, NodeFilter.SHOW_ELEMENT, {
+                acceptNode(n) {
+                    return n.className === "skipme" ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+                }
+            });
+            const filtered = [];
+            while (twRej.nextNode()) filtered.push(twRej.currentNode.id);
+
+            const hasFeat = document.implementation.hasFeature();
+            const inert = document.implementation.createHTMLDocument("inert");
+            const inertMeta = [
+                inert instanceof Document,
+                inert instanceof Node,
+                inert.nodeType === 9,
+                inert.title,
+                inert.documentElement.tagName,
+                inert.head.tagName,
+                inert.body.tagName,
+            ].join(",");
+            inert.body.innerHTML = "<div id='iso'><template><span class='tpl'>inside</span></template></div>";
+            const isolated = document.getElementById("iso") === null && inert.getElementById("iso") !== null;
+            const imported = document.importNode(inert.getElementById("iso"), true);
+            const impText = imported.querySelector("template").content.querySelector(".tpl").textContent;
+            const mainTpl = document.getElementById("tpl");
+            const impMainTpl = document.importNode(mainTpl, true);
+            const impMainText = impMainTpl.content.querySelector(".u1").textContent;
+            [nfOk, fwd.join(","), bwd.join(","), filtered.join(","), hasFeat, inertMeta, isolated, impText, impMainText].join("|");
+        "#).unwrap();
+        assert_eq!(
+            r6.to_str_val(),
+            "true|SPAN,P,EM,B|B,EM,P,SPAN,DIV|a,c|true|true,true,true,inert,HTML,HEAD,BODY|true|inside|tu"
+        );
+
+        // 7. Per-NodeId Object.setPrototypeOf / __proto__ override & ShadowRoot
+        let r7 = eng.eval(r#"
+            const frag = document.createDocumentFragment();
+            ShadowRoot.prototype.customFn = function() { return "sr:" + this.childNodes.length; };
+            frag.__proto__ = ShadowRoot.prototype;
+            frag.appendChild(document.createElement("i"));
+            const srChecks = [
+                Object.getPrototypeOf(frag) === ShadowRoot.prototype,
+                frag instanceof ShadowRoot,
+                frag instanceof DocumentFragment,
+                frag instanceof Node,
+                frag.customFn(),
+            ].join(",");
+            const bare = document.createElement("div");
+            const rSetNull = Reflect.setPrototypeOf(bare, null);
+            const nullChecks = [
+                rSetNull,
+                Object.getPrototypeOf(bare) === null,
+                !(bare instanceof Node),
+                bare.firstChild === undefined,
+            ].join(",");
+            const customProto = { greet() { return "hi-proto"; } };
+            Object.setPrototypeOf(bare, customProto);
+            [srChecks, nullChecks, bare.greet()].join("|");
+        "#).unwrap();
+        assert_eq!(r7.to_str_val(), "true,true,true,true,sr:1|true,true,true,true|hi-proto");
+
+        // 8. Standard DOM prototype methods & accessor descriptors
+        let r8 = eng.eval(r#"
+            const parent = document.getElementById("parent");
+            const child1 = document.getElementById("child1");
+            const tpl = document.getElementById("tpl");
+            const sl = document.getElementById("sl");
+            const fcGet = Object.getOwnPropertyDescriptor(Node.prototype, "firstChild").get;
+            const ihDesc = Object.getOwnPropertyDescriptor(Element.prototype, "innerHTML");
+            const hidDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "hidden");
+            const tplDesc = Object.getOwnPropertyDescriptor(HTMLTemplateElement.prototype, "content");
+            const slotNameDesc = Object.getOwnPropertyDescriptor(HTMLSlotElement.prototype, "name");
+            const docBodyDesc = Object.getOwnPropertyDescriptor(Document.prototype, "body");
+            const srHostDesc = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, "host");
+
+            const host = document.createElement("div");
+            const sr = host.attachShadow({ mode: "open" });
+            sr.innerHTML = "<p>sh</p>";
+            hidDesc.set.call(child1, true);
+            slotNameDesc.set.call(sl, "s1");
+            const box = document.createElement("div");
+            ihDesc.set.call(box, "<b>ok</b>");
+            Node.prototype.appendChild.call(parent, box);
+            [
+                document instanceof Document,
+                fcGet.call(parent) === child1,
+                Element.prototype.matches.call(child1, ".foo"),
+                Element.prototype.webkitMatchesSelector.call(child1, ".foo"),
+                Node.prototype.hasChildNodes.call(parent),
+                Node.prototype.isSameNode.call(child1, child1),
+                ihDesc.get.call(box),
+                child1.hidden,
+                tplDesc.get.call(tpl) === tpl.content,
+                sl instanceof HTMLSlotElement,
+                sl.name,
+                docBodyDesc.get.call(document) === document.body,
+                sr instanceof ShadowRoot,
+                srHostDesc.get.call(sr) === host,
+                sr.mode,
+                sr.innerHTML,
+            ].join("|");
+        "#).unwrap();
+        assert_eq!(
+            r8.to_str_val(),
+            "true|true|true|true|true|true|<b>ok</b>|true|true|true|s1|true|true|true|open|<p>sh</p>"
+        );
+    }
+
+    #[test]
+    fn phase7c_node_define_property_has_attributes_readystatechange_and_ce_lifecycle() {
+        let doc = Rc::new(RefCell::new(html::parse_html(
+            "<!doctype html><html><head><title>P7C</title></head><body>\
+            <div id='host'></div>\
+            <template id='ce-tpl'><p7c-card data-v='from-tpl'></p7c-card></template>\
+            </body></html>",
+        )));
+        let mut eng = JsEngine::new(Some(doc), "https://example.com/", None, None);
+
+        // 1. Element.prototype.hasAttributes() on main DOM and inert extra_doc
+        let r1 = eng.eval(r#"
+            const bare = document.createElement("span");
+            const b0 = bare.hasAttributes();
+            bare.setAttribute("data-x", "1");
+            const b1 = bare.hasAttributes();
+            bare.removeAttribute("data-x");
+            const b2 = bare.hasAttributes();
+            const inert = document.implementation.createHTMLDocument("i");
+            const ie = inert.createElement("div");
+            const ib0 = ie.hasAttributes();
+            ie.setAttribute("role", "button");
+            const ib1 = ie.hasAttributes();
+            [b0, b1, b2, ib0, ib1, Element.prototype.hasAttributes.call(document.getElementById("host"))].join("|");
+        "#).unwrap();
+        assert_eq!(r1.to_str_val(), "false|true|false|false|true|true");
+
+        // 2. Full own property descriptor support on JsVal::Node(id)
+        let r2 = eng.eval(r#"
+            const el = document.getElementById("host");
+            let backing = 10;
+            let setterCalls = 0;
+            const sym = Symbol("nodeSym");
+            Object.defineProperty(el, "data", {
+                get() { return backing * 2; },
+                set(v) { setterCalls++; backing = v; },
+                enumerable: true,
+                configurable: true,
+            });
+            Object.defineProperty(el, "ro", {
+                get() { return 99; },
+                enumerable: false,
+                configurable: true,
+            });
+            Object.defineProperty(el, sym, { value: "symVal" });
+            el.plain = "ok";
+            const d0 = el.data;
+            el.data = 42;
+            const d1 = el.data;
+            el.ro = 123;
+            const roAfter = el.ro;
+            const desc = Object.getOwnPropertyDescriptor(el, "data");
+            const roDesc = Object.getOwnPropertyDescriptor(el, "ro");
+            const symDesc = Object.getOwnPropertyDescriptor(el, sym);
+            const keys = Object.keys(el).sort().join(",");
+            const names = Object.getOwnPropertyNames(el).sort().join(",");
+            const syms = Object.getOwnPropertySymbols(el);
+            const hasChecks = [
+                el.hasOwnProperty("data"),
+                Object.hasOwn(el, "data"),
+                el.hasOwnProperty("ro"),
+                Object.hasOwn(el, sym),
+                !el.hasOwnProperty("firstChild"),
+                "data" in el,
+                sym in el,
+                el[sym] === "symVal",
+                typeof desc.get === "function" && typeof desc.set === "function" && desc.enumerable === true,
+                typeof roDesc.get === "function" && roDesc.set === undefined && roDesc.enumerable === false,
+                symDesc && symDesc.value === "symVal",
+                syms.length === 1 && syms[0] === sym,
+            ].every(Boolean);
+            const delOk = delete el.data;
+            const afterDel = !el.hasOwnProperty("data") && el.data === undefined;
+            [d0, d1, setterCalls, roAfter, keys, names, hasChecks, delOk, afterDel].join("|");
+        "#).unwrap();
+        assert_eq!(r2.to_str_val(), "20|84|1|99|data,plain|data,plain,ro|true|true|true");
+
+        // 3. document readyState change dispatches non-bubbling "readystatechange"
+        eng.set_ready_state("loading");
+        eng.eval(r#"
+            window.__rsLog = [];
+            window.addEventListener("readystatechange", () => window.__rsLog.push("WIN-BAD"));
+            document.addEventListener("readystatechange", (e) => {
+                window.__rsLog.push("add:" + document.readyState + ":" + e.bubbles + ":" + (e.target === document));
+            });
+            document.onreadystatechange = function() {
+                window.__rsLog.push("on:" + document.readyState);
+            };
+        "#).unwrap();
+        eng.set_ready_state("interactive");
+        eng.set_ready_state("interactive");
+        eng.set_ready_state("complete");
+        let r3 = eng.eval("window.__rsLog.join('|')").unwrap();
+        assert_eq!(
+            r3.to_str_val(),
+            "on:interactive|add:interactive:false:true|on:complete|add:complete:false:true"
+        );
+
+        // 4. WHATWG Custom Elements lifecycle:
+        //    - disconnectedCallback does NOT fire on un-upgraded elements
+        //    - upgrade clears stale pre-upgrade node_proto_overrides
+        //    - document.importNode(tpl.content, true) & cloneNode(true) upgrade custom elements
+        let r4 = eng.eval(r#"
+            const log = [];
+            const frag = document.createDocumentFragment();
+            const unupgraded = document.createElement("p7c-card");
+            const staleProto = Object.create(HTMLElement.prototype);
+            staleProto.tag = () => "stale";
+            Object.setPrototypeOf(unupgraded, staleProto);
+            frag.appendChild(unupgraded);
+
+            class P7cCard extends HTMLElement {
+                constructor() {
+                    super();
+                    log.push("ctor:" + (this instanceof P7cCard));
+                }
+                tag() { return "live"; }
+                connectedCallback() { log.push("conn"); }
+                disconnectedCallback() { log.push("disc"); }
+            }
+            customElements.define("p7c-card", P7cCard);
+            const afterDefineCount = log.length;
+
+            // Removing un-upgraded element from fragment must NOT invoke disconnectedCallback
+            frag.removeChild(unupgraded);
+            const afterUnupgradedRemove = log.length;
+
+            // Appending upgrades it, clears stale proto override, and invokes connectedCallback
+            document.body.appendChild(unupgraded);
+            const protoOk = (Object.getPrototypeOf(unupgraded) === P7cCard.prototype) && unupgraded.tag() === "live";
+            document.body.removeChild(unupgraded);
+
+            // importNode(tpl.content, true) upgrades cloned custom element inside imported fragment
+            const tpl = document.getElementById("ce-tpl");
+            const importedFrag = document.importNode(tpl.content, true);
+            const impCard = importedFrag.querySelector("p7c-card");
+            const impOk = (impCard instanceof P7cCard) && impCard.tag() === "live" && impCard.getAttribute("data-v") === "from-tpl";
+
+            // cloneNode(true) upgrades cloned custom element
+            const clonedCard = impCard.cloneNode(true);
+            const cloneOk = (clonedCard instanceof P7cCard) && clonedCard !== impCard;
+
+            [afterDefineCount, afterUnupgradedRemove, protoOk, impOk, cloneOk, log.join(",")].join("|");
+        "#).unwrap();
+        assert_eq!(
+            r4.to_str_val(),
+            "0|0|true|true|true|ctor:true,conn,disc,ctor:true,ctor:true"
+        );
+
+        // 5. Prototype constructor preservation & String.prototype.toString/valueOf
+        let r5 = eng.eval(r#"
+            const o = {};
+            [
+                Object.prototype.constructor === Object,
+                o.constructor === Object,
+                HTMLElement.prototype.constructor === HTMLElement,
+                "home".toString() === "home",
+                "home".valueOf() === "home",
+                String.prototype.toString.call("abc") === "abc",
+                typeof (new o.constructor()) === "object"
+            ].join("|");
+        "#).unwrap();
+        assert_eq!(r5.to_str_val(), "true|true|true|true|true|true|true");
     }
 }

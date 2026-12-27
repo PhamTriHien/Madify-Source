@@ -726,7 +726,7 @@ fn paint_box(
         && b.style.box_shadows.is_empty()
         && !is_fixed
         && b.style.position == Position::Static;
-    let can_cull_x = can_cull && (b.children.is_empty() || b.style.clips_overflow());
+    let can_cull_x = can_cull && (b.children.is_empty() || (depth > 0 && b.style.clips_overflow()));
     if can_cull && (screen_rect.y + screen_rect.h < -40.0 || screen_rect.y > env.vh + 40.0) {
         return;
     }
@@ -806,6 +806,18 @@ fn paint_stacking_path(
     fonts: &FontCache,
     depth: usize,
 ) {
+    let target_is_fixed = {
+        let mut probe = sc;
+        let mut fixed = false;
+        for (i, &idx) in path.iter().enumerate() {
+            let Some(next) = probe.children.get(idx) else { break };
+            if i + 1 == path.len() {
+                fixed = next.style.position == Position::Fixed;
+            }
+            probe = next;
+        }
+        fixed
+    };
     let mut cur = sc;
     let mut sx = child_sx;
     let mut sy = child_sy;
@@ -826,7 +838,8 @@ fn paint_stacking_path(
         } else {
             (sx, sy, st + sticky_delta_in_port(anc, sp_top), sp_top)
         };
-        if anc.style.clips_overflow() {
+        let anc_has_tf = !anc.style.transform.is_empty();
+        if anc.style.clips_overflow() && (!target_is_fixed || tf_cb || anc_has_tf) {
             let sr = RectF {
                 x: anc.rect.x - eff_sx,
                 y: anc.rect.y - eff_sy + next_st,
@@ -840,7 +853,7 @@ fn paint_stacking_path(
                 ell_r = Some(ell_r.map_or(right, |prev| prev.min(right)));
             }
         }
-        tf_cb = tf_cb || !anc.style.transform.is_empty();
+        tf_cb = tf_cb || anc_has_tf;
         sx = eff_sx + anc.scroll_x;
         sy = eff_sy + anc.scroll_y;
         st = next_st;
@@ -1764,12 +1777,14 @@ fn paint_box_contents(
     }
 
     let box_right = sr.x + sr.w;
-    let next_ell_r = if b.style.clips_overflow() && b.style.text_overflow_ellipsis {
+    let next_ell_r = if depth > 0 && b.style.clips_overflow() && b.style.text_overflow_ellipsis {
         Some(ellipsis_right.map_or(box_right, |prev| prev.min(box_right)))
     } else {
         ellipsis_right
     };
-    let clip_state = if b.style.clips_overflow() && !b.children.is_empty() {
+    // CSS Overflow Level 3 §3.1: overflow on the root box (depth == 0) propagates to the viewport
+    // and must never clip descendants against a zero-height normal-flow body box.
+    let clip_state = if depth > 0 && b.style.clips_overflow() && !b.children.is_empty() {
         Some(push_box_clip(rec, sr.x, sr.y, sr.w, sr.h, rad))
     } else {
         None
@@ -1869,7 +1884,7 @@ fn paint_box_contents(
         }
     }
 
-    if self_visible {
+    if self_visible && depth > 0 {
         let inner_w = sr.w;
         let inner_h = sr.h;
         let has_v = matches!(b.style.overflow_y, Overflow::Auto | Overflow::Scroll)
@@ -3113,8 +3128,18 @@ fn draw_input_box(
         .and(env.ime_preedit)
         .filter(|s| !s.is_empty());
     let showing_placeholder = value.is_empty() && ime_pre.is_none();
+    let base_ph_col = b
+        .style
+        .placeholder_color
+        .unwrap_or(Color { r: 130, g: 130, b: 140, a: 255 });
+    let ph_alpha = ((base_ph_col.a as f32) * b.style.placeholder_opacity.clamp(0.0, 1.0))
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let ph_col = Color { a: ph_alpha, ..base_ph_col };
+    let skip_placeholder_text = showing_placeholder
+        && (b.style.placeholder_visibility != Visibility::Visible || ph_col.a == 0);
     let fg = if showing_placeholder {
-        Color { r: 130, g: 130, b: 140, a: 255 }.argb()
+        ph_col.argb()
     } else {
         Color::BLACK.argb()
     };
@@ -3136,7 +3161,25 @@ fn draw_input_box(
         false,
         font_sample,
     );
-    let (inner_l, inner_t, inner_r, inner_b) = if multiline {
+    let has_padding = b.style.padding.left > 0.0
+        || b.style.padding.right > 0.0
+        || b.style.padding.top > 0.0
+        || b.style.padding.bottom > 0.0;
+    let (inner_l, inner_t, inner_r, inner_b) = if has_padding {
+        let mut pl = b.style.padding.left.round().max(0.0) as i32;
+        let mut pr = b.style.padding.right.round().max(0.0) as i32;
+        let mut pt = b.style.padding.top.round().max(0.0) as i32;
+        let mut pb = b.style.padding.bottom.round().max(0.0) as i32;
+        if pl + pr >= r_w && r_w > 4 {
+            pl = pl.min(2);
+            pr = pr.min(2);
+        }
+        if pt + pb >= r_h && r_h > 4 {
+            pt = pt.min(2);
+            pb = pb.min(2);
+        }
+        (r_left + pl, r_top + pt, r_right - pr, r_bottom - pb)
+    } else if multiline {
         (r_left + 8, r_top + 6, r_right - 8, r_bottom - 6)
     } else {
         (r_left + 8, r_top + 2, r_right - 8, r_bottom - 2)
@@ -3242,7 +3285,7 @@ fn draw_input_box(
                     }
                 }
             }
-            if !vl.text.is_empty() {
+            if !vl.text.is_empty() && !skip_placeholder_text {
                 rec.draw_text(
                     vl.text.as_str(),
                     inner_l as f32,
@@ -3382,9 +3425,31 @@ fn draw_input_box(
                     }
                 }
                 let shown = if value.is_empty() { placeholder } else { disp };
+                if !shown.is_empty() && !skip_placeholder_text {
+                    rec.draw_text(
+                        shown,
+                        (inner_l - scroll_off) as f32,
+                        inner_t as f32,
+                        0.0,
+                        inner_h as f32,
+                        fg,
+                        spec,
+                        TextAlign::Left,
+                        false,
+                        false,
+                        true,
+                    );
+                }
+                let cx = (inner_l + caret_x - scroll_off)
+                    .clamp(inner_l, (inner_r - 2).max(inner_l));
+                caret_pos = Some((cx, cy_top, cy_bot));
+            }
+        } else {
+            let shown = if value.is_empty() { placeholder } else { disp };
+            if !shown.is_empty() && !skip_placeholder_text {
                 rec.draw_text(
                     shown,
-                    (inner_l - scroll_off) as f32,
+                    inner_l as f32,
                     inner_t as f32,
                     0.0,
                     inner_h as f32,
@@ -3395,25 +3460,7 @@ fn draw_input_box(
                     false,
                     true,
                 );
-                let cx = (inner_l + caret_x - scroll_off)
-                    .clamp(inner_l, (inner_r - 2).max(inner_l));
-                caret_pos = Some((cx, cy_top, cy_bot));
             }
-        } else {
-            let shown = if value.is_empty() { placeholder } else { disp };
-            rec.draw_text(
-                shown,
-                inner_l as f32,
-                inner_t as f32,
-                0.0,
-                inner_h as f32,
-                fg,
-                spec,
-                TextAlign::Left,
-                false,
-                false,
-                true,
-            );
         }
     }
     if let Some((cx, ct, cb)) = caret_pos {
@@ -3782,5 +3829,200 @@ mod tests {
         });
         assert!(!painted_masked, "masked box must not emit solid unmasked background fill");
         assert!(painted_plain, "unmasked box must still emit solid background fill");
+    }
+
+    #[test]
+    fn phase7b_placeholder_opacity_zero_skips_placeholder_paint() {
+        let html = r##"<!doctype html>
+        <html>
+        <body style="margin:0;padding:0;background:#ffffff;">
+            <input id="q" type="text" placeholder="Search...">
+        </body>
+        </html>"##;
+        let css_src = r##"
+            #q { width: 200px; height: 32px; padding: 4px 20px 4px 16px; }
+            #q::placeholder { color: #112233; opacity: 1; }
+            #q:focus::placeholder { opacity: 0; }
+        "##;
+        let doc = crate::web::html::parse_html(html);
+        let sheet = crate::web::css::parse_css(css_src);
+        let q_id = doc.get_element_by_id("q").unwrap();
+        let vw = 300i32;
+        let vh = 100i32;
+        let mut fonts = FontCache::default();
+        let img_sizes = HashMap::new();
+        let iframes = HashMap::new();
+        let images = HashMap::new();
+
+        let styles_unfocused =
+            crate::web::css::compute_styles(&doc, &[sheet.clone()], false, vw as f32, vh as f32, None, None);
+        let (root_unfocused, total_h_unfocused) = {
+            let metrics = fonts.metrics();
+            crate::web::layout::build_layout(
+                &doc,
+                &styles_unfocused,
+                vw as f32,
+                vh as f32,
+                1.0,
+                None,
+                &metrics,
+                &img_sizes,
+            )
+        };
+        let overlay_unfocused = PaintOverlay {
+            selection_2d: None,
+            find_matches: &[],
+            find_cur: 0,
+            caret: None,
+            ime_preedit: None,
+            iframes: &iframes,
+        };
+        let dl_unfocused = record_page_v2(
+            &root_unfocused,
+            &images,
+            vw,
+            vh,
+            0.0,
+            0.0,
+            vw as f32,
+            total_h_unfocused,
+            &overlay_unfocused,
+            None,
+            None,
+            0x00ff_ffff,
+            &mut fonts,
+            None,
+            None,
+        );
+        let ph_cmd = dl_unfocused.cmds.iter().find_map(|cmd| match cmd {
+            DisplayCmd::DrawText { text, x, color, .. } if text == "Search..." => Some((*x, *color)),
+            _ => None,
+        });
+        let (ph_x, ph_color) = ph_cmd.expect("unfocused input must draw placeholder text");
+        assert_eq!(ph_color, 0xFF11_2233, "placeholder color must use ::placeholder rule");
+        assert!((ph_x - 16.0).abs() <= 1.0, "placeholder x must respect padding-left 16px, got {ph_x}");
+
+        let styles_focused =
+            crate::web::css::compute_styles(&doc, &[sheet], false, vw as f32, vh as f32, None, Some(q_id));
+        let (root_focused, total_h_focused) = {
+            let metrics = fonts.metrics();
+            crate::web::layout::build_layout(
+                &doc,
+                &styles_focused,
+                vw as f32,
+                vh as f32,
+                1.0,
+                Some(q_id),
+                &metrics,
+                &img_sizes,
+            )
+        };
+        let overlay_focused = PaintOverlay {
+            selection_2d: None,
+            find_matches: &[],
+            find_cur: 0,
+            caret: Some(InputCaret { node: q_id, caret: 0, sel_anchor: None }),
+            ime_preedit: None,
+            iframes: &iframes,
+        };
+        let dl_focused = record_page_v2(
+            &root_focused,
+            &images,
+            vw,
+            vh,
+            0.0,
+            0.0,
+            vw as f32,
+            total_h_focused,
+            &overlay_focused,
+            None,
+            None,
+            0x00ff_ffff,
+            &mut fonts,
+            None,
+            None,
+        );
+        let drew_ph_when_focused = dl_focused.cmds.iter().any(|cmd| {
+            matches!(cmd, DisplayCmd::DrawText { text, .. } if text == "Search...")
+        });
+        assert!(
+            !drew_ph_when_focused,
+            "focus::placeholder with opacity: 0 must suppress placeholder DrawText"
+        );
+        let drew_caret = dl_focused.cmds.iter().any(|cmd| {
+            matches!(cmd, DisplayCmd::FillRect { color: 0xff11_1111, w, .. } if (*w - 1.0).abs() < 0.01)
+        });
+        assert!(drew_caret, "focus caret must still be drawn when placeholder is hidden");
+    }
+
+    #[test]
+    fn phase7d_root_body_overflow_scroll_with_abs_only_child_never_clips_to_zero() {
+        let doc = crate::web::html::parse_html(
+            r#"<!doctype html><html><head><style>
+                body { margin: 0; overflow-y: scroll; }
+                #app { position: absolute; top: 0; left: 0; right: 0; min-height: 900px; }
+                #hdr { position: fixed; top: 0; left: 0; right: 0; height: 56px; z-index: 100; }
+            </style></head><body><div id="app"><div id="hdr">Header Visible</div></div></body></html>"#,
+        );
+        let sheets: Vec<crate::web::css::CssSheet> = doc
+            .inline_styles()
+            .into_iter()
+            .map(|s| crate::web::css::parse_css(&s))
+            .collect();
+        let styles = crate::web::css::compute_styles(&doc, &sheets, false, 1280.0, 800.0, None, None);
+        let mut fonts = FontCache::default();
+        let img_sizes = HashMap::new();
+        let (root, total_h) = {
+            let metrics = fonts.metrics();
+            crate::web::layout::build_layout(
+                &doc,
+                &styles,
+                1280.0,
+                800.0,
+                1.0,
+                None,
+                &metrics,
+                &img_sizes,
+            )
+        };
+        assert!(
+            total_h >= 900.0,
+            "total_h must include absolute-positioned descendants when body normal-flow height is 0, got {total_h}"
+        );
+        let images = HashMap::new();
+        let iframes = HashMap::new();
+        let overlay = PaintOverlay {
+            selection_2d: None,
+            find_matches: &[],
+            find_cur: 0,
+            caret: None,
+            ime_preedit: None,
+            iframes: &iframes,
+        };
+        let dl = record_page_v2(
+            &root,
+            &images,
+            1280,
+            800,
+            0.0,
+            0.0,
+            1280.0,
+            total_h,
+            &overlay,
+            None,
+            None,
+            0x00ff_ffff,
+            &mut fonts,
+            None,
+            None,
+        );
+        let has_zero_clip = dl.cmds.iter().any(|cmd| {
+            matches!(cmd, DisplayCmd::PushClipRect { h, .. } | DisplayCmd::PushClipRoundRect { h, .. } if *h <= 0.5)
+        });
+        assert!(!has_zero_clip, "root body overflow-y:scroll must never emit a 0-height PushClipRect");
+        let drew_hdr = dl.cmds.iter().any(|cmd| {
+            matches!(cmd, DisplayCmd::DrawText { text, .. } if text.contains("Header"))
+        });
+        assert!(drew_hdr, "fixed header inside abs-only body must be recorded unclipped");
     }
 }
