@@ -1196,6 +1196,15 @@ impl Compiler {
         self.asm.jmp(box_bool);
 
         self.asm.bind(slow);
+        // Fast path: two interned short strings (`TAG_ATOM`) are strictly equal iff
+        // their raw 64-bit NaN-boxed representations match (`StringInterner::intern`).
+        let not_both_atom = self.asm.new_label();
+        self.asm.cmp_ri32(Reg::Rdx, TAG_ATOM_U32);
+        self.asm.jcc(Cond::Ne, not_both_atom);
+        self.asm.cmp_ri32(Reg::R8, TAG_ATOM_U32);
+        self.asm.jcc(Cond::E, not_both_num);
+        self.asm.bind(not_both_atom);
+
         self.asm.mov_rr32(Reg::R9, Reg::Rdx);
         self.asm.sub_ri32(Reg::R9, TAG_GCREF_U32);
         self.asm.cmp_ri32(Reg::R9, 1);
@@ -1267,6 +1276,18 @@ impl Compiler {
         self.asm.jmp(box_bool);
 
         self.asm.bind(slow);
+        // Fast path: two interned short strings (`TAG_ATOM`) compare equal iff
+        // their raw 64-bit NaN-boxed representations match (ECMA-262 §7.2.14 step 1).
+        let not_both_atom = self.asm.new_label();
+        self.asm.cmp_ri32(Reg::Rdx, TAG_ATOM_U32);
+        self.asm.jcc(Cond::Ne, not_both_atom);
+        self.asm.cmp_ri32(Reg::R8, TAG_ATOM_U32);
+        self.asm.jcc(Cond::Ne, not_both_atom);
+        self.asm.cmp_rr64(Reg::Rax, Reg::Rcx);
+        self.asm.setcc_al(if negate { Cond::Ne } else { Cond::E });
+        self.asm.jmp(box_bool);
+        self.asm.bind(not_both_atom);
+
         // Check if `a` is nullish (VAL_UNDEFINED or VAL_NULL).
         self.asm.mov_ri64(Reg::R9, VAL_UNDEFINED);
         self.asm.mov_rr64(Reg::Rdx, Reg::Rax);
@@ -2373,5 +2394,92 @@ mod tests {
             dt_jit < dt_vm,
             "expected native x64 JIT ({dt_jit:?}) to outperform Bytecode VM ({dt_vm:?})"
         );
+    }
+
+    #[test]
+    fn phase8_jit_x64_tag_atom_eq_fast_path_zero_deopts() {
+        let mut heap = GcHeap::new();
+        let mut pool = ChunkPool::new();
+        let mut vm = Vm::new();
+        let mut host = BenchHost::new(1_000_000);
+
+        let strict_eq_id = compile_fn(&mut heap, &mut pool, "function f(a, b) { return a === b; }");
+        let strict_ne_id = compile_fn(&mut heap, &mut pool, "function g(a, b) { return a !== b; }");
+        let loose_eq_id = compile_fn(&mut heap, &mut pool, "function h(a, b) { return a == b; }");
+        let loose_ne_id = compile_fn(&mut heap, &mut pool, "function k(a, b) { return a != b; }");
+        let lit_id = compile_fn(
+            &mut heap,
+            &mut pool,
+            "function pick(s) { return s === 'script' ? 1 : (s !== 'style' ? 2 : 3); }",
+        );
+
+        for cid in [strict_eq_id, strict_ne_id, loose_eq_id, loose_ne_id, lit_id] {
+            pool.get_mut(cid).unwrap().hot_count = JIT_TIER_UP_THRESHOLD;
+        }
+
+        let a_script = Value::from_atom(heap.interner.intern("script"));
+        let a_script_dup = Value::from_atom(heap.interner.intern("script"));
+        let a_style = Value::from_atom(heap.interner.intern("style"));
+        let a_other = Value::from_atom(heap.interner.intern("image"));
+        let a_42 = Value::from_atom(heap.interner.intern("42"));
+
+        assert_eq!(
+            vm.execute_chunk(&mut heap, &mut pool, &mut host, strict_eq_id, Value::UNDEFINED, &[a_script, a_script_dup]).unwrap(),
+            Value::TRUE
+        );
+        assert_eq!(
+            vm.execute_chunk(&mut heap, &mut pool, &mut host, strict_eq_id, Value::UNDEFINED, &[a_script, a_style]).unwrap(),
+            Value::FALSE
+        );
+        assert_eq!(
+            vm.execute_chunk(&mut heap, &mut pool, &mut host, strict_ne_id, Value::UNDEFINED, &[a_script, a_script_dup]).unwrap(),
+            Value::FALSE
+        );
+        assert_eq!(
+            vm.execute_chunk(&mut heap, &mut pool, &mut host, strict_ne_id, Value::UNDEFINED, &[a_script, a_style]).unwrap(),
+            Value::TRUE
+        );
+        assert_eq!(
+            vm.execute_chunk(&mut heap, &mut pool, &mut host, loose_eq_id, Value::UNDEFINED, &[a_script, a_script_dup]).unwrap(),
+            Value::TRUE
+        );
+        assert_eq!(
+            vm.execute_chunk(&mut heap, &mut pool, &mut host, loose_eq_id, Value::UNDEFINED, &[a_script, a_style]).unwrap(),
+            Value::FALSE
+        );
+        assert_eq!(
+            vm.execute_chunk(&mut heap, &mut pool, &mut host, loose_ne_id, Value::UNDEFINED, &[a_script, a_style]).unwrap(),
+            Value::TRUE
+        );
+        assert_eq!(
+            vm.execute_chunk(&mut heap, &mut pool, &mut host, lit_id, Value::UNDEFINED, &[a_script]).unwrap(),
+            Value::from_i32(1)
+        );
+        assert_eq!(
+            vm.execute_chunk(&mut heap, &mut pool, &mut host, lit_id, Value::UNDEFINED, &[a_other]).unwrap(),
+            Value::from_i32(2)
+        );
+        assert_eq!(
+            vm.execute_chunk(&mut heap, &mut pool, &mut host, lit_id, Value::UNDEFINED, &[a_style]).unwrap(),
+            Value::from_i32(3)
+        );
+
+        let (compiled, execs, deopts) = vm.jit_stats();
+        assert_eq!(compiled, 5);
+        assert_eq!(execs, 10);
+        assert_eq!(deopts, 0, "expected 0 deopts for TAG_ATOM equality fast path");
+
+        // Mixed TAG_ATOM vs heap TAG_GCREF string must safely deopt and compare string contents.
+        let heap_script = Value::from_gc(heap.alloc_string("script"));
+        assert_eq!(
+            vm.execute_chunk(&mut heap, &mut pool, &mut host, strict_eq_id, Value::UNDEFINED, &[a_script, heap_script]).unwrap(),
+            Value::TRUE
+        );
+        // Mixed TAG_ATOM vs number in loose equality must safely deopt (`"42" == 42`).
+        assert_eq!(
+            vm.execute_chunk(&mut heap, &mut pool, &mut host, loose_eq_id, Value::UNDEFINED, &[a_42, Value::from_i32(42)]).unwrap(),
+            Value::TRUE
+        );
+        assert!(vm.jit_stats().2 >= 2);
     }
 }

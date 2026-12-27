@@ -92,6 +92,8 @@ const PAGE_JS_EXEC_BUDGET_MS: u64 = 10_000;
 const MAX_PAGE_STYLESHEETS: usize = 64;
 const MAX_SUBFRAME_STYLESHEETS: usize = 24;
 const MAX_PAGE_MODULES: usize = 96;
+const BG_TAB_TIMER_CADENCE: Duration = Duration::from_millis(250);
+const MAX_PAGE_DECODED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 // 16 MB stack prevents Windows 1-2 MB default stack overflow during deep JS recursion (MAX_DEPTH = 256).
 const ENGINE_WORKER_STACK_SIZE: usize = 16 * 1024 * 1024;
 
@@ -511,6 +513,36 @@ enum NetEvent {
     CookieChanged(Value),
     WebRequest { event: String, details: Value },
     WebRequestBlocking { event: String, details: Value, reply_tx: mpsc::SyncSender<Option<Value>> },
+}
+
+impl NetEvent {
+    fn target_tab_id(&self) -> Option<u64> {
+        match self {
+            NetEvent::PageLoaded { tab_id, .. }
+            | NetEvent::CssLoaded { tab_id, .. }
+            | NetEvent::FontLoaded { tab_id, .. }
+            | NetEvent::ImgLoaded { tab_id, .. }
+            | NetEvent::ScriptLoaded { tab_id, .. }
+            | NetEvent::ModuleDepLoaded { tab_id, .. }
+            | NetEvent::IframeLoaded { tab_id, .. }
+            | NetEvent::IframeCssLoaded { tab_id, .. }
+            | NetEvent::IframeImgLoaded { tab_id, .. }
+            | NetEvent::IframeScriptLoaded { tab_id, .. }
+            | NetEvent::SubresourceMedia { tab_id, .. }
+            | NetEvent::MediaFetched { tab_id, .. }
+            | NetEvent::FaviconLoaded { tab_id, .. } => Some(*tab_id),
+            NetEvent::JsFetchDone { target, .. } | NetEvent::WsEvent { target, .. } => match target {
+                JsTarget::Page(id)
+                | JsTarget::ContentScript(id, _)
+                | JsTarget::SubFrame(id, _)
+                | JsTarget::SubFrameWorld(id, _, _) => Some(*id),
+                JsTarget::Background(_) | JsTarget::Offscreen(_) => None,
+            },
+            NetEvent::CookieChanged(_)
+            | NetEvent::WebRequest { .. }
+            | NetEvent::WebRequestBlocking { .. } => None,
+        }
+    }
 }
 
 struct EvalSlice {
@@ -1329,8 +1361,12 @@ fn dispatch_port_disconnect_to_endpoint(
                                 }
                             } else if is_page_js {
                                 st.js.dispatch_port_disconnect(port_id);
-                            } else if let Some(w) = st.ext_worlds.get_mut(&wk) {
-                                w.dispatch_port_disconnect(port_id);
+                            } else if st.ext_worlds.contains_key(&wk) {
+                                let before = st.snapshot_style_nodes_if_csp();
+                                if let Some(w) = st.ext_worlds.get_mut(&wk) {
+                                    w.dispatch_port_disconnect(port_id);
+                                }
+                                st.record_new_ext_styles(before);
                             }
                             delivered = true;
                             st.flush_js_all();
@@ -1880,7 +1916,7 @@ struct ContextMenuState {
 
 enum PendingScript {
     Inline(String),
-    External(String),
+    External(String, Option<String>, bool),
 }
 
 struct SubFrame {
@@ -1891,8 +1927,9 @@ struct SubFrame {
     session_storage: Arc<OriginStorage>,
     url: String,
     doc: Rc<RefCell<Document>>,
-    sheets: Vec<CssSheet>,
-    ext_sheets: Vec<CssSheet>,
+    sheets: Vec<Rc<CssSheet>>,
+    ext_sheets: Vec<Rc<CssSheet>>,
+    injected_ext_sheets: Vec<((String, String), Rc<CssSheet>)>,
     requested_css: HashSet<String>,
     images: HashMap<String, Rc<Image>>,
     svg_scales: HashMap<String, f32>,
@@ -1939,6 +1976,64 @@ const TR_BATCH_MAX: usize = 32;
 const MAX_DOC_IMAGES: usize = 96;
 const MAX_SUBFRAMES: usize = 16;
 
+struct SyncLayoutSnap {
+    sheets: Vec<Rc<CssSheet>>,
+    sheets_version: u64,
+    inline_style_keys: HashSet<(NodeId, u64)>,
+    ext_style_nodes: HashSet<NodeId>,
+    base_url: String,
+    csp_empty: bool,
+    dark: bool,
+    vw: f32,
+    vh: f32,
+    zoom: f32,
+    focused: Option<NodeId>,
+    hovered: Option<NodeId>,
+    active: Option<NodeId>,
+    img_sizes: HashMap<String, (u32, u32)>,
+    box_scrolls: HashMap<NodeId, (f32, f32)>,
+    sync_ran: Cell<bool>,
+}
+
+impl SyncLayoutSnap {
+    fn new(dark: bool, vw: f32, vh: f32, zoom: f32) -> Self {
+        Self {
+            sheets: Vec::new(),
+            sheets_version: 0,
+            inline_style_keys: HashSet::new(),
+            ext_style_nodes: HashSet::new(),
+            base_url: String::new(),
+            csp_empty: true,
+            dark,
+            vw: vw.max(1.0),
+            vh: vh.max(1.0),
+            zoom: zoom.max(0.25),
+            focused: None,
+            hovered: None,
+            active: None,
+            img_sizes: HashMap::new(),
+            box_scrolls: HashMap::new(),
+            sync_ran: Cell::new(false),
+        }
+    }
+}
+
+fn parse_ext_css_target(raw_key: &str) -> (&str, bool, Option<Vec<i64>>) {
+    if let Some(rest) = raw_key.strip_prefix("__all_frames__:") {
+        return (rest, true, None);
+    }
+    if let Some(rest) = raw_key.strip_prefix("__frames__:") {
+        if let Some((ids_str, k)) = rest.split_once(':') {
+            let ids: Vec<i64> = ids_str
+                .split(',')
+                .filter_map(|s| s.trim().parse::<i64>().ok())
+                .collect();
+            return (k, false, Some(ids));
+        }
+    }
+    (raw_key, false, None)
+}
+
 struct PageState {
     tab_id: u64,
     hwnd_key: isize,
@@ -1953,6 +2048,8 @@ struct PageState {
     local_storage: Arc<OriginStorage>,
     session_storage: Arc<OriginStorage>,
     layout_bridge: Rc<RefCell<LayoutBridge>>,
+    sync_layout_snap: Rc<RefCell<SyncLayoutSnap>>,
+    sync_fonts: Rc<RefCell<FontCache>>,
     media_states: Rc<RefCell<HashMap<NodeId, MediaStateSnapshot>>>,
     media_nodes: HashSet<NodeId>,
     media_snaps: HashMap<NodeId, MediaUiSnap>,
@@ -1986,6 +2083,7 @@ struct PageState {
     total_w: f32,
     total_h: f32,
     images: HashMap<String, Rc<Image>>,
+    image_order: VecDeque<String>,
     svg_scales: HashMap<String, f32>,
     requested_images: HashSet<String>,
     requested_css: HashSet<String>,
@@ -1994,6 +2092,7 @@ struct PageState {
     last_title: String,
     in_observer_flush: bool,
     csp: CspPolicySet,
+    ext_style_nodes: HashSet<NodeId>,
     js: JsEngine,
     ext_worlds: HashMap<(String, String), JsEngine>,
     ready_state: &'static str,
@@ -2006,7 +2105,7 @@ struct PageState {
     modules: ModuleGraph,
     pending_scripts: VecDeque<PendingScript>,
     waiting_script: Option<String>,
-    defer_scripts: Vec<String>,
+    defer_scripts: Vec<(String, Option<String>)>,
     base_url_override: Option<String>,
     last_dom_ver: u64,
     doc_seq: u64,
@@ -2075,6 +2174,7 @@ struct PageState {
     pending_select_menu: Option<(NodeId, Vec<Option<(NodeId, String)>>)>,
     measure_deadlines: Vec<Instant>,
     published_blobs: Vec<String>,
+    last_bg_tick: Option<Instant>,
     suspended: bool,
 }
 
@@ -2137,6 +2237,11 @@ fn subframe_embedding_allowed(
 impl PageState {
     fn csp_allows_url(&self, directive: CspDirective, url: &str) -> bool {
         self.csp.is_empty() || self.csp.allows_url(directive, url, &self.url)
+    }
+
+    fn csp_allows_script_url(&self, url: &str, nonce: Option<&str>, parser_inserted: bool) -> bool {
+        self.csp.is_empty()
+            || self.csp.allows_script_url(CspDirective::ScriptSrcElem, url, &self.url, nonce, parser_inserted)
     }
 
     fn mark_dirty(&mut self) {
@@ -2414,6 +2519,456 @@ impl PageState {
         self.zoom.max(0.25) * self.dpr().max(1.0)
     }
 
+    fn snapshot_style_nodes_if_csp(&self) -> Option<(u64, usize, HashSet<NodeId>)> {
+        if self.csp.is_empty() {
+            return None;
+        }
+        let d = self.doc.borrow();
+        let mut existing = HashSet::new();
+        for (idx, n) in d.nodes.iter().enumerate() {
+            if let dom::NodeKind::Element(e) = &n.kind {
+                if e.tag == "style" {
+                    existing.insert(NodeId(idx));
+                }
+            }
+        }
+        Some((d.mutation_ver, d.nodes.len(), existing))
+    }
+
+    fn record_new_ext_styles(&mut self, snap: Option<(u64, usize, HashSet<NodeId>)>) {
+        let Some((ver0, len0, existing)) = snap else {
+            return;
+        };
+        let added = {
+            let d = self.doc.borrow();
+            if d.mutation_ver == ver0 && d.nodes.len() == len0 {
+                return;
+            }
+            let mut out = Vec::new();
+            for (idx, n) in d.nodes.iter().enumerate() {
+                if let dom::NodeKind::Element(e) = &n.kind {
+                    if e.tag == "style" {
+                        let nid = NodeId(idx);
+                        if !existing.contains(&nid) {
+                            out.push(nid);
+                        }
+                    }
+                }
+            }
+            out
+        };
+        if !added.is_empty() {
+            for nid in added {
+                self.ext_style_nodes.insert(nid);
+            }
+            self.last_style_sig = 0;
+            if let Ok(mut s) = self.sync_layout_snap.try_borrow_mut() {
+                s.ext_style_nodes = self.ext_style_nodes.clone();
+            }
+        }
+    }
+
+    fn compute_layout_img_sizes(&self, doc: &Document, scale: f32) -> HashMap<String, (u32, u32)> {
+        let mut img_sizes: HashMap<String, (u32, u32)> = self
+            .images
+            .iter()
+            .map(|(k, img)| {
+                let (w, h) = img.size();
+                let svg_s = self.svg_scales.get(k).copied().filter(|s| *s > 1.0);
+                let (lw, lh) = if let Some(s) = svg_s {
+                    (
+                        (w.max(1) as f32 / s).round().max(1.0) as u32,
+                        (h.max(1) as f32 / s).round().max(1.0) as u32,
+                    )
+                } else {
+                    (w.max(1) as u32, h.max(1) as u32)
+                };
+                (k.clone(), (lw, lh))
+            })
+            .collect();
+        if scale > 1.0 {
+            for id in doc.iter_elements(doc.root) {
+                let Some(e) = doc.elem(id) else { continue };
+                if e.tag != "img" {
+                    continue;
+                }
+                let Some((src_hi, d_hi)) = doc.effective_img_src_with_density(id, scale) else {
+                    continue;
+                };
+                let Some((src_1, d_1)) = doc.effective_img_src_with_density(id, 1.0) else {
+                    continue;
+                };
+                if src_hi != src_1 && d_hi > d_1.max(1.0) {
+                    if let (Some(img_hi), Some(img_1)) =
+                        (self.images.get(&src_hi), self.images.get(&src_1))
+                    {
+                        if Rc::ptr_eq(img_hi, img_1) {
+                            let (w, h) = img_hi.size();
+                            let ratio = d_1.max(1.0) / d_hi;
+                            img_sizes.insert(
+                                src_1,
+                                (
+                                    (w.max(1) as f32 * ratio).round().max(1.0) as u32,
+                                    (h.max(1) as f32 * ratio).round().max(1.0) as u32,
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        img_sizes
+    }
+
+    fn update_sync_layout_snap_with_imgs(&self, img_sizes: Option<HashMap<String, (u32, u32)>>) {
+        let scale = self.effective_scale();
+        let resolved_imgs = img_sizes.unwrap_or_else(|| {
+            let d = self.doc.borrow();
+            self.compute_layout_img_sizes(&d, scale)
+        });
+        if let Ok(mut snap) = self.sync_layout_snap.try_borrow_mut() {
+            snap.sheets = self.sheets.iter().map(|(_, s)| Rc::clone(s)).collect();
+            snap.sheets_version = self.sheets_version;
+            snap.inline_style_keys = self.inline_sheet_cache.keys().copied().collect();
+            snap.ext_style_nodes = self.ext_style_nodes.clone();
+            snap.base_url = self
+                .base_url_override
+                .clone()
+                .unwrap_or_else(|| self.url.clone());
+            snap.csp_empty = self.csp.is_empty();
+            snap.dark = self.dark;
+            snap.vw = self.vw.max(1) as f32;
+            snap.vh = self.vh.max(1) as f32;
+            snap.zoom = scale;
+            snap.focused = self.focused;
+            snap.hovered = self.hovered;
+            snap.active = self.active;
+            snap.img_sizes = resolved_imgs;
+            snap.box_scrolls = self.box_scrolls.clone();
+        }
+    }
+
+    fn update_sync_layout_snap(&self) {
+        self.update_sync_layout_snap_with_imgs(None);
+    }
+
+    fn install_sync_layout_hook(&self) {
+        let doc = Rc::clone(&self.doc);
+        let snap = Rc::clone(&self.sync_layout_snap);
+        let fonts = Rc::clone(&self.sync_fonts);
+        let bridge_weak = Rc::downgrade(&self.layout_bridge);
+        let mut cached_index: Option<((u64, bool, i32, i32), css::CompiledStyleIndex)> = None;
+        let hook: Rc<RefCell<dyn FnMut()>> = Rc::new(RefCell::new(move || {
+            let Some(bridge_rc) = bridge_weak.upgrade() else {
+                return;
+            };
+            let (cur_ver, sx_css, sy_css) = {
+                let Ok(d) = doc.try_borrow() else { return; };
+                let Ok(lb) = bridge_rc.try_borrow() else { return; };
+                let ver = d.mutation_ver;
+                if ver == lb.last_layout_ver.get() {
+                    return;
+                }
+                (ver, lb.scroll_x, lb.scroll_y)
+            };
+
+            let Ok(d) = doc.try_borrow() else { return; };
+            let Ok(s) = snap.try_borrow() else { return; };
+            let Ok(f) = fonts.try_borrow() else { return; };
+
+            let scale = s.zoom.max(0.25);
+            let inv_scale = 1.0 / scale;
+            let vw_px = s.vw.max(1.0);
+            let vh_px = s.vh.max(1.0);
+            let eff_vw = (vw_px * inv_scale).max(1.0);
+            let eff_vh = (vh_px * inv_scale).max(1.0);
+
+            let mut extra_sheets: Vec<Rc<CssSheet>> = Vec::new();
+            for (idx, n) in d.nodes.iter().enumerate() {
+                if n.parent.is_none() {
+                    continue;
+                }
+                let dom::NodeKind::Element(e) = &n.kind else {
+                    continue;
+                };
+                if e.tag != "style" {
+                    continue;
+                }
+                let id = NodeId(idx);
+                if !s.csp_empty && !s.ext_style_nodes.contains(&id) {
+                    continue;
+                }
+                let css_txt = d.text_content(id);
+                let th = fnv1a_bytes(&[css_txt.as_bytes()]);
+                if !s.inline_style_keys.contains(&(id, th)) {
+                    extra_sheets.push(Rc::new(css::parse_css_with_base(
+                        &css_txt,
+                        (!s.base_url.is_empty()).then(|| s.base_url.clone()),
+                    )));
+                }
+            }
+
+            let (styles, pseudos, root, total_h) = if extra_sheets.is_empty() {
+                let idx_key = (
+                    s.sheets_version,
+                    s.dark,
+                    eff_vw.round() as i32,
+                    eff_vh.round() as i32,
+                );
+                if cached_index.as_ref().is_none_or(|(k, _)| *k != idx_key) {
+                    cached_index = Some((
+                        idx_key,
+                        css::CompiledStyleIndex::build(&s.sheets, s.dark, eff_vw, eff_vh),
+                    ));
+                }
+                let index = &cached_index.as_ref().expect("cached sync index").1;
+                let styles = css::compute_styles_with_index(
+                    &d,
+                    index,
+                    s.dark,
+                    eff_vw,
+                    eff_vh,
+                    s.hovered,
+                    s.focused,
+                    s.active,
+                );
+                let pseudos = css::compute_pseudo_styles_with_index(
+                    &d,
+                    index,
+                    s.dark,
+                    eff_vw,
+                    eff_vh,
+                    s.hovered,
+                    s.focused,
+                    s.active,
+                    &styles,
+                );
+                let metrics = f.metrics();
+                let container_env = layout::LayoutContainerEnv {
+                    index,
+                    dark: s.dark,
+                    vw: eff_vw,
+                    vh: eff_vh,
+                    match_state: dom::MatchState {
+                        hovered: s.hovered,
+                        focused: s.focused,
+                        active: s.active,
+                    },
+                };
+                let (root, total_h) = layout::build_layout_ng(
+                    &d,
+                    &styles,
+                    vw_px,
+                    vh_px,
+                    scale,
+                    s.focused,
+                    &metrics,
+                    &s.img_sizes,
+                    &s.box_scrolls,
+                    Some(&pseudos),
+                    None,
+                    Some(&container_env),
+                );
+                (styles, pseudos, root, total_h)
+            } else {
+                let mut all_sheets = Vec::with_capacity(s.sheets.len() + extra_sheets.len());
+                all_sheets.extend(s.sheets.iter().cloned());
+                all_sheets.extend(extra_sheets);
+                let index = css::CompiledStyleIndex::build(&all_sheets, s.dark, eff_vw, eff_vh);
+                let styles = css::compute_styles_with_index(
+                    &d,
+                    &index,
+                    s.dark,
+                    eff_vw,
+                    eff_vh,
+                    s.hovered,
+                    s.focused,
+                    s.active,
+                );
+                let pseudos = css::compute_pseudo_styles_with_index(
+                    &d,
+                    &index,
+                    s.dark,
+                    eff_vw,
+                    eff_vh,
+                    s.hovered,
+                    s.focused,
+                    s.active,
+                    &styles,
+                );
+                let metrics = f.metrics();
+                let container_env = layout::LayoutContainerEnv {
+                    index: &index,
+                    dark: s.dark,
+                    vw: eff_vw,
+                    vh: eff_vh,
+                    match_state: dom::MatchState {
+                        hovered: s.hovered,
+                        focused: s.focused,
+                        active: s.active,
+                    },
+                };
+                let (root, total_h) = layout::build_layout_ng(
+                    &d,
+                    &styles,
+                    vw_px,
+                    vh_px,
+                    scale,
+                    s.focused,
+                    &metrics,
+                    &s.img_sizes,
+                    &s.box_scrolls,
+                    Some(&pseudos),
+                    None,
+                    Some(&container_env),
+                );
+                (styles, pseudos, root, total_h)
+            };
+
+            let total_w = max_content_width(&root);
+            let mut rects = HashMap::new();
+            collect_node_rects(&root, inv_scale, &mut rects);
+            let mut screen_rects = HashMap::new();
+            collect_screen_rects(
+                &root,
+                sx_css * scale,
+                sy_css * scale,
+                0.0,
+                false,
+                inv_scale,
+                &mut screen_rects,
+            );
+            let mut box_scrolls = HashMap::new();
+            collect_box_scrolls(&root, inv_scale, &mut box_scrolls);
+            s.sync_ran.set(true);
+            drop(f);
+            drop(s);
+            drop(d);
+
+            if let Ok(mut lb) = bridge_rc.try_borrow_mut() {
+                lb.styles = styles;
+                lb.pseudo_before = pseudos.before;
+                lb.pseudo_after = pseudos.after;
+                lb.node_rects = rects;
+                lb.screen_rects = screen_rects;
+                lb.box_scrolls = box_scrolls;
+                lb.total_w = total_w * inv_scale;
+                lb.total_h = total_h * inv_scale;
+                lb.vw = eff_vw;
+                lb.vh = eff_vh;
+                lb.last_layout_ver.set(cur_ver);
+            };
+        }));
+        if let Ok(mut lb) = self.layout_bridge.try_borrow_mut() {
+            lb.sync_layout_hook = Some(hook);
+            lb.last_layout_ver.set(u64::MAX);
+        }
+    }
+
+    fn inject_ext_css_in_frames(
+        &mut self,
+        ext_id: &str,
+        key: &str,
+        css_src: &str,
+        all_frames: bool,
+        frame_ids: Option<&[i64]>,
+    ) {
+        let sheet = Rc::new(css::parse_css_with_base(
+            css_src,
+            Some(format!("chrome-extension://{ext_id}/")),
+        ));
+        let eff_key = if key.is_empty() {
+            "__inject__".to_string()
+        } else {
+            key.to_string()
+        };
+        let run_main = frame_ids.is_none_or(|ids| ids.contains(&0));
+        if run_main {
+            let seq = self.nav_seq;
+            self.queue_sheet_fonts(seq, sheet.as_ref());
+            self.sheets
+                .push((Some((ext_id.to_string(), eff_key.clone())), Rc::clone(&sheet)));
+            self.sheets_version = self.sheets_version.wrapping_add(1);
+        }
+        let mut any_sf = false;
+        for sf in self.subframes.values_mut() {
+            let targeted = match frame_ids {
+                Some(ids) => ids.contains(&sf.frame_id),
+                None => all_frames,
+            };
+            if targeted && !sf.sandbox.opaque_origin() {
+                sf.injected_ext_sheets
+                    .push(((ext_id.to_string(), eff_key.clone()), Rc::clone(&sheet)));
+                sf.sheets.push(Rc::clone(&sheet));
+                sf.dirty = true;
+                any_sf = true;
+            }
+        }
+        if run_main {
+            self.relayout();
+        } else if any_sf {
+            self.mark_dirty();
+        }
+    }
+
+    fn remove_ext_css_in_frames(
+        &mut self,
+        ext_id: &str,
+        key: &str,
+        all_frames: bool,
+        frame_ids: Option<&[i64]>,
+    ) {
+        let key_opt = (!key.is_empty()).then_some(key);
+        let run_main = frame_ids.is_none_or(|ids| ids.contains(&0));
+        let mut main_changed = false;
+        if run_main {
+            let before = self.sheets.len();
+            self.sheets.retain(|(owner, _)| match (owner.as_ref(), key_opt) {
+                (Some((oid, ok)), Some(k)) => !(oid == ext_id && ok == k),
+                (Some((oid, ok)), None) => !(oid == ext_id && ok != "__manifest__"),
+                (None, _) => true,
+            });
+            if self.sheets.len() != before {
+                self.sheets_version = self.sheets_version.wrapping_add(1);
+                main_changed = true;
+            }
+        }
+        let mut any_sf = false;
+        for sf in self.subframes.values_mut() {
+            let targeted = match frame_ids {
+                Some(ids) => ids.contains(&sf.frame_id),
+                None => all_frames,
+            };
+            if !targeted {
+                continue;
+            }
+            let before = sf.injected_ext_sheets.len();
+            sf.injected_ext_sheets.retain(|((oid, ok), _)| match key_opt {
+                Some(k) => !(oid == ext_id && ok == k),
+                None => oid != ext_id,
+            });
+            if sf.injected_ext_sheets.len() != before {
+                let mut merged: Vec<Rc<CssSheet>> = sf
+                    .doc
+                    .borrow()
+                    .inline_styles()
+                    .into_iter()
+                    .map(|s| Rc::new(css::parse_css_with_base(&s, Some(sf.url.clone()))))
+                    .collect();
+                merged.extend(sf.ext_sheets.iter().cloned());
+                merged.extend(sf.injected_ext_sheets.iter().map(|(_, s)| Rc::clone(s)));
+                sf.sheets = merged;
+                sf.dirty = true;
+                any_sf = true;
+            }
+        }
+        if main_changed || run_main {
+            self.relayout();
+        } else if any_sf {
+            self.mark_dirty();
+        }
+    }
+
     fn sync_page_selection_text(&self) {
         let txt = self
             .selection
@@ -2436,24 +2991,36 @@ impl PageState {
 
     fn update_media_queries_all(&mut self) {
         self.js.update_media_queries();
-        for w in self.ext_worlds.values_mut() {
-            w.update_media_queries();
+        if !self.ext_worlds.is_empty() {
+            let before = self.snapshot_style_nodes_if_csp();
+            for w in self.ext_worlds.values_mut() {
+                w.update_media_queries();
+            }
+            self.record_new_ext_styles(before);
         }
     }
 
     fn dispatch_window_event_all(&mut self, ev_type: &str) {
         self.js.dispatch_window_event(ev_type);
-        for w in self.ext_worlds.values_mut() {
-            w.dispatch_window_event(ev_type);
+        if !self.ext_worlds.is_empty() {
+            let before = self.snapshot_style_nodes_if_csp();
+            for w in self.ext_worlds.values_mut() {
+                w.dispatch_window_event(ev_type);
+            }
+            self.record_new_ext_styles(before);
         }
     }
 
     fn dispatch_event_all(&mut self, node: NodeId, ev_type: &str) -> bool {
         self.js.dispatch_event(node, ev_type);
         let mut prevented = self.js.was_prevented();
-        for w in self.ext_worlds.values_mut() {
-            w.dispatch_event(node, ev_type);
-            prevented |= w.was_prevented();
+        if !self.ext_worlds.is_empty() {
+            let before = self.snapshot_style_nodes_if_csp();
+            for w in self.ext_worlds.values_mut() {
+                w.dispatch_event(node, ev_type);
+                prevented |= w.was_prevented();
+            }
+            self.record_new_ext_styles(before);
         }
         prevented
     }
@@ -2461,9 +3028,13 @@ impl PageState {
     fn dispatch_mouse_event_all(&mut self, target: NodeId, ev_type: &str, init: &MouseEvInit) -> bool {
         self.js.dispatch_mouse_event(target, ev_type, init);
         let mut prevented = self.js.was_prevented();
-        for w in self.ext_worlds.values_mut() {
-            w.dispatch_mouse_event(target, ev_type, init);
-            prevented |= w.was_prevented();
+        if !self.ext_worlds.is_empty() {
+            let before = self.snapshot_style_nodes_if_csp();
+            for w in self.ext_worlds.values_mut() {
+                w.dispatch_mouse_event(target, ev_type, init);
+                prevented |= w.was_prevented();
+            }
+            self.record_new_ext_styles(before);
         }
         prevented
     }
@@ -2471,17 +3042,25 @@ impl PageState {
     fn dispatch_wheel_event_all(&mut self, target: NodeId, init: &MouseEvInit, dx: f32, dy: f32) -> bool {
         self.js.dispatch_wheel_event(target, init, dx, dy);
         let mut prevented = self.js.was_prevented();
-        for w in self.ext_worlds.values_mut() {
-            w.dispatch_wheel_event(target, init, dx, dy);
-            prevented |= w.was_prevented();
+        if !self.ext_worlds.is_empty() {
+            let before = self.snapshot_style_nodes_if_csp();
+            for w in self.ext_worlds.values_mut() {
+                w.dispatch_wheel_event(target, init, dx, dy);
+                prevented |= w.was_prevented();
+            }
+            self.record_new_ext_styles(before);
         }
         prevented
     }
 
     fn dispatch_focus_event_all(&mut self, target: NodeId, ev_type: &str, related: Option<NodeId>) {
         self.js.dispatch_focus_event(target, ev_type, related);
-        for w in self.ext_worlds.values_mut() {
-            w.dispatch_focus_event(target, ev_type, related);
+        if !self.ext_worlds.is_empty() {
+            let before = self.snapshot_style_nodes_if_csp();
+            for w in self.ext_worlds.values_mut() {
+                w.dispatch_focus_event(target, ev_type, related);
+            }
+            self.record_new_ext_styles(before);
         }
     }
 
@@ -2498,17 +3077,25 @@ impl PageState {
     ) -> bool {
         self.js.dispatch_keyboard_event(target, ev_type, key, code, ctrl, shift, alt);
         let mut prevented = self.js.was_prevented();
-        for w in self.ext_worlds.values_mut() {
-            w.dispatch_keyboard_event(target, ev_type, key, code, ctrl, shift, alt);
-            prevented |= w.was_prevented();
+        if !self.ext_worlds.is_empty() {
+            let before = self.snapshot_style_nodes_if_csp();
+            for w in self.ext_worlds.values_mut() {
+                w.dispatch_keyboard_event(target, ev_type, key, code, ctrl, shift, alt);
+                prevented |= w.was_prevented();
+            }
+            self.record_new_ext_styles(before);
         }
         prevented
     }
 
     fn dispatch_media_event_all(&mut self, target: NodeId, ev_type: &str) {
         self.js.dispatch_media_event(target, ev_type);
-        for w in self.ext_worlds.values_mut() {
-            w.dispatch_media_event(target, ev_type);
+        if !self.ext_worlds.is_empty() {
+            let before = self.snapshot_style_nodes_if_csp();
+            for w in self.ext_worlds.values_mut() {
+                w.dispatch_media_event(target, ev_type);
+            }
+            self.record_new_ext_styles(before);
         }
     }
 
@@ -2655,8 +3242,12 @@ impl PageState {
         if self.in_observer_flush { return; }
         self.in_observer_flush = true;
         self.js.flush_observers();
-        for w in self.ext_worlds.values_mut() {
-            w.flush_observers();
+        if !self.ext_worlds.is_empty() {
+            let before = self.snapshot_style_nodes_if_csp();
+            for w in self.ext_worlds.values_mut() {
+                w.flush_observers();
+            }
+            self.record_new_ext_styles(before);
         }
         let mutated = self.doc.borrow().mutation_ver != self.last_dom_ver;
         let any_ext_out = self.ext_worlds.values().any(|w| {
@@ -2690,6 +3281,10 @@ impl PageState {
         }
         let (entries, sig) = {
             let d = self.doc.borrow();
+            if !self.ext_style_nodes.is_empty() {
+                self.ext_style_nodes
+                    .retain(|&id| d.elem(id).is_some_and(|e| e.tag == "style"));
+            }
             let mut entries = Vec::new();
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
             let mix = |h: &mut u64, bytes: &[u8]| {
@@ -2702,7 +3297,10 @@ impl PageState {
                 let Some(e) = d.elem(id) else { continue };
                 if e.tag == "style" {
                     let css_txt = d.text_content(id);
-                    if !self.csp.is_empty() && !self.csp.allows_inline_style(e.get_attr("nonce"), &css_txt) {
+                    if !self.csp.is_empty()
+                        && !self.ext_style_nodes.contains(&id)
+                        && !self.csp.allows_inline_style(e.get_attr("nonce"), &css_txt)
+                    {
                         continue;
                     }
                     let th = fnv1a_bytes(&[css_txt.as_bytes()]);
@@ -2783,6 +3381,17 @@ impl PageState {
         ordered.extend(ext_sheets);
         self.sheets = ordered;
         self.sheets_version = self.sheets_version.wrapping_add(1);
+        if let Ok(mut snap) = self.sync_layout_snap.try_borrow_mut() {
+            snap.sheets = self.sheets.iter().map(|(_, s)| Rc::clone(s)).collect();
+            snap.sheets_version = self.sheets_version;
+            snap.inline_style_keys = self.inline_sheet_cache.keys().copied().collect();
+            snap.ext_style_nodes = self.ext_style_nodes.clone();
+            snap.base_url = base_str;
+            snap.csp_empty = self.csp.is_empty();
+        }
+        if let Ok(lb) = self.layout_bridge.try_borrow() {
+            lb.last_layout_ver.set(u64::MAX);
+        }
         let seq = self.nav_seq;
         for sh in &to_queue {
             self.queue_sheet_imports(seq, sh.as_ref());
@@ -2820,13 +3429,14 @@ impl PageState {
                     continue;
                 }
                 let nonce = e.get_attr("nonce").map(str::to_string);
+                let is_async = e.get_attr("async").is_some();
                 if let Some(src) = e.get_attr("src").filter(|s| !s.is_empty()) {
                     let full = base.as_ref().and_then(|b| b.resolve(src)).map(|u| u.raw).unwrap_or_else(|| src.to_string());
-                    scripts.push((id, Some(full), String::new(), kind == "module", nonce));
+                    scripts.push((id, Some(full), String::new(), kind == "module", is_async, nonce));
                 } else {
                     let code = d.text_content(id);
                     if !code.trim().is_empty() {
-                        scripts.push((id, None, code, kind == "module", nonce));
+                        scripts.push((id, None, code, kind == "module", is_async, nonce));
                     }
                 }
             }
@@ -2849,10 +3459,10 @@ impl PageState {
             self.seen_scripts.insert(id);
             self.modules.add_import_map_json(&json_src, Some(&base_str));
         }
-        for (id, src_opt, code, is_module, nonce) in new_scripts {
+        for (id, src_opt, code, is_module, is_async, nonce) in new_scripts {
             self.seen_scripts.insert(id);
             if let Some(remote_url) = src_opt {
-                if !self.csp_allows_url(CspDirective::ScriptSrcElem, &remote_url) {
+                if !self.csp_allows_script_url(&remote_url, nonce.as_deref(), false) {
                     continue;
                 }
                 if is_module {
@@ -2863,6 +3473,9 @@ impl PageState {
                     {
                         self.spawn_module_fetch(seq, remote_url);
                     }
+                } else if !is_async && !self.ready_dispatched {
+                    self.pending_scripts.push_back(PendingScript::External(remote_url, nonce, false));
+                    let _ = self.pump_scripts();
                 } else {
                     self.spawn_subresource(seq, remote_url, "script", String::new());
                 }
@@ -3181,10 +3794,10 @@ impl PageState {
             (self.jar.clone(), self.local_storage.clone(), self.session_storage.clone())
         };
         let doc = parsed_doc.map(|b| *b).unwrap_or_else(|| html::parse_html(&html_src));
-        let sheets: Vec<CssSheet> = doc
+        let sheets: Vec<Rc<CssSheet>> = doc
             .inline_styles()
             .into_iter()
-            .map(|s| css::parse_css_with_base(&s, Some(url.clone())))
+            .map(|s| Rc::new(css::parse_css_with_base(&s, Some(url.clone()))))
             .collect();
         let inline_scripts: Vec<String> = if sandbox.scripts_allowed() {
             doc.iter_elements(doc.root)
@@ -3259,6 +3872,7 @@ impl PageState {
                 doc: doc_rc,
                 sheets,
                 ext_sheets: Vec::new(),
+                injected_ext_sheets: Vec::new(),
                 requested_css: HashSet::new(),
                 images: HashMap::new(),
                 svg_scales: HashMap::new(),
@@ -3338,14 +3952,15 @@ impl PageState {
         if let Some(sf) = self.subframes.get_mut(&node) {
             let cur_ver = sf.doc.borrow().mutation_ver;
             if cur_ver != init_ver {
-                let mut merged: Vec<CssSheet> = sf
+                let mut merged: Vec<Rc<CssSheet>> = sf
                     .doc
                     .borrow()
                     .inline_styles()
                     .into_iter()
-                    .map(|s| css::parse_css_with_base(&s, Some(sf.url.clone())))
+                    .map(|s| Rc::new(css::parse_css_with_base(&s, Some(sf.url.clone()))))
                     .collect();
                 merged.extend(sf.ext_sheets.iter().cloned());
+                merged.extend(sf.injected_ext_sheets.iter().map(|(_, s)| Rc::clone(s)));
                 sf.sheets = merged;
                 sf.last_dom_ver = cur_ver;
                 sf.dirty = true;
@@ -3370,8 +3985,8 @@ impl PageState {
             if !ms.css.is_empty() {
                 if let Some(sf) = self.subframes.get_mut(&node) {
                     for c in ms.css {
-                        let sheet = css::parse_css_with_base(&c, Some(format!("chrome-extension://{}/", ms.ext_id)));
-                        sf.ext_sheets.push(sheet.clone());
+                        let sheet = Rc::new(css::parse_css_with_base(&c, Some(format!("chrome-extension://{}/", ms.ext_id))));
+                        sf.ext_sheets.push(Rc::clone(&sheet));
                         sf.sheets.push(sheet);
                     }
                     sf.dirty = true;
@@ -3916,14 +4531,15 @@ impl PageState {
             }
             let eff_w = (cw as f32 / scale).max(1.0);
             let eff_h = (ch as f32 / scale).max(1.0);
-            let doc_ref = sf.doc.borrow();
+            let mut doc_mut = sf.doc.borrow_mut();
             if doc_ver != sf.last_dom_ver {
-                let mut merged: Vec<CssSheet> = doc_ref
+                let mut merged: Vec<Rc<CssSheet>> = doc_mut
                     .inline_styles()
                     .into_iter()
-                    .map(|s| css::parse_css_with_base(&s, Some(sf.url.clone())))
+                    .map(|s| Rc::new(css::parse_css_with_base(&s, Some(sf.url.clone()))))
                     .collect();
                 merged.extend(sf.ext_sheets.iter().cloned());
+                merged.extend(sf.injected_ext_sheets.iter().map(|(_, s)| Rc::clone(s)));
                 sf.sheets = merged;
             }
             let sf_focus = focused_sf.and_then(|(ifn, inp)| (ifn == nid).then_some(inp));
@@ -3940,12 +4556,36 @@ impl PageState {
                     (k.clone(), (lw, lh))
                 })
                 .collect();
-            let styles = css::compute_styles_ext(&doc_ref, &sf.sheets, dark, eff_w, eff_h, None, sf_focus, None);
-            let pseudos = css::compute_pseudo_styles_ext(&doc_ref, &sf.sheets, dark, eff_w, eff_h, None, sf_focus, None, &styles);
+            let sf_index = css::CompiledStyleIndex::build(&sf.sheets, dark, eff_w, eff_h);
+            let mut styles = Vec::new();
+            doc_mut.full_restyle_needed = true;
+            let _ = css::compute_styles_incremental(
+                &mut doc_mut,
+                &sf_index,
+                dark,
+                eff_w,
+                eff_h,
+                None,
+                sf_focus,
+                None,
+                dom::MatchState::default(),
+                &mut styles,
+            );
+            let pseudos = css::compute_pseudo_styles_with_index(
+                &doc_mut,
+                &sf_index,
+                dark,
+                eff_w,
+                eff_h,
+                None,
+                sf_focus,
+                None,
+                &styles,
+            );
             let (sub_root, sub_h) = {
                 let metrics = self.fonts.metrics();
                 layout::build_layout_ext(
-                    &doc_ref,
+                    &doc_mut,
                     &styles,
                     cw as f32,
                     ch as f32,
@@ -3963,7 +4603,7 @@ impl PageState {
             sf.scroll_x = sf.scroll_x.clamp(0.0, max_sx);
             sf.scroll_y = sf.scroll_y.clamp(0.0, max_sy);
             let sf_caret = sf_focus.map(|fid| {
-                let len = doc_ref.elem(fid).map(|e| e.value.chars().count()).unwrap_or(0);
+                let len = doc_mut.elem(fid).map(|e| e.value.chars().count()).unwrap_or(0);
                 InputCaret { node: fid, caret: len, sel_anchor: (sf_sel_all && len > 0).then_some(0) }
             });
             let ov = PaintOverlay {
@@ -3988,10 +4628,10 @@ impl PageState {
                 None,
                 0xffff_ffff,
                 &mut self.fonts,
-                Some(&doc_ref.canvases),
+                Some(&doc_mut.canvases),
                 None,
             );
-            drop(doc_ref);
+            drop(doc_mut);
             sf.total_w = sub_w;
             sf.total_h = sub_h;
             sf.layout = Some(sub_root);
@@ -4948,6 +5588,10 @@ impl PageState {
 
     fn relayout(&mut self) {
         self.sync_dynamic_inline_styles();
+        let sync_ran = self.sync_layout_snap.borrow().sync_ran.replace(false);
+        if sync_ran {
+            self.layout_cache.clear();
+        }
         let scale = self.effective_scale();
         let inv_scale = 1.0 / scale;
         let eff_vw = (self.vw.max(1) as f32 * inv_scale).max(1.0);
@@ -5042,6 +5686,7 @@ impl PageState {
                     }))
         };
         let paint_only = self.layout.is_some()
+            && !sync_ran
             && !stats.full_restyle
             && stats.layout_dirty_nodes == 0
             && root_layout_dirty == 0
@@ -5070,6 +5715,11 @@ impl PageState {
                             urls.push(u.clone());
                         }
                     }
+                    if let Some(ref u) = st.mask_image {
+                        if !u.is_empty() {
+                            urls.push(u.clone());
+                        }
+                    }
                 }
                 urls
             } else {
@@ -5080,7 +5730,9 @@ impl PageState {
                 lb.styles = styles;
                 lb.pseudo_before = pseudos.before;
                 lb.pseudo_after = pseudos.after;
+                lb.last_layout_ver.set(layout_ver);
             }
+            self.update_sync_layout_snap();
             if !bg_urls.is_empty() {
                 self.queue_bg_image_urls(self.nav_seq, &bg_urls);
             }
@@ -5091,7 +5743,9 @@ impl PageState {
                 self.in_observer_flush = false;
                 return;
             }
-            self.last_dom_ver = self.doc.borrow().mutation_ver;
+            let cur_ver = self.doc.borrow().mutation_ver;
+            self.last_dom_ver = cur_ver;
+            self.layout_bridge.borrow().last_layout_ver.set(cur_ver);
             self.publish_uia_snapshot();
             self.mark_dirty();
             return;
@@ -5113,44 +5767,8 @@ impl PageState {
             lb.node_rects = HashMap::new();
             lb.box_scrolls = HashMap::new();
         }
-        let (root, total_h) = {
-            let mut img_sizes: HashMap<String, (u32, u32)> = self
-                .images
-                .iter()
-                .map(|(k, img)| {
-                    let (w, h) = img.size();
-                    let svg_s = self.svg_scales.get(k).copied().filter(|s| *s > 1.0);
-                    let (lw, lh) = if let Some(s) = svg_s {
-                        ((w.max(1) as f32 / s).round().max(1.0) as u32, (h.max(1) as f32 / s).round().max(1.0) as u32)
-                    } else {
-                        (w.max(1) as u32, h.max(1) as u32)
-                    };
-                    (k.clone(), (lw, lh))
-                })
-                .collect();
-            if scale > 1.0 {
-                for id in doc_mut.iter_elements(doc_mut.root) {
-                    let Some(e) = doc_mut.elem(id) else { continue };
-                    if e.tag != "img" { continue; }
-                    let Some((src_hi, d_hi)) = doc_mut.effective_img_src_with_density(id, scale) else { continue };
-                    let Some((src_1, d_1)) = doc_mut.effective_img_src_with_density(id, 1.0) else { continue };
-                    if src_hi != src_1 && d_hi > d_1.max(1.0) {
-                        if let (Some(img_hi), Some(img_1)) = (self.images.get(&src_hi), self.images.get(&src_1)) {
-                            if Rc::ptr_eq(img_hi, img_1) {
-                                let (w, h) = img_hi.size();
-                                let ratio = d_1.max(1.0) / d_hi;
-                                img_sizes.insert(
-                                    src_1,
-                                    (
-                                        (w.max(1) as f32 * ratio).round().max(1.0) as u32,
-                                        (h.max(1) as f32 * ratio).round().max(1.0) as u32,
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+        let (root, total_h, img_sizes) = {
+            let img_sizes = self.compute_layout_img_sizes(&doc_mut, scale);
             let metrics = self.fonts.metrics();
             let container_env = layout::LayoutContainerEnv {
                 index,
@@ -5159,7 +5777,7 @@ impl PageState {
                 vh: eff_vh,
                 match_state: new_match_state,
             };
-            layout::build_layout_ng(
+            let (r, th) = layout::build_layout_ng(
                 &doc_mut,
                 &styles,
                 self.vw.max(1) as f32,
@@ -5172,7 +5790,8 @@ impl PageState {
                 Some(&pseudos),
                 Some(&mut self.layout_cache),
                 Some(&container_env),
-            )
+            );
+            (r, th, img_sizes)
         };
         doc_mut.clear_layout_dirty_all();
         for node in &mut doc_mut.nodes {
@@ -5188,6 +5807,11 @@ impl PageState {
             .chain(pseudos.after.values())
         {
             if let BackgroundImage::Url(ref u) = st.background_image {
+                if !u.is_empty() {
+                    bg_urls.push(u.clone());
+                }
+            }
+            if let Some(ref u) = st.mask_image {
                 if !u.is_empty() {
                     bg_urls.push(u.clone());
                 }
@@ -5239,6 +5863,8 @@ impl PageState {
         self.scroll_y = self.scroll_y.clamp(0.0, max_sy);
         self.sync_page_selection_text();
         self.sync_bridge_scroll();
+        self.layout_bridge.borrow().last_layout_ver.set(layout_ver);
+        self.update_sync_layout_snap_with_imgs(Some(img_sizes));
         self.sync_media_bounds();
         self.queue_bg_image_urls(self.nav_seq, &bg_urls);
         drop(bg_urls);
@@ -5249,7 +5875,9 @@ impl PageState {
             self.in_observer_flush = false;
             return;
         }
-        self.last_dom_ver = self.doc.borrow().mutation_ver;
+        let cur_ver = self.doc.borrow().mutation_ver;
+        self.last_dom_ver = cur_ver;
+        self.layout_bridge.borrow().last_layout_ver.set(cur_ver);
         if let Some(mut ov) = self.reader_overlay.take() {
             let r_eff_vw = (self.vw.max(1) as f32 * inv_scale).max(1.0);
             let r_eff_vh = (self.vh.max(1) as f32 * inv_scale).max(1.0);
@@ -5364,8 +5992,12 @@ impl PageState {
             };
             if any_mut {
                 this.js.dispatch_mutations(&recs);
-                for w in this.ext_worlds.values_mut() {
-                    w.dispatch_mutations(&recs);
+                if !this.ext_worlds.is_empty() {
+                    let before = this.snapshot_style_nodes_if_csp();
+                    for w in this.ext_worlds.values_mut() {
+                        w.dispatch_mutations(&recs);
+                    }
+                    this.record_new_ext_styles(before);
                 }
             }
         };
@@ -5500,55 +6132,62 @@ impl PageState {
             let mut blob_dl_urls: Vec<String> = Vec::new();
             let world_keys: Vec<(String, String)> = self.ext_worlds.keys().cloned().collect();
             for wk in world_keys {
-                if let Some(w) = self.ext_worlds.get_mut(&wk) {
+                let Some(wo) = self.ext_worlds.get_mut(&wk).map(|w| {
                     canvas_dirty |= w.take_canvas_dirty();
-                    let wo = drain_engine_outputs(w);
-                    register_host_rpc_waiters(&env, &JsTarget::ContentScript(tab_id, wk.clone()), &wo.cmds);
-                    for cmd in wo.cmds {
-                        if let HostCmd::Download { ref url, .. } = cmd {
-                            if url.trim_start().as_bytes().get(..5).is_some_and(|p| p.eq_ignore_ascii_case(b"blob:")) {
-                                blob_dl_urls.push(url.clone());
-                            }
+                    drain_engine_outputs(w)
+                }) else {
+                    continue;
+                };
+                register_host_rpc_waiters(&env, &JsTarget::ContentScript(tab_id, wk.clone()), &wo.cmds);
+                for cmd in wo.cmds {
+                    if let HostCmd::Download { ref url, .. } = cmd {
+                        if url.trim_start().as_bytes().get(..5).is_some_and(|p| p.eq_ignore_ascii_case(b"blob:")) {
+                            blob_dl_urls.push(url.clone());
                         }
-                        post_cross(CrossEv::ExtRpc(cmd));
                     }
-                    for req in wo.fetches { spawn_js_fetch(&env, &jar, true, JsTarget::ContentScript(tab_id, wk.clone()), seq, &initiator, req); }
-                    dispatch_ws_cmds(&env, &jar, Some(env.ext.clone()), Some(tab_id), &mut self.ws_txs, JsTarget::ContentScript(tab_id, wk.clone()), seq, wo.ws_cmds);
-                    if !wo.dyn_imps.is_empty() {
-                        let ext_base_url = format!("chrome-extension://{}/", wk.0);
-                        let mut mg = ModuleGraph::default();
-                        for (spec, referrer_url, prom) in wo.dyn_imps {
-                            let base_str = referrer_url
-                                .as_deref()
-                                .filter(|u| !u.is_empty())
-                                .unwrap_or(&ext_base_url);
-                            let resolved = mg
-                                .resolve_specifier(&spec, base_str)
-                                .or_else(|| ParsedUrl::parse(base_str).and_then(|b| b.resolve(&spec)).map(|u| u.raw))
-                                .unwrap_or(spec);
-                            mg.dyn_waiters.entry(resolved.clone()).or_default().push(prom);
-                            if !mg.has_url(&resolved) && !mg.failed.contains(&resolved) && mg.requested.insert(resolved.clone()) {
-                                let mut q = vec![resolved];
-                                while let Some(dep_url) = q.pop() {
-                                    let loaded = ParsedUrl::parse(&dep_url)
-                                        .filter(|u| u.scheme == "chrome-extension")
-                                        .and_then(|p| env.ext.read_file(&p.host, &percent_decode(p.path.trim_start_matches('/'))))
-                                        .and_then(|(b, _)| String::from_utf8(b).ok());
-                                    if let Some(code) = loaded {
-                                        q.extend(mg.register_source(dep_url, code));
-                                    } else {
-                                        mg.failed.insert(dep_url);
-                                    }
+                    post_cross(CrossEv::ExtRpc(cmd));
+                }
+                for req in wo.fetches { spawn_js_fetch(&env, &jar, true, JsTarget::ContentScript(tab_id, wk.clone()), seq, &initiator, req); }
+                dispatch_ws_cmds(&env, &jar, Some(env.ext.clone()), Some(tab_id), &mut self.ws_txs, JsTarget::ContentScript(tab_id, wk.clone()), seq, wo.ws_cmds);
+                if !wo.dyn_imps.is_empty() {
+                    let ext_base_url = format!("chrome-extension://{}/", wk.0);
+                    let mut mg = ModuleGraph::default();
+                    for (spec, referrer_url, prom) in wo.dyn_imps {
+                        let base_str = referrer_url
+                            .as_deref()
+                            .filter(|u| !u.is_empty())
+                            .unwrap_or(&ext_base_url);
+                        let resolved = mg
+                            .resolve_specifier(&spec, base_str)
+                            .or_else(|| ParsedUrl::parse(base_str).and_then(|b| b.resolve(&spec)).map(|u| u.raw))
+                            .unwrap_or(spec);
+                        mg.dyn_waiters.entry(resolved.clone()).or_default().push(prom);
+                        if !mg.has_url(&resolved) && !mg.failed.contains(&resolved) && mg.requested.insert(resolved.clone()) {
+                            let mut q = vec![resolved];
+                            while let Some(dep_url) = q.pop() {
+                                let loaded = ParsedUrl::parse(&dep_url)
+                                    .filter(|u| u.scheme == "chrome-extension")
+                                    .and_then(|p| env.ext.read_file(&p.host, &percent_decode(p.path.trim_start_matches('/'))))
+                                    .and_then(|(b, _)| String::from_utf8(b).ok());
+                                if let Some(code) = loaded {
+                                    q.extend(mg.register_source(dep_url, code));
+                                } else {
+                                    mg.failed.insert(dep_url);
                                 }
                             }
                         }
-                        mg.eval_ready(w);
                     }
-                    actions.extend(wo.actions);
-                    if nav_req.is_none() { nav_req = wo.nav; }
-                    if !wo.msgs.is_empty() {
-                        world_msgs.push((wk.1, wo.msgs));
+                    let before = self.snapshot_style_nodes_if_csp();
+                    if let Some(w_mut) = self.ext_worlds.get_mut(&wk) {
+                        mg.eval_ready(w_mut);
+                        canvas_dirty |= w_mut.take_canvas_dirty();
                     }
+                    self.record_new_ext_styles(before);
+                }
+                actions.extend(wo.actions);
+                if nav_req.is_none() { nav_req = wo.nav; }
+                if !wo.msgs.is_empty() {
+                    world_msgs.push((wk.1, wo.msgs));
                 }
             }
 
@@ -5556,10 +6195,16 @@ impl PageState {
                 self.publish_blob_if_present(&bu);
             }
 
+            let track_ext_msg_styles = !self.url.starts_with("chrome-extension://");
             let mut routed_any = false;
             let mut routed_sfs: Vec<NodeId> = Vec::new();
             if !out.msgs.is_empty() {
                 routed_any = true;
+                let before = if track_ext_msg_styles {
+                    self.snapshot_style_nodes_if_csp()
+                } else {
+                    None
+                };
                 for sf_nid in route_ext_messages(
                     &env,
                     out.msgs,
@@ -5574,9 +6219,15 @@ impl PageState {
                         routed_sfs.push(sf_nid);
                     }
                 }
+                self.record_new_ext_styles(before);
             }
             for (world_key, msgs) in world_msgs {
                 routed_any = true;
+                let before = if track_ext_msg_styles {
+                    self.snapshot_style_nodes_if_csp()
+                } else {
+                    None
+                };
                 for sf_nid in route_ext_messages(
                     &env,
                     msgs,
@@ -5591,11 +6242,18 @@ impl PageState {
                         routed_sfs.push(sf_nid);
                     }
                 }
+                self.record_new_ext_styles(before);
             }
             for sf_nid in routed_sfs {
                 self.flush_subframe_messages(sf_nid);
             }
+            let before_def = if track_ext_msg_styles {
+                self.snapshot_style_nodes_if_csp()
+            } else {
+                None
+            };
             let (deferred, touched_sfs) = drain_deferred_ext_msgs_for_tab(&env, tab_id, &mut self.js, &mut self.ext_worlds, &mut self.subframes);
+            self.record_new_ext_styles(before_def);
             for sf_nid in touched_sfs {
                 self.flush_subframe_messages(sf_nid);
             }
@@ -5731,13 +6389,17 @@ impl PageState {
                                     new_val.as_deref(),
                                     &url,
                                 );
-                                for w in other.ext_worlds.values_mut() {
-                                    w.dispatch_storage_event(
-                                        key.as_deref(),
-                                        old_val.as_deref(),
-                                        new_val.as_deref(),
-                                        &url,
-                                    );
+                                if !other.ext_worlds.is_empty() {
+                                    let before = other.snapshot_style_nodes_if_csp();
+                                    for w in other.ext_worlds.values_mut() {
+                                        w.dispatch_storage_event(
+                                            key.as_deref(),
+                                            old_val.as_deref(),
+                                            new_val.as_deref(),
+                                            &url,
+                                        );
+                                    }
+                                    other.record_new_ext_styles(before);
                                 }
                                 other.flush_js_all();
                                 if other.doc.borrow().mutation_ver != other.last_dom_ver {
@@ -5771,6 +6433,15 @@ impl PageState {
                     }
                 }
             }
+        }
+
+        if nav_req.is_none()
+            && !self.in_observer_flush
+            && self.layout.is_some()
+            && (self.js.has_pending_observers()
+                || self.ext_worlds.values().any(|w| w.has_pending_observers()))
+        {
+            self.flush_observers_and_outputs();
         }
 
         if let Some(next_url) = nav_req {
@@ -6024,7 +6695,142 @@ impl PageState {
             lb.image_sizes.entry(alias.clone()).or_insert((lw, lh));
             lb.image_bitmaps.entry(alias).or_insert_with(|| Rc::clone(&rc_img));
         }
+        drop(lb);
+        self.image_order.retain(|k| k != raw_key);
+        self.image_order.push_back(raw_key.to_string());
+        self.enforce_image_memory_cap(Rc::as_ptr(&rc_img) as usize);
         matched
+    }
+
+    fn enforce_image_memory_cap(&mut self, protect_ptr: usize) {
+        let mut seen_ptrs: HashSet<usize> = HashSet::with_capacity(self.images.len());
+        let mut total_bytes: usize = 0;
+        for img in self.images.values() {
+            let ptr = Rc::as_ptr(img) as usize;
+            if seen_ptrs.insert(ptr) {
+                let (w, h) = img.size();
+                total_bytes = total_bytes.saturating_add(
+                    (w.max(0) as usize)
+                        .saturating_mul(h.max(0) as usize)
+                        .saturating_mul(4),
+                );
+            }
+        }
+        if total_bytes <= MAX_PAGE_DECODED_IMAGE_BYTES {
+            return;
+        }
+        let dpr = self.effective_scale();
+        let base_str = self.base_url_override.as_deref().unwrap_or(&self.url);
+        let base = ParsedUrl::parse(base_str);
+        let mut active_srcs: HashSet<String> = {
+            let doc = self.doc.borrow();
+            let mut set = HashSet::new();
+            for id in doc.iter_elements(doc.root) {
+                let Some(e) = doc.elem(id) else { continue };
+                if e.tag == "img" {
+                    for cand in [
+                        doc.effective_img_src_with_density(id, dpr).map(|(s, _)| s),
+                        doc.effective_img_src_with_density(id, 1.0).map(|(s, _)| s),
+                        e.get_attr("src").map(String::from),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if let Some(res) = base.as_ref().and_then(|b| b.resolve(&cand)).map(|u| u.raw) {
+                            set.insert(res);
+                        }
+                        set.insert(cand);
+                    }
+                } else if e.tag == "video" {
+                    if let Some(s) = e.get_attr("poster").filter(|s| !s.is_empty()) {
+                        if let Some(res) = base.as_ref().and_then(|b| b.resolve(s)).map(|u| u.raw) {
+                            set.insert(res);
+                        }
+                        set.insert(s.to_string());
+                    }
+                }
+            }
+            set
+        };
+        {
+            let lb = self.layout_bridge.borrow();
+            for style in lb
+                .styles
+                .iter()
+                .chain(lb.pseudo_before.values())
+                .chain(lb.pseudo_after.values())
+            {
+                if let BackgroundImage::Url(ref u) = style.background_image {
+                    if !u.is_empty() {
+                        if let Some(res) = base.as_ref().and_then(|b| b.resolve(u)).map(|r| r.raw) {
+                            active_srcs.insert(res);
+                        }
+                        active_srcs.insert(u.clone());
+                    }
+                }
+                if let Some(ref u) = style.mask_image {
+                    if !u.is_empty() {
+                        if let Some(res) = base.as_ref().and_then(|b| b.resolve(u)).map(|r| r.raw) {
+                            active_srcs.insert(res);
+                        }
+                        active_srcs.insert(u.clone());
+                    }
+                }
+            }
+        }
+        let mut referenced_ptrs: HashSet<usize> = HashSet::new();
+        referenced_ptrs.insert(protect_ptr);
+        for (k, img) in &self.images {
+            if active_srcs.contains(k) {
+                referenced_ptrs.insert(Rc::as_ptr(img) as usize);
+            }
+        }
+        let mut evicted_any = false;
+        let mut order_candidates: Vec<String> = self.image_order.iter().cloned().collect();
+        for k in self.images.keys() {
+            if !self.image_order.iter().any(|ok| ok == k) {
+                order_candidates.push(k.clone());
+            }
+        }
+        for key in order_candidates {
+            if total_bytes <= MAX_PAGE_DECODED_IMAGE_BYTES {
+                break;
+            }
+            let Some((ptr, img_bytes)) = self.images.get(&key).map(|img| {
+                let (w, h) = img.size();
+                (
+                    Rc::as_ptr(img) as usize,
+                    (w.max(0) as usize)
+                        .saturating_mul(h.max(0) as usize)
+                        .saturating_mul(4),
+                )
+            }) else {
+                continue;
+            };
+            if referenced_ptrs.contains(&ptr) {
+                continue;
+            }
+            let victim_keys: Vec<String> = self
+                .images
+                .iter()
+                .filter_map(|(k, v)| ((Rc::as_ptr(v) as usize) == ptr).then(|| k.clone()))
+                .collect();
+            let mut lb = self.layout_bridge.borrow_mut();
+            for vk in &victim_keys {
+                self.images.remove(vk);
+                self.svg_scales.remove(vk);
+                self.requested_images.remove(vk);
+                lb.image_bitmaps.remove(vk);
+                lb.image_sizes.remove(vk);
+            }
+            drop(lb);
+            total_bytes = total_bytes.saturating_sub(img_bytes);
+            evicted_any = true;
+        }
+        self.image_order.retain(|k| self.images.contains_key(k));
+        if evicted_any {
+            self.img_version = self.img_version.wrapping_add(1);
+        }
     }
 
     fn dispatch_subresource_ev(&mut self, tag: &str, attr: &str, url: &str, ev_name: &str) {
@@ -6133,8 +6939,8 @@ impl PageState {
             let Some(next) = self.pending_scripts.pop_front() else {
                 if !self.defer_scripts.is_empty() {
                     let deferred = std::mem::take(&mut self.defer_scripts);
-                    for u in deferred {
-                        self.pending_scripts.push_back(PendingScript::External(u));
+                    for (u, n) in deferred {
+                        self.pending_scripts.push_back(PendingScript::External(u, n, true));
                     }
                     continue;
                 }
@@ -6144,8 +6950,8 @@ impl PageState {
                 PendingScript::Inline(code) => {
                     let _ = self.js.eval(&code);
                 }
-                PendingScript::External(url) => {
-                    if !self.csp_allows_url(CspDirective::ScriptSrcElem, &url) {
+                PendingScript::External(url, nonce, parser_inserted) => {
+                    if !self.csp_allows_script_url(&url, nonce.as_deref(), parser_inserted) {
                         continue;
                     }
                     self.waiting_script = Some(url.clone());
@@ -6422,14 +7228,16 @@ impl PageState {
             if ms.world.eq_ignore_ascii_case("MAIN") {
                 for j in ms.js { let _ = self.js.eval(&j); }
             } else {
+                let before = self.snapshot_style_nodes_if_csp();
                 let w = self.get_or_create_ext_world(&ms.ext_id, &ms.world);
                 for j in ms.js { let _ = w.eval(&j); }
+                self.record_new_ext_styles(before);
             }
         }
     }
 
     fn spawn_module_fetch(&mut self, seq: u64, url: String) {
-        if !self.csp_allows_url(CspDirective::ScriptSrcElem, &url) {
+        if !self.csp_allows_script_url(&url, None, false) {
             self.modules.mark_failed(url);
             return;
         }
@@ -6736,6 +7544,7 @@ impl PageState {
         self.layout_cache.clear();
         self.prev_match_state = dom::MatchState::default();
         self.images.clear();
+        self.image_order.clear();
         self.svg_scales.clear();
         self.img_version = self.img_version.wrapping_add(1);
         self.requested_images.clear();
@@ -6744,6 +7553,7 @@ impl PageState {
         self.fonts.clear_all();
         self.requested_fonts.clear();
         self.ext_worlds.clear();
+        self.ext_style_nodes.clear();
         self.modules = ModuleGraph::default();
         {
             let doc_base = self.base_url_override.as_deref().unwrap_or(&self.url);
@@ -6756,6 +7566,8 @@ impl PageState {
         self.sheets_version = self.sheets_version.wrapping_add(1);
         self.sync_dynamic_inline_styles();
         self.apply_adclean_sheet();
+        self.update_sync_layout_snap();
+        self.install_sync_layout_hook();
 
         if let Some((img_url, img)) = predecoded_inline_img {
             self.requested_images.insert(img_url.clone());
@@ -6808,7 +7620,7 @@ impl PageState {
             let nonce = script_nonces.get(idx).and_then(|n| n.as_deref());
             if tag.is_module {
                 if let Some(remote_url) = tag.src {
-                    if !self.csp_allows_url(CspDirective::ScriptSrcElem, &remote_url) {
+                    if !self.csp_allows_script_url(&remote_url, nonce, true) {
                         continue;
                     }
                     self.modules.entries.push(remote_url.clone());
@@ -6829,15 +7641,16 @@ impl PageState {
                     for dep in deps { self.spawn_module_fetch(seq, dep); }
                 }
             } else if let Some(remote_url) = tag.src {
-                if !self.csp_allows_url(CspDirective::ScriptSrcElem, &remote_url) {
+                if !self.csp_allows_script_url(&remote_url, nonce, true) {
                     continue;
                 }
+                let nonce_owned = nonce.map(str::to_string);
                 if tag.is_async {
                     self.spawn_subresource(seq, remote_url, "script", String::new());
                 } else if tag.is_defer {
-                    self.defer_scripts.push(remote_url);
+                    self.defer_scripts.push((remote_url, nonce_owned));
                 } else {
-                    self.pending_scripts.push_back(PendingScript::External(remote_url));
+                    self.pending_scripts.push_back(PendingScript::External(remote_url, nonce_owned, true));
                 }
             } else {
                 if !self.csp.is_empty() && !self.csp.allows_inline_script(nonce, &tag.code) {
@@ -6850,8 +7663,8 @@ impl PageState {
         if self.modules.eval_ready_sliced(&mut self.js, Duration::from_millis(TICK_ENGINE_BUDGET_MS), 2) {
             self.env.wake_net();
         }
-        self.maybe_finish_document_ready();
         self.flush_js_all();
+        self.maybe_finish_document_ready();
         if is_chrome_web_store(&self.url) {
             scrub_chrome_web_store(&mut self.doc.borrow_mut());
         }
@@ -6930,6 +7743,8 @@ impl PageState {
                 }
             }
         }
+        self.raw_html.clear();
+        self.raw_html.shrink_to_fit();
 
         let mut seen_fav = HashSet::new();
         for f in favs {
@@ -8485,10 +9300,14 @@ fn resolve_host_rpc_reply_env(env: &EnvCore, reply_id: u64, res: Result<Value, S
                     match p.try_borrow_mut() {
                         Ok(mut st) => {
                             if st.tab_id == tab_id {
-                                if let Some(w) = st.ext_worlds.get_mut(&wk) {
-                                    if let Some(r) = res_slot.take() {
-                                        w.resolve_host_rpc(reply_id, r);
+                                if st.ext_worlds.contains_key(&wk) {
+                                    let before = st.snapshot_style_nodes_if_csp();
+                                    if let Some(w) = st.ext_worlds.get_mut(&wk) {
+                                        if let Some(r) = res_slot.take() {
+                                            w.resolve_host_rpc(reply_id, r);
+                                        }
                                     }
+                                    st.record_new_ext_styles(before);
                                 }
                                 delivered = true;
                                 st.flush_js_all();
@@ -8658,9 +9477,16 @@ fn deliver_reply_to_caller(
                             } else if caller_is_page {
                                 st.js.resolve_ext_reply(reply.clone(), res.clone());
                                 delivered = true;
-                            } else if let Some(w) = st.ext_worlds.get_mut(&(ext_id.to_string(), caller_wk.to_string())) {
-                                w.resolve_ext_reply(reply.clone(), res.clone());
-                                delivered = true;
+                            } else {
+                                let ck = (ext_id.to_string(), caller_wk.to_string());
+                                if st.ext_worlds.contains_key(&ck) {
+                                    let before = st.snapshot_style_nodes_if_csp();
+                                    if let Some(w) = st.ext_worlds.get_mut(&ck) {
+                                        w.resolve_ext_reply(reply.clone(), res.clone());
+                                        delivered = true;
+                                    }
+                                    st.record_new_ext_styles(before);
+                                }
                             }
                             st.flush_js_all();
                             if st.doc.borrow().mutation_ver != st.last_dom_ver {
@@ -9525,9 +10351,13 @@ fn route_ext_messages_inner(
                                     if st.tab_id != tab_id { continue; }
                                     found = true;
                                     if frame_id.is_none() || frame_id == Some(0) {
-                                        if let Some(w) = st.ext_worlds.get_mut(&iso_key) {
-                                            let r = w.dispatch_runtime_message(&message, &sender, rid);
-                                            merge_runtime_msg_res(&mut agg_res, r);
+                                        if st.ext_worlds.contains_key(&iso_key) {
+                                            let before = st.snapshot_style_nodes_if_csp();
+                                            if let Some(w) = st.ext_worlds.get_mut(&iso_key) {
+                                                let r = w.dispatch_runtime_message(&message, &sender, rid);
+                                                merge_runtime_msg_res(&mut agg_res, r);
+                                            }
+                                            st.record_new_ext_styles(before);
                                         }
                                         if !matches!(agg_res, RuntimeMsgResult::Immediate(_) | RuntimeMsgResult::Rejected(_)) && st.url.starts_with(&ext_prefix) {
                                             let r = st.js.dispatch_runtime_message(&message, &sender, rid);
@@ -9625,11 +10455,15 @@ fn route_ext_messages_inner(
                             match p.try_borrow_mut() {
                                 Ok(mut st) => {
                                     if st.tab_id != tab_id { continue; }
-                                    if let Some(w) = st.ext_worlds.get_mut(&iso_key) {
+                                    if st.ext_worlds.contains_key(&iso_key) {
                                         found = true;
                                         env.port_owners.borrow_mut().insert(port_id, (iso_key.clone(), Some(tab_id), false));
                                         env.port_initiators.borrow_mut().insert(port_id, ((ext_id.clone(), caller_wk.clone()), from_tab, from_page_js));
-                                        w.dispatch_port_connect(&ext_id, port_id, &name, &sender, false);
+                                        let before = st.snapshot_style_nodes_if_csp();
+                                        if let Some(w) = st.ext_worlds.get_mut(&iso_key) {
+                                            w.dispatch_port_connect(&ext_id, port_id, &name, &sender, false);
+                                        }
+                                        st.record_new_ext_styles(before);
                                     } else if st.url.starts_with(&ext_prefix) {
                                         found = true;
                                         env.port_owners.borrow_mut().insert(port_id, (iso_key.clone(), Some(tab_id), true));
@@ -9713,9 +10547,16 @@ fn route_ext_messages_inner(
                                         } else if is_page_js {
                                             st.js.resolve_ext_reply(reply.clone(), value.clone());
                                             delivered = true;
-                                        } else if let Some(w) = st.ext_worlds.get_mut(&(ext_id.clone(), target_wk.clone())) {
-                                            w.resolve_ext_reply(reply.clone(), value.clone());
-                                            delivered = true;
+                                        } else {
+                                            let tk = (ext_id.clone(), target_wk.clone());
+                                            if st.ext_worlds.contains_key(&tk) {
+                                                let before = st.snapshot_style_nodes_if_csp();
+                                                if let Some(w) = st.ext_worlds.get_mut(&tk) {
+                                                    w.resolve_ext_reply(reply.clone(), value.clone());
+                                                    delivered = true;
+                                                }
+                                                st.record_new_ext_styles(before);
+                                            }
                                         }
                                         st.flush_js_all();
                                         if st.doc.borrow().mutation_ver != st.last_dom_ver {
@@ -9868,8 +10709,12 @@ fn route_ext_messages_inner(
                                                         }
                                                     } else if is_page_js {
                                                         st.js.dispatch_port_message(port_id, &message);
-                                                    } else if let Some(w) = st.ext_worlds.get_mut(&wk) {
-                                                        w.dispatch_port_message(port_id, &message);
+                                                    } else if st.ext_worlds.contains_key(&wk) {
+                                                        let before = st.snapshot_style_nodes_if_csp();
+                                                        if let Some(w) = st.ext_worlds.get_mut(&wk) {
+                                                            w.dispatch_port_message(port_id, &message);
+                                                        }
+                                                        st.record_new_ext_styles(before);
                                                     }
                                                     delivered = true;
                                                     st.flush_js_all();
@@ -9938,9 +10783,13 @@ fn route_ext_messages_inner(
                                             } else if is_page {
                                                 st.js.dispatch_port_message(port_id, &message);
                                                 delivered = true;
-                                            } else if let Some(w) = st.ext_worlds.get_mut(wk) {
-                                                w.dispatch_port_message(port_id, &message);
-                                                delivered = true;
+                                            } else if st.ext_worlds.contains_key(wk) {
+                                                let before = st.snapshot_style_nodes_if_csp();
+                                                if let Some(w) = st.ext_worlds.get_mut(wk) {
+                                                    w.dispatch_port_message(port_id, &message);
+                                                    delivered = true;
+                                                }
+                                                st.record_new_ext_styles(before);
                                             }
                                         }
                                     }
@@ -10046,9 +10895,13 @@ fn route_ext_messages_inner(
                                             } else if is_page {
                                                 st.js.dispatch_port_disconnect(port_id);
                                                 delivered = true;
-                                            } else if let Some(w) = st.ext_worlds.get_mut(wk) {
-                                                w.dispatch_port_disconnect(port_id);
-                                                delivered = true;
+                                            } else if st.ext_worlds.contains_key(wk) {
+                                                let before = st.snapshot_style_nodes_if_csp();
+                                                if let Some(w) = st.ext_worlds.get_mut(wk) {
+                                                    w.dispatch_port_disconnect(port_id);
+                                                    delivered = true;
+                                                }
+                                                st.record_new_ext_styles(before);
                                             }
                                         }
                                     }
@@ -10199,9 +11052,13 @@ fn broadcast_storage_changed_local(env: &EnvCore, ext_id: &str, area: &str, chan
                     st.js.dispatch_ext_event("storage.onChanged", args.clone());
                     touched = true;
                 }
-                if let Some(w) = st.ext_worlds.get_mut(&iso_key) {
-                    w.dispatch_ext_event("storage.onChanged", args.clone());
-                    touched = true;
+                if st.ext_worlds.contains_key(&iso_key) {
+                    let before = st.snapshot_style_nodes_if_csp();
+                    if let Some(w) = st.ext_worlds.get_mut(&iso_key) {
+                        w.dispatch_ext_event("storage.onChanged", args.clone());
+                        touched = true;
+                    }
+                    st.record_new_ext_styles(before);
                 }
                 if touched {
                     st.flush_js_all();
@@ -10534,8 +11391,25 @@ fn sync_exts_local(env: &EnvCore, want: Vec<(String, PathBuf, bool, bool)>) {
         for p in pages {
             if let Ok(mut st) = p.try_borrow_mut() {
                 st.ext_worlds.retain(|(eid, _), _| enabled.contains(eid));
+                let mut any_sf_sheet_rm = false;
                 for sf in st.subframes.values_mut() {
                     sf.ext_worlds.retain(|(eid, _), _| enabled.contains(eid));
+                    let sf_before = sf.injected_ext_sheets.len();
+                    sf.injected_ext_sheets.retain(|((oid, _), _)| enabled.contains(oid));
+                    if sf.injected_ext_sheets.len() != sf_before {
+                        let mut merged: Vec<Rc<CssSheet>> = sf
+                            .doc
+                            .borrow()
+                            .inline_styles()
+                            .into_iter()
+                            .map(|s| Rc::new(css::parse_css_with_base(&s, Some(sf.url.clone()))))
+                            .collect();
+                        merged.extend(sf.ext_sheets.iter().cloned());
+                        merged.extend(sf.injected_ext_sheets.iter().map(|(_, s)| Rc::clone(s)));
+                        sf.sheets = merged;
+                        sf.dirty = true;
+                        any_sf_sheet_rm = true;
+                    }
                 }
                 let before = st.sheets.len();
                 st.sheets.retain(|(owner, _)| !matches!(owner, Some((oid, _)) if oid != "__page__" && oid != "__madify__" && !enabled.contains(oid)));
@@ -10544,6 +11418,8 @@ fn sync_exts_local(env: &EnvCore, want: Vec<(String, PathBuf, bool, bool)>) {
                     if !st.suspended {
                         st.relayout();
                     }
+                } else if any_sf_sheet_rm && !st.suspended {
+                    st.mark_dirty();
                 }
             }
         }
@@ -10587,8 +11463,25 @@ fn reload_ext_local(env: &EnvCore, id: String, dir: &Path, on: bool, quiet: bool
             for p in pages {
                 if let Ok(mut st) = p.try_borrow_mut() {
                     st.ext_worlds.retain(|(eid, _), _| eid != &id);
+                    let mut any_sf_sheet_rm = false;
                     for sf in st.subframes.values_mut() {
                         sf.ext_worlds.retain(|(eid, _), _| eid != &id);
+                        let sf_before = sf.injected_ext_sheets.len();
+                        sf.injected_ext_sheets.retain(|((oid, _), _)| oid != &id);
+                        if sf.injected_ext_sheets.len() != sf_before {
+                            let mut merged: Vec<Rc<CssSheet>> = sf
+                                .doc
+                                .borrow()
+                                .inline_styles()
+                                .into_iter()
+                                .map(|s| Rc::new(css::parse_css_with_base(&s, Some(sf.url.clone()))))
+                                .collect();
+                            merged.extend(sf.ext_sheets.iter().cloned());
+                            merged.extend(sf.injected_ext_sheets.iter().map(|(_, s)| Rc::clone(s)));
+                            sf.sheets = merged;
+                            sf.dirty = true;
+                            any_sf_sheet_rm = true;
+                        }
                     }
                     let before = st.sheets.len();
                     st.sheets.retain(|(owner, _)| !matches!(owner, Some((oid, _)) if oid == &id));
@@ -10597,6 +11490,8 @@ fn reload_ext_local(env: &EnvCore, id: String, dir: &Path, on: bool, quiet: bool
                         if !st.suspended {
                             st.relayout();
                         }
+                    } else if any_sf_sheet_rm && !st.suspended {
+                        st.mark_dirty();
                     }
                 }
             }
@@ -10882,14 +11777,24 @@ fn compute_next_worker_timeout(env: &EnvCore) -> Duration {
             earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
         }
     }
+    let now = Instant::now();
     let mut has_immediate = false;
     PAGES.with(|map| {
         for p in map.borrow().values() {
             if let Ok(st) = p.try_borrow() {
                 if st.suspended { continue; }
+                let bg_floor = if st.tab_visible {
+                    None
+                } else {
+                    Some(st.last_bg_tick.map_or(now, |t| t + BG_TAB_TIMER_CADENCE))
+                };
                 if st.modules.has_deferred_evals {
-                    has_immediate = true;
-                    break;
+                    if let Some(floor) = bg_floor {
+                        earliest = Some(earliest.map_or(floor, |cur| cur.min(floor)));
+                    } else {
+                        has_immediate = true;
+                        break;
+                    }
                 }
                 if let Some((due, _, _)) = st.meta_refresh {
                     earliest = Some(earliest.map_or(due, |cur| cur.min(due)));
@@ -10898,20 +11803,24 @@ fn compute_next_worker_timeout(env: &EnvCore) -> Duration {
                     earliest = Some(earliest.map_or(due, |cur| cur.min(due)));
                 }
                 if let Some(d) = st.js.next_timer_deadline() {
-                    earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+                    let eff = bg_floor.map_or(d, |floor| d.max(floor));
+                    earliest = Some(earliest.map_or(eff, |cur| cur.min(eff)));
                 }
                 for w in st.ext_worlds.values() {
                     if let Some(d) = w.next_timer_deadline() {
-                        earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+                        let eff = bg_floor.map_or(d, |floor| d.max(floor));
+                        earliest = Some(earliest.map_or(eff, |cur| cur.min(eff)));
                     }
                 }
                 for sf in st.subframes.values() {
                     if let Some(d) = sf.js.next_timer_deadline() {
-                        earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+                        let eff = bg_floor.map_or(d, |floor| d.max(floor));
+                        earliest = Some(earliest.map_or(eff, |cur| cur.min(eff)));
                     }
                     for w in sf.ext_worlds.values() {
                         if let Some(d) = w.next_timer_deadline() {
-                            earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+                            let eff = bg_floor.map_or(d, |floor| d.max(floor));
+                            earliest = Some(earliest.map_or(eff, |cur| cur.min(eff)));
                         }
                     }
                 }
@@ -10923,7 +11832,7 @@ fn compute_next_worker_timeout(env: &EnvCore) -> Duration {
     }
     let cap = Duration::from_millis(2000);
     match earliest {
-        Some(due) => due.saturating_duration_since(Instant::now()).min(cap),
+        Some(due) => due.saturating_duration_since(now).min(cap),
         None => cap,
     }
 }
@@ -10995,6 +11904,15 @@ fn create_page_local(
     js.set_shared_mutation_pump(true);
     js.set_caller_tab_id(Some(tab_id));
     let (dark, paper_rgb) = LOOK.get();
+    let eff_dpi = dpi.max(96);
+    let init_scale = (eff_dpi as f32 / 96.0).max(1.0);
+    let sync_layout_snap = Rc::new(RefCell::new(SyncLayoutSnap::new(
+        dark,
+        w.max(1) as f32,
+        h.max(1) as f32,
+        init_scale,
+    )));
+    let sync_fonts = Rc::new(RefCell::new(FontCache::default()));
     let state = Rc::new(RefCell::new(PageState {
         tab_id,
         hwnd_key,
@@ -11003,12 +11921,14 @@ fn create_page_local(
         private,
         tab_visible: true,
         paper_rgb,
-        dpi: dpi.max(96),
+        dpi: eff_dpi,
         frame_dirty: false,
         jar,
         local_storage,
         session_storage,
         layout_bridge,
+        sync_layout_snap,
+        sync_fonts,
         media_states,
         media_nodes: HashSet::new(),
         media_snaps: HashMap::new(),
@@ -11041,6 +11961,7 @@ fn create_page_local(
         total_w: 0.0,
         total_h: 0.0,
         images: HashMap::new(),
+        image_order: VecDeque::new(),
         svg_scales: HashMap::new(),
         requested_images: HashSet::new(),
         requested_css: HashSet::new(),
@@ -11049,6 +11970,7 @@ fn create_page_local(
         last_title: String::new(),
         in_observer_flush: false,
         csp: CspPolicySet::default(),
+        ext_style_nodes: HashSet::new(),
         js,
         ext_worlds: HashMap::new(),
         ready_state: "complete",
@@ -11130,8 +12052,10 @@ fn create_page_local(
         pending_select_menu: None,
         measure_deadlines: Vec::new(),
         published_blobs: Vec::new(),
+        last_bg_tick: None,
         suspended: false,
     }));
+    state.borrow().install_sync_layout_hook();
     PAGES.with(|m| { m.borrow_mut().insert(hwnd_key, state); });
     PAGE_META.with(|m| { m.borrow_mut().insert(hwnd_key, (tab_id, None)); });
 }
@@ -11503,6 +12427,113 @@ pub fn tick_engine() {
     }
 }
 
+fn pump_page_timers(
+    st: &mut PageState,
+    now: Instant,
+    tick_start: Instant,
+    tick_budget: Duration,
+    has_more_work: &mut bool,
+    dirty_relayout_hwnds: &mut Vec<isize>,
+) {
+    if !st.measure_deadlines.is_empty() {
+        let prev_len = st.measure_deadlines.len();
+        st.measure_deadlines.retain(|&due| due > now);
+        if st.measure_deadlines.len() < prev_len {
+            let (w, h) = measure_popup_size(st);
+            post(Ev::Ext(ExtEv::Size(w, h)));
+        }
+    }
+    if st.modules.has_deferred_evals {
+        let rem = tick_budget.saturating_sub(tick_start.elapsed());
+        let prev_ns = st.modules.namespaces.len();
+        let prev_fail = st.modules.failed.len();
+        let more = {
+            let s = &mut *st;
+            s.modules.eval_ready_sliced(&mut s.js, rem.max(Duration::from_millis(1)), 2)
+        };
+        if more {
+            *has_more_work = true;
+        }
+        if st.modules.namespaces.len() != prev_ns || st.modules.failed.len() != prev_fail || !more {
+            st.flush_js_all();
+            st.maybe_finish_document_ready();
+            if st.doc.borrow().mutation_ver != st.last_dom_ver {
+                if is_chrome_web_store(&st.url) {
+                    scrub_chrome_web_store(&mut st.doc.borrow_mut());
+                }
+                st.emit_media_dom();
+                mark_unique_hwnd(dirty_relayout_hwnds, st.hwnd_key);
+                st.maybe_translate_dynamic_nodes();
+            }
+        }
+    }
+    let due_refresh = st
+        .meta_refresh
+        .as_ref()
+        .is_some_and(|(due, _, _)| now >= *due)
+        .then(|| st.meta_refresh.take().map(|(_, u, rep)| (u, rep)))
+        .flatten();
+    if let Some((target_url, replace)) = due_refresh {
+        if target_url == st.url {
+            st.start_http_nav(&target_url, false, replace);
+        } else {
+            st.navigate_opt(&target_url, !replace, replace);
+        }
+        return;
+    }
+    let mut ticked = st.js.tick_timers(now);
+    if !st.ext_worlds.is_empty() {
+        let before = st.snapshot_style_nodes_if_csp();
+        for w in st.ext_worlds.values_mut() {
+            if w.tick_timers(now) {
+                ticked = true;
+            }
+        }
+        st.record_new_ext_styles(before);
+    }
+    let sf_nodes: Vec<NodeId> = st.subframes.keys().copied().collect();
+    let mut any_sf_dirty = false;
+    for sf_nid in sf_nodes {
+        let sf_ticked = st.subframes.get_mut(&sf_nid).is_some_and(|sf| {
+            let before_v = sf.doc.borrow().mutation_ver;
+            let mut t = sf.js.tick_timers(now);
+            for w in sf.ext_worlds.values_mut() {
+                if w.tick_timers(now) {
+                    t = true;
+                }
+            }
+            if t && sf.doc.borrow().mutation_ver != before_v {
+                sf.dirty = true;
+            }
+            t
+        });
+        if sf_ticked {
+            st.flush_subframe_messages(sf_nid);
+            any_sf_dirty = true;
+            ticked = true;
+        }
+    }
+    let mut ext_dirty = false;
+    for w in st.ext_worlds.values_mut() {
+        ext_dirty |= w.take_canvas_dirty();
+    }
+    let canvas_dirty = st.js.take_canvas_dirty() || ext_dirty;
+    if ticked {
+        st.flush_js_all();
+        if st.doc.borrow().mutation_ver != st.last_dom_ver {
+            if is_chrome_web_store(&st.url) {
+                scrub_chrome_web_store(&mut st.doc.borrow_mut());
+            }
+            st.emit_media_dom();
+            mark_unique_hwnd(dirty_relayout_hwnds, st.hwnd_key);
+        } else if canvas_dirty || any_sf_dirty {
+            st.mark_dirty();
+        }
+    } else if canvas_dirty {
+        st.mark_dirty();
+    }
+}
+
 fn tick_engine_local() {
     let prev_blocked = BLOCK_COUNT.get();
     sync_adblock_flag();
@@ -11520,6 +12551,50 @@ fn tick_engine_local() {
     let mut dirty_relayout_hwnds: Vec<isize> = Vec::new();
     let mut dirty_hash_hwnds: Vec<isize> = Vec::new();
     let mut pages_cache: Option<Vec<Rc<RefCell<PageState>>>> = None;
+
+    {
+        let mut q = env.pending_net_events.borrow_mut();
+        let rx = env.net_rx.borrow();
+        let mut drained = 0usize;
+        while drained < 256 {
+            match rx.try_recv() {
+                Ok(ev) => {
+                    q.push_back(ev);
+                    drained += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        if q.len() > 1 {
+            let visible_tabs: HashSet<u64> = PAGES.with(|map| {
+                map.borrow()
+                    .values()
+                    .filter_map(|p| {
+                        p.try_borrow()
+                            .ok()
+                            .filter(|s| s.tab_visible && !s.suspended)
+                            .map(|s| s.tab_id)
+                    })
+                    .collect()
+            });
+            if !visible_tabs.is_empty() {
+                let mut priority = VecDeque::with_capacity(q.len());
+                let mut background = VecDeque::new();
+                while let Some(ev) = q.pop_front() {
+                    let is_prio = ev
+                        .target_tab_id()
+                        .is_none_or(|tid| visible_tabs.contains(&tid));
+                    if is_prio {
+                        priority.push_back(ev);
+                    } else {
+                        background.push_back(ev);
+                    }
+                }
+                priority.extend(background);
+                *q = priority;
+            }
+        }
+    }
 
     loop {
         let next_ev = {
@@ -11570,6 +12645,8 @@ fn tick_engine_local() {
                                         st.loaded_css.insert(req_url.clone(), sheet);
                                     }
                                     st.last_style_sig = 0;
+                                    st.sync_dynamic_inline_styles();
+                                    st.update_sync_layout_snap();
                                     mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd_key);
                                     if st.pending_hash.is_some() {
                                         mark_unique_hwnd(&mut dirty_hash_hwnds, st.hwnd_key);
@@ -11668,8 +12745,8 @@ fn tick_engine_local() {
                                 }
                             }
                             st.dispatch_subresource_ev("script", "src", &url, if ok { "load" } else { "error" });
-                            st.maybe_finish_document_ready();
                             st.flush_js_all();
+                            st.maybe_finish_document_ready();
                             if is_chrome_web_store(&st.url) {
                                 scrub_chrome_web_store(&mut st.doc.borrow_mut());
                             }
@@ -11706,8 +12783,8 @@ fn tick_engine_local() {
                                 has_more_work = true;
                             }
                             st.dispatch_subresource_ev("script", "src", &url, if ok { "load" } else { "error" });
-                            st.maybe_finish_document_ready();
                             st.flush_js_all();
+                            st.maybe_finish_document_ready();
                             if st.doc.borrow().mutation_ver != st.last_dom_ver {
                                 st.emit_media_dom();
                                 mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd_key);
@@ -11736,8 +12813,8 @@ fn tick_engine_local() {
                     if let Ok(mut st) = p.try_borrow_mut() {
                         if st.nav_seq == seq && ok {
                             if let (Some(boxed_sheet), Some(sf)) = (sheet, st.subframes.get_mut(&node)) {
-                                let sheet = *boxed_sheet;
-                                sf.ext_sheets.push(sheet.clone());
+                                let sheet = Rc::new(*boxed_sheet);
+                                sf.ext_sheets.push(Rc::clone(&sheet));
                                 sf.sheets.push(sheet);
                                 sf.dirty = true;
                                 st.mark_dirty();
@@ -11862,7 +12939,13 @@ fn tick_engine_local() {
                                 if let Ok(ref resp) = result {
                                     classify_and_post_media(tab_id, resp, &st.url, &st.jar);
                                 }
-                                if let Some(w) = st.ext_worlds.get_mut(&wk) { w.resolve_fetch(fetch_id, result); }
+                                if st.ext_worlds.contains_key(&wk) {
+                                    let before = st.snapshot_style_nodes_if_csp();
+                                    if let Some(w) = st.ext_worlds.get_mut(&wk) {
+                                        w.resolve_fetch(fetch_id, result);
+                                    }
+                                    st.record_new_ext_styles(before);
+                                }
                                 st.flush_js_all();
                                 if st.doc.borrow().mutation_ver != st.last_dom_ver {
                                     if is_chrome_web_store(&st.url) {
@@ -12037,7 +13120,13 @@ fn tick_engine_local() {
                             if let Ok(mut st) = p.try_borrow_mut() {
                                 if st.nav_seq == seq {
                                     if is_close { st.ws_txs.remove(&ws_id); }
-                                    if let Some(w) = st.ext_worlds.get_mut(&wk) { w.on_ws_event(ws_id, wsev); }
+                                    if st.ext_worlds.contains_key(&wk) {
+                                        let before = st.snapshot_style_nodes_if_csp();
+                                        if let Some(w) = st.ext_worlds.get_mut(&wk) {
+                                            w.on_ws_event(ws_id, wsev);
+                                        }
+                                        st.record_new_ext_styles(before);
+                                    }
                                     st.flush_js_all();
                                     if st.doc.borrow().mutation_ver != st.last_dom_ver {
                                         st.emit_media_dom();
@@ -12145,106 +13234,66 @@ fn tick_engine_local() {
     }
     drain_deferred_ext_msgs_global(&env);
 
-    if !has_more_work {
-        let now = Instant::now();
-        let pages: Vec<Rc<RefCell<PageState>>> = PAGES.with(|map| map.borrow().values().cloned().collect());
-        for p in pages {
-            let Ok(mut st) = p.try_borrow_mut() else { continue };
-            if st.suspended { continue; }
-            if !st.measure_deadlines.is_empty() {
-                let prev_len = st.measure_deadlines.len();
-                st.measure_deadlines.retain(|&due| due > now);
-                if st.measure_deadlines.len() < prev_len {
-                    let (w, h) = measure_popup_size(&st);
-                    post(Ev::Ext(ExtEv::Size(w, h)));
-                }
-            }
-            if st.modules.has_deferred_evals {
-                let rem = tick_budget.saturating_sub(tick_start.elapsed());
-                let prev_ns = st.modules.namespaces.len();
-                let prev_fail = st.modules.failed.len();
-                let more = {
-                    let s = &mut *st;
-                    s.modules.eval_ready_sliced(&mut s.js, rem.max(Duration::from_millis(1)), 2)
-                };
-                if more {
-                    has_more_work = true;
-                }
-                if st.modules.namespaces.len() != prev_ns || st.modules.failed.len() != prev_fail || !more {
-                    st.maybe_finish_document_ready();
-                    st.flush_js_all();
-                    if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                        if is_chrome_web_store(&st.url) {
-                            scrub_chrome_web_store(&mut st.doc.borrow_mut());
-                        }
-                        st.emit_media_dom();
-                        mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd_key);
-                        st.maybe_translate_dynamic_nodes();
+    let now = Instant::now();
+    let (visible_pages, hidden_pages): (Vec<Rc<RefCell<PageState>>>, Vec<Rc<RefCell<PageState>>>) =
+        PAGES.with(|map| {
+            let mut vis = Vec::new();
+            let mut hid = Vec::new();
+            for p in map.borrow().values() {
+                if let Ok(st) = p.try_borrow() {
+                    if st.suspended {
+                        continue;
+                    }
+                    if st.tab_visible {
+                        vis.push(Rc::clone(p));
+                    } else {
+                        hid.push(Rc::clone(p));
                     }
                 }
             }
-            let due_refresh = st
-                .meta_refresh
-                .as_ref()
-                .is_some_and(|(due, _, _)| now >= *due)
-                .then(|| st.meta_refresh.take().map(|(_, u, rep)| (u, rep)))
-                .flatten();
-            if let Some((target_url, replace)) = due_refresh {
-                if target_url == st.url {
-                    st.start_http_nav(&target_url, false, replace);
-                } else {
-                    st.navigate_opt(&target_url, !replace, replace);
-                }
+            (vis, hid)
+        });
+    for p in visible_pages {
+        let Ok(mut st) = p.try_borrow_mut() else { continue };
+        if st.suspended {
+            continue;
+        }
+        pump_page_timers(
+            &mut st,
+            now,
+            tick_start,
+            tick_budget,
+            &mut has_more_work,
+            &mut dirty_relayout_hwnds,
+        );
+    }
+
+    if !has_more_work {
+        for p in hidden_pages {
+            if tick_start.elapsed() >= tick_budget {
+                break;
+            }
+            let Ok(mut st) = p.try_borrow_mut() else { continue };
+            if st.suspended {
                 continue;
             }
-            let mut ticked = st.js.tick_timers(now);
-            for w in st.ext_worlds.values_mut() {
-                if w.tick_timers(now) { ticked = true; }
+            if st
+                .last_bg_tick
+                .is_some_and(|t| now.saturating_duration_since(t) < BG_TAB_TIMER_CADENCE)
+            {
+                continue;
             }
-            let sf_nodes: Vec<NodeId> = st.subframes.keys().copied().collect();
-            let mut any_sf_dirty = false;
-            for sf_nid in sf_nodes {
-                let sf_ticked = st
-                    .subframes
-                    .get_mut(&sf_nid)
-                    .is_some_and(|sf| {
-                        let before_v = sf.doc.borrow().mutation_ver;
-                        let mut t = sf.js.tick_timers(now);
-                        for w in sf.ext_worlds.values_mut() {
-                            if w.tick_timers(now) {
-                                t = true;
-                            }
-                        }
-                        if t && sf.doc.borrow().mutation_ver != before_v {
-                            sf.dirty = true;
-                        }
-                        t
-                    });
-                if sf_ticked {
-                    st.flush_subframe_messages(sf_nid);
-                    any_sf_dirty = true;
-                    ticked = true;
-                }
-            }
-            let mut ext_dirty = false;
-            for w in st.ext_worlds.values_mut() {
-                ext_dirty |= w.take_canvas_dirty();
-            }
-            let canvas_dirty = st.js.take_canvas_dirty() || ext_dirty;
-            if ticked {
-                st.flush_js_all();
-                if st.doc.borrow().mutation_ver != st.last_dom_ver {
-                    if is_chrome_web_store(&st.url) {
-                        scrub_chrome_web_store(&mut st.doc.borrow_mut());
-                    }
-                    st.emit_media_dom();
-                    mark_unique_hwnd(&mut dirty_relayout_hwnds, st.hwnd_key);
-                } else if canvas_dirty || any_sf_dirty {
-                    st.mark_dirty();
-                }
-            } else if canvas_dirty {
-                st.mark_dirty();
-            }
+            st.last_bg_tick = Some(now);
+            let mut bg_more_work = false;
+            pump_page_timers(
+                &mut st,
+                now,
+                tick_start,
+                tick_budget,
+                &mut bg_more_work,
+                &mut dirty_relayout_hwnds,
+            );
+            let _ = bg_more_work;
         }
 
         let bg_ids: Vec<String> = env.bg_engines.borrow().keys().cloned().collect();
@@ -12284,6 +13333,16 @@ fn tick_engine_local() {
         let _ = hibernate_idle_mv3_workers(&env, Instant::now());
     }
 
+    if dirty_relayout_hwnds.len() > 1 {
+        dirty_relayout_hwnds.sort_by_key(|hwnd_raw| {
+            PAGES.with(|map| {
+                map.borrow()
+                    .get(hwnd_raw)
+                    .and_then(|p| p.try_borrow().ok())
+                    .map_or(true, |s| !s.tab_visible)
+            })
+        });
+    }
     for hwnd_raw in dirty_relayout_hwnds {
         let page_opt = PAGES.with(|map| map.borrow().get(&hwnd_raw).cloned());
         if let Some(p) = page_opt {
@@ -12389,7 +13448,10 @@ fn eval_ext_js_async_frames_local(
             let eval_res = if is_main_world {
                 st.js.eval_ext_script_async(js, tok)
             } else {
-                st.get_or_create_ext_world(ext_id, world).eval_ext_script_async(js, tok)
+                let before = st.snapshot_style_nodes_if_csp();
+                let res = st.get_or_create_ext_world(ext_id, world).eval_ext_script_async(js, tok);
+                st.record_new_ext_styles(before);
+                res
             };
             match eval_res {
                 Some(Ok(v)) => imm_results.push((0, v)),
@@ -12706,28 +13768,14 @@ fn handle_page_cmd(_env: &EnvCore, hwnd_key: isize, cmd: PageCmd) {
         }
         PageCmd::InjectExtCss { ext_id, key, css } => {
             if let Ok(mut st) = page.try_borrow_mut() {
-                let sheet = Rc::new(css::parse_css_with_base(&css, Some(format!("chrome-extension://{ext_id}/"))));
-                let seq = st.nav_seq;
-                st.queue_sheet_fonts(seq, sheet.as_ref());
-                let eff_key = if key.is_empty() { "__inject__".to_string() } else { key };
-                st.sheets.push((Some((ext_id, eff_key)), sheet));
-                st.sheets_version = st.sheets_version.wrapping_add(1);
-                st.relayout();
+                let (clean_key, all_frames, frame_ids) = parse_ext_css_target(&key);
+                st.inject_ext_css_in_frames(&ext_id, clean_key, &css, all_frames, frame_ids.as_deref());
             }
         }
         PageCmd::RemoveExtCss { ext_id, key } => {
             if let Ok(mut st) = page.try_borrow_mut() {
-                let key_opt = (!key.is_empty()).then_some(key.as_str());
-                let before = st.sheets.len();
-                st.sheets.retain(|(owner, _)| match (owner.as_ref(), key_opt) {
-                    (Some((oid, ok)), Some(k)) => !(oid == &ext_id && ok == k),
-                    (Some((oid, ok)), None) => !(oid == &ext_id && ok != "__manifest__"),
-                    (None, _) => true,
-                });
-                if st.sheets.len() != before {
-                    st.sheets_version = st.sheets_version.wrapping_add(1);
-                }
-                st.relayout();
+                let (clean_key, all_frames, frame_ids) = parse_ext_css_target(&key);
+                st.remove_ext_css_in_frames(&ext_id, clean_key, all_frames, frame_ids.as_deref());
             }
         }
         PageCmd::TranslatePage(target) => {
@@ -12893,6 +13941,7 @@ fn handle_page_cmd(_env: &EnvCore, hwnd_key: isize, cmd: PageCmd) {
                     st.sync_media_bounds();
                     st.mark_dirty();
                 } else {
+                    st.update_sync_layout_snap();
                     st.sync_page_selection_text();
                 }
             }
@@ -12916,6 +13965,7 @@ fn handle_page_cmd(_env: &EnvCore, hwnd_key: isize, cmd: PageCmd) {
                 if on && st.suspended {
                     st.suspended = false;
                     st.tab_visible = true;
+                    st.last_bg_tick = None;
                     if st.images.is_empty() && !st.url.is_empty() {
                         let seq = st.nav_seq;
                         st.queue_doc_images(seq);
@@ -12934,6 +13984,7 @@ fn handle_page_cmd(_env: &EnvCore, hwnd_key: isize, cmd: PageCmd) {
                     st.mark_dirty();
                 } else {
                     st.tab_visible = on;
+                    st.last_bg_tick = if on { None } else { Some(Instant::now()) };
                     st.sync_media_bounds();
                     if on {
                         st.mark_dirty();
@@ -12974,9 +14025,11 @@ fn handle_page_cmd(_env: &EnvCore, hwnd_key: isize, cmd: PageCmd) {
                 st.layout_cache.clear();
                 st.images.clear();
                 st.images.shrink_to_fit();
+                st.image_order.clear();
                 st.svg_scales.clear();
                 st.img_version = st.img_version.wrapping_add(1);
                 st.requested_images.clear();
+                st.update_sync_layout_snap();
                 {
                     let mut lb = st.layout_bridge.borrow_mut();
                     lb.image_bitmaps.clear();
@@ -13048,12 +14101,20 @@ fn handle_page_cmd(_env: &EnvCore, hwnd_key: isize, cmd: PageCmd) {
                         if let BackgroundImage::Url(ref u) = style.background_image {
                             if !u.is_empty() { active_srcs.insert(u.clone()); }
                         }
+                        if let Some(ref u) = style.mask_image {
+                            if !u.is_empty() { active_srcs.insert(u.clone()); }
+                        }
                     }
                 }
                 let imgs_before = st.images.len();
                 let svgs_before = st.svg_scales.len();
                 st.images.retain(|k, _| active_srcs.contains(k));
                 st.images.shrink_to_fit();
+                {
+                    let page = &mut *st;
+                    let imgs = &page.images;
+                    page.image_order.retain(|k| imgs.contains_key(k));
+                }
                 st.svg_scales.retain(|k, _| active_srcs.contains(k));
                 if st.images.len() != imgs_before || st.svg_scales.len() != svgs_before {
                     st.img_version = st.img_version.wrapping_add(1);
@@ -14872,6 +15933,8 @@ fn handle_worker_input(env: &EnvCore, hwnd_key: isize, ev: InputEvent) {
                         st.update_media_queries_all();
                         st.dispatch_window_event_all("resize");
                         st.flush_observers_and_outputs();
+                    } else {
+                        st.update_sync_layout_snap();
                     }
                 }
             }
@@ -18033,7 +19096,7 @@ mod tests {
         );
         js.set_shared_mutation_pump(true);
         js.set_caller_tab_id(Some(tab_id));
-        Rc::new(RefCell::new(PageState {
+        let page = Rc::new(RefCell::new(PageState {
             tab_id,
             hwnd_key: hwnd_raw,
             env: env.clone(),
@@ -18047,6 +19110,8 @@ mod tests {
             local_storage,
             session_storage,
             layout_bridge,
+            sync_layout_snap: Rc::new(RefCell::new(SyncLayoutSnap::new(false, 800.0, 600.0, 1.0))),
+            sync_fonts: Rc::new(RefCell::new(FontCache::default())),
             media_states,
             media_nodes: HashSet::new(),
             media_snaps: HashMap::new(),
@@ -18079,6 +19144,7 @@ mod tests {
             total_w: 0.0,
             total_h: 0.0,
             images: HashMap::new(),
+            image_order: VecDeque::new(),
             svg_scales: HashMap::new(),
             requested_images: HashSet::new(),
             requested_css: HashSet::new(),
@@ -18087,6 +19153,7 @@ mod tests {
             last_title: String::new(),
             in_observer_flush: false,
             csp: CspPolicySet::default(),
+            ext_style_nodes: HashSet::new(),
             js,
             ext_worlds: HashMap::new(),
             ready_state: "complete",
@@ -18168,8 +19235,11 @@ mod tests {
             pending_select_menu: None,
             measure_deadlines: Vec::new(),
             published_blobs: Vec::new(),
+            last_bg_tick: None,
             suspended: false,
-        }))
+        }));
+        page.borrow().install_sync_layout_hook();
+        page
     }
 
     #[test]
@@ -19409,7 +20479,8 @@ mod tests {
                 assert_eq!(sf.sheets.len(), 1);
                 {
                     let d = sf.doc.borrow();
-                    let styles = css::compute_styles(&d, &sf.sheets, false, 800.0, 600.0, None, None);
+                    let sheet_refs: Vec<&CssSheet> = sf.sheets.iter().map(Rc::as_ref).collect();
+                    let styles = css::compute_styles_refs(&d, &sheet_refs, false, 800.0, 600.0, None, None, None);
                     let h_node = d.get_element_by_id("h").unwrap();
                     let t_node = d.get_element_by_id("t").unwrap();
                     assert_eq!(styles[h_node.0].display, css::Display::None);

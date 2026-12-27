@@ -224,6 +224,14 @@ fn to_i32_wrap(n: f64) -> i32 {
     }
 }
 
+fn to_u32_wrap(n: f64) -> u32 {
+    if !n.is_finite() || n == 0.0 {
+        0
+    } else {
+        n.trunc().rem_euclid(4_294_967_296.0) as u32
+    }
+}
+
 fn to_u8_clamped(n: f64) -> u8 {
     if n.is_nan() || n <= 0.0 {
         0
@@ -1796,6 +1804,7 @@ pub enum JsFunc {
         is_async: bool,
         is_arrow: bool,
         is_gen: bool,
+        uses_arguments: bool,
         bound_super: Option<Rc<JsClass>>,
         source: FnSource,
         own: RefCell<Option<Rc<RefCell<JsObject>>>>,
@@ -2424,7 +2433,7 @@ pub struct MouseEvInit {
     pub related_target: Option<NodeId>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct LayoutBridge {
     pub styles: Vec<ComputedStyle>,
     pub node_rects: HashMap<NodeId, crate::web::layout::RectF>,
@@ -2448,6 +2457,41 @@ pub struct LayoutBridge {
     pub iframe_docs: HashMap<NodeId, Rc<RefCell<Document>>>,
     pub pseudo_before: HashMap<NodeId, crate::web::css::ComputedStyle>,
     pub pseudo_after: HashMap<NodeId, crate::web::css::ComputedStyle>,
+    pub sync_layout_hook: Option<Rc<RefCell<dyn FnMut()>>>,
+    pub last_layout_ver: Cell<u64>,
+    pub in_sync_layout: Cell<bool>,
+}
+
+impl Default for LayoutBridge {
+    fn default() -> Self {
+        Self {
+            styles: Vec::new(),
+            node_rects: HashMap::new(),
+            vw: 0.0,
+            vh: 0.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            total_w: 0.0,
+            total_h: 0.0,
+            dpr: 0.0,
+            dark: false,
+            pending_scroll: None,
+            focused_node: None,
+            image_sizes: HashMap::new(),
+            input_selection: HashMap::new(),
+            selection_text: String::new(),
+            box_scrolls: HashMap::new(),
+            pending_box_scrolls: Vec::new(),
+            screen_rects: HashMap::new(),
+            image_bitmaps: HashMap::new(),
+            iframe_docs: HashMap::new(),
+            pseudo_before: HashMap::new(),
+            pseudo_after: HashMap::new(),
+            sync_layout_hook: None,
+            last_layout_ver: Cell::new(0),
+            in_sync_layout: Cell::new(false),
+        }
+    }
 }
 
 impl std::fmt::Debug for LayoutBridge {
@@ -2462,6 +2506,37 @@ impl std::fmt::Debug for LayoutBridge {
             .field("image_bitmaps_count", &self.image_bitmaps.len())
             .field("iframe_docs_count", &self.iframe_docs.len())
             .finish()
+    }
+}
+
+fn ensure_fresh_layout_ctx(ctx: &JsCtx) {
+    let Some(doc_rc) = &ctx.doc else { return };
+    let doc_ver = doc_rc.borrow().mutation_ver;
+    let Some(bridge_rc) = &ctx.layout_bridge else { return };
+    let hook = {
+        let b = bridge_rc.borrow();
+        if b.last_layout_ver.get() == doc_ver || b.in_sync_layout.get() {
+            return;
+        }
+        let Some(h) = b.sync_layout_hook.clone() else { return };
+        b.in_sync_layout.set(true);
+        h
+    };
+    struct ResetSyncLayout<'a>(&'a Rc<RefCell<LayoutBridge>>);
+    impl Drop for ResetSyncLayout<'_> {
+        fn drop(&mut self) {
+            if let Ok(b) = self.0.try_borrow() {
+                b.in_sync_layout.set(false);
+            }
+        }
+    }
+    let _guard = ResetSyncLayout(bridge_rc);
+    if let Ok(mut f) = hook.try_borrow_mut() {
+        f();
+    }
+    let new_ver = doc_rc.borrow().mutation_ver;
+    if let Ok(b) = bridge_rc.try_borrow() {
+        b.last_layout_ver.set(new_ver);
     }
 }
 
@@ -2542,6 +2617,11 @@ struct CustomElemDef {
 struct IntersectionObserverEntry {
     cb: JsVal,
     observer: JsVal,
+    root: Option<NodeId>,
+    root_margin: [f32; 4],
+    root_margin_pct: [bool; 4],
+    thresholds: Vec<f64>,
+    custom_thresholds: bool,
     targets: Vec<NodeId>,
     last_state: HashMap<NodeId, (bool, i32)>,
 }
@@ -2550,7 +2630,7 @@ struct ResizeObserverEntry {
     cb: JsVal,
     observer: JsVal,
     targets: Vec<NodeId>,
-    last_size: HashMap<NodeId, (i32, i32)>,
+    last_size: HashMap<NodeId, (f64, f64)>,
 }
 
 struct AbortState {
@@ -3962,6 +4042,13 @@ impl JsEngine {
     pub fn set_layout_bridge(&mut self, bridge: Rc<RefCell<LayoutBridge>>) { self.ctx.layout_bridge = Some(bridge); }
     pub fn set_shared_mutation_pump(&mut self, on: bool) { self.ctx.shared_mutation_pump = on; }
     pub fn has_mutation_observers(&self) -> bool { self.ctx.mutation_observers.values().any(|e| e.active) }
+    pub fn has_pending_observers(&self) -> bool {
+        self.ctx.resize_observers.values().any(|e| {
+            e.targets.iter().any(|nid| !e.last_size.contains_key(nid))
+        }) || self.ctx.intersection_observers.values().any(|e| {
+            e.targets.iter().any(|nid| !e.last_state.contains_key(nid))
+        })
+    }
     pub fn set_subframe(&mut self, on: bool) { self.ctx.is_subframe = on; }
     pub fn new_user_script_world(doc: Option<Rc<RefCell<Document>>>, url: &str, ext_id: &str, allow_messaging: bool) -> Self {
         let engine = Self::new_with_session(doc, url, None, Some(ext_id.to_string()), None, None, true);
@@ -4329,9 +4416,10 @@ impl JsEngine {
         let Some(bridge_rc) = self.ctx.layout_bridge.clone() else { return };
         let prev_dl = self.ctx.deadline;
         if prev_dl.is_none() { self.ctx.deadline = Some(Instant::now() + Duration::from_millis(self.ctx.exec_budget_ms.max(10))); }
-        let (rects, vw, vh, sx, sy) = {
+        let (rects, vw, vh, sx, sy, dpr) = {
             let b = bridge_rc.borrow();
-            (b.node_rects.clone(), b.vw as f64, b.vh as f64, b.scroll_x as f64, b.scroll_y as f64)
+            let dpr = if b.dpr > 0.0 { b.dpr as f64 } else { 1.0 };
+            (b.node_rects.clone(), b.vw as f64, b.vh as f64, b.scroll_x as f64, b.scroll_y as f64, dpr)
         };
         let obj_proto = self.ctx.protos.object_proto.clone();
 
@@ -4339,25 +4427,62 @@ impl JsEngine {
         for id in io_ids {
             let delivery = {
                 let Some(entry) = self.ctx.intersection_observers.get_mut(&id) else { continue };
+                let (rx, ry, rw, rh, root_valid) = if let Some(root_id) = entry.root {
+                    if let Some(rr) = rects.get(&root_id) {
+                        (rr.x as f64 - sx, rr.y as f64 - sy, (rr.w as f64).max(0.0), (rr.h as f64).max(0.0), true)
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0, false)
+                    }
+                } else {
+                    (0.0, 0.0, vw, vh, true)
+                };
+                let m_top = if entry.root_margin_pct[0] { rh * (entry.root_margin[0] as f64 / 100.0) } else { entry.root_margin[0] as f64 };
+                let m_right = if entry.root_margin_pct[1] { rw * (entry.root_margin[1] as f64 / 100.0) } else { entry.root_margin[1] as f64 };
+                let m_bottom = if entry.root_margin_pct[2] { rh * (entry.root_margin[2] as f64 / 100.0) } else { entry.root_margin[2] as f64 };
+                let m_left = if entry.root_margin_pct[3] { rw * (entry.root_margin[3] as f64 / 100.0) } else { entry.root_margin[3] as f64 };
+                let rb_left = rx - m_left;
+                let rb_top = ry - m_top;
+                let rb_right = rx + rw + m_right;
+                let rb_bottom = ry + rh + m_bottom;
+                let rb_w = (rb_right - rb_left).max(0.0);
+                let rb_h = (rb_bottom - rb_top).max(0.0);
+
                 let mut changed = Vec::new();
                 for &nid in &entry.targets {
-                    let Some(r) = rects.get(&nid) else { continue };
-                    let left = r.x as f64 - sx;
-                    let top = r.y as f64 - sy;
-                    let w = (r.w as f64).max(0.0);
-                    let h = (r.h as f64).max(0.0);
-                    let right = left + w;
-                    let bottom = top + h;
-                    let ix0 = left.max(0.0);
-                    let iy0 = top.max(0.0);
-                    let ix1 = right.min(vw);
-                    let iy1 = bottom.min(vh);
-                    let iw = (ix1 - ix0).max(0.0);
-                    let ih = (iy1 - iy0).max(0.0);
-                    let is_int = iw > 0.0 && ih > 0.0;
-                    let area = w * h;
-                    let ratio = if area > 0.0 { (iw * ih) / area } else if is_int { 1.0 } else { 0.0 };
-                    let key = (is_int, (ratio * 100.0).round() as i32);
+                    let (left, top, w, h, ix0, iy0, iw, ih, is_int, ratio) = if root_valid {
+                        if let Some(r) = rects.get(&nid) {
+                            let left = r.x as f64 - sx;
+                            let top = r.y as f64 - sy;
+                            let w = (r.w as f64).max(0.0);
+                            let h = (r.h as f64).max(0.0);
+                            let right = left + w;
+                            let bottom = top + h;
+                            let ix0 = left.max(rb_left);
+                            let iy0 = top.max(rb_top);
+                            let ix1 = right.min(rb_right);
+                            let iy1 = bottom.min(rb_bottom);
+                            let iw = (ix1 - ix0).max(0.0);
+                            let ih = (iy1 - iy0).max(0.0);
+                            let is_int = iw > 0.0 && ih > 0.0;
+                            let area = w * h;
+                            let ratio = if area > 0.0 { (iw * ih) / area } else if is_int { 1.0 } else { 0.0 };
+                            (left, top, w, h, ix0, iy0, iw, ih, is_int, ratio)
+                        } else {
+                            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, 0.0)
+                        }
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false, 0.0)
+                    };
+                    let key = if entry.custom_thresholds {
+                        let bucket = if !is_int {
+                            -1i32
+                        } else {
+                            entry.thresholds.iter().filter(|&&t| t == 0.0 || ratio >= t).count() as i32
+                        };
+                        (is_int, bucket)
+                    } else {
+                        (is_int, (ratio * 100.0).round() as i32)
+                    };
                     if entry.last_state.get(&nid) == Some(&key) { continue; }
                     entry.last_state.insert(nid, key);
                     let rec = JsObject::with_proto(obj_proto.clone());
@@ -4367,7 +4492,7 @@ impl JsEngine {
                     rg.props.insert("intersectionRatio".into(), JsVal::Num(ratio));
                     rg.props.insert("boundingClientRect".into(), make_dom_rect(&obj_proto, left, top, w, h));
                     rg.props.insert("intersectionRect".into(), make_dom_rect(&obj_proto, ix0, iy0, iw, ih));
-                    rg.props.insert("rootBounds".into(), make_dom_rect(&obj_proto, 0.0, 0.0, vw, vh));
+                    rg.props.insert("rootBounds".into(), make_dom_rect(&obj_proto, rb_left, rb_top, rb_w, rb_h));
                     drop(rg);
                     changed.push(JsVal::Obj(rec));
                 }
@@ -4381,22 +4506,43 @@ impl JsEngine {
             }
         }
 
+        let mk_box_size = |iw: f64, ih: f64| -> JsVal {
+            let bo = JsObject::with_proto(obj_proto.clone());
+            {
+                let mut bg = bo.borrow_mut();
+                bg.props.insert("inlineSize".into(), JsVal::Num(iw));
+                bg.props.insert("blockSize".into(), JsVal::Num(ih));
+            }
+            js_arr(vec![JsVal::Obj(bo)])
+        };
+
         let ro_ids: Vec<u64> = self.ctx.resize_observers.keys().copied().collect();
         for id in ro_ids {
             let delivery = {
                 let Some(entry) = self.ctx.resize_observers.get_mut(&id) else { continue };
                 let mut changed = Vec::new();
                 for &nid in &entry.targets {
-                    let Some(r) = rects.get(&nid) else { continue };
-                    let w = (r.w as f64).max(0.0);
-                    let h = (r.h as f64).max(0.0);
-                    let key = (w.round() as i32, h.round() as i32);
+                    let (w, h) = match rects.get(&nid) {
+                        Some(r) => {
+                            let rw = r.w as f64;
+                            let rh = r.h as f64;
+                            (
+                                if rw.is_finite() && rw > 0.0 { rw } else { 0.0 },
+                                if rh.is_finite() && rh > 0.0 { rh } else { 0.0 },
+                            )
+                        }
+                        None => (0.0, 0.0),
+                    };
+                    let key = (w, h);
                     if entry.last_size.get(&nid) == Some(&key) { continue; }
                     entry.last_size.insert(nid, key);
                     let rec = JsObject::with_proto(obj_proto.clone());
                     let mut rg = rec.borrow_mut();
                     rg.props.insert("target".into(), JsVal::Node(nid));
                     rg.props.insert("contentRect".into(), make_dom_rect(&obj_proto, 0.0, 0.0, w, h));
+                    rg.props.insert("borderBoxSize".into(), mk_box_size(w, h));
+                    rg.props.insert("contentBoxSize".into(), mk_box_size(w, h));
+                    rg.props.insert("devicePixelContentBoxSize".into(), mk_box_size(w * dpr, h * dpr));
                     drop(rg);
                     changed.push(JsVal::Obj(rec));
                 }
@@ -5253,15 +5399,13 @@ fn skip_js_ws_and_comments(source: &str, bytes: &[u8], i: &mut usize) {
 }
 
 fn unescape_js_str(raw: &str) -> String {
-    let chars: Vec<(usize, char)> = raw.char_indices().collect();
-    let mut j = 0;
+    let mut cur = LexCursor::new(raw);
     let mut out = String::with_capacity(raw.len());
-    while j < chars.len() {
-        if chars[j].1 == '\\' && j + 1 < chars.len() {
-            read_escape_into(&chars, &mut j, &mut out);
-        } else {
-            out.push(chars[j].1);
-            j += 1;
+    while !cur.is_eof() {
+        if cur.peek_byte() == Some(b'\\') && cur.pos + 1 < raw.len() {
+            read_escape_into(&mut cur, &mut out);
+        } else if let Some(ch) = cur.next_char() {
+            out.push(ch);
         }
     }
     out
@@ -8274,30 +8418,33 @@ fn dispatch_node_event_obj(ctx: &mut JsCtx, target: NodeId, ev: &Rc<RefCell<JsOb
 
     let mut full_path: Vec<NodeId> = vec![target];
     if target != WINDOW_NODE_ID {
-        let mut stopped_at_shadow = false;
+        let mut reached_doc = false;
         if let Some(d) = &ctx.doc {
             let db = d.borrow();
             let mut cur_id = target;
             let mut guard = 0usize;
             while guard <= 512 {
                 guard += 1;
-                if let Some(p) = db.parent_of(cur_id) {
+                if let Some(slot_id) = db.assigned_slot(cur_id) {
+                    full_path.push(slot_id);
+                    cur_id = slot_id;
+                } else if let Some(p) = db.parent_of(cur_id) {
                     full_path.push(p);
                     cur_id = p;
                 } else if let Some(NodeKind::ShadowRoot { host, .. }) = db.nodes.get(cur_id.0).map(|n| &n.kind) {
-                    if composed {
+                    if composed || !shadow_including_ancestor_of(&db, cur_id, target) {
                         full_path.push(*host);
                         cur_id = *host;
                     } else {
-                        stopped_at_shadow = true;
                         break;
                     }
                 } else {
                     break;
                 }
             }
+            reached_doc = cur_id == db.root;
         }
-        if !stopped_at_shadow {
+        if reached_doc {
             full_path.push(WINDOW_NODE_ID);
         }
     }
@@ -8714,9 +8861,6 @@ fn update_mutation_logging(ctx: &JsCtx) {
 }
 
 fn drain_mutations_into_observers(ctx: &mut JsCtx) {
-    if ctx.shared_mutation_pump {
-        return;
-    }
     let Some(doc_rc) = ctx.doc.clone() else { return };
     let (cur_ver, raw_muts) = {
         let mut db = doc_rc.borrow_mut();
@@ -9553,6 +9697,7 @@ fn notify_custom_elem_disconnected(ctx: &mut JsCtx, id: NodeId) {
 }
 
 fn notify_custom_elem_attr_changed(ctx: &mut JsCtx, id: NodeId, name: &str, old_val: Option<String>, new_val: Option<String>) {
+    if !ctx.upgraded_custom_elems.contains(&id) { return; }
     if old_val == new_val { return; }
     let Some(doc_rc) = ctx.doc.clone() else { return };
     let Some(tag) = doc_rc.borrow().elem(id).map(|e| e.tag.clone()) else { return };
@@ -10124,7 +10269,8 @@ fn extra_doc_get_prop(ctx: &JsCtx, doc: &Rc<RefCell<Document>>, id: NodeId, prop
             let d = doc.clone();
             nf(move |_, _, a| {
                 let k = a.first().map(JsVal::to_str_val).unwrap_or_default();
-                Ok(d.borrow().get_attr(id, &k).map(|s| JsVal::Str(s.into())).unwrap_or(JsVal::Null))
+                let v = d.borrow().get_attr(id, &k).map(|s| JsVal::Str(s.into())).unwrap_or(JsVal::Null);
+                Ok(v)
             })
         }
         "setAttribute" => {
@@ -10150,6 +10296,52 @@ fn extra_doc_get_prop(ctx: &JsCtx, doc: &Rc<RefCell<Document>>, id: NodeId, prop
             nf(move |_, _, a| {
                 let k = a.first().map(JsVal::to_str_val).unwrap_or_default();
                 let has = d.borrow().get_attr(id, &k).is_some();
+                Ok(JsVal::Bool(has))
+            })
+        }
+        "getAttributeNS" => {
+            let d = doc.clone();
+            nf(move |_, _, a| {
+                let ns = ns_attr_opt(a.first());
+                let loc = a.get(1).map(JsVal::to_str_val).unwrap_or_default();
+                let db = d.borrow();
+                let v = ns_attr_lookup_key(&db, id, ns.as_deref(), &loc)
+                    .and_then(|k| db.get_attr(id, &k).map(|s| JsVal::Str(s.into())))
+                    .unwrap_or(JsVal::Null);
+                Ok(v)
+            })
+        }
+        "setAttributeNS" => {
+            let d = doc.clone();
+            nf(move |_, _, a| {
+                if let (Some(qn), Some(v)) = (a.get(1), a.get(2)) {
+                    let ns = ns_attr_opt(a.first());
+                    let key = ns_attr_storage_name(ns.as_deref(), &qn.to_str_val());
+                    d.borrow_mut().set_attr(id, &key, &v.to_str_val());
+                }
+                Ok(JsVal::Undef)
+            })
+        }
+        "removeAttributeNS" => {
+            let d = doc.clone();
+            nf(move |_, _, a| {
+                if let Some(loc_v) = a.get(1) {
+                    let ns = ns_attr_opt(a.first());
+                    let loc = loc_v.to_str_val();
+                    let found = ns_attr_lookup_key(&d.borrow(), id, ns.as_deref(), &loc);
+                    if let Some(key) = found {
+                        d.borrow_mut().remove_attr(id, &key);
+                    }
+                }
+                Ok(JsVal::Undef)
+            })
+        }
+        "hasAttributeNS" => {
+            let d = doc.clone();
+            nf(move |_, _, a| {
+                let ns = ns_attr_opt(a.first());
+                let loc = a.get(1).map(JsVal::to_str_val).unwrap_or_default();
+                let has = ns_attr_lookup_key(&d.borrow(), id, ns.as_deref(), &loc).is_some();
                 Ok(JsVal::Bool(has))
             })
         }
@@ -12868,6 +13060,7 @@ fn compile_function_ctor(ctx: &mut JsCtx, args: Vec<JsVal>) -> Result<JsVal, JsE
                     is_async: *is_async,
                     is_arrow: *is_arrow,
                     is_gen: *is_gen,
+                    uses_arguments: if *is_arrow { false } else { fn_uses_arguments(params, body) },
                     bound_super: None,
                     source: FnSource::from_owned(format!("function anonymous({params_src}) {{\n{body_src}\n}}")),
                     own: RefCell::new(None),
@@ -14946,23 +15139,138 @@ fn make_node_dataset_obj(ctx: &JsCtx, doc: &Rc<RefCell<Document>>, id: NodeId, i
     JsVal::Obj(ds)
 }
 
+fn ns_attr_opt(v: Option<&JsVal>) -> Option<String> {
+    match v {
+        None | Some(JsVal::Null | JsVal::Undef) => None,
+        Some(x) => {
+            let s = x.to_str_val();
+            (!s.is_empty()).then_some(s)
+        }
+    }
+}
+
+fn ns_attr_storage_name(ns: Option<&str>, qualified_name: &str) -> String {
+    if qualified_name.contains(':') {
+        return qualified_name.to_string();
+    }
+    match ns {
+        Some("http://www.w3.org/1999/xlink") => format!("xlink:{qualified_name}"),
+        Some("http://www.w3.org/XML/1998/namespace") => format!("xml:{qualified_name}"),
+        Some("http://www.w3.org/2000/xmlns/") if !qualified_name.eq_ignore_ascii_case("xmlns") => {
+            format!("xmlns:{qualified_name}")
+        }
+        _ => qualified_name.to_string(),
+    }
+}
+
+fn ns_attr_lookup_key(db: &Document, id: NodeId, ns: Option<&str>, local_name: &str) -> Option<String> {
+    let ns = ns.filter(|s| !s.is_empty());
+    if ns.is_none() {
+        return db.get_attr(id, local_name).map(|_| local_name.to_string());
+    }
+    let preferred = ns_attr_storage_name(ns, local_name);
+    if db.get_attr(id, &preferred).is_some() {
+        return Some(preferred);
+    }
+    if preferred != local_name && db.get_attr(id, local_name).is_some() {
+        return Some(local_name.to_string());
+    }
+    if let Some(el) = db.elem(id) {
+        for (k, _) in &el.attrs {
+            if let Some((_, loc)) = k.split_once(':') {
+                if loc.eq_ignore_ascii_case(local_name) {
+                    return Some(k.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_anchor_url_state(page_url: &str, doc: &Document, id: NodeId) -> Option<JsUrlState> {
+    let raw_href = doc.get_attr(id, "href")?;
+    let parsed = ParsedUrl::parse(page_url)
+        .and_then(|base| base.resolve(raw_href))
+        .or_else(|| ParsedUrl::parse(raw_href))?;
+    Some(JsUrlState::from_raw_and_parsed(raw_href, Some(page_url), parsed))
+}
+
+fn anchor_url_prop(page_url: &str, doc: &Document, id: NodeId, prop: &str) -> String {
+    let Some(st) = resolve_anchor_url_state(page_url, doc, id) else {
+        return String::new();
+    };
+    match prop {
+        "protocol" => format!("{}:", st.scheme),
+        "hostname" => st.host,
+        "port" => st.port
+            .filter(|&n| !JsUrlState::is_default_port(&st.scheme, n))
+            .map(|n| n.to_string())
+            .unwrap_or_default(),
+        "host" => st.host_with_port(),
+        "pathname" => st.path,
+        "search" => {
+            let q = st.effective_query();
+            if q.is_empty() { String::new() } else { format!("?{q}") }
+        }
+        "hash" => st.fragment.as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("#{s}"))
+            .unwrap_or_default(),
+        "origin" => st.origin(),
+        _ => String::new(),
+    }
+}
+
 fn make_named_node_map(ctx: &JsCtx, doc: &Rc<RefCell<Document>>, id: NodeId, is_main: bool) -> JsVal {
-    let attrs: Vec<(String, String)> = doc.borrow().elem(id).map(|e| e.attrs.clone()).unwrap_or_default();
+    let attr_names: Vec<String> = doc
+        .borrow()
+        .elem(id)
+        .map(|e| e.attrs.iter().map(|(k, _)| k.clone()).collect())
+        .unwrap_or_default();
     let owner = wrap_dom_node(ctx, doc, id, is_main);
-    let mut list = Vec::with_capacity(attrs.len());
-    for (k, v) in &attrs {
+    let mut list = Vec::with_capacity(attr_names.len());
+    for k in &attr_names {
         let ao = make_obj_ctx(ctx);
+        let local_name = k.split_once(':').map_or(k.as_str(), |(_, l)| l).to_string();
+        let ns_uri = if k.starts_with("xlink:") {
+            JsVal::Str("http://www.w3.org/1999/xlink".into())
+        } else if k.starts_with("xml:") {
+            JsVal::Str("http://www.w3.org/XML/1998/namespace".into())
+        } else if k == "xmlns" || k.starts_with("xmlns:") {
+            JsVal::Str("http://www.w3.org/2000/xmlns/".into())
+        } else {
+            JsVal::Null
+        };
+        let d_get = doc.clone();
+        let k_get = k.clone();
+        let val_getter = Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            let val = d_get.borrow().get_attr(id, &k_get).map(String::from).unwrap_or_default();
+            Ok(JsVal::Str(val))
+        })));
+        let d_set = doc.clone();
+        let k_set = k.clone();
+        let val_setter = Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
+            let vs = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            let old = d_set.borrow().get_attr(id, &k_set).map(String::from);
+            d_set.borrow_mut().set_attr(id, &k_set, &vs);
+            if is_main {
+                notify_custom_elem_attr_changed(c, id, &k_set, old, Some(vs));
+            }
+            Ok(JsVal::Undef)
+        })));
         {
             let mut ag = ao.borrow_mut();
             ag.props.insert("name".into(), JsVal::Str(k.clone()));
-            ag.props.insert("localName".into(), JsVal::Str(k.clone()));
-            ag.props.insert("value".into(), JsVal::Str(v.clone()));
-            ag.props.insert("namespaceURI".into(), JsVal::Null);
+            ag.props.insert("localName".into(), JsVal::Str(local_name));
+            ag.props.insert("namespaceURI".into(), ns_uri);
             ag.props.insert("ownerElement".into(), owner.clone());
             ag.props.insert("nodeType".into(), JsVal::Num(2.0));
             ag.props.insert("nodeName".into(), JsVal::Str(k.clone()));
-            ag.props.insert("nodeValue".into(), JsVal::Str(v.clone()));
             ag.props.insert("specified".into(), JsVal::Bool(true));
+            ag.getters.insert("value".into(), val_getter.clone());
+            ag.setters.insert("value".into(), val_setter.clone());
+            ag.getters.insert("nodeValue".into(), val_getter);
+            ag.setters.insert("nodeValue".into(), val_setter);
         }
         list.push(JsVal::Obj(ao));
     }
@@ -15793,6 +16101,56 @@ fn install_dom_prototypes(protos: &Intrinsics) {
         let has = doc.borrow().get_attr(id, &k).is_some();
         Ok(JsVal::Bool(has))
     }));
+    set_non_enum(ep, "getAttributeNS", nf(|c, this, a| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let ns = ns_attr_opt(a.first());
+        let loc = a.get(1).map(JsVal::to_str_val).unwrap_or_default();
+        let db = doc.borrow();
+        let v = ns_attr_lookup_key(&db, id, ns.as_deref(), &loc)
+            .and_then(|k| db.get_attr(id, &k).map(|s| JsVal::Str(s.into())))
+            .unwrap_or(JsVal::Null);
+        Ok(v)
+    }));
+    set_non_enum(ep, "setAttributeNS", nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        if let (Some(qn), Some(v)) = (a.get(1), a.get(2)) {
+            let ns = ns_attr_opt(a.first());
+            let key = ns_attr_storage_name(ns.as_deref(), &qn.to_str_val());
+            let vs = v.to_str_val();
+            let old = doc.borrow().get_attr(id, &key).map(String::from);
+            doc.borrow_mut().set_attr(id, &key, &vs);
+            if is_main {
+                notify_custom_elem_attr_changed(c, id, &key, old, Some(vs));
+            }
+        }
+        Ok(JsVal::Undef)
+    }));
+    set_non_enum(ep, "removeAttributeNS", nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        if let Some(loc_v) = a.get(1) {
+            let ns = ns_attr_opt(a.first());
+            let loc = loc_v.to_str_val();
+            let found = {
+                let db = doc.borrow();
+                ns_attr_lookup_key(&db, id, ns.as_deref(), &loc)
+                    .map(|k| (db.get_attr(id, &k).map(String::from), k))
+            };
+            if let Some((old, key)) = found {
+                doc.borrow_mut().remove_attr(id, &key);
+                if is_main && old.is_some() {
+                    notify_custom_elem_attr_changed(c, id, &key, old, None);
+                }
+            }
+        }
+        Ok(JsVal::Undef)
+    }));
+    set_non_enum(ep, "hasAttributeNS", nf(|c, this, a| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let ns = ns_attr_opt(a.first());
+        let loc = a.get(1).map(JsVal::to_str_val).unwrap_or_default();
+        let has = ns_attr_lookup_key(&doc.borrow(), id, ns.as_deref(), &loc).is_some();
+        Ok(JsVal::Bool(has))
+    }));
     set_non_enum(ep, "hasAttributes", nf(|c, this, _| {
         let (doc, id, _) = resolve_dom_doc(c, &this)?;
         let has = doc.borrow().elem(id).is_some_and(|e| !e.attrs.is_empty());
@@ -16060,6 +16418,7 @@ fn install_dom_prototypes(protos: &Intrinsics) {
     set_non_enum(ep, "getBoundingClientRect", nf(|c, this, _| {
         let (_doc, id, is_main) = resolve_dom_doc(c, &this)?;
         let (x, y, w, h) = if is_main {
+            ensure_fresh_layout_ctx(c);
             c.layout_bridge.as_ref().map(|b_rc| {
                 let b = b_rc.borrow();
                 if let Some(&(sx, sy, sw, sh)) = b.screen_rects.get(&id) {
@@ -16080,6 +16439,7 @@ fn install_dom_prototypes(protos: &Intrinsics) {
         if !is_main {
             return Ok(js_arr_empty());
         }
+        ensure_fresh_layout_ctx(c);
         let rect_opt = c.layout_bridge.as_ref().and_then(|b_rc| {
             let b = b_rc.borrow();
             if let Some(&(sx, sy, sw, sh)) = b.screen_rects.get(&id) {
@@ -16387,6 +16747,22 @@ fn install_dom_prototypes(protos: &Intrinsics) {
         let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
         Ok(make_node_dataset_obj(c, &doc, id, is_main))
     }, None);
+
+    // --- HTMLAnchorElement.prototype ---
+    if let Some(a_proto) = protos.dom_tag_protos.get("a") {
+        for prop in ["pathname", "hostname", "host", "protocol", "port", "search", "hash", "origin"] {
+            set_dom_accessor(
+                a_proto,
+                prop,
+                move |c, this, _| {
+                    let (doc, id, _) = resolve_dom_doc(c, &this)?;
+                    let v = anchor_url_prop(&c.page_url, &doc.borrow(), id, prop);
+                    Ok(JsVal::Str(v))
+                },
+                None,
+            );
+        }
+    }
 
     // --- HTMLTemplateElement.prototype ---
     if let Some(tpl_proto) = protos.dom_tag_protos.get("template") {
@@ -17293,6 +17669,20 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         drop(g);
         Ok(JsVal::Obj(o))
     });
+    {
+        let mut sp = event_cls.statics.borrow_mut();
+        sp.props.insert("NONE".into(), JsVal::Num(0.0));
+        sp.props.insert("CAPTURING_PHASE".into(), JsVal::Num(1.0));
+        sp.props.insert("AT_TARGET".into(), JsVal::Num(2.0));
+        sp.props.insert("BUBBLING_PHASE".into(), JsVal::Num(3.0));
+    }
+    {
+        let mut ep = ev_proto.borrow_mut();
+        ep.props.insert("NONE".into(), JsVal::Num(0.0));
+        ep.props.insert("CAPTURING_PHASE".into(), JsVal::Num(1.0));
+        ep.props.insert("AT_TARGET".into(), JsVal::Num(2.0));
+        ep.props.insert("BUBBLING_PHASE".into(), JsVal::Num(3.0));
+    }
     global.borrow_mut().define("Event".into(), JsVal::Class(event_cls), false);
 
     let ce_proto = JsObject::with_proto(ev_proto);
@@ -19441,23 +19831,124 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     }
     let io_proto_c = io_proto.clone();
     let io_cls = make_native_class(Some("IntersectionObserver"), io_proto, fn_proto, move |c, _, a| {
-        let Some(cb) = a.into_iter().next().filter(|v| matches!(v, JsVal::Func(_) | JsVal::Class(_))) else {
+        let Some(cb) = a.first().filter(|v| matches!(v, JsVal::Func(_) | JsVal::Class(_))).cloned() else {
             return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "IntersectionObserver callback must be a function")));
         };
+        let mut root_val = JsVal::Null;
+        let mut root_nid: Option<NodeId> = None;
+        let mut root_margin = [0.0f32; 4];
+        let mut root_margin_pct = [false; 4];
+        let mut root_margin_str = "0px 0px 0px 0px".to_string();
+        let mut thresholds = vec![0.0f64];
+        let mut custom_thresholds = false;
+        if let Some(opt_val @ (JsVal::Obj(_) | JsVal::Proxy(_))) = a.get(1) {
+            let rv = get_prop(c, opt_val, "root")?;
+            match &rv {
+                JsVal::Undef | JsVal::Null => {}
+                JsVal::Node(nid) => {
+                    root_nid = Some(*nid);
+                    root_val = rv;
+                }
+                _ => {
+                    root_val = rv;
+                }
+            }
+            let rmv = get_prop(c, opt_val, "rootMargin")?;
+            if !matches!(rmv, JsVal::Undef | JsVal::Null) {
+                let raw = rmv.to_str_val();
+                let parts: Vec<&str> = raw.split_whitespace().collect();
+                if !parts.is_empty() {
+                    if parts.len() > 4 {
+                        return Err(JsErr::Throw(make_error_obj_with_proto(
+                            c.protos.error_proto.clone(),
+                            "SyntaxError",
+                            "rootMargin must have at most 4 values",
+                        )));
+                    }
+                    let mut vals = Vec::with_capacity(parts.len());
+                    let mut pcts = Vec::with_capacity(parts.len());
+                    for tok in parts {
+                        if let Some(num_s) = tok.strip_suffix("px") {
+                            let v = num_s.parse::<f32>().map_err(|_| {
+                                JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "SyntaxError", "Invalid rootMargin value"))
+                            })?;
+                            vals.push(v);
+                            pcts.push(false);
+                        } else if let Some(num_s) = tok.strip_suffix('%') {
+                            let v = num_s.parse::<f32>().map_err(|_| {
+                                JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "SyntaxError", "Invalid rootMargin value"))
+                            })?;
+                            vals.push(v);
+                            pcts.push(true);
+                        } else if tok.parse::<f32>().is_ok_and(|v| v == 0.0) {
+                            vals.push(0.0);
+                            pcts.push(false);
+                        } else {
+                            return Err(JsErr::Throw(make_error_obj_with_proto(
+                                c.protos.error_proto.clone(),
+                                "SyntaxError",
+                                "rootMargin must be specified in pixels or percent",
+                            )));
+                        }
+                    }
+                    let (v, p) = match vals.len() {
+                        1 => ([vals[0], vals[0], vals[0], vals[0]], [pcts[0], pcts[0], pcts[0], pcts[0]]),
+                        2 => ([vals[0], vals[1], vals[0], vals[1]], [pcts[0], pcts[1], pcts[0], pcts[1]]),
+                        3 => ([vals[0], vals[1], vals[2], vals[1]], [pcts[0], pcts[1], pcts[2], pcts[1]]),
+                        _ => ([vals[0], vals[1], vals[2], vals[3]], [pcts[0], pcts[1], pcts[2], pcts[3]]),
+                    };
+                    root_margin = v;
+                    root_margin_pct = p;
+                    let fmt_m = |n: f32, is_pct: bool| {
+                        if is_pct { format!("{n}%") } else { format!("{n}px") }
+                    };
+                    root_margin_str = format!(
+                        "{} {} {} {}",
+                        fmt_m(v[0], p[0]), fmt_m(v[1], p[1]), fmt_m(v[2], p[2]), fmt_m(v[3], p[3])
+                    );
+                }
+            }
+            let tv = get_prop(c, opt_val, "threshold")?;
+            if !matches!(tv, JsVal::Undef) {
+                let raw_list: Vec<f64> = match tv {
+                    JsVal::Arr(arr) => arr.borrow().elems.iter().map(JsVal::to_num).collect(),
+                    other => vec![other.to_num()],
+                };
+                for &n in &raw_list {
+                    if !n.is_finite() || !(0.0..=1.0).contains(&n) {
+                        return Err(JsErr::Throw(make_error_obj_with_proto(
+                            c.protos.error_proto.clone(),
+                            "RangeError",
+                            "Threshold values must be numbers between 0 and 1",
+                        )));
+                    }
+                }
+                let mut sorted = if raw_list.is_empty() { vec![0.0] } else { raw_list };
+                sorted.sort_by(|x, y| x.total_cmp(y));
+                sorted.dedup();
+                thresholds = sorted;
+                custom_thresholds = true;
+            }
+        }
         let id = c.next_observer_id;
         c.next_observer_id += 1;
         let o = JsObject::with_proto(io_proto_c.clone());
         {
             let mut op = o.borrow_mut();
             op.props.insert("__madify_observer_id".into(), JsVal::Num(id as f64));
-            op.props.insert("root".into(), JsVal::Null);
-            op.props.insert("rootMargin".into(), JsVal::Str("0px 0px 0px 0px".into()));
-            op.props.insert("thresholds".into(), js_arr(vec![JsVal::Num(0.0)]));
+            op.props.insert("root".into(), root_val);
+            op.props.insert("rootMargin".into(), JsVal::Str(root_margin_str));
+            op.props.insert("thresholds".into(), js_arr(thresholds.iter().map(|&t| JsVal::Num(t)).collect()));
         }
         let obs = JsVal::Obj(o);
         c.intersection_observers.insert(id, IntersectionObserverEntry {
             cb,
             observer: obs.clone(),
+            root: root_nid,
+            root_margin,
+            root_margin_pct,
+            thresholds,
+            custom_thresholds,
             targets: Vec::new(),
             last_state: HashMap::new(),
         });
@@ -20272,7 +20763,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 };
                 let jar = c.jar.clone().unwrap_or_else(|| CookieJar::new(None));
                 let initiator = ParsedUrl::parse(&c.page_url).map(|u| u.origin());
-                let res = net::fetch(&req, &jar, c.ext.as_deref(), c.adblock, initiator.as_deref(), "xmlhttprequest", &|| { net::record_blocked(); });
+                let res = net::fetch_with_mode(&req, RequestMode::Cors, &jar, c.ext.as_deref(), c.adblock, initiator.as_deref(), "xmlhttprequest", &|| { net::record_blocked(); });
                 apply_xhr_response(c, &o, res);
             }
             Ok(JsVal::Undef)
@@ -23617,6 +24108,7 @@ fn range_to_string(db: &Document, st: &RangeState) -> String {
 }
 
 fn range_bounding_rect(ctx: &JsCtx, st: &RangeState) -> (f64, f64, f64, f64) {
+    ensure_fresh_layout_ctx(ctx);
     let Some(b_rc) = &ctx.layout_bridge else { return (0.0, 0.0, 0.0, 0.0) };
     let b = b_rc.borrow();
     let mut target_ids = Vec::new();
@@ -25000,6 +25492,7 @@ fn is_deferred_rpc(method: &str) -> bool {
             | "tabs.discard"
             | "tabs.getZoom"
             | "tabs.setZoom"
+            | "permissions.request"
     )
 }
 
@@ -25185,6 +25678,7 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
         })
     };
     let obj0 = |a: Vec<JsVal>| a.first().map(JsVal::to_json).unwrap_or(json!({}));
+    let int_obj0 = |a: Vec<JsVal>| a.first().map(js_val_to_int_json).unwrap_or(json!({}));
     let id0 = |a: Vec<JsVal>| json!({ "tabId": a.first().map(js_val_to_int_json).unwrap_or(Value::Null) });
     let empty_o = |_: Vec<JsVal>| json!({});
 
@@ -25279,7 +25773,49 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
                 _ => {}
             }
         }
+        if area == "session" {
+            ao.borrow_mut().props.insert("setAccessLevel".into(), mk_rpc(rt.clone(), eid_s.clone(), "storage.session.setAccessLevel", obj0));
+        }
         storage.borrow_mut().props.insert(area.into(), JsVal::Obj(ao));
+    }
+    {
+        let managed = make_obj();
+        for (js_name, rpc_name) in [
+            ("get", "storage.get"),
+            ("getBytesInUse", "storage.getBytesInUse"),
+        ] {
+            let rt_c = rt.clone(); let eid_c = eid_s.clone();
+            managed.borrow_mut().props.insert(js_name.into(), nf(move |c, _, mut a| {
+                let cb = if a.last().is_some_and(is_callable) { a.pop() } else { None };
+                let payload = json!({ "area": "managed", "keys": a.first().map(JsVal::to_json).unwrap_or(Value::Null) });
+                let mut emitted = Vec::new();
+                let res = rt_c.handle_rpc(&eid_c, rpc_name, payload, &mut |cmd| emitted.push(cmd));
+                c.host_cmds.extend(emitted);
+                let p = c.new_promise();
+                match res {
+                    Ok(v) => {
+                        let jv = JsVal::from_json_with_protos(&v, &c.protos);
+                        if let Some(f) = cb {
+                            c.last_error = None;
+                            let _ = call_val(c, &f, JsVal::Undef, vec![jv.clone()]);
+                            c.last_error = None;
+                        }
+                        c.resolve_promise(&p, jv);
+                    }
+                    Err(e) => {
+                        if let Some(f) = cb {
+                            c.last_error = Some(e.clone());
+                            let _ = call_val(c, &f, JsVal::Undef, vec![JsVal::Undef]);
+                            c.last_error = None;
+                        }
+                        c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "Error", &e));
+                    }
+                }
+                Ok(JsVal::Promise(p))
+            }));
+        }
+        managed.borrow_mut().props.insert("onChanged".into(), make_event_obj("storage.managed.onChanged"));
+        storage.borrow_mut().props.insert("managed".into(), JsVal::Obj(managed));
     }
     storage.borrow_mut().props.insert("onChanged".into(), make_event_obj("storage.onChanged"));
     chrome.borrow_mut().props.insert("storage".into(), JsVal::Obj(storage));
@@ -25480,8 +26016,28 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
         ("isRegexSupported", "declarativeNetRequest.isRegexSupported"),
         ("getMatchedRules", "declarativeNetRequest.getMatchedRules"),
         ("testMatchOutcome", "declarativeNetRequest.testMatchOutcome"),
+        ("getDisabledRuleIds", "declarativeNetRequest.getDisabledRuleIds"),
     ] {
         dnr.borrow_mut().props.insert(m.into(), mk_rpc(rt.clone(), eid_s.clone(), rn, obj0));
+    }
+    for (m, rn) in [
+        ("updateStaticRules", "declarativeNetRequest.updateStaticRules"),
+        ("setExtensionActionOptions", "declarativeNetRequest.setExtensionActionOptions"),
+    ] {
+        dnr.borrow_mut().props.insert(m.into(), mk_rpc(rt.clone(), eid_s.clone(), rn, int_obj0));
+    }
+    dnr.borrow_mut().props.insert("getAvailableStaticRuleCount".into(), mk_rpc(rt.clone(), eid_s.clone(), "declarativeNetRequest.getAvailableStaticRuleCount", empty_o));
+    {
+        let mut dg = dnr.borrow_mut();
+        dg.props.insert("MAX_NUMBER_OF_DYNAMIC_AND_SESSION_RULES".into(), JsVal::Num(5_000.0));
+        dg.props.insert("MAX_NUMBER_OF_DYNAMIC_RULES".into(), JsVal::Num(30_000.0));
+        dg.props.insert("MAX_NUMBER_OF_SESSION_RULES".into(), JsVal::Num(5_000.0));
+        dg.props.insert("MAX_NUMBER_OF_REGEX_RULES".into(), JsVal::Num(1_000.0));
+        dg.props.insert("MAX_NUMBER_OF_STATIC_RULESETS".into(), JsVal::Num(100.0));
+        dg.props.insert("MAX_NUMBER_OF_ENABLED_STATIC_RULESETS".into(), JsVal::Num(50.0));
+        dg.props.insert("GUARANTEED_MINIMUM_STATIC_RULES".into(), JsVal::Num(30_000.0));
+        dg.props.insert("DYNAMIC_RULESET_ID".into(), JsVal::Str("_dynamic".into()));
+        dg.props.insert("SESSION_RULESET_ID".into(), JsVal::Str("_session".into()));
     }
     let mk_enum = |pairs: &[(&str, &str)]| -> JsVal {
         let o = make_obj();
@@ -25546,6 +26102,7 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
     ] {
         act.borrow_mut().props.insert(m.into(), mk_rpc(rt.clone(), eid_s.clone(), rn, obj0));
     }
+    act.borrow_mut().props.insert("setIcon".into(), mk_rpc(rt.clone(), eid_s.clone(), "action.setIcon", int_obj0));
     for (m, rn) in [
         ("enable", "action.enable"),
         ("disable", "action.disable"),
@@ -25673,7 +26230,6 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
     notif.borrow_mut().props.insert("getAll".into(), mk_rpc(rt.clone(), eid_s.clone(), "notifications.getAll", empty_o));
     chrome.borrow_mut().props.insert("notifications".into(), JsVal::Obj(notif));
 
-    let int_obj0 = |a: Vec<JsVal>| a.first().map(js_val_to_int_json).unwrap_or(json!({}));
     let wn = make_obj();
     wn.borrow_mut().props.insert("getFrame".into(), mk_rpc(rt.clone(), eid_s.clone(), "webNavigation.getFrame", int_obj0));
     wn.borrow_mut().props.insert("getAllFrames".into(), mk_rpc(rt.clone(), eid_s.clone(), "webNavigation.getAllFrames", int_obj0));
@@ -25816,6 +26372,9 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
     let rt_i2 = rt.clone();
     i18n.borrow_mut().props.insert("getUILanguage".into(), nf(move |_, _, _| Ok(JsVal::Str(rt_i2.locale()))));
     i18n.borrow_mut().props.insert("getAcceptLanguages".into(), mk_rpc(rt.clone(), eid_s.clone(), "i18n.getAcceptLanguages", empty_o));
+    i18n.borrow_mut().props.insert("detectLanguage".into(), mk_rpc(rt.clone(), eid_s.clone(), "i18n.detectLanguage", |a| {
+        json!({ "text": a.first().map(JsVal::to_str_val).unwrap_or_default() })
+    }));
     chrome.borrow_mut().props.insert("i18n".into(), JsVal::Obj(i18n));
 
     for (ns, method, full) in [
@@ -29620,8 +30179,90 @@ struct SpannedTok {
 #[derive(Clone, Debug, PartialEq)]
 enum Tok {
     Num(f64), BigInt(i128), Str(String), Ident(String), PrivateIdent(String),
-    Regex(String, String), Template(TemplateLit),
+    Regex(String, String), Template(Box<TemplateLit>),
     Op(String), Punct(char), Eof,
+}
+
+#[derive(Clone, Copy)]
+struct LexCursor<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> LexCursor<'a> {
+    #[inline]
+    fn new(src: &'a str) -> Self {
+        Self { src, bytes: src.as_bytes(), pos: 0 }
+    }
+
+    #[inline]
+    fn is_eof(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    #[inline]
+    fn peek_byte(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    #[inline]
+    fn peek_byte_at(&self, offset: usize) -> Option<u8> {
+        self.bytes.get(self.pos + offset).copied()
+    }
+
+    #[inline]
+    fn peek_char(&self) -> Option<char> {
+        let b = *self.bytes.get(self.pos)?;
+        if b < 0x80 {
+            Some(b as char)
+        } else {
+            self.src[self.pos..].chars().next()
+        }
+    }
+
+    #[inline]
+    fn peek_char_at_byte(&self, byte_pos: usize) -> Option<char> {
+        let b = *self.bytes.get(byte_pos)?;
+        if b < 0x80 {
+            Some(b as char)
+        } else {
+            self.src[byte_pos..].chars().next()
+        }
+    }
+
+    #[inline]
+    fn next_char(&mut self) -> Option<char> {
+        let b = *self.bytes.get(self.pos)?;
+        if b < 0x80 {
+            self.pos += 1;
+            Some(b as char)
+        } else {
+            let ch = self.src[self.pos..].chars().next()?;
+            self.pos += ch.len_utf8();
+            Some(ch)
+        }
+    }
+
+    #[inline]
+    fn starts_with(&self, s: &str) -> bool {
+        self.bytes[self.pos..].starts_with(s.as_bytes())
+    }
+
+    #[inline]
+    fn take_n_chars(&self, n: usize) -> Option<usize> {
+        let mut p = self.pos;
+        for _ in 0..n {
+            let b = *self.bytes.get(p)?;
+            if b < 0x80 {
+                p += 1;
+            } else {
+                let ch = self.src[p..].chars().next()?;
+                p += ch.len_utf8();
+            }
+        }
+        Some(p)
+    }
 }
 
 fn is_line_term(c: char) -> bool {
@@ -29641,31 +30282,33 @@ fn is_ident_cont(c: char) -> bool {
     c == '_' || c == '$' || c.is_alphanumeric() || c == '\u{200C}' || c == '\u{200D}'
 }
 
-fn read_ident_unicode_escape(chars: &[(usize, char)], i: &mut usize) -> Option<char> {
-    if chars.get(*i).map(|&(_, c)| c) != Some('\\') || chars.get(*i + 1).map(|&(_, c)| c) != Some('u') {
+fn read_ident_unicode_escape(cur: &mut LexCursor<'_>) -> Option<char> {
+    if !cur.starts_with("\\u") {
         return None;
     }
-    let save = *i;
-    *i += 2;
-    let ch = if chars.get(*i).map(|&(_, c)| c) == Some('{') {
-        *i += 1;
-        let s = *i;
-        while *i < chars.len() && chars[*i].1 != '}' { *i += 1; }
-        if *i < chars.len() && chars[*i].1 == '}' {
-            let h: String = chars[s..*i].iter().map(|&(_, c)| c).collect();
-            *i += 1;
-            u32::from_str_radix(&h, 16).ok().and_then(char::from_u32)
+    let save = cur.pos;
+    cur.pos += 2;
+    let ch = if cur.peek_byte() == Some(b'{') {
+        cur.pos += 1;
+        let s = cur.pos;
+        while cur.peek_byte().is_some_and(|b| b != b'}') { cur.next_char(); }
+        if cur.peek_byte() == Some(b'}') {
+            let h = &cur.src[s..cur.pos];
+            cur.pos += 1;
+            u32::from_str_radix(h, 16).ok().and_then(char::from_u32)
         } else {
             None
         }
-    } else if *i + 4 <= chars.len() {
-        let h: String = chars[*i..*i + 4].iter().map(|&(_, c)| c).collect();
-        *i += 4;
-        u32::from_str_radix(&h, 16).ok().and_then(char::from_u32)
+    } else if cur.pos + 4 <= cur.bytes.len()
+        && cur.bytes[cur.pos..cur.pos + 4].iter().all(|b| b.is_ascii_hexdigit())
+    {
+        let h = &cur.src[cur.pos..cur.pos + 4];
+        cur.pos += 4;
+        u32::from_str_radix(h, 16).ok().and_then(char::from_u32)
     } else {
         None
     };
-    if ch.is_none() { *i = save; }
+    if ch.is_none() { cur.pos = save; }
     ch
 }
 
@@ -29698,9 +30341,7 @@ fn lex_spanned_at_depth(src: &str, base: usize, template_depth: usize, deadline:
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err("script time limit exceeded".into());
     }
-    let chars: Vec<(usize, char)> = src.char_indices().collect();
-    let byte_at = |idx: usize| -> usize { chars.get(idx).map_or(src.len(), |&(b, _)| b) };
-    let mut i = 0usize;
+    let mut cur = LexCursor::new(src);
     let mut ops = 0usize;
     let mut out = Vec::new();
     let mut can_regex = true;
@@ -29712,70 +30353,75 @@ fn lex_spanned_at_depth(src: &str, base: usize, template_depth: usize, deadline:
     let mut next_brace_is_block = false;
     let mut paren_stack: Vec<bool> = Vec::new();
     let mut brace_is_block: Vec<bool> = Vec::new();
-    while i < chars.len() {
+    while let Some(ch) = cur.peek_char() {
         if (ops & 0xFFF) == 0 && deadline.is_some_and(|d| Instant::now() >= d) {
             return Err("script time limit exceeded".into());
         }
         ops = ops.wrapping_add(1);
-        let ch = chars[i].1;
         if ch.is_whitespace() || is_line_term(ch) {
             if is_line_term(ch) { saw_nl = true; at_line_start = true; }
-            i += 1;
+            cur.next_char();
             continue;
         }
-        if ch == '/' && i + 1 < chars.len() && chars[i + 1].1 == '/' {
-            while i < chars.len() && !is_line_term(chars[i].1) { i += 1; }
+        if ch == '/' && cur.peek_byte_at(1) == Some(b'/') {
+            while cur.peek_char().is_some_and(|c| !is_line_term(c)) { cur.next_char(); }
             continue;
         }
-        if ch == '/' && i + 1 < chars.len() && chars[i + 1].1 == '*' {
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i].1 == '*' && chars[i + 1].1 == '/') {
-                if is_line_term(chars[i].1) { saw_nl = true; at_line_start = true; }
-                i += 1;
+        if ch == '/' && cur.peek_byte_at(1) == Some(b'*') {
+            cur.pos += 2;
+            while !cur.is_eof() && !cur.starts_with("*/") {
+                if let Some(c) = cur.next_char() {
+                    if is_line_term(c) { saw_nl = true; at_line_start = true; }
+                }
             }
-            i = (i + 2).min(chars.len());
+            if cur.starts_with("*/") { cur.pos += 2; }
             continue;
         }
-        if ch == '<' && i + 3 < chars.len() && chars[i + 1].1 == '!' && chars[i + 2].1 == '-' && chars[i + 3].1 == '-' {
-            while i < chars.len() && !is_line_term(chars[i].1) { i += 1; }
+        if ch == '<' && cur.starts_with("<!--") {
+            while cur.peek_char().is_some_and(|c| !is_line_term(c)) { cur.next_char(); }
             continue;
         }
-        if at_line_start && ch == '-' && i + 2 < chars.len() && chars[i + 1].1 == '-' && chars[i + 2].1 == '>' {
-            while i < chars.len() && !is_line_term(chars[i].1) { i += 1; }
+        if at_line_start && ch == '-' && cur.starts_with("-->") {
+            while cur.peek_char().is_some_and(|c| !is_line_term(c)) { cur.next_char(); }
             continue;
         }
         at_line_start = false;
-        let tok_start = i;
+        let tok_start = cur.pos;
         let nl = saw_nl;
         saw_nl = false;
         if ch == '/' && can_regex {
-            i += 1;
+            cur.pos += 1;
             let mut pat = String::new();
             let mut in_cls = false;
             let mut terminated = false;
-            while i < chars.len() {
-                let c = chars[i].1;
+            while let Some(c) = cur.peek_char() {
                 if is_line_term(c) {
                     return Err("SyntaxError: Unterminated regular expression".into());
                 }
-                if c == '\\' && i + 1 < chars.len() {
-                    let esc = chars[i + 1].1;
+                if c == '\\' && cur.pos + 1 < cur.bytes.len() {
+                    cur.pos += 1;
+                    let esc = cur.next_char().unwrap();
                     if is_line_term(esc) {
                         return Err("SyntaxError: Unterminated regular expression".into());
                     }
-                    pat.push(c); pat.push(esc); i += 2; continue;
+                    pat.push('\\');
+                    pat.push(esc);
+                    continue;
                 }
                 if c == '[' { in_cls = true; }
                 else if c == ']' { in_cls = false; }
-                else if c == '/' && !in_cls { i += 1; terminated = true; break; }
-                pat.push(c); i += 1;
+                else if c == '/' && !in_cls { cur.pos += 1; terminated = true; break; }
+                pat.push(c);
+                cur.next_char();
             }
             if !terminated {
                 return Err("SyntaxError: Unterminated regular expression".into());
             }
             let mut flags = String::new();
-            while i < chars.len() && chars[i].1.is_ascii_alphabetic() { flags.push(chars[i].1); i += 1; }
-            out.push(SpannedTok { tok: Tok::Regex(pat, flags), start: base + byte_at(tok_start), end: base + byte_at(i), newline_before: nl });
+            while let Some(b) = cur.peek_byte() {
+                if b.is_ascii_alphabetic() { flags.push(b as char); cur.pos += 1; } else { break; }
+            }
+            out.push(SpannedTok { tok: Tok::Regex(pat, flags), start: base + tok_start, end: base + cur.pos, newline_before: nl });
             can_regex = false;
             at_stmt_start = false;
             next_brace_is_block = false;
@@ -29784,8 +30430,8 @@ fn lex_spanned_at_depth(src: &str, base: usize, template_depth: usize, deadline:
             continue;
         }
         if ch == '`' {
-            let tmpl = lex_template(src, &chars, &mut i, base, template_depth + 1, deadline)?;
-            out.push(SpannedTok { tok: Tok::Template(tmpl), start: base + byte_at(tok_start), end: base + byte_at(i), newline_before: nl });
+            let tmpl = lex_template(&mut cur, base, template_depth + 1, deadline)?;
+            out.push(SpannedTok { tok: Tok::Template(Box::new(tmpl)), start: base + tok_start, end: base + cur.pos, newline_before: nl });
             can_regex = false;
             at_stmt_start = false;
             next_brace_is_block = false;
@@ -29794,14 +30440,19 @@ fn lex_spanned_at_depth(src: &str, base: usize, template_depth: usize, deadline:
             continue;
         }
         if ch == '"' || ch == '\'' {
-            let q = ch; i += 1;
+            let q = ch;
+            cur.pos += 1;
             let mut s = String::new();
-            while i < chars.len() && chars[i].1 != q {
-                if chars[i].1 == '\\' && i + 1 < chars.len() { read_escape_into(&chars, &mut i, &mut s); }
-                else { s.push(chars[i].1); i += 1; }
+            while let Some(sc) = cur.peek_char() {
+                if sc == q { cur.pos += 1; break; }
+                if sc == '\\' && cur.pos + 1 < cur.bytes.len() {
+                    read_escape_into(&mut cur, &mut s);
+                } else {
+                    s.push(sc);
+                    cur.next_char();
+                }
             }
-            if i < chars.len() { i += 1; }
-            out.push(SpannedTok { tok: Tok::Str(s), start: base + byte_at(tok_start), end: base + byte_at(i), newline_before: nl });
+            out.push(SpannedTok { tok: Tok::Str(s), start: base + tok_start, end: base + cur.pos, newline_before: nl });
             can_regex = false;
             at_stmt_start = false;
             next_brace_is_block = false;
@@ -29809,12 +30460,12 @@ fn lex_spanned_at_depth(src: &str, base: usize, template_depth: usize, deadline:
             prev_dot = false;
             continue;
         }
-        if ch == '#' && i + 1 < chars.len() && is_ident_start(chars[i + 1].1) {
-            i += 1;
-            let start = i;
-            while i < chars.len() && is_ident_cont(chars[i].1) { i += 1; }
-            let name = format!("#{}", &src[byte_at(start)..byte_at(i)]);
-            out.push(SpannedTok { tok: Tok::PrivateIdent(name), start: base + byte_at(tok_start), end: base + byte_at(i), newline_before: nl });
+        if ch == '#' && cur.peek_char_at_byte(cur.pos + 1).is_some_and(is_ident_start) {
+            cur.pos += 1;
+            let start = cur.pos;
+            while cur.peek_char().is_some_and(is_ident_cont) { cur.next_char(); }
+            let name = format!("#{}", &src[start..cur.pos]);
+            out.push(SpannedTok { tok: Tok::PrivateIdent(name), start: base + tok_start, end: base + cur.pos, newline_before: nl });
             can_regex = false;
             at_stmt_start = false;
             next_brace_is_block = false;
@@ -29822,56 +30473,66 @@ fn lex_spanned_at_depth(src: &str, base: usize, template_depth: usize, deadline:
             prev_dot = false;
             continue;
         }
-        if ch.is_ascii_digit() || (ch == '.' && chars.get(i + 1).is_some_and(|&(_, c)| c.is_ascii_digit())) {
-            let start = i;
-            if ch == '0' && i + 1 < chars.len() && matches!(chars[i + 1].1, 'x' | 'X' | 'b' | 'B' | 'o' | 'O') {
-                let base_num = match chars[i + 1].1 { 'x' | 'X' => 16, 'b' | 'B' => 2, _ => 8 };
-                i += 2;
-                let ds = i;
-                while i < chars.len() && (chars[i].1.is_digit(base_num) || chars[i].1 == '_') { i += 1; }
-                let digits: String = chars[ds..i].iter().filter(|&&(_, c)| c != '_').map(|&(_, c)| c).collect();
-                if i < chars.len() && chars[i].1 == 'n' {
-                    i += 1;
+        if ch.is_ascii_digit() || (ch == '.' && cur.peek_byte_at(1).is_some_and(|b| b.is_ascii_digit())) {
+            let start = cur.pos;
+            if ch == '0' && cur.peek_byte_at(1).is_some_and(|b| matches!(b, b'x' | b'X' | b'b' | b'B' | b'o' | b'O')) {
+                let base_num = match cur.peek_byte_at(1).unwrap() { b'x' | b'X' => 16, b'b' | b'B' => 2, _ => 8 };
+                cur.pos += 2;
+                let ds = cur.pos;
+                while cur.peek_byte().is_some_and(|b| (b as char).is_digit(base_num) || b == b'_') { cur.pos += 1; }
+                let raw_slice = &src[ds..cur.pos];
+                let digits: std::borrow::Cow<'_, str> = if raw_slice.contains('_') {
+                    std::borrow::Cow::Owned(raw_slice.replace('_', ""))
+                } else {
+                    std::borrow::Cow::Borrowed(raw_slice)
+                };
+                if cur.peek_byte() == Some(b'n') {
+                    cur.pos += 1;
                     let n = u128::from_str_radix(&digits, base_num).unwrap_or(0) as i128;
-                    out.push(SpannedTok { tok: Tok::BigInt(n), start: base + byte_at(tok_start), end: base + byte_at(i), newline_before: nl });
+                    out.push(SpannedTok { tok: Tok::BigInt(n), start: base + tok_start, end: base + cur.pos, newline_before: nl });
                 } else {
                     let n = parse_radix_f64(&digits, base_num);
-                    out.push(SpannedTok { tok: Tok::Num(n), start: base + byte_at(tok_start), end: base + byte_at(i), newline_before: nl });
+                    out.push(SpannedTok { tok: Tok::Num(n), start: base + tok_start, end: base + cur.pos, newline_before: nl });
                 }
             } else {
                 let mut is_float = false;
                 if ch == '.' {
                     is_float = true;
-                    i += 1;
-                    while i < chars.len() && (chars[i].1.is_ascii_digit() || chars[i].1 == '_') { i += 1; }
+                    cur.pos += 1;
+                    while cur.peek_byte().is_some_and(|b| b.is_ascii_digit() || b == b'_') { cur.pos += 1; }
                 } else {
-                    while i < chars.len() && (chars[i].1.is_ascii_digit() || chars[i].1 == '_') { i += 1; }
-                    if i < chars.len() && chars[i].1 == '.' {
-                        let next1 = chars.get(i + 1).map(|&(_, c)| c);
-                        let next2 = chars.get(i + 2).map(|&(_, c)| c);
-                        if next1.is_some_and(|c| c.is_ascii_digit()) {
+                    while cur.peek_byte().is_some_and(|b| b.is_ascii_digit() || b == b'_') { cur.pos += 1; }
+                    if cur.peek_byte() == Some(b'.') {
+                        let next1 = cur.peek_byte_at(1);
+                        let next2 = cur.peek_byte_at(2);
+                        if next1.is_some_and(|b| b.is_ascii_digit()) {
                             is_float = true;
-                            i += 1;
-                            while i < chars.len() && (chars[i].1.is_ascii_digit() || chars[i].1 == '_') { i += 1; }
-                        } else if next1 == Some('.') && next2 != Some('.') {
+                            cur.pos += 1;
+                            while cur.peek_byte().is_some_and(|b| b.is_ascii_digit() || b == b'_') { cur.pos += 1; }
+                        } else if next1 == Some(b'.') && next2 != Some(b'.') {
                             is_float = true;
-                            i += 1;
+                            cur.pos += 1;
                         }
                     }
                 }
-                if i < chars.len() && matches!(chars[i].1, 'e' | 'E') {
+                if cur.peek_byte().is_some_and(|b| matches!(b, b'e' | b'E')) {
                     is_float = true;
-                    i += 1;
-                    if i < chars.len() && matches!(chars[i].1, '+' | '-') { i += 1; }
-                    while i < chars.len() && (chars[i].1.is_ascii_digit() || chars[i].1 == '_') { i += 1; }
+                    cur.pos += 1;
+                    if cur.peek_byte().is_some_and(|b| matches!(b, b'+' | b'-')) { cur.pos += 1; }
+                    while cur.peek_byte().is_some_and(|b| b.is_ascii_digit() || b == b'_') { cur.pos += 1; }
                 }
-                let raw: String = chars[start..i].iter().filter(|&&(_, c)| c != '_').map(|&(_, c)| c).collect();
-                if !is_float && i < chars.len() && chars[i].1 == 'n' {
-                    i += 1;
-                    let n = raw.parse::<i128>().unwrap_or(0);
-                    out.push(SpannedTok { tok: Tok::BigInt(n), start: base + byte_at(tok_start), end: base + byte_at(i), newline_before: nl });
+                let raw_slice = &src[start..cur.pos];
+                let raw: std::borrow::Cow<'_, str> = if raw_slice.contains('_') {
+                    std::borrow::Cow::Owned(raw_slice.replace('_', ""))
                 } else {
-                    out.push(SpannedTok { tok: Tok::Num(raw.parse::<f64>().unwrap_or(0.0)), start: base + byte_at(tok_start), end: base + byte_at(i), newline_before: nl });
+                    std::borrow::Cow::Borrowed(raw_slice)
+                };
+                if !is_float && cur.peek_byte() == Some(b'n') {
+                    cur.pos += 1;
+                    let n = raw.parse::<i128>().unwrap_or(0);
+                    out.push(SpannedTok { tok: Tok::BigInt(n), start: base + tok_start, end: base + cur.pos, newline_before: nl });
+                } else {
+                    out.push(SpannedTok { tok: Tok::Num(raw.parse::<f64>().unwrap_or(0.0)), start: base + tok_start, end: base + cur.pos, newline_before: nl });
                 }
             }
             can_regex = false;
@@ -29881,16 +30542,17 @@ fn lex_spanned_at_depth(src: &str, base: usize, template_depth: usize, deadline:
             prev_dot = false;
             continue;
         }
-        if is_ident_start(ch) || (ch == '\\' && chars.get(i + 1).map(|&(_, c)| c) == Some('u')) {
-            let mut word = String::new();
-            while i < chars.len() {
-                let c = chars[i].1;
+        if is_ident_start(ch) || cur.starts_with("\\u") {
+            let ident_start = cur.pos;
+            let mut word_opt: Option<String> = None;
+            while let Some(c) = cur.peek_char() {
                 if is_ident_cont(c) {
-                    word.push(c);
-                    i += 1;
+                    cur.next_char();
+                    if let Some(ref mut w) = word_opt { w.push(c); }
                 } else if c == '\\' {
-                    if let Some(esc) = read_ident_unicode_escape(&chars, &mut i) {
-                        word.push(esc);
+                    let w = word_opt.get_or_insert_with(|| src[ident_start..cur.pos].to_string());
+                    if let Some(esc) = read_ident_unicode_escape(&mut cur) {
+                        w.push(esc);
                     } else {
                         return Err("SyntaxError: Invalid Unicode escape sequence".into());
                     }
@@ -29898,39 +30560,48 @@ fn lex_spanned_at_depth(src: &str, base: usize, template_depth: usize, deadline:
                     break;
                 }
             }
+            let word = word_opt.unwrap_or_else(|| src[ident_start..cur.pos].to_string());
             can_regex = !prev_dot && matches!(word.as_str(), "return" | "throw" | "case" | "in" | "new" | "typeof" | "void" | "delete" | "await" | "yield" | "else" | "do" | "instanceof" | "default");
             next_brace_is_block = !prev_dot && matches!(word.as_str(), "else" | "do" | "try" | "finally" | "static");
             at_stmt_start = !prev_dot && matches!(word.as_str(), "else" | "do");
             prev_ident = if prev_dot { String::new() } else { word.clone() };
             prev_dot = false;
-            out.push(SpannedTok { tok: Tok::Ident(word), start: base + byte_at(tok_start), end: base + byte_at(i), newline_before: nl });
+            out.push(SpannedTok { tok: Tok::Ident(word), start: base + tok_start, end: base + cur.pos, newline_before: nl });
             continue;
         }
-        let s4 = &src[byte_at(i)..byte_at((i + 4).min(chars.len()))];
-        if s4 == ">>>=" {
-            i += 4;
-            out.push(SpannedTok { tok: Tok::Op(s4.to_string()), start: base + byte_at(tok_start), end: base + byte_at(i), newline_before: nl });
+        if cur.starts_with(">>>=") {
+            cur.pos += 4;
+            out.push(SpannedTok { tok: Tok::Op(">>>=".to_string()), start: base + tok_start, end: base + cur.pos, newline_before: nl });
             can_regex = true; at_stmt_start = false; next_brace_is_block = false; prev_ident.clear(); prev_dot = false;
             continue;
         }
-        let s3 = &src[byte_at(i)..byte_at((i + 3).min(chars.len()))];
-        if matches!(s3, "===" | "!==" | "..." | ">>>" | "**=" | "&&=" | "||=" | "??=" | "<<=" | ">>=") {
-            i += 3;
-            out.push(SpannedTok { tok: Tok::Op(s3.to_string()), start: base + byte_at(tok_start), end: base + byte_at(i), newline_before: nl });
-            can_regex = true; at_stmt_start = false; next_brace_is_block = false; prev_ident.clear(); prev_dot = false;
-            continue;
+        let rem = cur.bytes.len() - cur.pos;
+        if rem >= 3 {
+            let b3 = &cur.bytes[cur.pos..cur.pos + 3];
+            if matches!(b3, b"===" | b"!==" | b"..." | b">>>" | b"**=" | b"&&=" | b"||=" | b"??=" | b"<<=" | b">>=") {
+                let s3 = &src[cur.pos..cur.pos + 3];
+                cur.pos += 3;
+                out.push(SpannedTok { tok: Tok::Op(s3.to_string()), start: base + tok_start, end: base + cur.pos, newline_before: nl });
+                can_regex = true; at_stmt_start = false; next_brace_is_block = false; prev_ident.clear(); prev_dot = false;
+                continue;
+            }
         }
-        let s2 = &src[byte_at(i)..byte_at((i + 2).min(chars.len()))];
-        if matches!(s2, "==" | "!=" | "<=" | ">=" | "&&" | "||" | "??" | "=>" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "++" | "--" | "?." | "**" | "<<" | ">>")
-            && !(s2 == "?." && chars.get(i + 2).is_some_and(|&(_, c)| c.is_ascii_digit()))
-        {
-            let cr = !matches!(s2, "++" | "--");
-            i += 2;
-            out.push(SpannedTok { tok: Tok::Op(s2.to_string()), start: base + byte_at(tok_start), end: base + byte_at(i), newline_before: nl });
-            can_regex = cr; at_stmt_start = false; next_brace_is_block = s2 == "=>"; prev_ident.clear(); prev_dot = s2 == "?.";
-            continue;
+        if rem >= 2 {
+            let b2 = &cur.bytes[cur.pos..cur.pos + 2];
+            if matches!(b2, b"==" | b"!=" | b"<=" | b">=" | b"&&" | b"||" | b"??" | b"=>" | b"+=" | b"-=" | b"*=" | b"/=" | b"%=" | b"&=" | b"|=" | b"^=" | b"++" | b"--" | b"?." | b"**" | b"<<" | b">>")
+                && !(b2 == b"?." && cur.peek_byte_at(2).is_some_and(|b| b.is_ascii_digit()))
+            {
+                let s2 = &src[cur.pos..cur.pos + 2];
+                let cr = !matches!(b2, b"++" | b"--");
+                let is_arrow = b2 == b"=>";
+                let is_opt_dot = b2 == b"?.";
+                cur.pos += 2;
+                out.push(SpannedTok { tok: Tok::Op(s2.to_string()), start: base + tok_start, end: base + cur.pos, newline_before: nl });
+                can_regex = cr; at_stmt_start = false; next_brace_is_block = is_arrow; prev_ident.clear(); prev_dot = is_opt_dot;
+                continue;
+            }
         }
-        i += 1;
+        cur.next_char();
         if matches!(ch, '(' | ')' | '{' | '}' | '[' | ']' | ',' | ';' | ':' | '.') {
             match ch {
                 '(' => {
@@ -29982,14 +30653,14 @@ fn lex_spanned_at_depth(src: &str, base: usize, template_depth: usize, deadline:
             }
             prev_dot = ch == '.';
             prev_ident.clear();
-            out.push(SpannedTok { tok: Tok::Punct(ch), start: base + byte_at(tok_start), end: base + byte_at(i), newline_before: nl });
+            out.push(SpannedTok { tok: Tok::Punct(ch), start: base + tok_start, end: base + cur.pos, newline_before: nl });
         } else {
             can_regex = true;
             at_stmt_start = false;
             next_brace_is_block = false;
             prev_ident.clear();
             prev_dot = false;
-            out.push(SpannedTok { tok: Tok::Op(ch.to_string()), start: base + byte_at(tok_start), end: base + byte_at(i), newline_before: nl });
+            out.push(SpannedTok { tok: Tok::Op(ch.to_string()), start: base + tok_start, end: base + cur.pos, newline_before: nl });
         }
     }
     let eof_b = base + src.len();
@@ -29997,13 +30668,12 @@ fn lex_spanned_at_depth(src: &str, base: usize, template_depth: usize, deadline:
     Ok(out)
 }
 
-fn read_escape_into(chars: &[(usize, char)], i: &mut usize, out: &mut String) {
-    *i += 1;
-    let esc = chars[*i].1;
-    *i += 1;
+fn read_escape_into(cur: &mut LexCursor<'_>, out: &mut String) {
+    cur.pos += 1;
+    let Some(esc) = cur.next_char() else { return };
     match esc {
         '\n' | '\u{2028}' | '\u{2029}' => {}
-        '\r' => { if chars.get(*i).map(|&(_, c)| c) == Some('\n') { *i += 1; } }
+        '\r' => { if cur.peek_byte() == Some(b'\n') { cur.pos += 1; } }
         'n' => out.push('\n'),
         'r' => out.push('\r'),
         't' => out.push('\t'),
@@ -30015,36 +30685,40 @@ fn read_escape_into(chars: &[(usize, char)], i: &mut usize, out: &mut String) {
         '\'' => out.push('\''),
         '"' => out.push('"'),
         '`' => out.push('`'),
-        'x' if *i + 2 <= chars.len() => {
-            let h: String = chars[*i..*i + 2].iter().map(|&(_, c)| c).collect();
-            *i += 2;
-            out.push(u32::from_str_radix(&h, 16).ok().and_then(char::from_u32).unwrap_or('?'));
+        'x' => {
+            if let Some(end) = cur.take_n_chars(2) {
+                let h = &cur.src[cur.pos..end];
+                cur.pos = end;
+                out.push(u32::from_str_radix(h, 16).ok().and_then(char::from_u32).unwrap_or('?'));
+            } else {
+                out.push('x');
+            }
         }
         'u' => {
-            if chars.get(*i).map(|&(_, c)| c) == Some('{') {
-                *i += 1;
-                let s = *i;
-                while *i < chars.len() && chars[*i].1 != '}' { *i += 1; }
-                let h: String = chars[s..*i].iter().map(|&(_, c)| c).collect();
-                if *i < chars.len() { *i += 1; }
-                out.push(u32::from_str_radix(&h, 16).ok().and_then(char::from_u32).unwrap_or('?'));
-            } else if *i + 4 <= chars.len() {
-                let h: String = chars[*i..*i + 4].iter().map(|&(_, c)| c).collect();
-                *i += 4;
-                if let Ok(unit) = u16::from_str_radix(&h, 16) {
-                    if (0xD800..=0xDBFF).contains(&unit)
-                        && chars.get(*i).map(|&(_, c)| c) == Some('\\')
-                        && chars.get(*i + 1).map(|&(_, c)| c) == Some('u')
-                        && *i + 6 <= chars.len()
-                    {
-                        let h2: String = chars[*i + 2..*i + 6].iter().map(|&(_, c)| c).collect();
-                        if let Ok(low) = u16::from_str_radix(&h2, 16) {
-                            if (0xDC00..=0xDFFF).contains(&low) {
-                                let cp = 0x10000 + (((unit - 0xD800) as u32) << 10) + ((low - 0xDC00) as u32);
-                                if let Some(ch) = char::from_u32(cp) {
-                                    *i += 6;
-                                    out.push(ch);
-                                    return;
+            if cur.peek_byte() == Some(b'{') {
+                cur.pos += 1;
+                let s = cur.pos;
+                while cur.peek_byte().is_some_and(|b| b != b'}') { cur.next_char(); }
+                let h = &cur.src[s..cur.pos];
+                if cur.peek_byte() == Some(b'}') { cur.pos += 1; }
+                out.push(u32::from_str_radix(h, 16).ok().and_then(char::from_u32).unwrap_or('?'));
+            } else if let Some(end) = cur.take_n_chars(4) {
+                let h = &cur.src[cur.pos..end];
+                cur.pos = end;
+                if let Ok(unit) = u16::from_str_radix(h, 16) {
+                    if (0xD800..=0xDBFF).contains(&unit) && cur.starts_with("\\u") {
+                        let mut probe = *cur;
+                        probe.pos += 2;
+                        if let Some(end2) = probe.take_n_chars(4) {
+                            let h2 = &cur.src[probe.pos..end2];
+                            if let Ok(low) = u16::from_str_radix(h2, 16) {
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    let cp = 0x10000 + (((unit - 0xD800) as u32) << 10) + ((low - 0xDC00) as u32);
+                                    if let Some(ch) = char::from_u32(cp) {
+                                        cur.pos = end2;
+                                        out.push(ch);
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -30061,7 +30735,7 @@ fn read_escape_into(chars: &[(usize, char)], i: &mut usize, out: &mut String) {
     }
 }
 
-fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: usize) -> Result<(), String> {
+fn skip_template_expr(cur: &mut LexCursor<'_>, template_depth: usize) -> Result<(), String> {
     let mut depth = 1usize;
     let mut can_regex = true;
     let mut at_stmt_start = false;
@@ -30070,39 +30744,38 @@ fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: us
     let mut prev_dot = false;
     let mut paren_stack: Vec<bool> = Vec::new();
     let mut brace_is_block: Vec<bool> = Vec::new();
-    while *i < chars.len() && depth > 0 {
-        let c = chars[*i].1;
+    while depth > 0 {
+        let Some(c) = cur.peek_char() else { break };
         if c.is_whitespace() || is_line_term(c) {
-            *i += 1;
+            cur.next_char();
             continue;
         }
-        if c == '/' && chars.get(*i + 1).map(|&(_, nc)| nc) == Some('/') {
-            while *i < chars.len() && !is_line_term(chars[*i].1) { *i += 1; }
+        if c == '/' && cur.peek_byte_at(1) == Some(b'/') {
+            while cur.peek_char().is_some_and(|nc| !is_line_term(nc)) { cur.next_char(); }
             continue;
         }
-        if c == '/' && chars.get(*i + 1).map(|&(_, nc)| nc) == Some('*') {
-            *i += 2;
-            while *i + 1 < chars.len() && !(chars[*i].1 == '*' && chars[*i + 1].1 == '/') { *i += 1; }
-            *i = (*i + 2).min(chars.len());
+        if c == '/' && cur.peek_byte_at(1) == Some(b'*') {
+            cur.pos += 2;
+            while !cur.is_eof() && !cur.starts_with("*/") { cur.next_char(); }
+            if cur.starts_with("*/") { cur.pos += 2; }
             continue;
         }
         if c == '/' && can_regex {
-            *i += 1;
+            cur.pos += 1;
             let mut in_cls = false;
-            while *i < chars.len() {
-                let rc = chars[*i].1;
-                if rc == '\\' && *i + 1 < chars.len() {
-                    if is_line_term(chars[*i + 1].1) { break; }
-                    *i += 2;
+            while let Some(rc) = cur.peek_char() {
+                if rc == '\\' && cur.pos + 1 < cur.bytes.len() {
+                    cur.pos += 1;
+                    if cur.next_char().is_some_and(is_line_term) { break; }
                     continue;
                 }
                 if is_line_term(rc) { break; }
                 if rc == '[' { in_cls = true; }
                 else if rc == ']' { in_cls = false; }
-                else if rc == '/' && !in_cls { *i += 1; break; }
-                *i += 1;
+                else if rc == '/' && !in_cls { cur.pos += 1; break; }
+                cur.next_char();
             }
-            while *i < chars.len() && chars[*i].1.is_ascii_alphabetic() { *i += 1; }
+            while cur.peek_byte().is_some_and(|b| b.is_ascii_alphabetic()) { cur.pos += 1; }
             can_regex = false;
             at_stmt_start = false;
             next_brace_is_block = false;
@@ -30112,12 +30785,16 @@ fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: us
         }
         if c == '"' || c == '\'' {
             let q = c;
-            *i += 1;
-            while *i < chars.len() && chars[*i].1 != q {
-                if chars[*i].1 == '\\' && *i + 1 < chars.len() { *i += 1; }
-                *i += 1;
+            cur.pos += 1;
+            while let Some(sc) = cur.peek_char() {
+                if sc == q { cur.pos += 1; break; }
+                if sc == '\\' && cur.pos + 1 < cur.bytes.len() {
+                    cur.pos += 1;
+                    cur.next_char();
+                } else {
+                    cur.next_char();
+                }
             }
-            if *i < chars.len() { *i += 1; }
             can_regex = false;
             at_stmt_start = false;
             next_brace_is_block = false;
@@ -30126,7 +30803,7 @@ fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: us
             continue;
         }
         if c == '`' {
-            skip_template(chars, i, template_depth + 1)?;
+            skip_template(cur, template_depth + 1)?;
             can_regex = false;
             at_stmt_start = false;
             next_brace_is_block = false;
@@ -30134,9 +30811,10 @@ fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: us
             prev_dot = false;
             continue;
         }
-        if c == '#' && chars.get(*i + 1).is_some_and(|&(_, nc)| is_ident_start(nc)) {
-            *i += 2;
-            while *i < chars.len() && is_ident_cont(chars[*i].1) { *i += 1; }
+        if c == '#' && cur.peek_char_at_byte(cur.pos + 1).is_some_and(is_ident_start) {
+            cur.pos += 1;
+            cur.next_char();
+            while cur.peek_char().is_some_and(is_ident_cont) { cur.next_char(); }
             can_regex = false;
             at_stmt_start = false;
             next_brace_is_block = false;
@@ -30144,34 +30822,34 @@ fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: us
             prev_dot = false;
             continue;
         }
-        if c.is_ascii_digit() || (c == '.' && chars.get(*i + 1).is_some_and(|&(_, nc)| nc.is_ascii_digit())) {
-            if c == '0' && chars.get(*i + 1).is_some_and(|&(_, nc)| matches!(nc, 'x' | 'X' | 'b' | 'B' | 'o' | 'O')) {
-                *i += 2;
-                while *i < chars.len() && (chars[*i].1.is_ascii_hexdigit() || chars[*i].1 == '_') { *i += 1; }
-                if chars.get(*i).map(|&(_, ch)| ch) == Some('n') { *i += 1; }
+        if c.is_ascii_digit() || (c == '.' && cur.peek_byte_at(1).is_some_and(|b| b.is_ascii_digit())) {
+            if c == '0' && cur.peek_byte_at(1).is_some_and(|b| matches!(b, b'x' | b'X' | b'b' | b'B' | b'o' | b'O')) {
+                cur.pos += 2;
+                while cur.peek_byte().is_some_and(|b| b.is_ascii_hexdigit() || b == b'_') { cur.pos += 1; }
+                if cur.peek_byte() == Some(b'n') { cur.pos += 1; }
             } else {
                 if c == '.' {
-                    *i += 1;
-                    while *i < chars.len() && (chars[*i].1.is_ascii_digit() || chars[*i].1 == '_') { *i += 1; }
+                    cur.pos += 1;
+                    while cur.peek_byte().is_some_and(|b| b.is_ascii_digit() || b == b'_') { cur.pos += 1; }
                 } else {
-                    while *i < chars.len() && (chars[*i].1.is_ascii_digit() || chars[*i].1 == '_') { *i += 1; }
-                    if chars.get(*i).map(|&(_, ch)| ch) == Some('.') {
-                        let next1 = chars.get(*i + 1).map(|&(_, ch)| ch);
-                        let next2 = chars.get(*i + 2).map(|&(_, ch)| ch);
-                        if next1.is_some_and(|ch| ch.is_ascii_digit()) {
-                            *i += 1;
-                            while *i < chars.len() && (chars[*i].1.is_ascii_digit() || chars[*i].1 == '_') { *i += 1; }
-                        } else if next1 == Some('.') && next2 != Some('.') {
-                            *i += 1;
+                    while cur.peek_byte().is_some_and(|b| b.is_ascii_digit() || b == b'_') { cur.pos += 1; }
+                    if cur.peek_byte() == Some(b'.') {
+                        let next1 = cur.peek_byte_at(1);
+                        let next2 = cur.peek_byte_at(2);
+                        if next1.is_some_and(|b| b.is_ascii_digit()) {
+                            cur.pos += 1;
+                            while cur.peek_byte().is_some_and(|b| b.is_ascii_digit() || b == b'_') { cur.pos += 1; }
+                        } else if next1 == Some(b'.') && next2 != Some(b'.') {
+                            cur.pos += 1;
                         }
                     }
                 }
-                if chars.get(*i).is_some_and(|&(_, ch)| matches!(ch, 'e' | 'E')) {
-                    *i += 1;
-                    if chars.get(*i).is_some_and(|&(_, ch)| matches!(ch, '+' | '-')) { *i += 1; }
-                    while *i < chars.len() && (chars[*i].1.is_ascii_digit() || chars[*i].1 == '_') { *i += 1; }
+                if cur.peek_byte().is_some_and(|b| matches!(b, b'e' | b'E')) {
+                    cur.pos += 1;
+                    if cur.peek_byte().is_some_and(|b| matches!(b, b'+' | b'-')) { cur.pos += 1; }
+                    while cur.peek_byte().is_some_and(|b| b.is_ascii_digit() || b == b'_') { cur.pos += 1; }
                 }
-                if chars.get(*i).map(|&(_, ch)| ch) == Some('n') { *i += 1; }
+                if cur.peek_byte() == Some(b'n') { cur.pos += 1; }
             }
             can_regex = false;
             at_stmt_start = false;
@@ -30180,24 +30858,26 @@ fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: us
             prev_dot = false;
             continue;
         }
-        if is_ident_start(c) || (c == '\\' && chars.get(*i + 1).map(|&(_, nc)| nc) == Some('u')) {
-            let mut word = String::new();
-            while *i < chars.len() {
-                let ic = chars[*i].1;
+        if is_ident_start(c) || cur.starts_with("\\u") {
+            let ident_start = cur.pos;
+            let mut word_opt: Option<String> = None;
+            while let Some(ic) = cur.peek_char() {
                 if is_ident_cont(ic) {
-                    word.push(ic);
-                    *i += 1;
+                    cur.next_char();
+                    if let Some(ref mut w) = word_opt { w.push(ic); }
                 } else if ic == '\\' {
-                    if let Some(esc) = read_ident_unicode_escape(chars, i) {
-                        word.push(esc);
+                    let w = word_opt.get_or_insert_with(|| cur.src[ident_start..cur.pos].to_string());
+                    if let Some(esc) = read_ident_unicode_escape(cur) {
+                        w.push(esc);
                     } else {
-                        *i += 1;
+                        cur.pos += 1;
                         break;
                     }
                 } else {
                     break;
                 }
             }
+            let word = word_opt.unwrap_or_else(|| cur.src[ident_start..cur.pos].to_string());
             can_regex = !prev_dot && matches!(
                 word.as_str(),
                 "return" | "throw" | "case" | "in" | "new" | "typeof" | "void" | "delete" | "await" | "yield" | "else" | "do" | "instanceof" | "default"
@@ -30208,9 +30888,8 @@ fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: us
             prev_dot = false;
             continue;
         }
-        let next_c = chars.get(*i + 1).map(|&(_, nc)| nc);
-        if c == '?' && next_c == Some('.') && !chars.get(*i + 2).is_some_and(|&(_, nc)| nc.is_ascii_digit()) {
-            *i += 2;
+        if c == '?' && cur.peek_byte_at(1) == Some(b'.') && !cur.peek_byte_at(2).is_some_and(|b| b.is_ascii_digit()) {
+            cur.pos += 2;
             can_regex = true;
             at_stmt_start = false;
             next_brace_is_block = false;
@@ -30218,8 +30897,8 @@ fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: us
             prev_dot = true;
             continue;
         }
-        if c == '=' && next_c == Some('>') {
-            *i += 2;
+        if c == '=' && cur.peek_byte_at(1) == Some(b'>') {
+            cur.pos += 2;
             can_regex = true;
             at_stmt_start = false;
             next_brace_is_block = true;
@@ -30227,8 +30906,8 @@ fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: us
             prev_dot = false;
             continue;
         }
-        if (c == '+' && next_c == Some('+')) || (c == '-' && next_c == Some('-')) {
-            *i += 2;
+        if (c == '+' && cur.peek_byte_at(1) == Some(b'+')) || (c == '-' && cur.peek_byte_at(1) == Some(b'-')) {
+            cur.pos += 2;
             can_regex = false;
             at_stmt_start = false;
             next_brace_is_block = false;
@@ -30236,8 +30915,8 @@ fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: us
             prev_dot = false;
             continue;
         }
-        if c == '.' && next_c == Some('.') && chars.get(*i + 2).map(|&(_, nc)| nc) == Some('.') {
-            *i += 3;
+        if cur.starts_with("...") {
+            cur.pos += 3;
             can_regex = true;
             at_stmt_start = false;
             next_brace_is_block = false;
@@ -30255,7 +30934,7 @@ fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: us
                 next_brace_is_block = false;
                 prev_ident.clear();
                 prev_dot = false;
-                *i += 1;
+                cur.pos += 1;
             }
             '}' => {
                 depth -= 1;
@@ -30266,7 +30945,7 @@ fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: us
                 next_brace_is_block = false;
                 prev_ident.clear();
                 prev_dot = false;
-                *i += 1;
+                cur.pos += 1;
             }
             '(' => {
                 let is_hdr = matches!(prev_ident.as_str(), "if" | "while" | "for" | "with" | "switch" | "catch");
@@ -30276,7 +30955,7 @@ fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: us
                 next_brace_is_block = false;
                 prev_ident.clear();
                 prev_dot = false;
-                *i += 1;
+                cur.pos += 1;
             }
             ')' => {
                 let is_hdr = paren_stack.pop().unwrap_or(false);
@@ -30285,7 +30964,7 @@ fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: us
                 next_brace_is_block = is_hdr;
                 prev_ident.clear();
                 prev_dot = false;
-                *i += 1;
+                cur.pos += 1;
             }
             ']' => {
                 can_regex = false;
@@ -30293,7 +30972,7 @@ fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: us
                 next_brace_is_block = false;
                 prev_ident.clear();
                 prev_dot = false;
-                *i += 1;
+                cur.pos += 1;
             }
             ';' => {
                 can_regex = true;
@@ -30301,7 +30980,7 @@ fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: us
                 next_brace_is_block = false;
                 prev_ident.clear();
                 prev_dot = false;
-                *i += 1;
+                cur.pos += 1;
             }
             '.' => {
                 can_regex = true;
@@ -30309,7 +30988,7 @@ fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: us
                 next_brace_is_block = false;
                 prev_ident.clear();
                 prev_dot = true;
-                *i += 1;
+                cur.pos += 1;
             }
             _ => {
                 can_regex = true;
@@ -30317,90 +30996,76 @@ fn skip_template_expr(chars: &[(usize, char)], i: &mut usize, template_depth: us
                 next_brace_is_block = false;
                 prev_ident.clear();
                 prev_dot = false;
-                *i += 1;
+                cur.next_char();
             }
         }
     }
     Ok(())
 }
 
-fn skip_template(chars: &[(usize, char)], i: &mut usize, template_depth: usize) -> Result<(), String> {
+fn skip_template(cur: &mut LexCursor<'_>, template_depth: usize) -> Result<(), String> {
     if template_depth > MAX_TEMPLATE_DEPTH {
         return Err("SyntaxError: Maximum template literal nesting depth exceeded".into());
     }
-    *i += 1;
-    while *i < chars.len() {
-        let ch = chars[*i].1;
+    cur.pos += 1;
+    while let Some(ch) = cur.peek_char() {
         if ch == '`' {
-            *i += 1;
+            cur.pos += 1;
             return Ok(());
         }
-        if ch == '\\' && *i + 1 < chars.len() {
-            *i += 2;
+        if ch == '\\' && cur.pos + 1 < cur.bytes.len() {
+            cur.pos += 1;
+            cur.next_char();
             continue;
         }
-        if ch == '$' && chars.get(*i + 1).map(|&(_, c)| c) == Some('{') {
-            *i += 2;
-            skip_template_expr(chars, i, template_depth)?;
-            if *i < chars.len() { *i += 1; }
+        if ch == '$' && cur.peek_byte_at(1) == Some(b'{') {
+            cur.pos += 2;
+            skip_template_expr(cur, template_depth)?;
+            if cur.peek_byte() == Some(b'}') { cur.pos += 1; }
             continue;
         }
-        *i += 1;
+        cur.next_char();
     }
     Ok(())
 }
 
-fn lex_template(src: &str, chars: &[(usize, char)], i: &mut usize, base: usize, template_depth: usize, deadline: Option<Instant>) -> Result<TemplateLit, String> {
+fn lex_template(cur: &mut LexCursor<'_>, base: usize, template_depth: usize, deadline: Option<Instant>) -> Result<TemplateLit, String> {
     if template_depth > MAX_TEMPLATE_DEPTH {
         return Err("SyntaxError: Maximum template literal nesting depth exceeded".into());
     }
-    *i += 1;
+    cur.pos += 1;
     let mut cooked = Vec::new();
     let mut raw = Vec::new();
     let mut exprs = Vec::new();
     let mut cur_cooked = String::new();
     let mut cur_raw = String::new();
     let mut ops = 0usize;
-    while *i < chars.len() {
+    while let Some(ch) = cur.peek_char() {
         if (ops & 0xFFF) == 0 && deadline.is_some_and(|d| Instant::now() >= d) {
             return Err("script time limit exceeded".into());
         }
         ops = ops.wrapping_add(1);
-        let ch = chars[*i].1;
-        if ch == '`' { *i += 1; break; }
-        if ch == '\\' && *i + 1 < chars.len() {
-            let next_c = chars[*i + 1].1;
-            cur_raw.push('\\');
-            cur_raw.push(next_c);
-            if next_c == 'x' && *i + 3 < chars.len() {
-                cur_raw.push(chars[*i + 2].1);
-                cur_raw.push(chars[*i + 3].1);
-            } else if next_c == 'u' {
-                if chars.get(*i + 2).map(|&(_, c)| c) == Some('{') {
-                    let mut j = *i + 2;
-                    while j < chars.len() && chars[j].1 != '}' { cur_raw.push(chars[j].1); j += 1; }
-                    if j < chars.len() { cur_raw.push('}'); }
-                } else if *i + 5 < chars.len() {
-                    for j in *i + 2..=*i + 5 { cur_raw.push(chars[j].1); }
-                }
-            }
-            read_escape_into(chars, i, &mut cur_cooked);
+        if ch == '`' { cur.pos += 1; break; }
+        if ch == '\\' && cur.pos + 1 < cur.bytes.len() {
+            let esc_start = cur.pos;
+            read_escape_into(cur, &mut cur_cooked);
+            cur_raw.push_str(&cur.src[esc_start..cur.pos]);
             continue;
         }
-        if ch == '$' && chars.get(*i + 1).map(|&(_, c)| c) == Some('{') {
+        if ch == '$' && cur.peek_byte_at(1) == Some(b'{') {
             cooked.push(std::mem::take(&mut cur_cooked));
             raw.push(std::mem::take(&mut cur_raw).replace("\r\n", "\n").replace('\r', "\n"));
-            *i += 2;
-            let expr_start = chars.get(*i).map_or(src.len(), |&(b, _)| b);
-            skip_template_expr(chars, i, template_depth)?;
-            let expr_end = chars.get(*i).map_or(src.len(), |&(b, _)| b);
-            if *i < chars.len() { *i += 1; }
-            exprs.push(lex_spanned_at_depth(&src[expr_start..expr_end], base + expr_start, template_depth, deadline)?);
+            cur.pos += 2;
+            let expr_start = cur.pos;
+            skip_template_expr(cur, template_depth)?;
+            let expr_end = cur.pos;
+            if cur.peek_byte() == Some(b'}') { cur.pos += 1; }
+            exprs.push(lex_spanned_at_depth(&cur.src[expr_start..expr_end], base + expr_start, template_depth, deadline)?);
             continue;
         }
         cur_cooked.push(ch);
         cur_raw.push(ch);
-        *i += 1;
+        cur.next_char();
     }
     cooked.push(cur_cooked);
     raw.push(cur_raw.replace("\r\n", "\n").replace('\r', "\n"));
@@ -30858,12 +31523,14 @@ impl Parser {
     }
     fn peek(&self) -> &Tok { self.tokens.get(self.pos).unwrap_or(&Tok::Eof) }
     fn next(&mut self) -> Tok {
-        let t = self.peek().clone();
         if self.pos < self.tokens.len() {
+            let t = std::mem::replace(&mut self.tokens[self.pos], Tok::Eof);
             self.pos += 1;
             self.ops = self.ops.saturating_add(1);
+            t
+        } else {
+            Tok::Eof
         }
-        t
     }
     fn eat_punct(&mut self, c: char) -> bool {
         if self.peek() == &Tok::Punct(c) {
@@ -31543,14 +32210,15 @@ impl Parser {
                     return Err("SyntaxError: Maximum postfix chain length exceeded".into());
                 }
                 if let Tok::Template(tmpl) = self.next() {
+                    let TemplateLit { cooked, raw, exprs } = *tmpl;
                     let expr_asts = self.with_depth(|this| {
-                        let mut out = Vec::with_capacity(tmpl.exprs.len());
-                        for toks in tmpl.exprs {
+                        let mut out = Vec::with_capacity(exprs.len());
+                        for toks in exprs {
                             out.push(Parser::with_source_rc_depth(toks, Rc::clone(&this.source_rc), this.depth).with_deadline(this.deadline).parse_expr()?);
                         }
                         Ok(out)
                     })?;
-                    callee = Expr::TaggedTemplate(Box::new(callee), tmpl.cooked, tmpl.raw, expr_asts);
+                    callee = Expr::TaggedTemplate(Box::new(callee), cooked, raw, expr_asts);
                 }
             } else {
                 break;
@@ -31602,14 +32270,15 @@ impl Parser {
                 expr = Expr::Call(Box::new(expr), args, false);
             } else if matches!(self.peek(), Tok::Template(_)) && !self.newline_before() {
                 if let Tok::Template(tmpl) = self.next() {
+                    let TemplateLit { cooked, raw, exprs } = *tmpl;
                     let expr_asts = self.with_depth(|this| {
-                        let mut out = Vec::with_capacity(tmpl.exprs.len());
-                        for toks in tmpl.exprs {
+                        let mut out = Vec::with_capacity(exprs.len());
+                        for toks in exprs {
                             out.push(Parser::with_source_rc_depth(toks, Rc::clone(&this.source_rc), this.depth).with_deadline(this.deadline).parse_expr()?);
                         }
                         Ok(out)
                     })?;
-                    expr = Expr::TaggedTemplate(Box::new(expr), tmpl.cooked, tmpl.raw, expr_asts);
+                    expr = Expr::TaggedTemplate(Box::new(expr), cooked, raw, expr_asts);
                 }
             } else if !self.newline_before() && self.eat_op("++") {
                 expr = Expr::PostInc(Box::new(expr), true);
@@ -31687,14 +32356,15 @@ impl Parser {
             Tok::Str(s) => Ok(Expr::Str(s)),
             Tok::Regex(p, f) => Ok(Expr::Regex(p, f)),
             Tok::Template(tmpl) => {
+                let TemplateLit { cooked, exprs, .. } = *tmpl;
                 let expr_asts = self.with_depth(|this| {
-                    let mut out = Vec::with_capacity(tmpl.exprs.len());
-                    for toks in tmpl.exprs {
+                    let mut out = Vec::with_capacity(exprs.len());
+                    for toks in exprs {
                         out.push(Parser::with_source_rc_depth(toks, Rc::clone(&this.source_rc), this.depth).with_deadline(this.deadline).parse_expr()?);
                     }
                     Ok(out)
                 })?;
-                Ok(Expr::Template(tmpl.cooked, expr_asts))
+                Ok(Expr::Template(cooked, expr_asts))
             }
             Tok::Ident(w) => match w.as_str() {
                 "undefined" => Ok(Expr::Undef),
@@ -32384,6 +33054,225 @@ struct GenState {
     done: bool,
 }
 
+fn fn_uses_arguments(params: &[Param], body: &[Stmt]) -> bool {
+    enum ScanItem<'a> {
+        Param(&'a Param),
+        Pat(&'a Pattern),
+        Stmt(&'a Stmt),
+        Expr(&'a Expr),
+    }
+    let mut stack: Vec<ScanItem<'_>> = Vec::with_capacity(params.len() + body.len());
+    for p in params {
+        stack.push(ScanItem::Param(p));
+    }
+    for s in body {
+        stack.push(ScanItem::Stmt(s));
+    }
+    while let Some(item) = stack.pop() {
+        match item {
+            ScanItem::Param(p) => {
+                stack.push(ScanItem::Pat(&p.pat));
+                if let Some(ref d) = p.default {
+                    stack.push(ScanItem::Expr(d));
+                }
+            }
+            ScanItem::Pat(pat) => match pat {
+                Pattern::Ident(_) => {}
+                Pattern::Arr(elems) => {
+                    for el in elems {
+                        if let PatElem::Item(p, def) = el {
+                            stack.push(ScanItem::Pat(p));
+                            if let Some(d) = def {
+                                stack.push(ScanItem::Expr(d));
+                            }
+                        }
+                    }
+                }
+                Pattern::Obj(props, _) => {
+                    for (k, p, def) in props {
+                        if let ObjPatKey::Computed(ke) = k {
+                            stack.push(ScanItem::Expr(ke));
+                        }
+                        stack.push(ScanItem::Pat(p));
+                        if let Some(d) = def {
+                            stack.push(ScanItem::Expr(d));
+                        }
+                    }
+                }
+            },
+            ScanItem::Stmt(stmt) => match stmt {
+                Stmt::Block(ss) | Stmt::Decls(ss) => {
+                    for s in ss { stack.push(ScanItem::Stmt(s)); }
+                }
+                Stmt::Decl { pat, init, .. } => {
+                    stack.push(ScanItem::Pat(pat));
+                    if let Some(e) = init { stack.push(ScanItem::Expr(e)); }
+                }
+                Stmt::AwaitAssign { expr, .. }
+                | Stmt::YieldAssign { expr, .. }
+                | Stmt::Expr(expr)
+                | Stmt::Throw(expr)
+                | Stmt::ExportDefault(expr) => stack.push(ScanItem::Expr(expr)),
+                Stmt::Return(oe) => {
+                    if let Some(e) = oe { stack.push(ScanItem::Expr(e)); }
+                }
+                Stmt::If(c, t, f) => {
+                    stack.push(ScanItem::Expr(c));
+                    stack.push(ScanItem::Stmt(t));
+                    if let Some(fb) = f { stack.push(ScanItem::Stmt(fb)); }
+                }
+                Stmt::While(c, b) | Stmt::DoWhile(b, c) => {
+                    stack.push(ScanItem::Expr(c));
+                    stack.push(ScanItem::Stmt(b));
+                }
+                Stmt::AsyncWhile { cond, update, body, .. } => {
+                    stack.push(ScanItem::Expr(cond));
+                    for s in update { stack.push(ScanItem::Stmt(s)); }
+                    for s in body { stack.push(ScanItem::Stmt(s)); }
+                }
+                Stmt::For { init, cond, update, body } => {
+                    if let Some(i) = init { stack.push(ScanItem::Stmt(i)); }
+                    if let Some(c) = cond { stack.push(ScanItem::Expr(c)); }
+                    if let Some(u) = update { stack.push(ScanItem::Expr(u)); }
+                    stack.push(ScanItem::Stmt(body));
+                }
+                Stmt::ForOf { pat, assign_lhs, expr, body, .. } => {
+                    stack.push(ScanItem::Pat(pat));
+                    if let Some(lhs) = assign_lhs { stack.push(ScanItem::Expr(lhs)); }
+                    stack.push(ScanItem::Expr(expr));
+                    stack.push(ScanItem::Stmt(body));
+                }
+                Stmt::Switch(disc, cases) => {
+                    stack.push(ScanItem::Expr(disc));
+                    for (lbl, ss) in cases {
+                        if let Some(e) = lbl { stack.push(ScanItem::Expr(e)); }
+                        for s in ss { stack.push(ScanItem::Stmt(s)); }
+                    }
+                }
+                Stmt::Labeled(_, s) | Stmt::ExportDecl(s) => stack.push(ScanItem::Stmt(s)),
+                Stmt::Try { body, catch_pat, catch_body, finally_body } => {
+                    for s in body { stack.push(ScanItem::Stmt(s)); }
+                    if let Some(p) = catch_pat { stack.push(ScanItem::Pat(p)); }
+                    if let Some(cb) = catch_body {
+                        for s in cb { stack.push(ScanItem::Stmt(s)); }
+                    }
+                    if let Some(fb) = finally_body {
+                        for s in fb { stack.push(ScanItem::Stmt(s)); }
+                    }
+                }
+                Stmt::With(o, b) => {
+                    stack.push(ScanItem::Expr(o));
+                    stack.push(ScanItem::Stmt(b));
+                }
+                Stmt::ClassDecl { super_expr, members, .. } => {
+                    if let Some(se) = super_expr { stack.push(ScanItem::Expr(se)); }
+                    for m in members {
+                        if let Some(ref ck) = m.computed_key {
+                            stack.push(ScanItem::Expr(ck));
+                        }
+                    }
+                }
+                Stmt::FnDecl { .. }
+                | Stmt::Break(_)
+                | Stmt::Continue(_)
+                | Stmt::Import { .. }
+                | Stmt::ExportNamed(_)
+                | Stmt::ExportReexport { .. }
+                | Stmt::Empty => {}
+            },
+            ScanItem::Expr(expr) => match expr {
+                Expr::Ident(name) => {
+                    if name == "arguments" || name == "eval" {
+                        return true;
+                    }
+                }
+                Expr::Fn { is_arrow: true, params, body, .. } => {
+                    for p in params.iter() { stack.push(ScanItem::Param(p)); }
+                    for s in body.iter() { stack.push(ScanItem::Stmt(s)); }
+                }
+                Expr::Fn { is_arrow: false, .. } => {}
+                Expr::Class { super_expr, members, .. } => {
+                    if let Some(se) = super_expr { stack.push(ScanItem::Expr(se)); }
+                    for m in members {
+                        if let Some(ref ck) = m.computed_key {
+                            stack.push(ScanItem::Expr(ck));
+                        }
+                    }
+                }
+                Expr::Template(_, es) | Expr::Seq(es) => {
+                    for e in es { stack.push(ScanItem::Expr(e)); }
+                }
+                Expr::TaggedTemplate(tag, _, _, es) => {
+                    stack.push(ScanItem::Expr(tag));
+                    for e in es { stack.push(ScanItem::Expr(e)); }
+                }
+                Expr::Arr(elems) => {
+                    for el in elems {
+                        match el {
+                            ArrElem::Val(e) | ArrElem::Spread(e) => stack.push(ScanItem::Expr(e)),
+                            ArrElem::Hole => {}
+                        }
+                    }
+                }
+                Expr::Obj(props) => {
+                    for p in props {
+                        match p {
+                            ObjProp::Prop(_, v) | ObjProp::Spread(v) => stack.push(ScanItem::Expr(v)),
+                            ObjProp::Computed(k, v) => {
+                                stack.push(ScanItem::Expr(k));
+                                stack.push(ScanItem::Expr(v));
+                            }
+                            ObjProp::ComputedGetter(k, ..) | ObjProp::ComputedSetter(k, ..) => {
+                                stack.push(ScanItem::Expr(k));
+                            }
+                            ObjProp::Getter(..) | ObjProp::Setter(..) => {}
+                        }
+                    }
+                }
+                Expr::Member(b, _, _)
+                | Expr::PrivateMember(b, _, _)
+                | Expr::PrivateIn(_, b)
+                | Expr::Unary(_, b)
+                | Expr::PostInc(b, _)
+                | Expr::Await(b)
+                | Expr::DynImport(b) => stack.push(ScanItem::Expr(b)),
+                Expr::Yield(ob, _) => {
+                    if let Some(b) = ob { stack.push(ScanItem::Expr(b)); }
+                }
+                Expr::Index(b, i, _) | Expr::Assign(_, b, i) | Expr::Binary(_, b, i) => {
+                    stack.push(ScanItem::Expr(b));
+                    stack.push(ScanItem::Expr(i));
+                }
+                Expr::Call(f, args, _) | Expr::New(f, args) => {
+                    stack.push(ScanItem::Expr(f));
+                    for a in args {
+                        match a {
+                            CallArg::Val(e) | CallArg::Spread(e) => stack.push(ScanItem::Expr(e)),
+                        }
+                    }
+                }
+                Expr::Cond(c, t, f) => {
+                    stack.push(ScanItem::Expr(c));
+                    stack.push(ScanItem::Expr(t));
+                    stack.push(ScanItem::Expr(f));
+                }
+                Expr::Undef
+                | Expr::Null
+                | Expr::Bool(_)
+                | Expr::Num(_)
+                | Expr::BigInt(_)
+                | Expr::Str(_)
+                | Expr::Regex(_, _)
+                | Expr::This
+                | Expr::Super
+                | Expr::NewTarget
+                | Expr::ImportMeta => {}
+            },
+        }
+    }
+    false
+}
+
 fn make_arguments_obj(ctx: &JsCtx, args: &[JsVal]) -> JsVal {
     let o = make_obj_ctx(ctx);
     {
@@ -32399,6 +33288,7 @@ fn make_arguments_obj(ctx: &JsCtx, args: &[JsVal]) -> JsVal {
     JsVal::Obj(o)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_async_fn(
     ctx: &mut JsCtx,
     params: &[Param],
@@ -32408,12 +33298,15 @@ fn start_async_fn(
     bound_super: Option<Rc<JsClass>>,
     args: Vec<JsVal>,
     is_arrow: bool,
+    uses_arguments: bool,
 ) -> JsVal {
     let fn_env = Scope::new_fn(env.clone());
     if !is_arrow {
         fn_env.borrow_mut().define("this".into(), this_val.clone(), false);
-        let arg_obj = make_arguments_obj(ctx, &args);
-        fn_env.borrow_mut().define("arguments".into(), arg_obj, false);
+        if uses_arguments {
+            let arg_obj = make_arguments_obj(ctx, &args);
+            fn_env.borrow_mut().define("arguments".into(), arg_obj, false);
+        }
     }
     if let Err(e) = bind_params(ctx, &fn_env, params, &args, bound_super.clone()) {
         let p = ctx.new_promise();
@@ -32805,6 +33698,7 @@ fn run_async_gen_step(ctx: &mut JsCtx, state: &Rc<RefCell<AsyncGenState>>, mut t
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_async_gen_fn(
     ctx: &mut JsCtx,
     params: &[Param],
@@ -32813,11 +33707,14 @@ fn start_async_gen_fn(
     this_val: JsVal,
     bound_super: Option<Rc<JsClass>>,
     args: Vec<JsVal>,
+    uses_arguments: bool,
 ) -> Result<JsVal, JsErr> {
     let fn_env = Scope::new_fn(env.clone());
     fn_env.borrow_mut().define("this".into(), this_val.clone(), false);
-    let arg_obj = make_arguments_obj(ctx, &args);
-    fn_env.borrow_mut().define("arguments".into(), arg_obj, false);
+    if uses_arguments {
+        let arg_obj = make_arguments_obj(ctx, &args);
+        fn_env.borrow_mut().define("arguments".into(), arg_obj, false);
+    }
     bind_params(ctx, &fn_env, params, &args, bound_super.clone())?;
     let mut seq = 0usize;
     let lowered = lower_stmts(body.to_vec(), &mut seq, true);
@@ -32869,6 +33766,7 @@ fn start_async_gen_fn(
     Ok(JsVal::Obj(gen_obj))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_gen_fn(
     ctx: &mut JsCtx,
     params: &[Param],
@@ -32877,11 +33775,14 @@ fn start_gen_fn(
     this_val: JsVal,
     bound_super: Option<Rc<JsClass>>,
     args: Vec<JsVal>,
+    uses_arguments: bool,
 ) -> Result<JsVal, JsErr> {
     let fn_env = Scope::new_fn(env.clone());
     fn_env.borrow_mut().define("this".into(), this_val.clone(), false);
-    let arg_obj = make_arguments_obj(ctx, &args);
-    fn_env.borrow_mut().define("arguments".into(), arg_obj, false);
+    if uses_arguments {
+        let arg_obj = make_arguments_obj(ctx, &args);
+        fn_env.borrow_mut().define("arguments".into(), arg_obj, false);
+    }
     bind_params(ctx, &fn_env, params, &args, bound_super.clone())?;
     let mut seq = 0usize;
     let lowered = lower_stmts(body.to_vec(), &mut seq, true);
@@ -34157,7 +35058,7 @@ fn exec_stmt_fn_or_class(
         Stmt::FnDecl { name, params, body, is_async, is_gen, source } => {
             let f = JsVal::Func(Rc::new(JsFunc::User {
                 name: name.clone(), is_named_expr: false, params: Rc::clone(params), body: Rc::clone(body), env: env.clone(),
-                is_async: *is_async, is_arrow: false, is_gen: *is_gen, bound_super, source: source.clone(),
+                is_async: *is_async, is_arrow: false, is_gen: *is_gen, uses_arguments: fn_uses_arguments(params, body), bound_super, source: source.clone(),
                 own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
             }));
             env.borrow_mut().define(name.clone(), f, false);
@@ -34347,14 +35248,14 @@ fn hoist_decls(env: &EnvRef, stmts: &[Stmt], bound_super: Option<Rc<JsClass>>) {
         if let Some(Stmt::FnDecl { name, params, body, is_async, is_gen, source }) = fn_stmt {
             let f = JsVal::Func(Rc::new(JsFunc::User {
                 name: name.clone(), is_named_expr: false, params: Rc::clone(params), body: Rc::clone(body), env: env.clone(),
-                is_async: *is_async, is_arrow: false, is_gen: *is_gen, bound_super: bound_super.clone(), source: source.clone(),
+                is_async: *is_async, is_arrow: false, is_gen: *is_gen, uses_arguments: fn_uses_arguments(params, body), bound_super: bound_super.clone(), source: source.clone(),
                 own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
             }));
             var_env.borrow_mut().define(name.clone(), f, false);
         } else if let Stmt::ExportDefault(Expr::Fn { name: Some(name), params, body, is_async, is_gen, source, .. }) = s {
             let f = JsVal::Func(Rc::new(JsFunc::User {
                 name: name.clone(), is_named_expr: false, params: Rc::clone(params), body: Rc::clone(body), env: env.clone(),
-                is_async: *is_async, is_arrow: false, is_gen: *is_gen, bound_super: bound_super.clone(), source: source.clone(),
+                is_async: *is_async, is_arrow: false, is_gen: *is_gen, uses_arguments: fn_uses_arguments(params, body), bound_super: bound_super.clone(), source: source.clone(),
                 own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
             }));
             var_env.borrow_mut().define(name.clone(), f, false);
@@ -34655,7 +35556,7 @@ fn build_class(ctx: &mut JsCtx, env: &EnvRef, name: &str, super_expr: Option<&Ex
         }
         let f = Rc::new(JsFunc::User {
             name: m.name.clone(), is_named_expr: false, params: Rc::clone(&m.func.0), body: Rc::clone(&m.func.1), env: cls_env.clone(),
-            is_async: m.func.2, is_arrow: false, is_gen: m.is_gen, bound_super: super_cls.clone(), source: m.source.clone(),
+            is_async: m.func.2, is_arrow: false, is_gen: m.is_gen, uses_arguments: fn_uses_arguments(&m.func.0, &m.func.1), bound_super: super_cls.clone(), source: m.source.clone(),
             own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
         });
         if m.is_private {
@@ -34785,7 +35686,7 @@ fn call_class_ctor(ctx: &mut JsCtx, cls: &Rc<JsClass>, this_val: JsVal, args: Ve
                 all.extend(args);
                 call_val_with_target(ctx, target, this_arg.clone(), all, new_target)
             }
-            JsFunc::User { params, body, env, bound_super, .. } => {
+            JsFunc::User { params, body, env, uses_arguments, bound_super, .. } => {
                 let is_derived = cls.super_cls.is_some();
                 if !is_derived {
                     init_class_fields(ctx, cls, &this_val)?;
@@ -34796,8 +35697,10 @@ fn call_class_ctor(ctx: &mut JsCtx, cls: &Rc<JsClass>, this_val: JsVal, args: Ve
                 if is_derived {
                     fenv.borrow_mut().define("__madify_pending_fields".into(), JsVal::Class(cls.clone()), false);
                 }
-                let arg_obj = make_arguments_obj(ctx, &args);
-                fenv.borrow_mut().define("arguments".into(), arg_obj, false);
+                if *uses_arguments {
+                    let arg_obj = make_arguments_obj(ctx, &args);
+                    fenv.borrow_mut().define("arguments".into(), arg_obj, false);
+                }
                 bind_params(ctx, &fenv, params, &args, bound_super.clone())?;
                 hoist_decls(&fenv, body, bound_super.clone());
                 match exec_block_with_this(ctx, &fenv, body, this_val.clone(), bound_super.clone())? {
@@ -34879,13 +35782,13 @@ fn call_val_with_target(ctx: &mut JsCtx, callee: &JsVal, this_val: JsVal, args: 
                 all.extend(args);
                 call_val_with_target(ctx, target, this_arg.clone(), all, new_target)
             }
-            JsFunc::User { name, is_named_expr, params, body, env, is_async, is_arrow, is_gen, bound_super, bc_chunk, .. } => {
+            JsFunc::User { name, is_named_expr, params, body, env, is_async, is_arrow, is_gen, uses_arguments, bound_super, bc_chunk, .. } => {
                 if *is_async && *is_gen {
-                    start_async_gen_fn(ctx, params, body, env, this_val, bound_super.clone(), args)
+                    start_async_gen_fn(ctx, params, body, env, this_val, bound_super.clone(), args, *uses_arguments)
                 } else if *is_gen {
-                    start_gen_fn(ctx, params, body, env, this_val, bound_super.clone(), args)
+                    start_gen_fn(ctx, params, body, env, this_val, bound_super.clone(), args, *uses_arguments)
                 } else if *is_async {
-                    Ok(start_async_fn(ctx, params, body, env, this_val, bound_super.clone(), args, *is_arrow))
+                    Ok(start_async_fn(ctx, params, body, env, this_val, bound_super.clone(), args, *is_arrow, *uses_arguments))
                 } else {
                     if !*is_named_expr
                         && bound_super.is_none()
@@ -34913,8 +35816,10 @@ fn call_val_with_target(ctx: &mut JsCtx, callee: &JsVal, this_val: JsVal, args: 
                     if !*is_arrow {
                         fenv.borrow_mut().define("this".into(), this_val.clone(), false);
                         fenv.borrow_mut().define("__madify_new_target".into(), new_target, true);
-                        let arg_obj = make_arguments_obj(ctx, &args);
-                        fenv.borrow_mut().define("arguments".into(), arg_obj, false);
+                        if *uses_arguments {
+                            let arg_obj = make_arguments_obj(ctx, &args);
+                            fenv.borrow_mut().define("arguments".into(), arg_obj, false);
+                        }
                     }
                     bind_params(ctx, &fenv, params, &args, bound_super.clone())?;
                     hoist_decls(&fenv, body, bound_super.clone());
@@ -35143,14 +36048,14 @@ fn eval_expr_obj(ctx: &mut JsCtx, env: &EnvRef, props: &[ObjProp], this_val: JsV
             ObjProp::Getter(k, params, body, source) => {
                 o.borrow_mut().getters.insert(k.clone(), Rc::new(JsFunc::User {
                     name: format!("get {k}"), is_named_expr: false, params: Rc::clone(params), body: Rc::clone(body),
-                    env: env.clone(), is_async: false, is_arrow: false, is_gen: false, bound_super: bs.clone(), source: source.clone(),
+                    env: env.clone(), is_async: false, is_arrow: false, is_gen: false, uses_arguments: fn_uses_arguments(params, body), bound_super: bs.clone(), source: source.clone(),
                     own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
                 }));
             }
             ObjProp::Setter(k, params, body, source) => {
                 o.borrow_mut().setters.insert(k.clone(), Rc::new(JsFunc::User {
                     name: format!("set {k}"), is_named_expr: false, params: Rc::clone(params), body: Rc::clone(body),
-                    env: env.clone(), is_async: false, is_arrow: false, is_gen: false, bound_super: bs.clone(), source: source.clone(),
+                    env: env.clone(), is_async: false, is_arrow: false, is_gen: false, uses_arguments: fn_uses_arguments(params, body), bound_super: bs.clone(), source: source.clone(),
                     own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
                 }));
             }
@@ -35158,7 +36063,7 @@ fn eval_expr_obj(ctx: &mut JsCtx, env: &EnvRef, props: &[ObjProp], this_val: JsV
                 let k = eval_expr(ctx, env, ke, this_val.clone(), bs.clone())?.to_str_val();
                 o.borrow_mut().getters.insert(k.clone(), Rc::new(JsFunc::User {
                     name: format!("get {k}"), is_named_expr: false, params: Rc::clone(params), body: Rc::clone(body),
-                    env: env.clone(), is_async: false, is_arrow: false, is_gen: false, bound_super: bs.clone(), source: source.clone(),
+                    env: env.clone(), is_async: false, is_arrow: false, is_gen: false, uses_arguments: fn_uses_arguments(params, body), bound_super: bs.clone(), source: source.clone(),
                     own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
                 }));
             }
@@ -35166,7 +36071,7 @@ fn eval_expr_obj(ctx: &mut JsCtx, env: &EnvRef, props: &[ObjProp], this_val: JsV
                 let k = eval_expr(ctx, env, ke, this_val.clone(), bs.clone())?.to_str_val();
                 o.borrow_mut().setters.insert(k.clone(), Rc::new(JsFunc::User {
                     name: format!("set {k}"), is_named_expr: false, params: Rc::clone(params), body: Rc::clone(body),
-                    env: env.clone(), is_async: false, is_arrow: false, is_gen: false, bound_super: bs.clone(), source: source.clone(),
+                    env: env.clone(), is_async: false, is_arrow: false, is_gen: false, uses_arguments: fn_uses_arguments(params, body), bound_super: bs.clone(), source: source.clone(),
                     own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
                 }));
             }
@@ -35188,7 +36093,7 @@ fn apply_compound_assign(ctx: &JsCtx, op: &str, cur: &JsVal, rv: &JsVal) -> Resu
         "^=" => numeric_bin(ctx, "^", cur, rv),
         "<<=" => numeric_bin(ctx, "<<", cur, rv),
         ">>=" => numeric_bin(ctx, ">>", cur, rv),
-        ">>>=" => Ok(JsVal::Num(((cur.to_num() as u32) >> (rv.to_num() as u32 & 31)) as f64)),
+        ">>>=" => Ok(JsVal::Num((to_u32_wrap(cur.to_num()) >> (to_u32_wrap(rv.to_num()) & 31)) as f64)),
         _ => Ok(rv.clone()),
     }
 }
@@ -35397,7 +36302,7 @@ fn eval_expr_binary(ctx: &mut JsCtx, env: &EnvRef, op: &str, l: &Expr, r: &Expr,
         lv = match bop {
             "+" => add_vals(ctx, &lv, &rv)?,
             "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>" => numeric_bin(ctx, bop, &lv, &rv)?,
-            ">>>" => JsVal::Num(((lv.to_num() as u32) >> (rv.to_num() as u32 & 31)) as f64),
+            ">>>" => JsVal::Num((to_u32_wrap(lv.to_num()) >> (to_u32_wrap(rv.to_num()) & 31)) as f64),
             "===" => JsVal::Bool(strict_eq(&lv, &rv)),
             "!==" => JsVal::Bool(!strict_eq(&lv, &rv)),
             "==" => JsVal::Bool(loose_eq(&lv, &rv)),
@@ -35471,7 +36376,7 @@ fn eval_expr_misc(ctx: &mut JsCtx, env: &EnvRef, expr: &Expr, this_val: JsVal, b
         }
         Expr::Fn { name, params, body, is_async, is_arrow, is_gen, source } => Ok(JsVal::Func(Rc::new(JsFunc::User {
             name: name.clone().unwrap_or_default(), is_named_expr: name.is_some(), params: Rc::clone(params), body: Rc::clone(body), env: env.clone(),
-            is_async: *is_async, is_arrow: *is_arrow, is_gen: *is_gen, bound_super: bs, source: source.clone(),
+            is_async: *is_async, is_arrow: *is_arrow, is_gen: *is_gen, uses_arguments: if *is_arrow { false } else { fn_uses_arguments(params, body) }, bound_super: bs, source: source.clone(),
             own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
         }))),
         Expr::Class { name, super_expr, members } => {
@@ -37210,7 +38115,14 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
         return Ok(JsVal::Node(frag_id));
     }
     if tag_lower.as_deref() == Some("script") && prop == "text" {
-        return Ok(JsVal::Str(doc.borrow().text_content(id)));
+        let txt = doc.borrow().text_content(id);
+        return Ok(JsVal::Str(txt));
+    }
+    if matches!(tag_lower.as_deref(), Some("a" | "area"))
+        && matches!(prop, "pathname" | "hostname" | "host" | "protocol" | "port" | "search" | "hash" | "origin")
+    {
+        let v = anchor_url_prop(&ctx.page_url, &doc.borrow(), id, prop);
+        return Ok(JsVal::Str(v));
     }
     if tag_lower.as_deref() == Some("slot") {
         match prop {
@@ -37620,6 +38532,7 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
             Ok(JsVal::Promise(p))
         }),
         "getBoundingClientRect" => nf(move |c, _, _| {
+            ensure_fresh_layout_ctx(c);
             let (x, y, w, h) = c.layout_bridge.as_ref().map(|b_rc| {
                 let b = b_rc.borrow();
                 if let Some(&(sx, sy, sw, sh)) = b.screen_rects.get(&id) {
@@ -37631,22 +38544,27 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
             Ok(make_dom_rect(&c.protos.object_proto, x, y, w, h))
         }),
         "offsetWidth" | "clientWidth" => {
+            ensure_fresh_layout_ctx(ctx);
             let w = ctx.layout_bridge.as_ref().and_then(|b| b.borrow().node_rects.get(&id).map(|r| r.w.round() as f64)).unwrap_or(0.0);
             JsVal::Num(w)
         }
         "offsetHeight" | "clientHeight" => {
+            ensure_fresh_layout_ctx(ctx);
             let h = ctx.layout_bridge.as_ref().and_then(|b| b.borrow().node_rects.get(&id).map(|r| r.h.round() as f64)).unwrap_or(0.0);
             JsVal::Num(h)
         }
         "offsetLeft" => {
+            ensure_fresh_layout_ctx(ctx);
             let x = ctx.layout_bridge.as_ref().and_then(|b| b.borrow().node_rects.get(&id).map(|r| r.x.round() as f64)).unwrap_or(0.0);
             JsVal::Num(x)
         }
         "offsetTop" => {
+            ensure_fresh_layout_ctx(ctx);
             let y = ctx.layout_bridge.as_ref().and_then(|b| b.borrow().node_rects.get(&id).map(|r| r.y.round() as f64)).unwrap_or(0.0);
             JsVal::Num(y)
         }
         "scrollWidth" => {
+            ensure_fresh_layout_ctx(ctx);
             let w = ctx.layout_bridge.as_ref().map(|b| {
                 let br = b.borrow();
                 br.node_rects.get(&id).map_or(br.total_w as f64, |r| r.w.round() as f64)
@@ -37654,6 +38572,7 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
             JsVal::Num(w)
         }
         "scrollHeight" => {
+            ensure_fresh_layout_ctx(ctx);
             let h = ctx.layout_bridge.as_ref().map(|b| {
                 let br = b.borrow();
                 br.node_rects.get(&id).map_or(br.total_h as f64, |r| r.h.round() as f64)
@@ -38073,6 +38992,53 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
                 }
             }
             Ok(JsVal::Undef)
+        }),
+        "getAttributeNS" => nf(move |c, _, a| {
+            let ns = ns_attr_opt(a.first());
+            let loc = a.get(1).map(JsVal::to_str_val).unwrap_or_default();
+            let v = c.doc.as_ref()
+                .and_then(|d| {
+                    let db = d.borrow();
+                    ns_attr_lookup_key(&db, id, ns.as_deref(), &loc)
+                        .and_then(|k| db.get_attr(id, &k).map(|s| JsVal::Str(s.into())))
+                })
+                .unwrap_or(JsVal::Null);
+            Ok(v)
+        }),
+        "setAttributeNS" => nf(move |c, _, a| {
+            if let (Some(qn), Some(v)) = (a.get(1), a.get(2)) {
+                let ns = ns_attr_opt(a.first());
+                let key = ns_attr_storage_name(ns.as_deref(), &qn.to_str_val());
+                let vs = v.to_str_val();
+                let old = c.doc.as_ref().and_then(|d| d.borrow().get_attr(id, &key).map(String::from));
+                if let Some(d) = &c.doc { d.borrow_mut().set_attr(id, &key, &vs); }
+                notify_custom_elem_attr_changed(c, id, &key, old, Some(vs));
+            }
+            Ok(JsVal::Undef)
+        }),
+        "removeAttributeNS" => nf(move |c, _, a| {
+            if let Some(loc_v) = a.get(1) {
+                let ns = ns_attr_opt(a.first());
+                let loc = loc_v.to_str_val();
+                let found = c.doc.as_ref().and_then(|d| {
+                    let db = d.borrow();
+                    ns_attr_lookup_key(&db, id, ns.as_deref(), &loc)
+                        .map(|k| (db.get_attr(id, &k).map(String::from), k))
+                });
+                if let Some((old, key)) = found {
+                    if let Some(d) = &c.doc { d.borrow_mut().remove_attr(id, &key); }
+                    if old.is_some() {
+                        notify_custom_elem_attr_changed(c, id, &key, old, None);
+                    }
+                }
+            }
+            Ok(JsVal::Undef)
+        }),
+        "hasAttributeNS" => nf(move |c, _, a| {
+            let ns = ns_attr_opt(a.first());
+            let loc = a.get(1).map(JsVal::to_str_val).unwrap_or_default();
+            let has = c.doc.as_ref().is_some_and(|d| ns_attr_lookup_key(&d.borrow(), id, ns.as_deref(), &loc).is_some());
+            Ok(JsVal::Bool(has))
         }),
         "appendChild" => nf(move |c, _, a| {
             if let Some(JsVal::Node(ch)) = a.first() {
@@ -45504,5 +46470,266 @@ mod tests {
             ].join("|");
         "#).unwrap();
         assert_eq!(r5.to_str_val(), "true|true|true|true|true|true|true");
+    }
+
+    #[test]
+    fn phase8_ushr_sync_layout_anchor_url_svg_ns_ro_and_lazy_args() {
+        let doc = Rc::new(RefCell::new(html::parse_html(
+            r##"<!doctype html><html><body>
+                <div id="box" data-w="init"></div>
+                <a id="lnk" href="/docs/api?lang=en&v=2#intro">api</a>
+                <a id="lnk2" href="https://other.org/p">other</a>
+                <a id="lnk-empty">empty</a>
+                <svg><use id="u1"></use></svg>
+                <div id="host"><span id="slotted" slot="s1">hi</span></div>
+            </body></html>"##,
+        )));
+        let box_id = doc.borrow().get_element_by_id("box").unwrap();
+        let bridge = Rc::new(RefCell::new(LayoutBridge {
+            vw: 1000.0,
+            vh: 800.0,
+            dpr: 2.0,
+            ..LayoutBridge::default()
+        }));
+        let layout_calls = Rc::new(Cell::new(0usize));
+        {
+            let bridge_c = bridge.clone();
+            let calls_c = layout_calls.clone();
+            bridge.borrow_mut().sync_layout_hook = Some(Rc::new(RefCell::new(move || {
+                calls_c.set(calls_c.get() + 1);
+                bridge_c.borrow_mut().node_rects.insert(
+                    box_id,
+                    crate::web::layout::RectF { x: 10.0, y: 20.0, w: 320.5, h: 140.25 },
+                );
+            })));
+        }
+
+        let mut eng = JsEngine::new(
+            Some(doc.clone()),
+            "https://example.com:8443/app/home",
+            None,
+            None,
+        );
+        eng.set_layout_bridge(bridge.clone());
+
+        // 1. ECMA-262 ToUint32 for >>> and >>>=
+        let r1 = eng.eval(
+            r#"
+            let u = -1;
+            u >>>= 8;
+            [
+                (-1) >>> 8,
+                (-1) >>> 0,
+                u,
+                (-1) >>> 32,
+                NaN >>> 0,
+                Infinity >>> 0
+            ].join("|");
+            "#,
+        ).unwrap();
+        assert_eq!(r1.to_str_val(), "16777215|4294967295|16777215|4294967295|0|0");
+
+        // 2. Forced synchronous layout hook on clientWidth/offsetWidth/getBoundingClientRect
+        let r2 = eng.eval(
+            r#"
+            (() => {
+                const box = document.getElementById("box");
+                box.setAttribute("data-w", "1");
+                const cw1 = box.clientWidth;
+                const ow1 = box.offsetWidth;
+                const rectW = box.getBoundingClientRect().width;
+                return [cw1, ow1, rectW].join("|");
+            })();
+            "#,
+        ).unwrap();
+        assert_eq!(r2.to_str_val(), "321|321|320.5");
+        assert_eq!(layout_calls.get(), 1);
+        let r2b = eng.eval(
+            r#"
+            (() => {
+                const box = document.getElementById("box");
+                box.setAttribute("data-w", "2");
+                return box.offsetHeight;
+            })();
+            "#,
+        ).unwrap();
+        assert_eq!(r2b.to_num(), 140.0);
+        assert_eq!(layout_calls.get(), 2);
+
+        // 3. Custom Element un-upgraded attributeChangedCallback guard, HTMLAnchorElement URL getters, SVG *AttributeNS, live Attr.value
+        let r3 = eng.eval(
+            r##"
+            (() => {
+                const ceLog = [];
+                const rawCe = document.createElement("p8-ce");
+                class P8Ce extends HTMLElement {
+                    static get observedAttributes() { return ["data-x"]; }
+                    attributeChangedCallback(n, o, v) { ceLog.push(n + ":" + o + ":" + v); }
+                }
+                customElements.define("p8-ce", P8Ce);
+                rawCe.setAttribute("data-x", "pre");
+                const preCount = ceLog.length;
+                document.body.appendChild(rawCe);
+                rawCe.setAttribute("data-x", "post");
+
+                const lnk = document.getElementById("lnk");
+                const lnk2 = document.getElementById("lnk2");
+                const lnkEmpty = document.getElementById("lnk-empty");
+
+                const u1 = document.getElementById("u1");
+                const xlinkNs = "http://www.w3.org/1999/xlink";
+                u1.setAttributeNS(xlinkNs, "xlink:href", "#star");
+                const nsHas1 = u1.hasAttributeNS(xlinkNs, "href");
+                const nsGet1 = u1.getAttributeNS(xlinkNs, "href");
+                const rawGet1 = u1.getAttribute("xlink:href");
+                u1.removeAttributeNS(xlinkNs, "href");
+                const nsHas2 = u1.hasAttributeNS(xlinkNs, "href");
+                const nsGet2 = u1.getAttributeNS(xlinkNs, "href");
+
+                const box = document.getElementById("box");
+                const attr = box.attributes.getNamedItem("data-w");
+                attr.value = "live-val";
+                const afterAttrSet = box.getAttribute("data-w") + ":" + attr.nodeValue;
+                box.setAttribute("data-w", "dom-val");
+                const afterDomSet = attr.value;
+
+                return [
+                    preCount, ceLog.join(","),
+                    lnk.pathname, lnk.hostname, lnk.host, lnk.protocol, lnk.port, lnk.search, lnk.hash, lnk.origin,
+                    lnk2.port, lnk2.origin, lnkEmpty.pathname,
+                    nsHas1, nsGet1, rawGet1, nsHas2, String(nsGet2),
+                    afterAttrSet, afterDomSet
+                ].join("|");
+            })();
+            "##,
+        ).unwrap();
+        assert_eq!(
+            r3.to_str_val(),
+            "0|data-x:null:pre,data-x:pre:post|/docs/api|example.com|example.com:8443|https:|8443|?lang=en&v=2|#intro|https://example.com:8443||https://other.org||true|#star|#star|false|null|live-val:live-val|dom-val"
+        );
+
+        // 4. ResizeObserverEntry box sizes + IntersectionObserver options + display:none + has_pending_observers
+        eng.eval(
+            r#"
+            (() => {
+                window.__roLog = [];
+                window.__ioLog = [];
+                const box = document.getElementById("box");
+                const ro = new ResizeObserver((ents) => {
+                    for (const e of ents) {
+                        window.__roLog.push(
+                            e.borderBoxSize[0].inlineSize + "x" + e.borderBoxSize[0].blockSize
+                            + "/" + e.contentBoxSize[0].inlineSize
+                            + "/" + e.devicePixelContentBoxSize[0].inlineSize
+                        );
+                    }
+                });
+                const io = new IntersectionObserver((ents) => {
+                    for (const e of ents) {
+                        window.__ioLog.push(e.isIntersecting + ":" + Math.round(e.intersectionRatio * 100));
+                    }
+                }, { rootMargin: "50px", threshold: [0, 0.5, 1] });
+                ro.observe(box);
+                io.observe(box);
+                window.__ioMeta = io.rootMargin + "|" + io.thresholds.join(",");
+            })();
+            "#,
+        ).unwrap();
+        assert!(eng.has_pending_observers());
+        eng.flush_observers();
+        assert!(!eng.has_pending_observers());
+        bridge.borrow_mut().node_rects.remove(&box_id);
+        eng.flush_observers();
+        let r4 = eng.eval("window.__ioMeta + '|' + window.__roLog.join(';') + '|' + window.__ioLog.join(';')").unwrap();
+        assert_eq!(
+            r4.to_str_val(),
+            "50px 50px 50px 50px|0,0.5,1|320.5x140.25/320.5/641;0x0/0/0|true:100;false:0"
+        );
+
+        // 5. MutationObserver.takeRecords() with shared_mutation_pump == true
+        eng.set_shared_mutation_pump(true);
+        let r5 = eng.eval(
+            r#"
+            (() => {
+                const box = document.getElementById("box");
+                const mo = new MutationObserver(() => {});
+                mo.observe(box, { attributes: true });
+                box.setAttribute("data-m", "42");
+                const taken = mo.takeRecords();
+                return taken.length + ":" + (taken[0] ? taken[0].attributeName : "");
+            })();
+            "#,
+        ).unwrap();
+        assert_eq!(r5.to_str_val(), "1:data-m");
+
+        // 6. Shadow DOM <slot> event propagation, detached non-window bubbling, Event constants
+        let r6 = eng.eval(
+            r##"
+            (() => {
+                const host = document.getElementById("host");
+                const slotted = document.getElementById("slotted");
+                const sr = host.attachShadow({ mode: "open" });
+                sr.innerHTML = '<div id="sw"><slot name="s1"></slot></div>';
+                const sw = sr.querySelector("#sw");
+                const slot = sr.querySelector("slot");
+                const path = [];
+                slot.addEventListener("slot-ping", () => path.push("slot"));
+                sw.addEventListener("slot-ping", () => path.push("sw"));
+                host.addEventListener("slot-ping", () => path.push("host"));
+                window.addEventListener("slot-ping", () => path.push("win"));
+                slotted.dispatchEvent(new Event("slot-ping", { bubbles: true, composed: true }));
+
+                let detHitWin = false;
+                window.addEventListener("det-ev", () => { detHitWin = true; });
+                const det = document.createElement("div");
+                det.dispatchEvent(new Event("det-ev", { bubbles: true }));
+
+                return [
+                    Event.NONE, Event.CAPTURING_PHASE, Event.AT_TARGET, Event.BUBBLING_PHASE,
+                    path.join(">"),
+                    detHitWin
+                ].join("|");
+            })();
+            "##,
+        ).unwrap();
+        assert_eq!(r6.to_str_val(), "0|1|2|3|slot>sw>host>win|false");
+
+        // 7. Lazy arguments (used directly, via nested arrow, async, and skipped when unused) + UTF-8 byte-cursor lexer
+        let r7 = eng.eval(
+            r#"
+            function fastAdd(a, b) { return a + b; }
+            function sumArgs() { return arguments.length + arguments[0] + arguments[1]; }
+            function outerArrow() { return () => arguments[0]; }
+            function nestedNonArrow() {
+                function inner() { return arguments[0]; }
+                return inner(9);
+            }
+            let asyncRes = "";
+            async function asyncWithArgs() { return arguments[0] + arguments[1]; }
+            async function asyncNoArgs(x) { return x * 2; }
+            asyncWithArgs(4, 5).then(v => { asyncRes += v + ":"; });
+            asyncNoArgs(6).then(v => { asyncRes += v; });
+            const utf8 = `café-${1 + 2}-\uD83D\uDE00`;
+            [fastAdd(3, 4), sumArgs(10, 20), outerArrow(77)(), nestedNonArrow(), utf8].join("|");
+            "#,
+        ).unwrap();
+        assert_eq!(r7.to_str_val(), "7|32|77|9|café-3-😀");
+        assert_eq!(eng.eval("asyncRes").unwrap().to_str_val(), "9:12");
+
+        let check_uses_args = |name: &str| -> bool {
+            match eng.global.borrow().get(name) {
+                Some(JsVal::Func(f)) => match f.as_ref() {
+                    JsFunc::User { uses_arguments, .. } => *uses_arguments,
+                    _ => panic!("expected user fn {name}"),
+                },
+                _ => panic!("missing fn {name}"),
+            }
+        };
+        assert!(!check_uses_args("fastAdd"));
+        assert!(check_uses_args("sumArgs"));
+        assert!(check_uses_args("outerArrow"));
+        assert!(!check_uses_args("nestedNonArrow"));
+        assert!(check_uses_args("asyncWithArgs"));
+        assert!(!check_uses_args("asyncNoArgs"));
     }
 }

@@ -157,7 +157,15 @@ impl Image {
     #[allow(dead_code)]
     pub fn pbgra_data(&self) -> Option<Arc<PbgraImage>> {
         self.pbgra
-            .get_or_init(|| extract_pbgra_from_gp(self.id, self.gp.get()))
+            .get_or_init(|| {
+                let raw = self.gp.get();
+                let extracted = extract_pbgra_from_gp(self.id, raw);
+                if extracted.is_some() && !raw.is_null() {
+                    self.gp.set(null_mut());
+                    unsafe { GdipDisposeImage(raw as _) };
+                }
+                extracted
+            })
             .clone()
     }
     #[allow(dead_code)]
@@ -1278,5 +1286,40 @@ mod tests {
         assert_eq!(extracted.pixels, expected_png_pbgra);
         let extracted_again = png_img.pbgra_data().expect("cached pbgra");
         assert!(Arc::ptr_eq(&extracted, &extracted_again));
+    }
+
+    #[test]
+    fn phase8_pbgra_extraction_disposes_duplicate_gp_bitmap() {
+        startup();
+        let rgba = [
+            0xFF, 0x33, 0x00, 0xFF, 0x10, 0x80, 0xC0, 0xFF,
+            0x40, 0x50, 0x60, 0xFF, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let png = make_rgba_png(2, 2, &rgba);
+        let img = Image::from_bytes(&png).expect("png from_bytes");
+        assert!(!img.gp.get().is_null(), "from_bytes should initially hold a GpBitmap");
+
+        let data = img.pbgra_data().expect("pbgra_data extraction");
+        assert!(
+            img.gp.get().is_null(),
+            "pbgra_data() must dispose redundant GpBitmap after successful extraction"
+        );
+        assert_eq!(img.size(), (2, 2));
+        assert!(img.gp.get().is_null(), "size() must read cached pbgra without recreating gp");
+
+        let recreated = img.gp_bitmap();
+        assert!(!recreated.is_null(), "gp_bitmap() must lazily recreate GpBitmap from pbgra");
+        assert_eq!(img.gp.get(), recreated);
+        assert_eq!(img.gp_bitmap(), recreated);
+
+        let mut px0 = 0u32;
+        unsafe { GdipBitmapGetPixel(recreated, 0, 0, &mut px0) };
+        assert_eq!(px0, 0xFFFF_3300, "recreated GpBitmap pixel (0,0) mismatch");
+        let mut px3 = 0u32;
+        unsafe { GdipBitmapGetPixel(recreated, 1, 1, &mut px3) };
+        assert_eq!(px3, 0x0000_0000, "recreated GpBitmap transparent pixel (1,1) mismatch");
+
+        let again = img.pbgra_data().expect("cached pbgra_data");
+        assert!(Arc::ptr_eq(&data, &again));
     }
 }

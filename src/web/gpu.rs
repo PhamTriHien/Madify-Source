@@ -57,11 +57,11 @@ use windows::Win32::System::Com::STREAM_SEEK_SET;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
 const IMAGE_CACHE_MAX_ENTRIES: usize = 256;
-const IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const IMAGE_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
 const PBGRA_CACHE_MAX_ENTRIES: usize = 128;
-const PBGRA_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const PBGRA_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024;
 const SVG_CACHE_MAX_ENTRIES: usize = 256;
-const SVG_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const SVG_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TEXT_FORMATS: usize = 256;
 const MAX_SVG_DIM: u32 = 2048;
 const MAX_OFFSCREEN_DIM: u32 = 8192;
@@ -342,6 +342,270 @@ fn normalize_svg_xml(xml: &str, target_w: u32, target_h: u32) -> String {
     out
 }
 
+fn is_unsupported_svg_css_decl(decl: &str) -> bool {
+    let trimmed = decl.trim();
+    if trimmed.is_empty() || trimmed.starts_with("--") {
+        return true;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    low.contains("var(")
+        || low.contains("rgba(")
+        || low.contains("calc(")
+        || low.contains("color-mix(")
+}
+
+fn sanitize_inline_style_attr(val: &str) -> Option<String> {
+    let mut kept = Vec::new();
+    let mut removed_any = false;
+    for decl in val.split(';') {
+        let trimmed = decl.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_unsupported_svg_css_decl(trimmed) {
+            removed_any = true;
+        } else {
+            kept.push(trimmed);
+        }
+    }
+    removed_any.then(|| kept.join(";"))
+}
+
+fn sanitize_svg_open_tag(tag: &str) -> String {
+    let inner_end = if tag.ends_with("/>") {
+        tag.len() - 2
+    } else {
+        tag.len() - 1
+    };
+    let close_delim = &tag[inner_end..];
+    let bytes = tag.as_bytes();
+    let mut pos = 1;
+    while pos < inner_end && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'/' {
+        pos += 1;
+    }
+    let mut out = String::with_capacity(tag.len());
+    let mut cursor = 0;
+
+    while pos < inner_end {
+        let ws_start = pos;
+        while pos < inner_end && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= inner_end {
+            break;
+        }
+        let name_start = pos;
+        while pos < inner_end
+            && !bytes[pos].is_ascii_whitespace()
+            && bytes[pos] != b'='
+            && bytes[pos] != b'/'
+        {
+            pos += 1;
+        }
+        if pos == name_start {
+            pos += 1;
+            continue;
+        }
+        let name = &tag[name_start..pos];
+        while pos < inner_end && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let attr_val = if pos < inner_end && bytes[pos] == b'=' {
+            pos += 1;
+            while pos < inner_end && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < inner_end && (bytes[pos] == b'"' || bytes[pos] == b'\'') {
+                let q = bytes[pos];
+                pos += 1;
+                let v_start = pos;
+                while pos < inner_end && bytes[pos] != q {
+                    pos += 1;
+                }
+                let v = &tag[v_start..pos];
+                if pos < inner_end {
+                    pos += 1;
+                }
+                Some((v, Some(q as char)))
+            } else {
+                let v_start = pos;
+                while pos < inner_end && !bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                Some((&tag[v_start..pos], None))
+            }
+        } else {
+            None
+        };
+
+        if name.eq_ignore_ascii_case("style") {
+            if let Some((raw_val, quote)) = attr_val {
+                if let Some(cleaned) = sanitize_inline_style_attr(raw_val) {
+                    out.push_str(&tag[cursor..ws_start]);
+                    if !cleaned.is_empty() {
+                        if ws_start < name_start {
+                            out.push_str(&tag[ws_start..name_start]);
+                        } else {
+                            out.push(' ');
+                        }
+                        let q = quote.unwrap_or('"');
+                        out.push_str(name);
+                        out.push('=');
+                        out.push(q);
+                        out.push_str(&cleaned);
+                        out.push(q);
+                    }
+                    cursor = pos;
+                }
+            }
+        }
+    }
+
+    out.push_str(&tag[cursor..inner_end]);
+    out.push_str(close_delim);
+    out
+}
+
+fn sanitize_svg_for_d2d(xml: &str) -> String {
+    let bytes = xml.as_bytes();
+    let mut out = String::with_capacity(xml.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            let next_lt = bytes[i..]
+                .iter()
+                .position(|&b| b == b'<')
+                .map_or(bytes.len(), |off| i + off);
+            out.push_str(&xml[i..next_lt]);
+            i = next_lt;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            let end = xml[i + 4..]
+                .find("-->")
+                .map_or(bytes.len(), |off| i + 4 + off + 3);
+            out.push_str(&xml[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            let end = xml[i + 9..]
+                .find("]]>")
+                .map_or(bytes.len(), |off| i + 9 + off + 3);
+            out.push_str(&xml[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<?") {
+            let end = xml[i + 2..]
+                .find("?>")
+                .map_or(bytes.len(), |off| i + 2 + off + 2);
+            out.push_str(&xml[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!") {
+            let mut j = i + 2;
+            let mut quote: Option<u8> = None;
+            let mut bracket_depth = 0usize;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else {
+                    match b {
+                        b'"' | b'\'' => quote = Some(b),
+                        b'[' => bracket_depth += 1,
+                        b']' if bracket_depth > 0 => bracket_depth -= 1,
+                        b'>' if bracket_depth == 0 => {
+                            j += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+            out.push_str(&xml[i..j]);
+            i = j;
+            continue;
+        }
+        if bytes[i..].starts_with(b"</") {
+            let end = bytes[i + 2..]
+                .iter()
+                .position(|&b| b == b'>')
+                .map_or(bytes.len(), |off| i + 2 + off + 1);
+            out.push_str(&xml[i..end]);
+            i = end;
+            continue;
+        }
+
+        let mut j = i + 1;
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                j += 1;
+                break;
+            }
+            j += 1;
+        }
+        let tag = &xml[i..j];
+        if !tag.ends_with('>') {
+            out.push_str(tag);
+            i = j;
+            continue;
+        }
+
+        let is_style_tag = bytes.len() >= i + 6
+            && bytes[i + 1..i + 6].eq_ignore_ascii_case(b"style")
+            && matches!(
+                bytes.get(i + 6).copied(),
+                Some(b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>')
+            );
+        if is_style_tag {
+            if tag.ends_with("/>") {
+                i = j;
+                continue;
+            }
+            let mut k = j;
+            let mut found_end = None;
+            while k + 7 < bytes.len() {
+                if bytes[k] == b'<'
+                    && bytes[k + 1] == b'/'
+                    && bytes[k + 2..k + 7].eq_ignore_ascii_case(b"style")
+                {
+                    let mut m = k + 7;
+                    while m < bytes.len() && bytes[m].is_ascii_whitespace() {
+                        m += 1;
+                    }
+                    if m < bytes.len() && bytes[m] == b'>' {
+                        found_end = Some(m + 1);
+                        break;
+                    }
+                }
+                k += 1;
+            }
+            i = found_end.unwrap_or(bytes.len());
+            continue;
+        }
+
+        out.push_str(&sanitize_svg_open_tag(tag));
+        i = j;
+    }
+
+    out
+}
+
 fn map_generic_family(raw: &str) -> Option<&str> {
     let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'');
     if trimmed.is_empty() {
@@ -386,10 +650,6 @@ impl<K: Eq + Hash + Clone, V> BoundedGpuMap<K, V> {
 
     fn get(&self, key: &K) -> Option<&V> {
         self.entries.get(key).map(|(v, _)| v)
-    }
-
-    fn contains_key(&self, key: &K) -> bool {
-        self.entries.contains_key(key)
     }
 
     fn insert(&mut self, key: K, val: V, bytes: usize) {
@@ -446,6 +706,7 @@ struct SharedGpuContext {
     image_bitmaps: BoundedGpuMap<u64, ID2D1Bitmap1>,
     pbgra_bitmaps: BoundedGpuMap<u64, ID2D1Bitmap1>,
     svg_bitmaps: BoundedGpuMap<(u64, u32, u32), ID2D1Bitmap1>,
+    frame_svgs: HashMap<(u64, u32, u32), ID2D1Bitmap1>,
     text_formats: HashMap<FormatKey, IDWriteTextFormat>,
     solid_brush: ID2D1SolidColorBrush,
     dc5: Option<ID2D1DeviceContext5>,
@@ -481,6 +742,7 @@ impl Drop for SharedGpuContext {
         self.kept_font_blobs.clear();
         self.image_bitmaps.clear();
         self.pbgra_bitmaps.clear();
+        self.frame_svgs.clear();
         self.svg_bitmaps.clear();
         unsafe {
             self.dc.SetTarget(None::<&ID2D1Image>);
@@ -579,6 +841,7 @@ impl SharedGpuContext {
             image_bitmaps: BoundedGpuMap::new(IMAGE_CACHE_MAX_ENTRIES, IMAGE_CACHE_MAX_BYTES),
             pbgra_bitmaps: BoundedGpuMap::new(PBGRA_CACHE_MAX_ENTRIES, PBGRA_CACHE_MAX_BYTES),
             svg_bitmaps: BoundedGpuMap::new(SVG_CACHE_MAX_ENTRIES, SVG_CACHE_MAX_BYTES),
+            frame_svgs: HashMap::new(),
             text_formats: HashMap::new(),
             solid_brush,
             dc5,
@@ -759,7 +1022,12 @@ impl SharedGpuContext {
     }
 
     fn pre_rasterize_svgs(&mut self, list: &DisplayList) -> Result<(), HRESULT> {
-        self.pre_rasterize_cmds(&list.cmds, 0)
+        self.frame_svgs.clear();
+        let res = self.pre_rasterize_cmds(&list.cmds, 0);
+        if res.is_err() {
+            self.frame_svgs.clear();
+        }
+        res
     }
 
     fn pre_rasterize_cmds(&mut self, cmds: &[DisplayCmd], depth: u32) -> Result<(), HRESULT> {
@@ -780,7 +1048,11 @@ impl SharedGpuContext {
                     }
                     let (rw, rh) = svg_raster_size(*w, *h);
                     let cache_key = (*key, rw, rh);
-                    if self.svg_bitmaps.contains_key(&cache_key) {
+                    if self.frame_svgs.contains_key(&cache_key) {
+                        continue;
+                    }
+                    if let Some(bmp) = self.svg_bitmaps.get(&cache_key).cloned() {
+                        self.frame_svgs.insert(cache_key, bmp);
                         continue;
                     }
                     self.rasterize_svg_to_gpu_bitmap(cache_key, xml, rw, rh)?;
@@ -805,20 +1077,39 @@ impl SharedGpuContext {
             return Ok(());
         };
         let normalized = normalize_svg_xml(xml, rw, rh);
+        let viewport = D2D_SIZE_F {
+            width: rw as f32,
+            height: rh as f32,
+        };
         let Some(stream) = (unsafe { SHCreateMemStream(Some(normalized.as_bytes())) }) else {
             return Ok(());
         };
         let _ = unsafe { stream.Seek(0, STREAM_SEEK_SET, None) };
-        let Ok(svg_doc) = (unsafe {
-            dc5.CreateSvgDocument(
-                &stream,
-                D2D_SIZE_F {
-                    width: rw as f32,
-                    height: rh as f32,
-                },
-            )
-        }) else {
-            return Ok(());
+        let svg_doc = match unsafe { dc5.CreateSvgDocument(&stream, viewport) } {
+            Ok(doc) => doc,
+            Err(e) => {
+                if is_device_lost(e.code()) {
+                    return Err(e.code());
+                }
+                let sanitized = sanitize_svg_for_d2d(&normalized);
+                if sanitized == normalized {
+                    return Ok(());
+                }
+                let Some(retry_stream) = (unsafe { SHCreateMemStream(Some(sanitized.as_bytes())) })
+                else {
+                    return Ok(());
+                };
+                let _ = unsafe { retry_stream.Seek(0, STREAM_SEEK_SET, None) };
+                match unsafe { dc5.CreateSvgDocument(&retry_stream, viewport) } {
+                    Ok(doc) => doc,
+                    Err(e2) => {
+                        if is_device_lost(e2.code()) {
+                            return Err(e2.code());
+                        }
+                        return Ok(());
+                    }
+                }
+            }
         };
 
         let props = D2D1_BITMAP_PROPERTIES1 {
@@ -874,6 +1165,7 @@ impl SharedGpuContext {
             return Ok(());
         }
         let bytes = (rw as usize).saturating_mul(rh as usize).saturating_mul(4);
+        self.frame_svgs.insert(cache_key, bmp.clone());
         self.svg_bitmaps.insert(cache_key, bmp, bytes);
         Ok(())
     }
@@ -1478,7 +1770,13 @@ impl SharedGpuContext {
                         continue;
                     }
                     let (rw, rh) = svg_raster_size(*w, *h);
-                    let Some(bmp) = self.svg_bitmaps.get(&(*key, rw, rh)).cloned() else {
+                    let cache_key = (*key, rw, rh);
+                    let Some(bmp) = self
+                        .svg_bitmaps
+                        .get(&cache_key)
+                        .or_else(|| self.frame_svgs.get(&cache_key))
+                        .cloned()
+                    else {
                         continue;
                     };
                     let dst = rect_f(*x, *y, *w, *h);
@@ -2049,6 +2347,7 @@ impl GpuSurface {
                 }
 
                 let Some(target) = res.target_bitmap.as_ref() else {
+                    ctx.frame_svgs.clear();
                     return PresentOutcome::Failed;
                 };
                 unsafe {
@@ -2063,6 +2362,7 @@ impl GpuSurface {
                 ctx.execute_commands(&list.cmds, 0, IDENTITY_MAT);
                 let end_res = unsafe { ctx.dc.EndDraw(None, None) };
                 unsafe { ctx.dc.SetTarget(None::<&ID2D1Image>) };
+                ctx.frame_svgs.clear();
 
                 if let Err(e) = end_res {
                     return if is_device_lost(e.code()) {
@@ -2164,6 +2464,7 @@ pub fn render_display_list_to_pbgra(
             let target = match unsafe { ctx.dc.CreateBitmap(size, None, 0, &target_props) } {
                 Ok(b) => b,
                 Err(e) => {
+                    ctx.frame_svgs.clear();
                     return if is_device_lost(e.code()) {
                         OffscreenOutcome::DeviceLost
                     } else {
@@ -2174,6 +2475,7 @@ pub fn render_display_list_to_pbgra(
             let staging = match unsafe { ctx.dc.CreateBitmap(size, None, 0, &cpu_props) } {
                 Ok(b) => b,
                 Err(e) => {
+                    ctx.frame_svgs.clear();
                     return if is_device_lost(e.code()) {
                         OffscreenOutcome::DeviceLost
                     } else {
@@ -2194,6 +2496,7 @@ pub fn render_display_list_to_pbgra(
             ctx.execute_commands(&list.cmds, 0, IDENTITY_MAT);
             let end_res = unsafe { ctx.dc.EndDraw(None, None) };
             unsafe { ctx.dc.SetTarget(None::<&ID2D1Image>) };
+            ctx.frame_svgs.clear();
 
             if let Err(e) = end_res {
                 return if is_device_lost(e.code()) {
@@ -2692,5 +2995,88 @@ mod tests {
         drop(dev2);
         drop(dev);
         shutdown_gpu_tls();
+    }
+
+    #[test]
+    fn phase8_svg_frame_retention_and_css_sanitizer() {
+        assert_eq!(IMAGE_CACHE_MAX_BYTES, 24 * 1024 * 1024);
+        assert_eq!(PBGRA_CACHE_MAX_BYTES, 12 * 1024 * 1024);
+        assert_eq!(SVG_CACHE_MAX_BYTES, 16 * 1024 * 1024);
+
+        let dirty = concat!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" style="color: var(--fg)">"##,
+            r##"<style type="text/css">.a { fill: var(--accent); }</style>"##,
+            r##"<path font-style="italic" style="fill: #00ff00; stroke: rgba(0, 0, 0, 0.5); stroke-width: calc(1px + 1px); background: color-mix(in srgb, red, blue)" d="M0 0h24v24H0z"/>"##,
+            r##"</svg>"##,
+        );
+        let cleaned = sanitize_svg_for_d2d(dirty);
+        assert!(!cleaned.contains("<style"), "style block must be stripped: {cleaned}");
+        assert!(!cleaned.contains("var("), "var() must be stripped: {cleaned}");
+        assert!(!cleaned.contains("rgba("), "rgba() must be stripped: {cleaned}");
+        assert!(!cleaned.contains("calc("), "calc() must be stripped: {cleaned}");
+        assert!(!cleaned.contains("color-mix("), "color-mix() must be stripped: {cleaned}");
+        assert!(
+            cleaned.contains(r#"font-style="italic""#),
+            "font-style attribute must be preserved: {cleaned}"
+        );
+        assert!(
+            cleaned.contains(r##"style="fill: #00ff00""##),
+            "valid SVG 1.1 style declaration must remain: {cleaned}"
+        );
+        assert!(
+            cleaned.contains(r#"d="M0 0h24v24H0z""#),
+            "path geometry must remain: {cleaned}"
+        );
+
+        let red_svg: Arc<str> = Arc::from(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16" fill="#ff0000"/></svg>"##,
+        );
+        let blue_svg: Arc<str> = Arc::from(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16" fill="#0000ff"/></svg>"##,
+        );
+        let mut cmds = Vec::with_capacity(SVG_CACHE_MAX_ENTRIES + 16);
+        cmds.push(DisplayCmd::DrawSvg {
+            key: 900_000,
+            xml: Arc::clone(&red_svg),
+            x: 0.0,
+            y: 0.0,
+            w: 16.0,
+            h: 16.0,
+        });
+        for i in 1..(SVG_CACHE_MAX_ENTRIES + 16) {
+            cmds.push(DisplayCmd::DrawSvg {
+                key: 900_000 + i as u64,
+                xml: Arc::clone(&blue_svg),
+                x: 16.0,
+                y: 0.0,
+                w: 16.0,
+                h: 16.0,
+            });
+        }
+        let list = DisplayList {
+            width: 32,
+            height: 16,
+            clear_color: 0xFF00_0000,
+            cmds,
+        };
+        let (w, h, pixels) =
+            render_display_list_to_pbgra(&list, None).expect("offscreen GPU render >256 SVGs");
+        assert_eq!((w, h), (32, 16));
+        let (b0, g0, r0, a0) = px_bgra(&pixels, w, 8, 8);
+        assert!(
+            r0 >= 240 && g0 <= 15 && b0 <= 15 && a0 >= 240,
+            "first SVG must survive >256 intra-frame SVG eviction, got ({r0},{g0},{b0},{a0})"
+        );
+        let (b1, g1, r1, a1) = px_bgra(&pixels, w, 24, 8);
+        assert!(
+            b1 >= 240 && r1 <= 15 && g1 <= 15 && a1 >= 240,
+            "trailing SVGs must also render, got ({r1},{g1},{b1},{a1})"
+        );
+        let frame_svgs_empty = GPU_CTX.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map_or(true, |ctx| ctx.frame_svgs.is_empty())
+        });
+        assert!(frame_svgs_empty, "frame_svgs must be cleared after EndDraw");
     }
 }

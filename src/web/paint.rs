@@ -1,4 +1,4 @@
-use crate::gfx::Image;
+use crate::gfx::{Image, PbgraImage};
 use crate::web::css::{
     parse_color, BackgroundImage, BgPos, BgRepeat, BgSize, Color, ComputedStyle, GradientStop,
     ObjectFit, Overflow, Position, SizeVal, TextDeco, Visibility,
@@ -14,7 +14,7 @@ use crate::web::layout::{
     text_run_sel_span, BoxKind, FindMatch, LayoutBox, Mat2D, RectF, TextMetrics, TextSel,
 };
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use windows::core::HSTRING;
@@ -32,6 +32,8 @@ const MAX_RASTER_CACHE: usize = 256;
 const MAX_RASTER_CACHE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_FONT_PX: f32 = 256.0;
 const MAX_PAINT_DEPTH: usize = 64;
+const MAX_TINTED_MASK_ENTRIES: usize = 128;
+const MAX_TINTED_MASK_BYTES: usize = 8 * 1024 * 1024;
 
 fn installed_fonts() -> &'static HashSet<String> {
     static SET: OnceLock<HashSet<String>> = OnceLock::new();
@@ -397,9 +399,99 @@ impl<V> BoundedRasterCache<V> {
     }
 }
 
+type TintedMaskKey = (u64, u64, u32, u32, u32);
+
+fn tinted_mask_image_id(src_id: u64, url_hash: u64, tint_argb: u32, w: u32, h: u32) -> u64 {
+    let mut buf = [0u8; 28];
+    buf[0..8].copy_from_slice(&src_id.to_le_bytes());
+    buf[8..16].copy_from_slice(&url_hash.to_le_bytes());
+    buf[16..20].copy_from_slice(&tint_argb.to_le_bytes());
+    buf[20..24].copy_from_slice(&w.to_le_bytes());
+    buf[24..28].copy_from_slice(&h.to_le_bytes());
+    // Bit 63 separates synthetic tinted mask IDs from sequential Image IDs.
+    fnv1a_64(&buf) | (1u64 << 63)
+}
+
+fn tint_pbgra_alpha(src_pixels: &[u8], tint: Color) -> Vec<u8> {
+    let mut out = vec![0u8; src_pixels.len()];
+    let tr = u16::from(tint.r);
+    let tg = u16::from(tint.g);
+    let tb = u16::from(tint.b);
+    let ta = u16::from(tint.a);
+    for (src, dst) in src_pixels.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+        let a = u16::from(src[3]);
+        if a == 0 || ta == 0 {
+            continue;
+        }
+        let out_a = (a * ta + 127) / 255;
+        dst[0] = ((tb * out_a + 127) / 255) as u8;
+        dst[1] = ((tg * out_a + 127) / 255) as u8;
+        dst[2] = ((tr * out_a + 127) / 255) as u8;
+        dst[3] = out_a as u8;
+    }
+    out
+}
+
+#[derive(Default)]
+struct TintedMaskCache {
+    entries: HashMap<TintedMaskKey, (Arc<PbgraImage>, usize)>,
+    order: VecDeque<TintedMaskKey>,
+    total_bytes: usize,
+}
+
+impl TintedMaskCache {
+    fn get_or_tint(&mut self, url: &str, src: &PbgraImage, tint: Color) -> Option<Arc<PbgraImage>> {
+        let expected_len = (src.w as usize)
+            .checked_mul(src.h as usize)?
+            .checked_mul(4)?;
+        if src.w == 0 || src.h == 0 || src.pixels.len() != expected_len {
+            return None;
+        }
+        let url_hash = fnv1a_64(url.as_bytes());
+        let tint_argb = tint.argb();
+        let key = (src.id, url_hash, tint_argb, src.w, src.h);
+        if let Some((cached, _)) = self.entries.get(&key) {
+            return Some(Arc::clone(cached));
+        }
+        let pixels = tint_pbgra_alpha(&src.pixels, tint);
+        let id = tinted_mask_image_id(src.id, url_hash, tint_argb, src.w, src.h);
+        let img = Arc::new(PbgraImage {
+            id,
+            w: src.w,
+            h: src.h,
+            pixels,
+        });
+        let bytes = img.pixels.len();
+        if bytes <= MAX_TINTED_MASK_BYTES {
+            while !self.entries.is_empty()
+                && (self.entries.len() >= MAX_TINTED_MASK_ENTRIES
+                    || self.total_bytes.saturating_add(bytes) > MAX_TINTED_MASK_BYTES)
+            {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                if let Some((_, old_bytes)) = self.entries.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+                }
+            }
+            self.entries.insert(key, (Arc::clone(&img), bytes));
+            self.order.push_back(key);
+            self.total_bytes = self.total_bytes.saturating_add(bytes);
+        }
+        Some(img)
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+}
+
 pub struct FontCache {
     pub webfonts: WebFontRegistry,
     measure_fonts: RefCell<HashMap<(String, u16, u16, bool), HFONT>>,
+    tinted_masks: RefCell<TintedMaskCache>,
     scratch_dc: HDC,
 }
 
@@ -408,6 +500,7 @@ impl Default for FontCache {
         Self {
             webfonts: WebFontRegistry::default(),
             measure_fonts: RefCell::new(HashMap::new()),
+            tinted_masks: RefCell::new(TintedMaskCache::default()),
             scratch_dc: unsafe { CreateCompatibleDC(None) },
         }
     }
@@ -416,6 +509,11 @@ impl Default for FontCache {
 impl FontCache {
     pub fn metrics(&self) -> SmartMetrics<'_> {
         SmartMetrics::with_font_cache(self)
+    }
+
+    fn tinted_mask_image(&self, url: &str, img: &Image, tint: Color) -> Option<Arc<PbgraImage>> {
+        let pbgra = img.pbgra_data()?;
+        self.tinted_masks.borrow_mut().get_or_tint(url, &pbgra, tint)
     }
 
     pub fn hfont_count(&self) -> usize {
@@ -432,6 +530,7 @@ impl FontCache {
 
     pub fn clear_all(&mut self) {
         self.clear_hfonts();
+        self.tinted_masks.get_mut().clear();
         self.webfonts.clear();
     }
 }
@@ -961,13 +1060,16 @@ fn paint_box_shadows(rec: &mut DisplayRecorder, b: &LayoutBox, sr: RectF, rad: f
     }
 }
 
-fn draw_image_fitted(rec: &mut DisplayRecorder, img: &Image, sr: RectF, rad: f32, fit: ObjectFit) {
+fn draw_pbgra_image_fitted(
+    rec: &mut DisplayRecorder,
+    pbgra: Arc<PbgraImage>,
+    sr: RectF,
+    rad: f32,
+    fit: ObjectFit,
+) {
     if sr.w <= 0.0 || sr.h <= 0.0 {
         return;
     }
-    let Some(pbgra) = img.pbgra_data() else {
-        return;
-    };
     let iw = pbgra.w as f32;
     let ih = pbgra.h as f32;
     if iw <= 0.0 || ih <= 0.0 || fit == ObjectFit::Fill {
@@ -999,6 +1101,16 @@ fn draw_image_fitted(rec: &mut DisplayRecorder, img: &Image, sr: RectF, rad: f32
     let is_round = push_box_clip(rec, sr.x, sr.y, sr.w, sr.h, rad);
     rec.draw_image(pbgra, dx, dy, dw.max(1.0), dh.max(1.0), 0.0);
     pop_box_clip(rec, is_round);
+}
+
+fn draw_image_fitted(rec: &mut DisplayRecorder, img: &Image, sr: RectF, rad: f32, fit: ObjectFit) {
+    if sr.w <= 0.0 || sr.h <= 0.0 {
+        return;
+    }
+    let Some(pbgra) = img.pbgra_data() else {
+        return;
+    };
+    draw_pbgra_image_fitted(rec, pbgra, sr, rad, fit);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1391,8 +1503,18 @@ fn paint_box_contents(
             paint_box_shadows(rec, b, sr, rad, false);
             if b.style.has_mask_image {
                 if let Some(url) = b.style.mask_image.as_deref() {
-                    if let Some(img) = env.images.get(url) {
-                        draw_image_fitted(rec, img, sr, rad, ObjectFit::Contain);
+                    if b.style.background.is_visible() {
+                        if let Some(img) = env.images.get(url) {
+                            if let Some(tinted) =
+                                fonts.tinted_mask_image(url, img, b.style.background)
+                            {
+                                let fit = match b.style.background_size {
+                                    BgSize::Cover => ObjectFit::Cover,
+                                    _ => ObjectFit::Contain,
+                                };
+                                draw_pbgra_image_fitted(rec, tinted, sr, rad, fit);
+                            }
+                        }
                     }
                 }
             } else {
@@ -4024,5 +4146,131 @@ mod tests {
             matches!(cmd, DisplayCmd::DrawText { text, .. } if text.contains("Header"))
         });
         assert!(drew_hdr, "fixed header inside abs-only body must be recorded unclipped");
+    }
+
+    #[test]
+    fn phase8_mask_image_tints_alpha_by_background_color() {
+        let html = r##"<!doctype html>
+        <html>
+        <body style="margin:0;padding:0;background:#ffffff;">
+            <div style="width:24px;height:24px;background-color:#ff3300;mask-image:url(/static/ssr/chevron.svg);"></div>
+        </body>
+        </html>"##;
+        let doc = crate::web::html::parse_html(html);
+        let vw = 100i32;
+        let vh = 100i32;
+        let styles =
+            crate::web::css::compute_styles(&doc, &[], false, vw as f32, vh as f32, None, None);
+        let mut fonts = FontCache::default();
+        let img_sizes = HashMap::new();
+        let (root, total_h) = {
+            let metrics = fonts.metrics();
+            crate::web::layout::build_layout(
+                &doc,
+                &styles,
+                vw as f32,
+                vh as f32,
+                1.0,
+                None,
+                &metrics,
+                &img_sizes,
+            )
+        };
+
+        let mask_pixels = vec![
+            0x00, 0x00, 0x00, 0xFF,
+            0x00, 0x00, 0x00, 0x80,
+            0x00, 0x00, 0x00, 0x00,
+            0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        let mask_img = Rc::new(Image::from_pbgra_owned(2, 2, mask_pixels).expect("mask image"));
+        let orig_id = mask_img.id();
+        let mut images = HashMap::new();
+        images.insert("/static/ssr/chevron.svg".to_string(), mask_img);
+
+        let iframes = HashMap::new();
+        let overlay = PaintOverlay {
+            selection_2d: None,
+            find_matches: &[],
+            find_cur: 0,
+            caret: None,
+            ime_preedit: None,
+            iframes: &iframes,
+        };
+        let dl = record_page_v2(
+            &root,
+            &images,
+            vw,
+            vh,
+            0.0,
+            0.0,
+            vw as f32,
+            total_h,
+            &overlay,
+            None,
+            None,
+            0x00ff_ffff,
+            &mut fonts,
+            None,
+            None,
+        );
+
+        let emitted_solid_bg = dl.cmds.iter().any(|cmd| {
+            matches!(
+                cmd,
+                DisplayCmd::FillRect { color: 0xFFFF_3300, .. }
+                    | DisplayCmd::FillRoundedRect { color: 0xFFFF_3300, .. }
+            )
+        });
+        assert!(!emitted_solid_bg, "masked element must not emit unmasked solid background");
+
+        let tinted = dl
+            .cmds
+            .iter()
+            .find_map(|cmd| match cmd {
+                DisplayCmd::DrawImage { image, .. } => Some(Arc::clone(image)),
+                _ => None,
+            })
+            .expect("expected DrawImage command for alpha-tinted mask");
+
+        assert_ne!(tinted.id, 0);
+        assert_ne!(tinted.id, orig_id);
+        assert_eq!((tinted.w, tinted.h), (2, 2));
+        assert_eq!(
+            tinted.pixels,
+            vec![
+                0x00, 0x33, 0xFF, 0xFF,
+                0x00, 26, 128, 128,
+                0x00, 0x00, 0x00, 0x00,
+                0x00, 0x33, 0xFF, 0xFF,
+            ]
+        );
+
+        let dl2 = record_page_v2(
+            &root,
+            &images,
+            vw,
+            vh,
+            0.0,
+            0.0,
+            vw as f32,
+            total_h,
+            &overlay,
+            None,
+            None,
+            0x00ff_ffff,
+            &mut fonts,
+            None,
+            None,
+        );
+        let tinted2 = dl2
+            .cmds
+            .iter()
+            .find_map(|cmd| match cmd {
+                DisplayCmd::DrawImage { image, .. } => Some(Arc::clone(image)),
+                _ => None,
+            })
+            .expect("expected cached DrawImage on second paint");
+        assert!(Arc::ptr_eq(&tinted, &tinted2), "tinted mask bitmap should hit bounded cache");
     }
 }

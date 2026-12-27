@@ -119,7 +119,7 @@ fn normalize_method(method: &str) -> String {
     let upper = m.to_ascii_uppercase();
     if matches!(
         upper.as_str(),
-        "DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT"
+        "DELETE" | "GET" | "HEAD" | "OPTIONS" | "PATCH" | "POST" | "PUT"
     ) {
         upper
     } else {
@@ -336,7 +336,13 @@ pub fn validate_cors_preflight(
     if !is_cors_safelisted_method(&req_method_norm) {
         let allowed_methods = get_header_list(resp_headers, "access-control-allow-methods");
         let method_wildcard = !include_credentials && allowed_methods.iter().any(|m| m == "*");
-        if !method_wildcard && !allowed_methods.iter().any(|m| m == &req_method_norm) {
+        let req_method_upper = req_method_norm.to_ascii_uppercase();
+        if !method_wildcard
+            && !allowed_methods.iter().any(|m| {
+                let m_norm = normalize_method(m);
+                m_norm == req_method_norm || m_norm == req_method_upper
+            })
+        {
             return Err(format!(
                 "Method '{req_method_norm}' is not allowed by Access-Control-Allow-Methods"
             ));
@@ -776,6 +782,8 @@ enum SourceExpr {
     Wildcard,
     UnsafeInline,
     UnsafeEval,
+    WasmUnsafeEval,
+    UnsafeHashes,
     StrictDynamic,
     Scheme(String),
     Host(HostSource),
@@ -820,6 +828,12 @@ fn parse_source_expr(token: &str) -> Option<SourceExpr> {
         }
         if inner.eq_ignore_ascii_case("unsafe-eval") {
             return Some(SourceExpr::UnsafeEval);
+        }
+        if inner.eq_ignore_ascii_case("wasm-unsafe-eval") {
+            return Some(SourceExpr::WasmUnsafeEval);
+        }
+        if inner.eq_ignore_ascii_case("unsafe-hashes") {
+            return Some(SourceExpr::UnsafeHashes);
         }
         if inner.eq_ignore_ascii_case("strict-dynamic") {
             return Some(SourceExpr::StrictDynamic);
@@ -1100,18 +1114,45 @@ impl CspPolicy {
         None
     }
 
-    fn source_list_allows_url(sources: &[SourceExpr], url: &ParsedUrl, page_origin: &str) -> bool {
+    fn source_list_allows_url(
+        sources: &[SourceExpr],
+        url: &ParsedUrl,
+        page_origin: &str,
+        nonce: Option<&str>,
+        check_strict_dynamic: bool,
+        parser_inserted: bool,
+    ) -> bool {
         if sources.is_empty() {
             return false;
         }
         if sources.len() == 1 && matches!(sources[0], SourceExpr::None) {
             return false;
         }
+        if let Some(n) = nonce.filter(|n| !n.is_empty()) {
+            if sources
+                .iter()
+                .any(|expr| matches!(expr, SourceExpr::Nonce(v) if v == n))
+            {
+                return true;
+            }
+        }
+        if check_strict_dynamic
+            && sources
+                .iter()
+                .any(|expr| matches!(expr, SourceExpr::StrictDynamic))
+        {
+            // Per W3C CSP3 §6.6.2.1, `'strict-dynamic'` propagates trust to non-parser-inserted
+            // scripts created by trusted scripts while ignoring host/scheme/`'self'`/`*` allowlists
+            // for parser-inserted scripts without a matching nonce/hash.
+            return !parser_inserted;
+        }
         for expr in sources {
             let matched = match expr {
                 SourceExpr::None
                 | SourceExpr::UnsafeInline
                 | SourceExpr::UnsafeEval
+                | SourceExpr::WasmUnsafeEval
+                | SourceExpr::UnsafeHashes
                 | SourceExpr::StrictDynamic
                 | SourceExpr::Nonce(_)
                 | SourceExpr::Hash(_, _) => false,
@@ -1127,16 +1168,50 @@ impl CspPolicy {
         false
     }
 
-    pub fn allows_url(&self, directive: CspDirective, url: &str, page_origin: &str) -> bool {
+    pub fn allows_script_url(
+        &self,
+        directive: CspDirective,
+        target_url: &str,
+        page_origin: &str,
+        nonce: Option<&str>,
+        parser_inserted: bool,
+    ) -> bool {
         let Some(sources) = self.effective_sources(directive) else {
             return true;
         };
-        let parsed_url = ParsedUrl::parse(url)
-            .or_else(|| ParsedUrl::parse(page_origin).and_then(|base| base.resolve(url)));
+        let parsed_url = ParsedUrl::parse(target_url)
+            .or_else(|| ParsedUrl::parse(page_origin).and_then(|base| base.resolve(target_url)));
         let Some(parsed_url) = parsed_url else {
             return false;
         };
-        Self::source_list_allows_url(sources, &parsed_url, page_origin)
+        let check_strict_dynamic = matches!(
+            directive,
+            CspDirective::ScriptSrc | CspDirective::ScriptSrcElem | CspDirective::DefaultSrc
+        );
+        Self::source_list_allows_url(
+            sources,
+            &parsed_url,
+            page_origin,
+            nonce,
+            check_strict_dynamic,
+            parser_inserted,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn allows_url_with_nonce(
+        &self,
+        directive: CspDirective,
+        target_url: &str,
+        page_origin: &str,
+        nonce: Option<&str>,
+    ) -> bool {
+        self.allows_script_url(directive, target_url, page_origin, nonce, true)
+    }
+
+    #[cfg(test)]
+    pub fn allows_url(&self, directive: CspDirective, url: &str, page_origin: &str) -> bool {
+        self.allows_url_with_nonce(directive, url, page_origin, None)
     }
 
     fn allows_inline_for_directive(
@@ -1205,7 +1280,7 @@ impl CspPolicy {
         let Some(parsed_ancestor) = ParsedUrl::parse(ancestor_origin) else {
             return false;
         };
-        Self::source_list_allows_url(sources, &parsed_ancestor, frame_origin)
+        Self::source_list_allows_url(sources, &parsed_ancestor, frame_origin, None, false, true)
     }
 
     pub fn has_frame_ancestors(&self) -> bool {
@@ -1239,11 +1314,33 @@ impl CspPolicySet {
         }
     }
 
-    pub fn allows_url(&self, directive: CspDirective, url: &str, page_origin: &str) -> bool {
+    pub fn allows_script_url(
+        &self,
+        directive: CspDirective,
+        target_url: &str,
+        page_origin: &str,
+        nonce: Option<&str>,
+        parser_inserted: bool,
+    ) -> bool {
         self.policies
             .iter()
             .filter(|p| !p.report_only)
-            .all(|p| p.allows_url(directive, url, page_origin))
+            .all(|p| p.allows_script_url(directive, target_url, page_origin, nonce, parser_inserted))
+    }
+
+    #[cfg(test)]
+    pub fn allows_url_with_nonce(
+        &self,
+        directive: CspDirective,
+        target_url: &str,
+        page_origin: &str,
+        nonce: Option<&str>,
+    ) -> bool {
+        self.allows_script_url(directive, target_url, page_origin, nonce, true)
+    }
+
+    pub fn allows_url(&self, directive: CspDirective, url: &str, page_origin: &str) -> bool {
+        self.allows_script_url(directive, url, page_origin, None, true)
     }
 
     pub fn allows_inline_script(&self, nonce: Option<&str>, script_text: &str) -> bool {
@@ -1892,5 +1989,138 @@ mod tests {
         assert!(!check_x_frame_options("SAMEORIGIN", "https://evil.parent", page));
         assert!(!check_x_frame_options("SAMEORIGIN, DENY", "https://app.example.com", page));
         assert!(check_x_frame_options("", "https://evil.parent", page));
+    }
+
+    #[test]
+    fn phase8_csp3_strict_dynamic_nonced_external_and_cors_method_casing() {
+        let page = "https://app.example.com/index.html";
+
+        // CSP3 §6.6.2.1: `'strict-dynamic'` ignores host/scheme/`'self'`/`*` allowlists and requires nonce.
+        let strict_policy = CspPolicy::parse(
+            "script-src 'strict-dynamic' 'nonce-Tok42' 'wasm-unsafe-eval' 'unsafe-hashes' 'self' https: * https://cdn.example.com",
+            false,
+        );
+        assert!(!strict_policy.allows_eval());
+        assert!(!strict_policy.allows_url(
+            CspDirective::ScriptSrcElem,
+            "https://app.example.com/local.js",
+            page
+        ));
+        assert!(!strict_policy.allows_url(
+            CspDirective::ScriptSrc,
+            "https://cdn.example.com/lib.js",
+            page
+        ));
+        assert!(strict_policy.allows_url_with_nonce(
+            CspDirective::ScriptSrcElem,
+            "https://unlisted.third-party.test/boot.js",
+            page,
+            Some("Tok42")
+        ));
+        assert!(!strict_policy.allows_url_with_nonce(
+            CspDirective::ScriptSrcElem,
+            "https://unlisted.third-party.test/boot.js",
+            page,
+            Some("tok42")
+        ));
+        assert!(!strict_policy.allows_url_with_nonce(
+            CspDirective::ScriptSrcElem,
+            "https://app.example.com/local.js",
+            page,
+            None
+        ));
+
+        // `'strict-dynamic'` in `default-src` applies to scripts but does not break `img-src`.
+        let default_strict = CspPolicy::parse(
+            "default-src 'self' 'strict-dynamic' 'nonce-Def99'",
+            false,
+        );
+        assert!(!default_strict.allows_url(
+            CspDirective::ScriptSrcElem,
+            "https://app.example.com/app.js",
+            page
+        ));
+        assert!(default_strict.allows_url_with_nonce(
+            CspDirective::ScriptSrcElem,
+            "https://cdn.other/app.js",
+            page,
+            Some("Def99")
+        ));
+        assert!(default_strict.allows_url(
+            CspDirective::ImgSrc,
+            "https://app.example.com/logo.png",
+            page
+        ));
+
+        // Without `'strict-dynamic'`, matching nonce still allows external scripts and stylesheets.
+        let nonced_policy = CspPolicy::parse(
+            "script-src 'self' 'nonce-Scr1'; style-src 'self' 'nonce-Sty2'",
+            false,
+        );
+        assert!(nonced_policy.allows_url(
+            CspDirective::ScriptSrcElem,
+            "https://app.example.com/a.js",
+            page
+        ));
+        assert!(!nonced_policy.allows_url(
+            CspDirective::ScriptSrcElem,
+            "https://other.test/a.js",
+            page
+        ));
+        assert!(nonced_policy.allows_url_with_nonce(
+            CspDirective::ScriptSrcElem,
+            "https://other.test/a.js",
+            page,
+            Some("Scr1")
+        ));
+        assert!(nonced_policy.allows_url_with_nonce(
+            CspDirective::StyleSrcElem,
+            "https://fonts.other.test/a.css",
+            page,
+            Some("Sty2")
+        ));
+        assert!(!nonced_policy.allows_url_with_nonce(
+            CspDirective::StyleSrcElem,
+            "https://fonts.other.test/a.css",
+            page,
+            None
+        ));
+
+        // CspPolicySet intersection with nonces and report-only exclusion.
+        let mut set = CspPolicySet::new();
+        set.add_header("script-src 'strict-dynamic' 'nonce-Shared' https://a.test", false);
+        set.add_header("script-src 'nonce-Shared' https://b.test", false);
+        set.add_header("script-src 'none'", true);
+        assert!(!set.allows_url_with_nonce(
+            CspDirective::ScriptSrcElem,
+            "https://a.test/x.js",
+            page,
+            None
+        ));
+        assert!(set.allows_url_with_nonce(
+            CspDirective::ScriptSrcElem,
+            "https://c.test/x.js",
+            page,
+            Some("Shared")
+        ));
+
+        // CORS preflight method casing: lowercase `patch`/`delete` match uppercased ACAM and vice versa.
+        let origin = "https://app.example.com";
+        let acam_upper = hdrs(&[
+            ("Access-Control-Allow-Origin", origin),
+            ("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, CUSTOM"),
+        ]);
+        assert!(validate_cors_preflight(204, &acam_upper, origin, "patch", &[], false).is_ok());
+        assert!(validate_cors_preflight(204, &acam_upper, origin, "PATCH", &[], false).is_ok());
+        assert!(validate_cors_preflight(204, &acam_upper, origin, "delete", &[], false).is_ok());
+        assert!(validate_cors_preflight(204, &acam_upper, origin, "custom", &[], false).is_ok());
+        assert!(validate_cors_preflight(204, &acam_upper, origin, "PUT", &[], false).is_err());
+
+        let acam_lower = hdrs(&[
+            ("Access-Control-Allow-Origin", origin),
+            ("Access-Control-Allow-Methods", "patch, delete"),
+        ]);
+        assert!(validate_cors_preflight(200, &acam_lower, origin, "PATCH", &[], false).is_ok());
+        assert!(validate_cors_preflight(200, &acam_lower, origin, "DELETE", &[], false).is_ok());
     }
 }

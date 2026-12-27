@@ -670,7 +670,8 @@ impl CookieJar {
             }
             let secure = url.scheme == "https";
             let path = if url.path.is_empty() { "/" } else { &url.path };
-            g.iter()
+            let mut matched: Vec<&StoredCookie> = g
+                .iter()
                 .filter(|c| {
                     cookie_domain_matches(&url.host, c)
                         && path_matches(path, &c.path)
@@ -678,6 +679,11 @@ impl CookieJar {
                         && (include_http_only || !c.http_only)
                         && same_site_allows(c, url, initiator, is_top_nav, is_safe_method)
                 })
+                .collect();
+            // Per RFC 6265 §5.4, longer paths are listed first; stable sort preserves creation order on ties.
+            matched.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
+            matched
+                .into_iter()
                 .map(|c| format!("{}={}", c.name, c.value))
                 .collect::<Vec<_>>()
                 .join("; ")
@@ -949,9 +955,11 @@ impl CookieJar {
             return;
         }
         let now = now_epoch_secs();
+        let is_https = url.scheme.eq_ignore_ascii_case("https");
         let mut domain = url.host.to_ascii_lowercase();
         let mut host_only = true;
         let mut path = default_cookie_path(&url.path);
+        let mut has_path_attr = false;
         let mut secure = false;
         let mut http_only = false;
         let mut same_site = None;
@@ -975,6 +983,7 @@ impl CookieJar {
                     host_only = false;
                 } else if kl == "path" && vv.starts_with('/') {
                     path = vv.to_string();
+                    has_path_attr = true;
                 } else if kl == "samesite" && !vv.is_empty() {
                     same_site = Some(vv.to_ascii_lowercase());
                 } else if kl == "max-age" {
@@ -988,6 +997,20 @@ impl CookieJar {
                     }
                 }
             }
+        }
+        // RFC 6265bis §5.4: reject `Secure` cookies from non-HTTPS origins and enforce prefixes.
+        if secure && !is_https {
+            return;
+        }
+        if name.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("__secure-"))
+            && (!secure || !is_https)
+        {
+            return;
+        }
+        if name.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("__host-"))
+            && (!secure || !is_https || !host_only || !has_path_attr || path != "/")
+        {
+            return;
         }
         if same_site
             .as_deref()
@@ -1121,6 +1144,9 @@ fn is_valid_cookie_domain(host: &str, attr_domain: &str) -> bool {
     if h.parse::<IpAddr>().is_ok() || h.starts_with('[') {
         return h == d;
     }
+    if is_public_suffix(&d) {
+        return false;
+    }
     domain_matches(&h, &d)
 }
 
@@ -1247,6 +1273,46 @@ fn is_same_origin(a: &ParsedUrl, b: &ParsedUrl) -> bool {
     a.scheme == b.scheme && a.host.eq_ignore_ascii_case(&b.host) && a.effective_port() == b.effective_port()
 }
 
+fn is_multipart_public_suffix(suffix: &str) -> bool {
+    matches!(
+        suffix,
+        "co.uk" | "org.uk" | "ac.uk" | "gov.uk" | "me.uk" | "ltd.uk" | "plc.uk" | "net.uk"
+            | "com.au" | "net.au" | "org.au" | "edu.au" | "gov.au" | "asn.au" | "id.au"
+            | "co.jp" | "ne.jp" | "or.jp" | "ac.jp" | "go.jp" | "ed.jp" | "gr.jp" | "lg.jp"
+            | "com.cn" | "net.cn" | "org.cn" | "gov.cn" | "edu.cn"
+            | "com.vn" | "net.vn" | "org.vn" | "edu.vn" | "gov.vn" | "biz.vn" | "info.vn"
+            | "name.vn" | "pro.vn" | "int.vn" | "ac.vn" | "health.vn"
+            | "co.kr" | "or.kr" | "ne.kr" | "go.kr" | "re.kr" | "ac.kr"
+            | "com.br" | "net.br" | "org.br" | "gov.br" | "edu.br"
+            | "com.mx" | "org.mx" | "gob.mx" | "edu.mx"
+            | "co.in" | "net.in" | "org.in" | "gen.in" | "firm.in" | "ind.in" | "gov.in"
+            | "ac.in" | "edu.in" | "nic.in"
+            | "co.nz" | "net.nz" | "org.nz" | "govt.nz" | "ac.nz" | "school.nz"
+            | "com.sg" | "net.sg" | "org.sg" | "gov.sg" | "edu.sg"
+            | "com.tw" | "net.tw" | "org.tw" | "gov.tw" | "edu.tw"
+            | "com.hk" | "net.hk" | "org.hk" | "gov.hk" | "edu.hk"
+            | "com.my" | "net.my" | "org.my" | "gov.my" | "edu.my"
+            | "com.tr" | "net.tr" | "org.tr" | "gov.tr" | "edu.tr"
+            | "com.ua" | "net.ua" | "org.ua" | "gov.ua" | "edu.ua"
+            | "com.ar" | "net.ar" | "org.ar" | "gov.ar" | "edu.ar"
+            | "co.za" | "org.za" | "net.za" | "gov.za" | "ac.za" | "edu.za"
+            | "co.il" | "org.il" | "net.il" | "ac.il" | "gov.il"
+            | "com.pl" | "net.pl" | "org.pl" | "gov.pl" | "edu.pl"
+            | "co.id" | "or.id" | "web.id" | "go.id" | "ac.id" | "my.id" | "biz.id"
+            | "com.ph" | "net.ph" | "org.ph" | "gov.ph" | "edu.ph"
+            | "co.th" | "in.th" | "ac.th" | "go.th" | "or.th"
+            | "com.sa" | "com.eg" | "com.pk" | "com.ng" | "com.pe" | "com.co" | "com.ve"
+            | "github.io" | "gitlab.io" | "pages.dev" | "workers.dev" | "web.app"
+            | "firebaseapp.com" | "vercel.app" | "netlify.app" | "herokuapp.com"
+            | "appspot.com" | "cloudfront.net" | "amazonaws.com" | "azurewebsites.net"
+            | "blogspot.com" | "wordpress.com"
+    )
+}
+
+fn is_public_suffix(domain: &str) -> bool {
+    !domain.contains('.') || is_multipart_public_suffix(domain)
+}
+
 fn registrable_site(host: &str) -> String {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
     let bare = h.trim_matches(|c| c == '[' || c == ']');
@@ -1258,19 +1324,7 @@ fn registrable_site(host: &str) -> String {
         return labels.join(".");
     }
     let last2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    let is_multipart_tld = matches!(
-        last2.as_str(),
-        "co.uk" | "org.uk" | "ac.uk" | "gov.uk"
-            | "com.au" | "net.au" | "org.au"
-            | "co.jp" | "ne.jp" | "or.jp"
-            | "com.cn" | "net.cn" | "org.cn"
-            | "com.vn" | "net.vn" | "org.vn" | "edu.vn" | "gov.vn"
-            | "co.kr" | "com.br" | "com.mx" | "co.in" | "co.nz"
-            | "com.sg" | "com.tw" | "com.hk" | "com.my" | "com.tr"
-            | "com.ua" | "com.ar" | "co.za" | "co.il" | "com.pl"
-            | "co.id" | "or.id" | "web.id" | "go.id" | "ac.id"
-    );
-    let take = if is_multipart_tld && labels.len() >= 3 { 3 } else { 2 };
+    let take = if is_multipart_public_suffix(&last2) && labels.len() >= 3 { 3 } else { 2 };
     labels[labels.len() - take..].join(".")
 }
 
@@ -1991,6 +2045,8 @@ fn doh_fallback_target(parsed: &ParsedUrl, jar: &CookieJar) -> Result<Option<Str
 }
 
 const HTTP_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const HTTP_CACHE_DISK_RAM_MAX_BYTES: usize = 8 * 1024 * 1024;
+const HTTP_CACHE_DISK_RAM_MAX_ENTRY_BYTES: usize = 512 * 1024;
 #[allow(dead_code)]
 const HTTP_CACHE_DISK_MAX_BYTES: usize = 64 * 1024 * 1024;
 const HTTP_CACHE_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
@@ -2425,8 +2481,25 @@ impl HttpCache {
         }
     }
 
+    fn ram_max_bytes(&self) -> usize {
+        if self.disk.is_some() {
+            self.max_bytes.min(HTTP_CACHE_DISK_RAM_MAX_BYTES)
+        } else {
+            self.max_bytes
+        }
+    }
+
+    fn ram_max_entry_bytes(&self) -> usize {
+        if self.disk.is_some() {
+            self.ram_max_bytes().min(HTTP_CACHE_DISK_RAM_MAX_ENTRY_BYTES)
+        } else {
+            self.max_bytes.min(HTTP_CACHE_MAX_ENTRY_BYTES)
+        }
+    }
+
     fn evict(&mut self) {
-        while self.total_bytes > self.max_bytes {
+        let limit = self.ram_max_bytes();
+        while self.total_bytes > limit {
             let Some(victim) = self
                 .entries
                 .iter()
@@ -2500,7 +2573,7 @@ impl HttpCache {
                         last_modified: entry.last_modified.clone(),
                     }
                 };
-                if entry.size <= self.max_bytes {
+                if entry.size <= self.ram_max_entry_bytes() {
                     self.total_bytes = self.total_bytes.saturating_add(entry.size);
                     self.entries.insert(key, entry);
                     self.evict();
@@ -2619,7 +2692,7 @@ impl HttpCache {
             let row = cached_entry_to_row(partition, url, &entry, now, now_unix);
             let _ = db.put(&row);
         }
-        if size <= self.max_bytes {
+        if size <= self.ram_max_entry_bytes() {
             self.entries.insert(key, entry);
             self.total_bytes = self.total_bytes.saturating_add(size);
             self.evict();
@@ -2720,7 +2793,7 @@ impl HttpCache {
             let _ = db.put(&row);
         }
         if let Some(e) = from_disk {
-            if e.size <= self.max_bytes {
+            if e.size <= self.ram_max_entry_bytes() {
                 self.total_bytes = self.total_bytes.saturating_add(e.size);
                 self.entries.insert(key, e);
                 self.evict();
@@ -2754,6 +2827,17 @@ pub fn init_persistent_http_cache(dir: &Path) {
     if let Ok(db) = PartitionedHttpCacheDb::open(&db_path, HTTP_CACHE_DISK_MAX_BYTES) {
         if let Ok(mut c) = http_cache().lock() {
             c.disk = Some(db);
+            let max_entry = c.ram_max_entry_bytes();
+            let oversized: Vec<(String, String)> = c
+                .entries
+                .iter()
+                .filter(|(_, e)| e.size > max_entry)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in oversized {
+                c.evict_ram_key(&key);
+            }
+            c.evict();
         }
     }
 }
@@ -3335,7 +3419,13 @@ pub fn fetch_with_mode(
         let send_creds = match req.credentials {
             CredentialsMode::Include => true,
             CredentialsMode::Omit => false,
-            CredentialsMode::SameOrigin => init_parsed.as_ref().is_none_or(|ip| is_same_origin(ip, &parsed)),
+            CredentialsMode::SameOrigin => {
+                let same_init = init_parsed.as_ref().is_none_or(|ip| is_same_origin(ip, &parsed));
+                let same_cors = effective_cors_origin
+                    .as_deref()
+                    .is_none_or(|orig| security::is_same_origin(orig, &cur_url));
+                same_init && same_cors
+            }
         };
 
         if let Some(origin) = effective_cors_origin.as_deref() {
@@ -8558,5 +8648,244 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(addr);
         let _ = server.join();
+    }
+
+    #[test]
+    fn phase8_rfc6265bis_cookies_public_suffix_longest_path_and_http_cache_ram_cap() {
+        let jar = CookieJar::new(None);
+        let https_url = ParsedUrl::parse("https://app.example.com/a/b/page").unwrap();
+        let http_url = ParsedUrl::parse("http://app.example.com/a/b/page").unwrap();
+
+        // 1. Secure cookies rejected from non-HTTPS origins (both HTTP Set-Cookie and document.cookie).
+        jar.ingest_set_cookie(&http_url, "sec_http=1; Secure; Path=/");
+        jar.set_from_document(&http_url.raw, "sec_doc=1; Secure; Path=/");
+        assert!(jar.header_for(&https_url).is_empty());
+
+        // 2. `__Secure-` prefix requires both `Secure` and HTTPS.
+        jar.ingest_set_cookie(&https_url, "__Secure-noflag=1; Path=/");
+        jar.ingest_set_cookie(&http_url, "__Secure-http=1; Secure; Path=/");
+        jar.set_from_document(&https_url.raw, "__Secure-doc_noflag=1; Path=/");
+        assert!(jar.header_for(&https_url).is_empty());
+        jar.ingest_set_cookie(&https_url, "__Secure-ok=yes; Secure; Path=/");
+        assert_eq!(jar.header_for(&https_url), "__Secure-ok=yes");
+
+        // 3. `__Host-` prefix requires `Secure`, HTTPS, NO `Domain` (host-only), and `Path=/`.
+        jar.ingest_set_cookie(&https_url, "__Host-noflag=1; Path=/");
+        jar.ingest_set_cookie(&http_url, "__Host-http=1; Secure; Path=/");
+        jar.ingest_set_cookie(&https_url, "__Host-dom=1; Secure; Path=/; Domain=app.example.com");
+        jar.ingest_set_cookie(&https_url, "__Host-subpath=1; Secure; Path=/a");
+        jar.ingest_set_cookie(&https_url, "__Host-nopath=1; Secure");
+        jar.set_from_document(&https_url.raw, "__Host-doc_dom=1; Secure; Path=/; Domain=example.com");
+        assert!(!jar.header_for(&https_url).contains("__Host-"));
+
+        jar.ingest_set_cookie(&https_url, "__Host-valid=ok; Secure; Path=/");
+        let sub_url = ParsedUrl::parse("https://sub.app.example.com/").unwrap();
+        assert!(jar.header_for(&https_url).contains("__Host-valid=ok"));
+        assert!(jar.header_for(&sub_url).is_empty());
+
+        // 4. Public suffix rejection prevents supercookies across multi-part TLDs & hosting suffixes.
+        for (host, bad_domain, good_domain) in [
+            ("shop.co.uk", "co.uk", "shop.co.uk"),
+            ("news.com.vn", "com.vn", "news.com.vn"),
+            ("charity.org.uk", "org.uk", "charity.org.uk"),
+            ("bank.com.au", "com.au", "bank.com.au"),
+            ("site.co.jp", "co.jp", "site.co.jp"),
+            ("alice.github.io", "github.io", "alice.github.io"),
+        ] {
+            assert!(!is_valid_cookie_domain(host, bad_domain), "must reject {bad_domain}");
+            assert!(is_valid_cookie_domain(host, good_domain), "must allow {good_domain}");
+            let u = ParsedUrl::parse(&format!("https://{host}/")).unwrap();
+            jar.ingest_set_cookie(&u, &format!("super=1; Domain={bad_domain}; Path=/"));
+            assert!(jar.header_for(&u).is_empty(), "supercookie leaked for {bad_domain}");
+        }
+
+        // 5. RFC 6265 §5.4 longest-path-first ordering in Cookie header.
+        let sort_jar = CookieJar::new(None);
+        let deep = ParsedUrl::parse("https://sort.example.com/a/b/c").unwrap();
+        sort_jar.ingest_set_cookie(&deep, "root=1; Path=/");
+        sort_jar.ingest_set_cookie(&deep, "deep=3; Path=/a/b/c");
+        sort_jar.ingest_set_cookie(&deep, "mid=2; Path=/a");
+        sort_jar.ingest_set_cookie(&deep, "root2=4; Path=/");
+        assert_eq!(
+            sort_jar.header_for(&deep),
+            "deep=3; mid=2; root=1; root2=4"
+        );
+
+        // 6. Disk-backed HttpCache caps RAM tier to 8 MB & single RAM entry to 512 KB while persisting <= 4 MB in SQLite.
+        let dir = std::env::temp_dir().join(format!("madify-phase8-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = PartitionedHttpCacheDb::open(&dir.join("cache.sqlite"), 16 * 1024 * 1024).unwrap();
+        let mut cache = HttpCache::with_disk(HTTP_CACHE_MAX_BYTES, db);
+        assert_eq!(cache.ram_max_bytes(), 8 * 1024 * 1024);
+        assert_eq!(cache.ram_max_entry_bytes(), 512 * 1024);
+
+        let now = Instant::now();
+        let big_body = vec![b'x'; 600 * 1024]; // 600 KB (> 512 KB RAM entry cap, <= 4 MB disk cap)
+        let big_url = "https://cdn.example.com/bundle.js";
+        let big_resp = make_resp(big_url, 200, vec![("cache-control", "max-age=600")], &big_body);
+        cache.store_partitioned("https://app.example.com", big_url, &[], &big_resp, CacheMode::Default, now);
+        assert_eq!(cache.total_bytes, 0, "600 KB entry must bypass RAM tier when disk-backed");
+        assert!(matches!(
+            cache.lookup_partitioned("https://app.example.com", big_url, &[], CacheMode::Default, now),
+            CacheLookup::Fresh(r) if r.body.len() == 600 * 1024
+        ));
+        assert_eq!(cache.total_bytes, 0, "600 KB disk hit must not be promoted into RAM tier");
+
+        let small_body = vec![b'y'; 64 * 1024];
+        let small_url = "https://cdn.example.com/small.js";
+        let small_resp = make_resp(small_url, 200, vec![("cache-control", "max-age=600")], &small_body);
+        cache.store_partitioned("https://app.example.com", small_url, &[], &small_resp, CacheMode::Default, now);
+        assert_eq!(cache.total_bytes, 64 * 1024);
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase8_cors_same_origin_creds_not_leaked_on_cross_origin_bounce_redirect() {
+        use std::net::{Shutdown, TcpListener, TcpStream};
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let origin_a = format!("http://127.0.0.1:{}", addr_a.port());
+        let origin_b = format!("http://127.0.0.1:{}", addr_b.port());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen_a_requests: Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+
+        let read_req = |stream: &mut TcpStream| -> Option<(String, Option<String>, Option<String>)> {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 2048];
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if buf.is_empty() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&buf);
+            let mut lines = text.split("\r\n");
+            let first = lines.next().unwrap_or("");
+            let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let mut cookie = None;
+            let mut origin = None;
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("cookie") {
+                        cookie = Some(v.trim().to_string());
+                    } else if k.trim().eq_ignore_ascii_case("origin") {
+                        origin = Some(v.trim().to_string());
+                    }
+                }
+            }
+            Some((path, cookie, origin))
+        };
+
+        let stop_a = Arc::clone(&stop);
+        let seen_a = Arc::clone(&seen_a_requests);
+        let server_a = std::thread::spawn(move || {
+            for incoming in listener_a.incoming() {
+                if stop_a.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = incoming else { break };
+                let Some((path, cookie, origin)) = read_req(&mut stream) else { continue };
+                seen_a.lock().unwrap().push((path, cookie, origin));
+                let body = b"secret-ok";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        });
+
+        let stop_b = Arc::clone(&stop);
+        let origin_a_for_b = origin_a.clone();
+        let server_b = std::thread::spawn(move || {
+            for incoming in listener_b.incoming() {
+                if stop_b.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = incoming else { break };
+                let Some(_) = read_req(&mut stream) else { continue };
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nAccess-Control-Allow-Origin: {origin_a_for_b}\r\nLocation: {origin_a_for_b}/after-bounce\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        });
+
+        let jar = CookieJar::new(None);
+        let url_a = ParsedUrl::parse(&format!("{origin_a}/")).unwrap();
+        jar.ingest_set_cookie(&url_a, "p8_bounce_sid=topsecret; Path=/");
+
+        // Direct same-origin request sends cookie.
+        let mut direct_req = HttpRequest::get(&format!("{origin_a}/direct"));
+        direct_req.credentials = CredentialsMode::SameOrigin;
+        let direct_resp = fetch_with_mode(
+            &direct_req,
+            RequestMode::Cors,
+            &jar,
+            None,
+            false,
+            Some(&format!("{origin_a}/page.html")),
+            "xmlhttprequest",
+            &|| {},
+        )
+        .unwrap();
+        assert_eq!(direct_resp.status, 200);
+
+        // Cross-origin bounce A -> B -> A must taint `effective_cors_origin` to "null" and omit cookies.
+        let mut bounce_req = HttpRequest::get(&format!("{origin_b}/bounce"));
+        bounce_req.credentials = CredentialsMode::SameOrigin;
+        let bounce_resp = fetch_with_mode(
+            &bounce_req,
+            RequestMode::Cors,
+            &jar,
+            None,
+            false,
+            Some(&format!("{origin_a}/page.html")),
+            "xmlhttprequest",
+            &|| {},
+        )
+        .unwrap();
+        assert_eq!(bounce_resp.status, 200);
+
+        let recorded = seen_a_requests.lock().unwrap();
+        let direct_hit = recorded.iter().find(|(p, _, _)| p == "/direct").unwrap();
+        assert!(
+            direct_hit.1.as_deref().unwrap_or("").contains("p8_bounce_sid=topsecret"),
+            "direct same-origin request must carry cookie, got {:?}",
+            direct_hit.1
+        );
+        let bounce_hit = recorded.iter().find(|(p, _, _)| p == "/after-bounce").unwrap();
+        assert!(
+            !bounce_hit.1.as_deref().unwrap_or("").contains("p8_bounce_sid"),
+            "cookie must NOT leak on A -> B -> A CORS redirect, got {:?}",
+            bounce_hit.1
+        );
+        assert_eq!(bounce_hit.2.as_deref(), Some("null"));
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr_a);
+        let _ = TcpStream::connect(addr_b);
+        let _ = server_a.join();
+        let _ = server_b.join();
     }
 }

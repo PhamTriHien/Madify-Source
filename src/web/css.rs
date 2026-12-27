@@ -1,7 +1,8 @@
 use crate::web::dom::{
-    compile_selector_list, CompiledSelector, Document, ElemData, MatchState, NodeId, NodeKind,
-    SelectorKey, SimpleCompound, StyleInval, DIRTY_CHILD_STYLE, DIRTY_STYLE, DIRTY_SUBTREE_STYLE,
-    SEL_FLAG_EMPTY, SEL_FLAG_HAS, SEL_FLAG_HOST, SEL_FLAG_POSITIONAL, SEL_FLAG_SIBLING,
+    compile_selector_list, compile_selector_list_with_raw, CompiledSelector, Document, ElemData,
+    MatchState, NodeId, NodeKind, SelectorKey, SimpleCompound, StyleInval, DIRTY_CHILD_STYLE,
+    DIRTY_STYLE, DIRTY_SUBTREE_STYLE, SEL_FLAG_EMPTY, SEL_FLAG_HAS, SEL_FLAG_HOST,
+    SEL_FLAG_POSITIONAL, SEL_FLAG_SIBLING,
 };
 use crate::web::url::ParsedUrl;
 use std::borrow::Cow;
@@ -944,6 +945,7 @@ pub enum CssLen {
     Em(f32),
     Rem(f32),
     Ch(f32),
+    Ex(f32),
     Vw(f32),
     Vh(f32),
     Vmin(f32),
@@ -961,7 +963,7 @@ impl CssLen {
             Self::Px(n) => n,
             Self::Em(n) => n * em,
             Self::Rem(n) => n * rem,
-            Self::Ch(n) => n * 0.5 * em,
+            Self::Ch(n) | Self::Ex(n) => n * 0.5 * em,
             Self::Vw(n) => n * vw / 100.0,
             Self::Vh(n) => n * vh / 100.0,
             Self::Vmin(n) => n * vw.min(vh) / 100.0,
@@ -1095,12 +1097,12 @@ pub enum ParsedDecl {
     MarginRight(CssSize),
     MarginBottom(CssSize),
     MarginLeft(CssSize),
-    MarginQuad([CssSize; 4]),
+    MarginQuad(Box<[CssSize; 4]>),
     PaddingTop(CssLen),
     PaddingRight(CssLen),
     PaddingBottom(CssLen),
     PaddingLeft(CssLen),
-    PaddingQuad([CssLen; 4]),
+    PaddingQuad(Box<[CssLen; 4]>),
     Gap(CssLen, CssLen),
     RowGap(CssLen),
     ColGap(CssLen),
@@ -1111,7 +1113,7 @@ pub enum ParsedDecl {
     BorderLeftWidth(CssLen),
     BorderRadius(CssSize),
     ContainerType(ContainerType),
-    ContainerName(Option<String>),
+    ContainerName(Option<Box<str>>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1196,7 +1198,10 @@ pub fn parse_css_with_base(input: &str, base_url: Option<String>) -> CssSheet {
     sheet
 }
 
-fn strip_comments(s: &str) -> String {
+fn strip_comments(s: &str) -> Cow<'_, str> {
+    if !s.as_bytes().windows(2).any(|w| w == b"/*") {
+        return Cow::Borrowed(s);
+    }
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
     let b = s.as_bytes();
@@ -1234,7 +1239,7 @@ fn strip_comments(s: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    Cow::Owned(out)
 }
 
 fn qualify_layer(parent: Option<&str>, name: &str) -> String {
@@ -1777,7 +1782,7 @@ fn parse_property_initial_value(body: &str) -> Option<String> {
 fn compile_rule_selectors(selectors: &[String]) -> Vec<CompiledRuleSel> {
     let mut out = Vec::with_capacity(selectors.len());
     for sel_str in selectors {
-        for sel in compile_selector_list(sel_str) {
+        for (raw, sel) in compile_selector_list_with_raw(sel_str) {
             let pseudo = match sel.pseudo_el.as_deref() {
                 None => None,
                 Some("before") => Some(PseudoEl::Before),
@@ -1795,7 +1800,7 @@ fn compile_rule_selectors(selectors: &[String]) -> Vec<CompiledRuleSel> {
             } else {
                 Vec::new()
             };
-            let sp = specificity(&sel.raw);
+            let sp = specificity(raw);
             out.push(CompiledRuleSel {
                 sel,
                 spec: (sp.0 as u32, sp.1 as u32, sp.2 as u32),
@@ -1969,6 +1974,8 @@ fn parse_css_len(s: &str) -> Option<CssLen> {
         n.trim().parse::<f32>().ok().map(CssLen::Em)
     } else if let Some(n) = strip_suffix_ascii_ci(t, "ch") {
         n.trim().parse::<f32>().ok().map(CssLen::Ch)
+    } else if let Some(n) = strip_suffix_ascii_ci(t, "ex") {
+        n.trim().parse::<f32>().ok().map(CssLen::Ex)
     } else if let Some(n) = strip_suffix_ascii_ci(t, "pt") {
         n.trim().parse::<f32>().ok().map(|v| CssLen::Px(v * 96.0 / 72.0))
     } else if let Some(n) = strip_suffix_ascii_ci(t, "dvw")
@@ -2009,6 +2016,7 @@ fn parse_css_len(s: &str) -> Option<CssLen> {
         | CssLen::Em(v)
         | CssLen::Rem(v)
         | CssLen::Ch(v)
+        | CssLen::Ex(v)
         | CssLen::Vw(v)
         | CssLen::Vh(v)
         | CssLen::Vmin(v)
@@ -2570,10 +2578,10 @@ fn pre_parse_decl(prop: &str, val: &str) -> ParsedDecl {
                     ParsedDecl::Raw
                 } else {
                     match n {
-                        1 => ParsedDecl::MarginQuad([toks[0], toks[0], toks[0], toks[0]]),
-                        2 => ParsedDecl::MarginQuad([toks[0], toks[1], toks[0], toks[1]]),
-                        3 => ParsedDecl::MarginQuad([toks[0], toks[1], toks[2], toks[1]]),
-                        4 => ParsedDecl::MarginQuad(toks),
+                        1 => ParsedDecl::MarginQuad(Box::new([toks[0], toks[0], toks[0], toks[0]])),
+                        2 => ParsedDecl::MarginQuad(Box::new([toks[0], toks[1], toks[0], toks[1]])),
+                        3 => ParsedDecl::MarginQuad(Box::new([toks[0], toks[1], toks[2], toks[1]])),
+                        4 => ParsedDecl::MarginQuad(Box::new(toks)),
                         _ => ParsedDecl::Raw,
                     }
                 }
@@ -2615,10 +2623,10 @@ fn pre_parse_decl(prop: &str, val: &str) -> ParsedDecl {
                     ParsedDecl::Raw
                 } else {
                     match n {
-                        1 => ParsedDecl::PaddingQuad([toks[0], toks[0], toks[0], toks[0]]),
-                        2 => ParsedDecl::PaddingQuad([toks[0], toks[1], toks[0], toks[1]]),
-                        3 => ParsedDecl::PaddingQuad([toks[0], toks[1], toks[2], toks[1]]),
-                        4 => ParsedDecl::PaddingQuad(toks),
+                        1 => ParsedDecl::PaddingQuad(Box::new([toks[0], toks[0], toks[0], toks[0]])),
+                        2 => ParsedDecl::PaddingQuad(Box::new([toks[0], toks[1], toks[0], toks[1]])),
+                        3 => ParsedDecl::PaddingQuad(Box::new([toks[0], toks[1], toks[2], toks[1]])),
+                        4 => ParsedDecl::PaddingQuad(Box::new(toks)),
                         _ => ParsedDecl::Raw,
                     }
                 }
@@ -2697,7 +2705,9 @@ fn pre_parse_decl(prop: &str, val: &str) -> ParsedDecl {
         "container-type" => parse_container_type(&v.to_ascii_lowercase())
             .map_or(ParsedDecl::Raw, ParsedDecl::ContainerType),
         "container-name" => parse_container_name(v)
-            .map_or(ParsedDecl::Raw, ParsedDecl::ContainerName),
+            .map_or(ParsedDecl::Raw, |opt| {
+                ParsedDecl::ContainerName(opt.map(String::into_boxed_str))
+            }),
         _ => ParsedDecl::Raw,
     }
 }
@@ -3488,6 +3498,7 @@ pub fn ua_stylesheet() -> CssSheet {
         dialog, details, search, menu, address, hgroup { display: block; }
         center { display: block; text-align: center; }
         head, script, style, meta, link, title, template, noscript { display: none; }
+        annotation, annotation-xml { display: none; }
         table { display: table; text-align: left; }
         tr { display: table-row; }
         td, th { display: table-cell; padding: 4px 8px; }
@@ -3515,6 +3526,7 @@ pub fn ua_stylesheet() -> CssSheet {
         a { color: #0b57d0; text-decoration: underline; cursor: pointer; }
         hr { margin: 14px 0; border-top: 1px solid #d0d0d5; }
         small { font-size: 13px; }
+        sup, sub { font-size: 75%; }
         button { display: inline-block; padding: 5px 12px; border: 1px solid #999999; border-radius: 4px; background-color: #efefef; cursor: pointer; }
         input { display: inline-block; padding: 4px 8px; border: 1px solid #888888; border-radius: 4px; background-color: #ffffff; cursor: text; }
         textarea { display: inline-block; padding: 6px 8px; border: 1px solid #888888; border-radius: 4px; background-color: #ffffff; cursor: text; }
@@ -3651,18 +3663,45 @@ fn resolve_decl_val<'a>(val: &'a str, vars: &CssVars) -> Option<Cow<'a, str>> {
     }
 }
 
+fn format_svg_paint_color(c: Color) -> String {
+    if c.a == 0 {
+        "none".to_string()
+    } else if c.a == 255 {
+        c.to_hex()
+    } else {
+        format!("#{:02x}{:02x}{:02x}{:02x}", c.r, c.g, c.b, c.a)
+    }
+}
+
+pub(crate) fn split_svg_paint<'a>(val: &'a str) -> (Cow<'a, str>, Option<f32>) {
+    let t = val.trim();
+    if t.is_empty()
+        || t.eq_ignore_ascii_case("none")
+        || t.eq_ignore_ascii_case("currentcolor")
+        || strip_prefix_ascii_ci(t, "url(").is_some()
+    {
+        return (Cow::Borrowed(t), None);
+    }
+    if let Some(c) = parse_color(t) {
+        if c.a == 0 {
+            return (Cow::Borrowed("none"), None);
+        }
+        if c.a < 255 {
+            return (Cow::Owned(c.to_hex()), Some(c.a as f32 / 255.0));
+        }
+        if t.starts_with('#') && t.len() == 7 {
+            return (Cow::Borrowed(t), None);
+        }
+        return (Cow::Owned(c.to_hex()), None);
+    }
+    (Cow::Borrowed(t), None)
+}
+
 fn parsed_color_to_svg_paint(pc: ParsedColor, dark: bool) -> String {
     match pc {
         ParsedColor::CurrentColor => "currentColor".to_string(),
         ParsedColor::Static(_) | ParsedColor::LightDark(_, _) => {
-            let c = pc.resolve(Color::BLACK, dark);
-            if c.a == 0 {
-                "none".to_string()
-            } else if c.a == 255 {
-                c.to_hex()
-            } else {
-                format!("rgba({},{},{},{:.3})", c.r, c.g, c.b, c.a as f32 / 255.0)
-            }
+            format_svg_paint_color(pc.resolve(Color::BLACK, dark))
         }
     }
 }
@@ -3835,7 +3874,8 @@ fn apply_parsed_decl(
             }
             CssSize::Pct(_) => {}
         },
-        ParsedDecl::MarginQuad([t, r, b, l]) => {
+        ParsedDecl::MarginQuad(quad) => {
+            let [t, r, b, l] = **quad;
             let res = |sz: CssSize| match sz {
                 CssSize::Len(len) => len.resolve(elem_em, root_fs, vw, vh, cw, ch),
                 _ => 0.0,
@@ -3843,10 +3883,10 @@ fn apply_parsed_decl(
             let auto_l = matches!(l, CssSize::Auto);
             let auto_r = matches!(r, CssSize::Auto);
             st.margin = Edges {
-                top: res(*t),
-                right: res(*r),
-                bottom: res(*b),
-                left: res(*l),
+                top: res(t),
+                right: res(r),
+                bottom: res(b),
+                left: res(l),
             };
             st.margin_auto_left = auto_l;
             st.margin_auto_right = auto_r;
@@ -3864,7 +3904,8 @@ fn apply_parsed_decl(
         ParsedDecl::PaddingLeft(l) => {
             st.padding.left = l.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0);
         }
-        ParsedDecl::PaddingQuad([t, r, b, l]) => {
+        ParsedDecl::PaddingQuad(quad) => {
+            let [t, r, b, l] = **quad;
             st.padding = Edges {
                 top: t.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0),
                 right: r.resolve(elem_em, root_fs, vw, vh, cw, ch).max(0.0),
@@ -3910,7 +3951,7 @@ fn apply_parsed_decl(
             CssSize::Auto => {}
         },
         ParsedDecl::ContainerType(ct) => st.container_type = *ct,
-        ParsedDecl::ContainerName(cn) => st.container_name = cn.clone(),
+        ParsedDecl::ContainerName(cn) => st.container_name = cn.as_deref().map(String::from),
     }
     true
 }
@@ -4091,15 +4132,21 @@ fn apply_decl_batch(
 
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
+pub struct InvalidationDescendants {
+    pub classes: HashSet<String>,
+    pub ids: HashSet<String>,
+    pub tags: HashSet<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
 pub struct InvalidationSet {
     pub affects_self: bool,
     pub whole_subtree: bool,
     pub affects_siblings: bool,
     pub sibling_descendants: bool,
     pub affects_ancestors: bool,
-    pub descendant_classes: HashSet<String>,
-    pub descendant_ids: HashSet<String>,
-    pub descendant_tags: HashSet<String>,
+    pub descendants: Option<Box<InvalidationDescendants>>,
 }
 
 #[allow(dead_code)]
@@ -4110,9 +4157,17 @@ impl InvalidationSet {
             && !self.affects_siblings
             && !self.sibling_descendants
             && !self.affects_ancestors
-            && self.descendant_classes.is_empty()
-            && self.descendant_ids.is_empty()
-            && self.descendant_tags.is_empty()
+            && !self.has_descendants()
+    }
+
+    fn has_descendants(&self) -> bool {
+        self.descendants.as_ref().is_some_and(|d| {
+            !d.classes.is_empty() || !d.ids.is_empty() || !d.tags.is_empty()
+        })
+    }
+
+    fn descendants_mut(&mut self) -> &mut InvalidationDescendants {
+        self.descendants.get_or_insert_with(Default::default)
     }
 }
 
@@ -4484,19 +4539,19 @@ fn record_inval_effect(
         let subject = &parts[n - 1].1;
         if let Some(ref sid) = subject.id {
             if !sid.is_empty() {
-                inval.descendant_ids.insert(sid.clone());
+                inval.descendants_mut().ids.insert(sid.clone());
                 return;
             }
         }
         if let Some(cls) = subject.classes.first() {
             if !cls.is_empty() {
-                inval.descendant_classes.insert(cls.clone());
+                inval.descendants_mut().classes.insert(cls.clone());
                 return;
             }
         }
         if let Some(ref tag) = subject.tag {
             if tag != "*" && !tag.is_empty() {
-                inval.descendant_tags.insert(tag.to_ascii_lowercase());
+                inval.descendants_mut().tags.insert(tag.to_ascii_lowercase());
                 return;
             }
         }
@@ -5180,7 +5235,7 @@ fn style_paint_changed(old: &ComputedStyle, new: &ComputedStyle) -> bool {
 fn collect_matching_descendants(
     doc: &Document,
     root_id: NodeId,
-    inval: &InvalidationSet,
+    desc: &InvalidationDescendants,
     out: &mut Vec<NodeId>,
 ) {
     let mut stack = Vec::new();
@@ -5198,18 +5253,18 @@ fn collect_matching_descendants(
         };
         let is_inert = match &node.kind {
             NodeKind::Element(e) => {
-                let id_hit = !inval.descendant_ids.is_empty()
-                    && e.id().is_some_and(|eid| inval.descendant_ids.contains(eid));
+                let id_hit = !desc.ids.is_empty()
+                    && e.id().is_some_and(|eid| desc.ids.contains(eid));
                 let cls_hit = !id_hit
-                    && !inval.descendant_classes.is_empty()
+                    && !desc.classes.is_empty()
                     && e.get_attr("class").is_some_and(|ca| {
                         ca.split_whitespace()
-                            .any(|tok| inval.descendant_classes.contains(tok))
+                            .any(|tok| desc.classes.contains(tok))
                     });
                 let tag_hit = !id_hit
                     && !cls_hit
-                    && !inval.descendant_tags.is_empty()
-                    && inval.descendant_tags.contains(&e.tag);
+                    && !desc.tags.is_empty()
+                    && desc.tags.contains(&e.tag);
                 if id_hit || cls_hit || tag_hit {
                     out.push(nid);
                 }
@@ -5262,14 +5317,13 @@ fn expand_invalidation_set(doc: &mut Document, id: NodeId, inval: &InvalidationS
     }
     if inval.whole_subtree {
         doc.mark_subtree_style_dirty(id);
-    } else if !inval.descendant_classes.is_empty()
-        || !inval.descendant_ids.is_empty()
-        || !inval.descendant_tags.is_empty()
-    {
-        let mut to_mark = Vec::new();
-        collect_matching_descendants(doc, id, inval, &mut to_mark);
-        for d in to_mark {
-            doc.mark_style_dirty(d);
+    } else if let Some(ref desc) = inval.descendants {
+        if !desc.classes.is_empty() || !desc.ids.is_empty() || !desc.tags.is_empty() {
+            let mut to_mark = Vec::new();
+            collect_matching_descendants(doc, id, desc, &mut to_mark);
+            for d in to_mark {
+                doc.mark_style_dirty(d);
+            }
         }
     }
     if inval.affects_siblings {
@@ -5782,8 +5836,22 @@ pub fn compute_styles_refs(
     focused: Option<NodeId>,
     active: Option<NodeId>,
 ) -> Vec<ComputedStyle> {
-    let mut styles = vec![ComputedStyle::default(); doc.nodes.len()];
     let index = CompiledStyleIndex::build_from_refs(sheets, dark, vw, vh);
+    compute_styles_with_index(doc, &index, dark, vw, vh, hovered, focused, active)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_styles_with_index(
+    doc: &Document,
+    index: &CompiledStyleIndex,
+    dark: bool,
+    vw: f32,
+    vh: f32,
+    hovered: Option<NodeId>,
+    focused: Option<NodeId>,
+    active: Option<NodeId>,
+) -> Vec<ComputedStyle> {
+    let mut styles = vec![ComputedStyle::default(); doc.nodes.len()];
     let match_state = MatchState {
         hovered,
         focused,
@@ -5795,7 +5863,7 @@ pub fn compute_styles_refs(
     compute_subtree_with_index(
         doc,
         doc.root,
-        &index,
+        index,
         dark,
         vw,
         vh,
@@ -9102,13 +9170,7 @@ fn parse_svg_paint(v: &str, dark: bool) -> Option<String> {
         return Some(t.to_string());
     }
     if let Some(c) = parse_color_ctx(t, None, dark, 0) {
-        if c.a == 0 {
-            return Some("none".to_string());
-        }
-        if c.a == 255 {
-            return Some(c.to_hex());
-        }
-        return Some(format!("rgba({},{},{},{:.3})", c.r, c.g, c.b, c.a as f32 / 255.0));
+        return Some(format_svg_paint_color(c));
     }
     None
 }
@@ -10663,62 +10725,107 @@ fn parse_box_shadows(
 }
 
 fn parse_content(v: &str) -> Option<String> {
-    let t = v.trim();
-    if t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("normal") {
+    let raw = v.trim();
+    if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("normal") {
         return None;
     }
-    let b = t.as_bytes();
-    if b.len() >= 2 && ((b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'')) {
-        let inner = &t[1..t.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch != '\\' {
-                out.push(ch);
-                continue;
+    // CSS Content Level 3 §2: strip optional `/ <alt-text>` suffix outside quotes.
+    let mut main_part = raw;
+    {
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        let mut quote: u8 = 0;
+        let mut depth: usize = 0;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if quote != 0 {
+                if c == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == quote {
+                    quote = 0;
+                }
+            } else if c == b'"' || c == b'\'' {
+                quote = c;
+            } else if c == b'(' {
+                depth += 1;
+            } else if c == b')' {
+                depth = depth.saturating_sub(1);
+            } else if c == b'/' && depth == 0 {
+                main_part = raw[..i].trim();
+                break;
             }
-            match chars.peek().copied() {
-                Some('n') => {
-                    chars.next();
-                    out.push('\n');
+            i += 1;
+        }
+    }
+    if main_part.is_empty()
+        || main_part.eq_ignore_ascii_case("none")
+        || main_part.eq_ignore_ascii_case("normal")
+    {
+        return None;
+    }
+    let mut out = String::new();
+    let mut found_string = false;
+    let mut chars = main_part.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '"' || ch == '\'' {
+            let q = ch;
+            found_string = true;
+            while let Some(c) = chars.next() {
+                if c == q {
+                    break;
                 }
-                Some('t') => {
-                    chars.next();
-                    out.push('\t');
+                if c != '\\' {
+                    out.push(c);
+                    continue;
                 }
-                Some(esc) if esc.is_ascii_hexdigit() => {
-                    let mut hex = String::new();
-                    for _ in 0..6 {
-                        if let Some(&h) = chars.peek() {
-                            if h.is_ascii_hexdigit() {
-                                hex.push(h);
-                                chars.next();
+                match chars.peek().copied() {
+                    Some('n') => {
+                        chars.next();
+                        out.push('\n');
+                    }
+                    Some('t') => {
+                        chars.next();
+                        out.push('\t');
+                    }
+                    Some(esc) if esc.is_ascii_hexdigit() => {
+                        let mut hex = String::new();
+                        for _ in 0..6 {
+                            if let Some(&h) = chars.peek() {
+                                if h.is_ascii_hexdigit() {
+                                    hex.push(h);
+                                    chars.next();
+                                } else {
+                                    break;
+                                }
                             } else {
                                 break;
                             }
-                        } else {
-                            break;
+                        }
+                        if matches!(chars.peek(), Some(' ')) {
+                            chars.next();
+                        }
+                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                            if let Some(decoded) = char::from_u32(code) {
+                                out.push(decoded);
+                            }
                         }
                     }
-                    if matches!(chars.peek(), Some(' ')) {
+                    Some(other) => {
                         chars.next();
+                        out.push(other);
                     }
-                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                        if let Some(decoded) = char::from_u32(code) {
-                            out.push(decoded);
-                        }
-                    }
+                    None => {}
                 }
-                Some(other) => {
-                    chars.next();
-                    out.push(other);
-                }
-                None => {}
             }
         }
-        return Some(out);
     }
-    None
+    if found_string {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 fn parse_size_and_calc(v: &str, em: f32, rem: f32, vw: f32, vh: f32) -> (SizeVal, Option<CalcExpr>) {
@@ -11031,7 +11138,7 @@ impl<'a> CalcParser<'a> {
             "px" => (num, None),
             "rem" => (num * self.rem, None),
             "em" => (num * self.em, None),
-            "ch" => (num * 0.5 * self.em, None),
+            "ch" | "ex" => (num * 0.5 * self.em, None),
             "pt" => (num * 96.0 / 72.0, None),
             "vw" | "dvw" | "svw" | "lvw" => (num * self.vw / 100.0, None),
             "vh" | "dvh" | "svh" | "lvh" => (num * self.vh / 100.0, None),
@@ -11090,7 +11197,7 @@ pub fn parse_len(s: &str, em: f32, rem: f32, vw: f32, vh: f32) -> Option<f32> {
         n.trim().parse::<f32>().ok().map(|v| v * rem)
     } else if let Some(n) = t.strip_suffix("em") {
         n.trim().parse::<f32>().ok().map(|v| v * em)
-    } else if let Some(n) = t.strip_suffix("ch") {
+    } else if let Some(n) = t.strip_suffix("ch").or_else(|| t.strip_suffix("ex")) {
         n.trim().parse::<f32>().ok().map(|v| v * 0.5 * em)
     } else if let Some(n) = t.strip_suffix("pt") {
         n.trim().parse::<f32>().ok().map(|v| v * 96.0 / 72.0)
@@ -13356,21 +13463,21 @@ mod tests {
         assert_eq!(decls[6].parsed, ParsedDecl::Width(CssSize::Pct(50.0)));
         assert_eq!(
             decls[7].parsed,
-            ParsedDecl::MarginQuad([
+            ParsedDecl::MarginQuad(Box::new([
                 CssSize::Len(CssLen::Px(4.0)),
                 CssSize::Auto,
                 CssSize::Len(CssLen::Px(4.0)),
                 CssSize::Auto,
-            ])
+            ]))
         );
         assert_eq!(
             decls[8].parsed,
-            ParsedDecl::PaddingQuad([
+            ParsedDecl::PaddingQuad(Box::new([
                 CssLen::Px(8.0),
                 CssLen::Px(12.0),
                 CssLen::Px(8.0),
                 CssLen::Px(12.0),
-            ])
+            ]))
         );
         assert_eq!(decls[9].parsed, ParsedDecl::Gap(CssLen::Px(6.0), CssLen::Px(6.0)));
         assert_eq!(decls[10].parsed, ParsedDecl::BorderWidth(CssLen::Px(2.0)));
@@ -14088,5 +14195,92 @@ mod tests {
 
         let c3 = doc.get_element_by_id("c3").unwrap();
         assert_eq!(styles[c3.0].padding, Edges { top: 4.0, right: 4.0, bottom: 4.0, left: 4.0 });
+    }
+
+    #[test]
+    fn phase8_css_ex_unit_mathml_annotation_and_compact_invalidation() {
+        assert_eq!(parse_css_len("2.5ex"), Some(CssLen::Ex(2.5)));
+        assert!((parse_len("4ex", 16.0, 16.0, 1280.0, 800.0).unwrap() - 32.0).abs() < 1e-4);
+        assert!((parse_len("calc(2ex + 4px)", 16.0, 16.0, 1280.0, 800.0).unwrap() - 20.0).abs() < 1e-4);
+
+        let mut doc = crate::web::html::parse_html(
+            r#"<html><body>
+                <math><semantics><mi>x</mi><annotation id="ann" encoding="application/x-tex">x^2</annotation><annotation-xml id="annx"><span>raw</span></annotation-xml></semantics></math>
+                <p style="font-size:20px"><sup id="sup1">2</sup><sub id="sub1">i</sub></p>
+                <div id="ex-box" style="font-size:16px; width:3.5ex; height:2ex;"></div>
+                <div id="parent"><span id="panel" class="panel">Hi</span></div>
+            </body></html>"#,
+        );
+        let sheet = parse_css(".open .panel { color: #ff0000; }");
+        let index = CompiledStyleIndex::build(&[Rc::new(sheet)], false, 1280.0, 800.0);
+        let mut styles = Vec::new();
+        let none_state = MatchState { hovered: None, focused: None, active: None };
+        let _ = compute_styles_incremental(
+            &mut doc,
+            &index,
+            false,
+            1280.0,
+            800.0,
+            None,
+            None,
+            None,
+            none_state,
+            &mut styles,
+        );
+
+        let ann = doc.get_element_by_id("ann").unwrap();
+        let annx = doc.get_element_by_id("annx").unwrap();
+        assert_eq!(styles[ann.0].display, Display::None);
+        assert_eq!(styles[annx.0].display, Display::None);
+
+        let sup1 = doc.get_element_by_id("sup1").unwrap();
+        let sub1 = doc.get_element_by_id("sub1").unwrap();
+        assert!((styles[sup1.0].font_size - 15.0).abs() < 1e-4);
+        assert!((styles[sub1.0].font_size - 15.0).abs() < 1e-4);
+
+        let ex_box = doc.get_element_by_id("ex-box").unwrap();
+        assert_eq!(styles[ex_box.0].width, SizeVal::Px(28.0));
+        assert_eq!(styles[ex_box.0].height, SizeVal::Px(16.0));
+
+        assert_eq!(parse_svg_paint("#112233", false).as_deref(), Some("#112233"));
+        assert_eq!(parse_svg_paint("rgba(255, 0, 0, 0.5)", false).as_deref(), Some("#ff000080"));
+        assert_eq!(parse_svg_paint("rgba(0, 0, 0, 0)", false).as_deref(), Some("none"));
+        let (p_hex, p_alpha) = split_svg_paint("#ff000080");
+        assert_eq!(p_hex.as_ref(), "#ff0000");
+        assert!((p_alpha.unwrap() - 128.0 / 255.0).abs() < 1e-4);
+        let (r_hex, r_alpha) = split_svg_paint("rgba(0, 128, 255, 0.25)");
+        assert_eq!(r_hex.as_ref(), "#0080ff");
+        assert!((r_alpha.unwrap() - 64.0 / 255.0).abs() < 1e-4);
+
+        assert!(matches!(strip_comments(".a{color:red}"), Cow::Borrowed(_)));
+        assert_eq!(strip_comments(".a{/* comment */color:red}").as_ref(), ".a{color:red}");
+
+        assert!(
+            std::mem::size_of::<InvalidationSet>() <= 24,
+            "InvalidationSet grew: {}",
+            std::mem::size_of::<InvalidationSet>()
+        );
+        assert!(
+            std::mem::size_of::<ParsedDecl>() <= 24,
+            "ParsedDecl grew: {}",
+            std::mem::size_of::<ParsedDecl>()
+        );
+
+        let parent = doc.get_element_by_id("parent").unwrap();
+        let panel = doc.get_element_by_id("panel").unwrap();
+        doc.add_class(parent, "open");
+        let _ = compute_styles_incremental(
+            &mut doc,
+            &index,
+            false,
+            1280.0,
+            800.0,
+            None,
+            None,
+            None,
+            none_state,
+            &mut styles,
+        );
+        assert_eq!(styles[panel.0].color, parse_color("#ff0000").unwrap());
     }
 }
