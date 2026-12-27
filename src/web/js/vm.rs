@@ -8,6 +8,7 @@ use super::gc::{GcClosure, GcHeap, GcKind, GcUpvalue, UpvalueLoc};
 use super::jit_x64::{
     self, JitCode, JitEntryFn, JIT_DEOPT_SENTINEL, JIT_STEP_BUDGET, JIT_TIER_UP_THRESHOLD,
 };
+use super::shape::{OBJ_FLAG_EXOTIC, OBJ_FLAG_HAS_ACCESSORS, PROP_ENUMERABLE};
 use super::value::{AtomId, GcRef, Value};
 
 const MAX_VM_FRAMES: usize = 256;
@@ -40,42 +41,237 @@ impl VmError {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct VmCore {
+    pub heap: GcHeap,
+    pub pool: ChunkPool,
+    pub vm: Vm,
+}
+
+impl VmCore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn collect_gc_idle(&mut self) {
+        if !self.vm.is_idle() {
+            return;
+        }
+        let mut roots = Vec::new();
+        self.pool.trace_consts(&mut roots);
+        let collected = self.heap.collect(&roots);
+        if collected > 0 {
+            self.heap.shapes.bump_epoch();
+        }
+        if !self.vm.closure_envs.is_empty() {
+            self.vm.closure_envs.retain(|r, _| self.heap.is_live(*r));
+        }
+        if !self.vm.bridged_closures.is_empty() {
+            self.vm.bridged_closures.retain(|r, _| self.heap.is_live(*r));
+        }
+    }
+}
+
 pub trait VmHost {
-    fn get_global(&mut self, heap: &mut GcHeap, name: AtomId) -> Result<Value, VmError>;
-    fn set_global(&mut self, heap: &mut GcHeap, name: AtomId, val: Value) -> Result<(), VmError>;
+    fn get_global(
+        &mut self,
+        core: &mut Option<Box<VmCore>>,
+        env_id: u32,
+        name: AtomId,
+    ) -> Result<Value, VmError>;
+    fn set_global(
+        &mut self,
+        core: &mut Option<Box<VmCore>>,
+        env_id: u32,
+        name: AtomId,
+        val: Value,
+    ) -> Result<(), VmError>;
     fn call_host(
         &mut self,
-        heap: &mut GcHeap,
+        core: &mut Option<Box<VmCore>>,
         callee: Value,
         this_val: Value,
         args: &[Value],
     ) -> Result<Value, VmError>;
     fn get_host_prop(
         &mut self,
-        heap: &mut GcHeap,
+        core: &mut Option<Box<VmCore>>,
         obj: Value,
         key: AtomId,
     ) -> Result<Value, VmError>;
     fn set_host_prop(
         &mut self,
-        heap: &mut GcHeap,
+        core: &mut Option<Box<VmCore>>,
         obj: Value,
         key: AtomId,
         val: Value,
     ) -> Result<(), VmError>;
     fn check_budget(&mut self, step_inc: usize) -> Result<(), VmError>;
 
-    fn has_global(&self, _heap: &GcHeap, _name: AtomId) -> bool {
+    fn has_global(&self, _heap: &GcHeap, _env_id: u32, _name: AtomId) -> bool {
         false
+    }
+
+    fn typeof_host(&self, _heap: &GcHeap, _val: Value) -> &'static str {
+        "object"
+    }
+
+    fn get_host_elem(
+        &mut self,
+        core: &mut Option<Box<VmCore>>,
+        obj: Value,
+        key: Value,
+    ) -> Result<Value, VmError> {
+        let needs_host = {
+            let heap = &core
+                .as_deref()
+                .ok_or_else(|| VmError::Internal("Missing VM core".into()))?
+                .heap;
+            needs_host_to_primitive(heap, key)
+        };
+        let atom = if needs_host {
+            let s =
+                with_temp_roots(core, &[obj, key], |core| self.to_primitive_string(core, key))?;
+            core_mut(core)?.heap.interner.intern(&s)
+        } else {
+            let heap = &mut core_mut(core)?.heap;
+            value_to_atom(heap, key)
+        };
+        self.get_host_prop(core, obj, atom)
+    }
+
+    fn set_host_elem(
+        &mut self,
+        core: &mut Option<Box<VmCore>>,
+        obj: Value,
+        key: Value,
+        val: Value,
+    ) -> Result<(), VmError> {
+        let needs_host = {
+            let heap = &core
+                .as_deref()
+                .ok_or_else(|| VmError::Internal("Missing VM core".into()))?
+                .heap;
+            needs_host_to_primitive(heap, key)
+        };
+        let atom = if needs_host {
+            let s = with_temp_roots(core, &[obj, key, val], |core| {
+                self.to_primitive_string(core, key)
+            })?;
+            core_mut(core)?.heap.interner.intern(&s)
+        } else {
+            let heap = &mut core_mut(core)?.heap;
+            value_to_atom(heap, key)
+        };
+        self.set_host_prop(core, obj, atom, val)
+    }
+
+    fn has_host_prop(
+        &mut self,
+        core: &mut Option<Box<VmCore>>,
+        obj: Value,
+        key: Value,
+    ) -> Result<bool, VmError> {
+        Ok(!self.get_host_elem(core, obj, key)?.is_undefined())
+    }
+
+    fn delete_host_prop(
+        &mut self,
+        _core: &mut Option<Box<VmCore>>,
+        _obj: Value,
+        _key: Value,
+    ) -> Result<bool, VmError> {
+        Ok(true)
     }
 
     fn instance_of(
         &mut self,
-        _heap: &mut GcHeap,
+        _core: &mut Option<Box<VmCore>>,
         _lhs: Value,
         _rhs: Value,
     ) -> Result<bool, VmError> {
         Ok(false)
+    }
+
+    fn construct_host(
+        &mut self,
+        _core: &mut Option<Box<VmCore>>,
+        _callee: Value,
+        _args: &[Value],
+    ) -> Result<Value, VmError> {
+        Err(VmError::TypeError("Value is not a constructor".into()))
+    }
+
+    fn new_regexp(
+        &mut self,
+        _core: &mut Option<Box<VmCore>>,
+        _pattern: &str,
+        _flags: &str,
+    ) -> Result<Value, VmError> {
+        Err(VmError::Internal("RegExp host hook unavailable".into()))
+    }
+
+    fn iter_to_array(
+        &mut self,
+        _core: &mut Option<Box<VmCore>>,
+        _val: Value,
+    ) -> Result<Vec<Value>, VmError> {
+        Err(VmError::TypeError("Value is not iterable".into()))
+    }
+
+    fn for_in_keys(
+        &mut self,
+        _core: &mut Option<Box<VmCore>>,
+        _val: Value,
+    ) -> Result<Vec<Value>, VmError> {
+        Ok(Vec::new())
+    }
+
+    fn copy_data_props(
+        &mut self,
+        _core: &mut Option<Box<VmCore>>,
+        _dst: Value,
+        _src: Value,
+    ) -> Result<(), VmError> {
+        Ok(())
+    }
+
+    fn object_rest(
+        &mut self,
+        _core: &mut Option<Box<VmCore>>,
+        _src: Value,
+        _excluded: &[Value],
+    ) -> Result<Value, VmError> {
+        Err(VmError::Internal("ObjectRest host hook unavailable".into()))
+    }
+
+    fn to_primitive_string(
+        &mut self,
+        _core: &mut Option<Box<VmCore>>,
+        _val: Value,
+    ) -> Result<String, VmError> {
+        Ok("[object Object]".into())
+    }
+
+    fn to_primitive_number(
+        &mut self,
+        _core: &mut Option<Box<VmCore>>,
+        _val: Value,
+    ) -> Result<f64, VmError> {
+        Ok(f64::NAN)
+    }
+
+    fn make_host_error(
+        &mut self,
+        _core: &mut Option<Box<VmCore>>,
+        _name: &str,
+        _msg: &str,
+    ) -> Option<Value> {
+        None
+    }
+
+    fn closure_has_own_prop(&self, _heap: &GcHeap, _closure_ref: GcRef, _name: AtomId) -> bool {
+        false
     }
 }
 
@@ -86,9 +282,11 @@ struct CallFrame {
     base: usize,
     local_count: usize,
     closure: Option<GcRef>,
+    host_env: u32,
     this_val: Value,
     is_strict: bool,
     try_base: usize,
+    construct_instance: Option<Value>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -178,6 +376,9 @@ pub struct Vm {
     stack: Vec<Value>,
     open_upvalues: Vec<(usize, GcRef)>,
     try_stack: Vec<TryHandler>,
+    closure_envs: HashMap<GcRef, u32>,
+    bridged_closures: HashMap<GcRef, u32>,
+    temp_roots: Vec<Value>,
     step_count: u64,
     pending_budget_steps: usize,
     jit_cache: JitCache,
@@ -185,6 +386,52 @@ pub struct Vm {
     jit_compiled_chunks: u64,
     jit_executions: u64,
     jit_deopts: u64,
+}
+
+struct CoreRestoreGuard<'a> {
+    vm: &'a mut Vm,
+    heap: &'a mut GcHeap,
+    pool: &'a mut ChunkPool,
+    core: Option<Box<VmCore>>,
+}
+
+impl Drop for CoreRestoreGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(boxed) = self.core.take() {
+            let VmCore { heap, pool, vm } = *boxed;
+            *self.vm = vm;
+            *self.heap = heap;
+            *self.pool = pool;
+        }
+    }
+}
+
+#[inline]
+fn core_mut(core: &mut Option<Box<VmCore>>) -> Result<&mut VmCore, VmError> {
+    core.as_deref_mut()
+        .ok_or_else(|| VmError::Internal("Missing VM core".into()))
+}
+
+fn with_temp_roots<T>(
+    core: &mut Option<Box<VmCore>>,
+    roots: &[Value],
+    f: impl FnOnce(&mut Option<Box<VmCore>>) -> Result<T, VmError>,
+) -> Result<T, VmError> {
+    let saved = {
+        let c = core_mut(core)?;
+        let saved = c.vm.temp_roots.len();
+        for &v in roots {
+            if v.is_gc() {
+                c.vm.temp_roots.push(v);
+            }
+        }
+        saved
+    };
+    let res = f(core);
+    if let Some(c) = core.as_deref_mut() {
+        c.vm.temp_roots.truncate(saved);
+    }
+    res
 }
 
 impl Vm {
@@ -204,6 +451,44 @@ impl Vm {
             self.jit_executions,
             self.jit_deopts,
         )
+    }
+
+    pub fn live_env_ids(&self, out: &mut HashSet<u32>) {
+        for frame in &self.frames {
+            if frame.host_env != 0 {
+                out.insert(frame.host_env);
+            }
+        }
+        for &env_id in self.closure_envs.values() {
+            if env_id != 0 {
+                out.insert(env_id);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_idle(&self) -> bool {
+        self.frames.is_empty()
+            && self.stack.is_empty()
+            && self.open_upvalues.is_empty()
+            && self.temp_roots.is_empty()
+    }
+
+    #[inline]
+    pub fn has_env_closures(&self) -> bool {
+        !self.closure_envs.is_empty()
+    }
+
+    pub fn mark_closure_bridged(&mut self, closure_ref: GcRef, host_idx: u32) {
+        self.bridged_closures.insert(closure_ref, host_idx);
+    }
+
+    pub fn unmark_closure_bridged(&mut self, closure_ref: GcRef) {
+        self.bridged_closures.remove(&closure_ref);
+    }
+
+    pub fn closure_host_bridge(&self, closure_ref: GcRef) -> Option<u32> {
+        self.bridged_closures.get(&closure_ref).copied()
     }
 
     pub fn clear_jit_cache(&mut self) {
@@ -237,14 +522,23 @@ impl Vm {
         Ok(Some(jit_x64::value_from_bits(ret_bits)))
     }
 
-    pub fn gc_safepoint(&self, heap: &mut GcHeap, pool: &ChunkPool) {
+    pub fn gc_safepoint(&mut self, heap: &mut GcHeap, pool: &ChunkPool) {
         if !heap.should_collect() {
             return;
         }
         let mut roots = Vec::with_capacity(
-            self.stack.len() + self.frames.len() * 2 + self.open_upvalues.len() + 32,
+            self.stack.len()
+                + self.temp_roots.len()
+                + self.frames.len() * 3
+                + self.open_upvalues.len()
+                + 32,
         );
         for &v in &self.stack {
+            if v.is_gc() {
+                roots.push(v);
+            }
+        }
+        for &v in &self.temp_roots {
             if v.is_gc() {
                 roots.push(v);
             }
@@ -256,6 +550,11 @@ impl Vm {
             if let Some(cl) = frame.closure {
                 roots.push(Value::from_gc(cl));
             }
+            if let Some(inst) = frame.construct_instance {
+                if inst.is_gc() {
+                    roots.push(inst);
+                }
+            }
         }
         for &(_, uv_ref) in &self.open_upvalues {
             roots.push(Value::from_gc(uv_ref));
@@ -264,6 +563,12 @@ impl Vm {
         let collected = heap.collect(&roots);
         if collected > 0 {
             heap.shapes.bump_epoch();
+        }
+        if !self.closure_envs.is_empty() {
+            self.closure_envs.retain(|r, _| heap.is_live(*r));
+        }
+        if !self.bridged_closures.is_empty() {
+            self.bridged_closures.retain(|r, _| heap.is_live(*r));
         }
     }
 
@@ -276,7 +581,18 @@ impl Vm {
         this_val: Value,
         args: &[Value],
     ) -> Result<Value, VmError> {
-        self.enter_frame(heap, pool, host, chunk_id, None, this_val, args)
+        let boxed = Box::new(VmCore {
+            heap: std::mem::take(heap),
+            pool: std::mem::take(pool),
+            vm: std::mem::take(self),
+        });
+        let mut guard = CoreRestoreGuard {
+            vm: self,
+            heap,
+            pool,
+            core: Some(boxed),
+        };
+        VmCore::execute_chunk_with_env(&mut guard.core, host, chunk_id, 0, this_val, args)
     }
 
     pub fn call_closure(
@@ -288,1106 +604,18 @@ impl Vm {
         this_val: Value,
         args: &[Value],
     ) -> Result<Value, VmError> {
-        let chunk_id = match heap.get(closure_ref) {
-            Some(GcKind::Closure(cl)) => cl.chunk_id,
-            _ => return Err(VmError::TypeError("Value is not a function".into())),
-        };
-        self.enter_frame(
-            heap,
-            pool,
-            host,
-            chunk_id,
-            Some(closure_ref),
-            this_val,
-            args,
-        )
-    }
-
-    fn enter_frame(
-        &mut self,
-        heap: &mut GcHeap,
-        pool: &mut ChunkPool,
-        host: &mut dyn VmHost,
-        chunk_id: u32,
-        closure: Option<GcRef>,
-        this_val: Value,
-        args: &[Value],
-    ) -> Result<Value, VmError> {
-        if self.frames.len() >= MAX_VM_FRAMES {
-            return Err(VmError::RangeError(
-                "Maximum call stack size exceeded".into(),
-            ));
-        }
-        let (local_count, is_strict, hot_count) = {
-            let chunk = pool
-                .get_mut(chunk_id)
-                .ok_or_else(|| VmError::Internal(format!("Invalid bytecode chunk id {chunk_id}")))?;
-            chunk.hot_count = chunk.hot_count.saturating_add(1);
-            (chunk_local_slots(chunk), chunk.is_strict, chunk.hot_count)
-        };
-
-        if hot_count >= JIT_TIER_UP_THRESHOLD {
-            if let Some((entry_fn, jit_locals_n, consts_ptr)) =
-                self.jit_cache
-                    .get_or_compile(pool, chunk_id, &mut self.jit_compiled_chunks)
-            {
-                let copy_n = args.len().min(jit_locals_n);
-                self.jit_locals.clear();
-                self.jit_locals
-                    .extend(args[..copy_n].iter().map(|v| v.raw_bits()));
-                self.jit_locals
-                    .resize(jit_locals_n, Value::UNDEFINED.raw_bits());
-                if let Some(val) = self.run_jit_prepared(entry_fn, consts_ptr, host)? {
-                    return Ok(val);
-                }
-            }
-        }
-
-        let entry_frame_depth = self.frames.len();
-        let entry_stack_len = self.stack.len();
-        let entry_try_len = self.try_stack.len();
-
-        let copy_n = args.len().min(local_count);
-        self.stack.reserve(local_count);
-        self.stack.extend_from_slice(&args[..copy_n]);
-        if local_count > copy_n {
-            self.stack
-                .resize(entry_stack_len + local_count, Value::UNDEFINED);
-        }
-
-        self.frames.push(CallFrame {
-            chunk_id,
-            ip: 0,
-            base: entry_stack_len,
-            local_count,
-            closure,
-            this_val,
-            is_strict,
-            try_base: entry_try_len,
+        let boxed = Box::new(VmCore {
+            heap: std::mem::take(heap),
+            pool: std::mem::take(pool),
+            vm: std::mem::take(self),
         });
-
-        self.run_loop(
+        let mut guard = CoreRestoreGuard {
+            vm: self,
             heap,
             pool,
-            host,
-            entry_frame_depth,
-            entry_stack_len,
-            entry_try_len,
-        )
-    }
-
-    fn run_loop(
-        &mut self,
-        heap: &mut GcHeap,
-        pool: &mut ChunkPool,
-        host: &mut dyn VmHost,
-        entry_frame_depth: usize,
-        entry_stack_len: usize,
-        entry_try_len: usize,
-    ) -> Result<Value, VmError> {
-        macro_rules! try_vm {
-            ($expr:expr, $frame_idx:expr, $ip:expr) => {
-                match $expr {
-                    Ok(v) => v,
-                    Err(err) => {
-                        self.frames[$frame_idx].ip = $ip;
-                        if let Some(fatal) = self.unwind_or_fail(
-                            heap,
-                            entry_frame_depth,
-                            entry_stack_len,
-                            entry_try_len,
-                            err,
-                        ) {
-                            return Err(fatal);
-                        }
-                        continue;
-                    }
-                }
-            };
-        }
-
-        loop {
-            let frame_idx = self.frames.len() - 1;
-            let frame = self.frames[frame_idx];
-            let chunk_id = frame.chunk_id;
-            let base = frame.base;
-            let local_end = base + frame.local_count;
-            let is_strict = frame.is_strict;
-            let mut ip = frame.ip;
-
-            let op = {
-                let Some(chunk) = pool.get(chunk_id) else {
-                    self.rollback_to_entry(heap, entry_frame_depth, entry_stack_len, entry_try_len);
-                    return Err(VmError::Internal(format!(
-                        "Missing bytecode chunk id {chunk_id}"
-                    )));
-                };
-                if ip >= chunk.code.len() {
-                    if let Some(ret_val) = self.finish_frame(heap, entry_frame_depth, Value::UNDEFINED) {
-                        return Ok(ret_val);
-                    }
-                    continue;
-                }
-                chunk.code[ip]
-            };
-            ip += 1;
-
-            self.step_count = self.step_count.wrapping_add(1);
-            self.pending_budget_steps += 1;
-            if self.pending_budget_steps >= BUDGET_BATCH_STRIDE {
-                let inc = self.pending_budget_steps;
-                self.pending_budget_steps = 0;
-                if let Err(err) = host.check_budget(inc) {
-                    self.rollback_to_entry(heap, entry_frame_depth, entry_stack_len, entry_try_len);
-                    return Err(err);
-                }
-            }
-
-            match op {
-                Op::LoadConst(idx) => {
-                    let val = {
-                        let Some(chunk) = pool.get(chunk_id) else {
-                            self.rollback_to_entry(
-                                heap,
-                                entry_frame_depth,
-                                entry_stack_len,
-                                entry_try_len,
-                            );
-                            return Err(VmError::Internal("Missing chunk".into()));
-                        };
-                        match chunk.consts.get(idx as usize).copied() {
-                            Some(v) => v,
-                            None => {
-                                self.rollback_to_entry(
-                                    heap,
-                                    entry_frame_depth,
-                                    entry_stack_len,
-                                    entry_try_len,
-                                );
-                                return Err(VmError::Internal(format!(
-                                    "Constant index {idx} out of bounds"
-                                )));
-                            }
-                        }
-                    };
-                    self.stack.push(val);
-                }
-                Op::LoadUndef => self.stack.push(Value::UNDEFINED),
-                Op::LoadNull => self.stack.push(Value::NULL),
-                Op::LoadTrue => self.stack.push(Value::TRUE),
-                Op::LoadFalse => self.stack.push(Value::FALSE),
-                Op::LoadI32(v) => self.stack.push(Value::from_i32(v)),
-                Op::LoadThis => self.stack.push(frame.this_val),
-                Op::Pop => {
-                    try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                }
-                Op::Dup => {
-                    let val = try_vm!(self.peek_operand(local_end), frame_idx, ip);
-                    self.stack.push(val);
-                }
-                Op::Swap => {
-                    let len = self.stack.len();
-                    if len < local_end + 2 {
-                        self.rollback_to_entry(
-                            heap,
-                            entry_frame_depth,
-                            entry_stack_len,
-                            entry_try_len,
-                        );
-                        return Err(VmError::Internal("Stack underflow on Swap".into()));
-                    }
-                    self.stack.swap(len - 1, len - 2);
-                }
-
-                Op::LoadLocal(slot) => {
-                    let abs = base + slot as usize;
-                    if abs >= local_end {
-                        self.rollback_to_entry(
-                            heap,
-                            entry_frame_depth,
-                            entry_stack_len,
-                            entry_try_len,
-                        );
-                        return Err(VmError::Internal(format!(
-                            "Local slot {slot} out of bounds"
-                        )));
-                    }
-                    let val = self.stack[abs];
-                    self.stack.push(val);
-                }
-                Op::StoreLocal(slot) => {
-                    let val = try_vm!(self.peek_operand(local_end), frame_idx, ip);
-                    let abs = base + slot as usize;
-                    if abs >= local_end {
-                        self.rollback_to_entry(
-                            heap,
-                            entry_frame_depth,
-                            entry_stack_len,
-                            entry_try_len,
-                        );
-                        return Err(VmError::Internal(format!(
-                            "Local slot {slot} out of bounds"
-                        )));
-                    }
-                    self.stack[abs] = val;
-                }
-                Op::IncLocal(slot, delta) => {
-                    let abs = base + slot as usize;
-                    if abs >= local_end {
-                        self.rollback_to_entry(
-                            heap,
-                            entry_frame_depth,
-                            entry_stack_len,
-                            entry_try_len,
-                        );
-                        return Err(VmError::Internal(format!(
-                            "Local slot {slot} out of bounds"
-                        )));
-                    }
-                    let cur = self.stack[abs];
-                    let next = if let Some(i) = cur.as_i32() {
-                        match i.checked_add(delta as i32) {
-                            Some(n) => Value::from_i32(n),
-                            None => Value::from_f64(i as f64 + delta as f64),
-                        }
-                    } else {
-                        let n = try_vm!(to_number(heap, cur), frame_idx, ip);
-                        Value::from_number(n + delta as f64)
-                    };
-                    self.stack[abs] = next;
-                    self.stack.push(next);
-                }
-                Op::PostIncLocal(slot, delta) => {
-                    let abs = base + slot as usize;
-                    if abs >= local_end {
-                        self.rollback_to_entry(
-                            heap,
-                            entry_frame_depth,
-                            entry_stack_len,
-                            entry_try_len,
-                        );
-                        return Err(VmError::Internal(format!(
-                            "Local slot {slot} out of bounds"
-                        )));
-                    }
-                    let cur = self.stack[abs];
-                    let (old_val, next) = if let Some(i) = cur.as_i32() {
-                        let next = match i.checked_add(delta as i32) {
-                            Some(n) => Value::from_i32(n),
-                            None => Value::from_f64(i as f64 + delta as f64),
-                        };
-                        (cur, next)
-                    } else {
-                        let n = try_vm!(to_number(heap, cur), frame_idx, ip);
-                        (Value::from_number(n), Value::from_number(n + delta as f64))
-                    };
-                    self.stack[abs] = next;
-                    self.stack.push(old_val);
-                }
-                Op::LoadUpvalue(idx) => {
-                    let val = try_vm!(self.read_upvalue(heap, frame.closure, idx), frame_idx, ip);
-                    self.stack.push(val);
-                }
-                Op::StoreUpvalue(idx) => {
-                    let val = try_vm!(self.peek_operand(local_end), frame_idx, ip);
-                    try_vm!(
-                        self.write_upvalue(heap, frame.closure, idx, val),
-                        frame_idx,
-                        ip
-                    );
-                }
-                Op::CloseUpvalue(slot) => {
-                    self.close_upvalue_at(heap, base + slot as usize);
-                }
-
-                Op::LoadGlobal(atom_raw) => {
-                    self.frames[frame_idx].ip = ip;
-                    let val = try_vm!(host.get_global(heap, AtomId(atom_raw)), frame_idx, ip);
-                    self.stack.push(val);
-                }
-                Op::StoreGlobal(atom_raw) => {
-                    let val = try_vm!(self.peek_operand(local_end), frame_idx, ip);
-                    self.frames[frame_idx].ip = ip;
-                    try_vm!(host.set_global(heap, AtomId(atom_raw), val), frame_idx, ip);
-                }
-                Op::TypeOfGlobal(atom_raw) => {
-                    self.frames[frame_idx].ip = ip;
-                    let atom = AtomId(atom_raw);
-                    let val = match host.get_global(heap, atom) {
-                        Ok(v) => v,
-                        Err(VmError::ReferenceError(_)) => Value::UNDEFINED,
-                        Err(err) => {
-                            if let Some(fatal) = self.unwind_or_fail(
-                                heap,
-                                entry_frame_depth,
-                                entry_stack_len,
-                                entry_try_len,
-                                err,
-                            ) {
-                                return Err(fatal);
-                            }
-                            continue;
-                        }
-                    };
-                    let tag_atom = heap.interner.intern(typeof_str(heap, val));
-                    self.stack.push(Value::from_atom(tag_atom));
-                }
-
-                Op::Add => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let out = try_vm!(eval_add(heap, a, b), frame_idx, ip);
-                    self.stack.push(out);
-                }
-                Op::Sub => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let out = if let (Some(ai), Some(bi)) = (a.as_i32(), b.as_i32()) {
-                        match ai.checked_sub(bi) {
-                            Some(r) => Value::from_i32(r),
-                            None => Value::from_f64(ai as f64 - bi as f64),
-                        }
-                    } else {
-                        let af = try_vm!(to_number(heap, a), frame_idx, ip);
-                        let bf = try_vm!(to_number(heap, b), frame_idx, ip);
-                        Value::from_number(af - bf)
-                    };
-                    self.stack.push(out);
-                }
-                Op::Mul => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let out = if let (Some(ai), Some(bi)) = (a.as_i32(), b.as_i32()) {
-                        if (ai == 0 && bi < 0) || (bi == 0 && ai < 0) {
-                            Value::from_f64(-0.0)
-                        } else {
-                            match ai.checked_mul(bi) {
-                                Some(r) => Value::from_i32(r),
-                                None => Value::from_f64(ai as f64 * bi as f64),
-                            }
-                        }
-                    } else {
-                        let af = try_vm!(to_number(heap, a), frame_idx, ip);
-                        let bf = try_vm!(to_number(heap, b), frame_idx, ip);
-                        Value::from_number(af * bf)
-                    };
-                    self.stack.push(out);
-                }
-                Op::Div => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let af = try_vm!(to_number(heap, a), frame_idx, ip);
-                    let bf = try_vm!(to_number(heap, b), frame_idx, ip);
-                    self.stack.push(Value::from_number(af / bf));
-                }
-                Op::Mod => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let out = match (a.as_i32(), b.as_i32()) {
-                        (Some(ai), Some(bi)) if ai > 0 && bi > 0 => Value::from_i32(ai % bi),
-                        _ => {
-                            let af = try_vm!(to_number(heap, a), frame_idx, ip);
-                            let bf = try_vm!(to_number(heap, b), frame_idx, ip);
-                            Value::from_number(af % bf)
-                        }
-                    };
-                    self.stack.push(out);
-                }
-                Op::Pow => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let af = try_vm!(to_number(heap, a), frame_idx, ip);
-                    let bf = try_vm!(to_number(heap, b), frame_idx, ip);
-                    let out = if bf.is_nan() {
-                        Value::NAN
-                    } else if bf == 0.0 {
-                        Value::from_i32(1)
-                    } else if af.abs() == 1.0 && bf.is_infinite() {
-                        Value::NAN
-                    } else {
-                        Value::from_number(af.powf(bf))
-                    };
-                    self.stack.push(out);
-                }
-                Op::Neg => {
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let out = if let Some(i) = a.as_i32() {
-                        if i == 0 {
-                            Value::from_f64(-0.0)
-                        } else if i == i32::MIN {
-                            Value::from_f64(-(i as f64))
-                        } else {
-                            Value::from_i32(-i)
-                        }
-                    } else {
-                        let af = try_vm!(to_number(heap, a), frame_idx, ip);
-                        Value::from_number(-af)
-                    };
-                    self.stack.push(out);
-                }
-                Op::Pos => {
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let out = if a.is_number() {
-                        a
-                    } else {
-                        let af = try_vm!(to_number(heap, a), frame_idx, ip);
-                        Value::from_number(af)
-                    };
-                    self.stack.push(out);
-                }
-                Op::Not => {
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    self.stack.push(Value::from_bool(!is_truthy(heap, a)));
-                }
-                Op::BitNot => {
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let out = if let Some(i) = a.as_i32() {
-                        Value::from_i32(!i)
-                    } else {
-                        let af = try_vm!(to_number(heap, a), frame_idx, ip);
-                        Value::from_i32(!to_int32(af))
-                    };
-                    self.stack.push(out);
-                }
-                Op::TypeOf => {
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let tag_atom = heap.interner.intern(typeof_str(heap, a));
-                    self.stack.push(Value::from_atom(tag_atom));
-                }
-                Op::Void => {
-                    try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    self.stack.push(Value::UNDEFINED);
-                }
-
-                Op::BitAnd => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let out = if let (Some(ai), Some(bi)) = (a.as_i32(), b.as_i32()) {
-                        Value::from_i32(ai & bi)
-                    } else {
-                        let ai = to_int32(try_vm!(to_number(heap, a), frame_idx, ip));
-                        let bi = to_int32(try_vm!(to_number(heap, b), frame_idx, ip));
-                        Value::from_i32(ai & bi)
-                    };
-                    self.stack.push(out);
-                }
-                Op::BitOr => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let out = if let (Some(ai), Some(bi)) = (a.as_i32(), b.as_i32()) {
-                        Value::from_i32(ai | bi)
-                    } else {
-                        let ai = to_int32(try_vm!(to_number(heap, a), frame_idx, ip));
-                        let bi = to_int32(try_vm!(to_number(heap, b), frame_idx, ip));
-                        Value::from_i32(ai | bi)
-                    };
-                    self.stack.push(out);
-                }
-                Op::BitXor => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let out = if let (Some(ai), Some(bi)) = (a.as_i32(), b.as_i32()) {
-                        Value::from_i32(ai ^ bi)
-                    } else {
-                        let ai = to_int32(try_vm!(to_number(heap, a), frame_idx, ip));
-                        let bi = to_int32(try_vm!(to_number(heap, b), frame_idx, ip));
-                        Value::from_i32(ai ^ bi)
-                    };
-                    self.stack.push(out);
-                }
-                Op::Shl => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let out = if let (Some(ai), Some(bi)) = (a.as_i32(), b.as_i32()) {
-                        Value::from_i32(ai.wrapping_shl((bi as u32) & 31))
-                    } else {
-                        let ai = to_int32(try_vm!(to_number(heap, a), frame_idx, ip));
-                        let bu = to_uint32(try_vm!(to_number(heap, b), frame_idx, ip)) & 31;
-                        Value::from_i32(ai.wrapping_shl(bu))
-                    };
-                    self.stack.push(out);
-                }
-                Op::Shr => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let out = if let (Some(ai), Some(bi)) = (a.as_i32(), b.as_i32()) {
-                        Value::from_i32(ai.wrapping_shr((bi as u32) & 31))
-                    } else {
-                        let ai = to_int32(try_vm!(to_number(heap, a), frame_idx, ip));
-                        let bu = to_uint32(try_vm!(to_number(heap, b), frame_idx, ip)) & 31;
-                        Value::from_i32(ai.wrapping_shr(bu))
-                    };
-                    self.stack.push(out);
-                }
-                Op::Ushr => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let au = if let Some(ai) = a.as_i32() {
-                        ai as u32
-                    } else {
-                        to_uint32(try_vm!(to_number(heap, a), frame_idx, ip))
-                    };
-                    let bu = if let Some(bi) = b.as_i32() {
-                        (bi as u32) & 31
-                    } else {
-                        to_uint32(try_vm!(to_number(heap, b), frame_idx, ip)) & 31
-                    };
-                    let res = au.wrapping_shr(bu);
-                    let out = if res <= i32::MAX as u32 {
-                        Value::from_i32(res as i32)
-                    } else {
-                        Value::from_f64(res as f64)
-                    };
-                    self.stack.push(out);
-                }
-
-                Op::StrictEq => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    self.stack.push(Value::from_bool(strict_eq(heap, a, b)));
-                }
-                Op::StrictNe => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    self.stack.push(Value::from_bool(!strict_eq(heap, a, b)));
-                }
-                Op::Eq => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    self.stack.push(Value::from_bool(loose_eq(heap, a, b)));
-                }
-                Op::Ne => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    self.stack.push(Value::from_bool(!loose_eq(heap, a, b)));
-                }
-                Op::Lt => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let res = try_vm!(eval_lt(heap, a, b), frame_idx, ip);
-                    self.stack.push(Value::from_bool(res));
-                }
-                Op::Le => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let res = try_vm!(eval_le(heap, a, b), frame_idx, ip);
-                    self.stack.push(Value::from_bool(res));
-                }
-                Op::Gt => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let res = try_vm!(eval_lt(heap, b, a), frame_idx, ip);
-                    self.stack.push(Value::from_bool(res));
-                }
-                Op::Ge => {
-                    let b = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let a = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let res = try_vm!(eval_le(heap, b, a), frame_idx, ip);
-                    self.stack.push(Value::from_bool(res));
-                }
-                Op::In => {
-                    let rhs = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let lhs = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    self.frames[frame_idx].ip = ip;
-                    let found = try_vm!(eval_in(heap, host, lhs, rhs), frame_idx, ip);
-                    self.stack.push(Value::from_bool(found));
-                }
-                Op::InstanceOf => {
-                    let rhs = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let lhs = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    self.frames[frame_idx].ip = ip;
-                    let res = try_vm!(host.instance_of(heap, lhs, rhs), frame_idx, ip);
-                    self.stack.push(Value::from_bool(res));
-                }
-
-                Op::Jump(off) => {
-                    ip = try_vm!(apply_jump(ip, off), frame_idx, ip);
-                }
-                Op::JumpIfFalse(off) => {
-                    let cond = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    if !is_truthy(heap, cond) {
-                        ip = try_vm!(apply_jump(ip, off), frame_idx, ip);
-                    }
-                }
-                Op::JumpIfTrue(off) => {
-                    let cond = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    if is_truthy(heap, cond) {
-                        ip = try_vm!(apply_jump(ip, off), frame_idx, ip);
-                    }
-                }
-                Op::JumpIfFalseKeep(off) => {
-                    let cond = try_vm!(self.peek_operand(local_end), frame_idx, ip);
-                    if !is_truthy(heap, cond) {
-                        ip = try_vm!(apply_jump(ip, off), frame_idx, ip);
-                    } else {
-                        self.stack.pop();
-                    }
-                }
-                Op::JumpIfTrueKeep(off) => {
-                    let cond = try_vm!(self.peek_operand(local_end), frame_idx, ip);
-                    if is_truthy(heap, cond) {
-                        ip = try_vm!(apply_jump(ip, off), frame_idx, ip);
-                    } else {
-                        self.stack.pop();
-                    }
-                }
-                Op::JumpIfNotNullishKeep(off) => {
-                    let val = try_vm!(self.peek_operand(local_end), frame_idx, ip);
-                    if !val.is_nullish() {
-                        ip = try_vm!(apply_jump(ip, off), frame_idx, ip);
-                    } else {
-                        self.stack.pop();
-                    }
-                }
-                Op::LoopCheck => {
-                    self.frames[frame_idx].ip = ip;
-                    let inc = self.pending_budget_steps.max(1);
-                    self.pending_budget_steps = 0;
-                    if let Err(err) = host.check_budget(inc) {
-                        self.rollback_to_entry(
-                            heap,
-                            entry_frame_depth,
-                            entry_stack_len,
-                            entry_try_len,
-                        );
-                        return Err(err);
-                    }
-                    if heap.should_collect() {
-                        self.gc_safepoint(heap, pool);
-                    }
-                }
-
-                Op::NewObject => {
-                    let obj_ref = heap.alloc_object(None);
-                    self.stack.push(Value::from_gc(obj_ref));
-                }
-                Op::NewArray(count) => {
-                    let n = count as usize;
-                    if self.stack.len() < local_end + n {
-                        self.rollback_to_entry(
-                            heap,
-                            entry_frame_depth,
-                            entry_stack_len,
-                            entry_try_len,
-                        );
-                        return Err(VmError::Internal("Stack underflow on NewArray".into()));
-                    }
-                    let start = self.stack.len() - n;
-                    let elems: Vec<Value> = self.stack.drain(start..).collect();
-                    let arr_ref = heap.alloc_array(elems);
-                    self.stack.push(Value::from_gc(arr_ref));
-                }
-                Op::GetPropIC(atom_raw, ic_idx) => {
-                    let obj = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    self.frames[frame_idx].ip = ip;
-                    let val = try_vm!(
-                        exec_get_prop_ic(heap, pool, host, chunk_id, ic_idx, AtomId(atom_raw), obj, false),
-                        frame_idx,
-                        ip
-                    );
-                    self.stack.push(val);
-                }
-                Op::GetPropOptIC(atom_raw, ic_idx) => {
-                    let obj = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    self.frames[frame_idx].ip = ip;
-                    let val = try_vm!(
-                        exec_get_prop_ic(heap, pool, host, chunk_id, ic_idx, AtomId(atom_raw), obj, true),
-                        frame_idx,
-                        ip
-                    );
-                    self.stack.push(val);
-                }
-                Op::SetPropIC(atom_raw, ic_idx) => {
-                    let val = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let obj = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    self.frames[frame_idx].ip = ip;
-                    try_vm!(
-                        exec_set_prop_ic(
-                            heap,
-                            pool,
-                            host,
-                            chunk_id,
-                            ic_idx,
-                            AtomId(atom_raw),
-                            obj,
-                            val,
-                            is_strict,
-                        ),
-                        frame_idx,
-                        ip
-                    );
-                    self.stack.push(val);
-                }
-                Op::GetElem => {
-                    let key = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let obj = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    self.frames[frame_idx].ip = ip;
-                    let val = try_vm!(exec_get_elem(heap, host, obj, key), frame_idx, ip);
-                    self.stack.push(val);
-                }
-                Op::SetElem => {
-                    let val = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let key = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let obj = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    self.frames[frame_idx].ip = ip;
-                    try_vm!(
-                        exec_set_elem(heap, host, obj, key, val, is_strict),
-                        frame_idx,
-                        ip
-                    );
-                    self.stack.push(val);
-                }
-                Op::DeleteProp(atom_raw) => {
-                    let obj = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let deleted = try_vm!(
-                        exec_delete_prop(heap, obj, AtomId(atom_raw), is_strict),
-                        frame_idx,
-                        ip
-                    );
-                    self.stack.push(Value::from_bool(deleted));
-                }
-                Op::DeleteElem => {
-                    let key = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let obj = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    let deleted = try_vm!(
-                        exec_delete_elem(heap, obj, key, is_strict),
-                        frame_idx,
-                        ip
-                    );
-                    self.stack.push(Value::from_bool(deleted));
-                }
-
-                Op::CreateClosure(child_chunk_id) => {
-                    let cl_ref = try_vm!(
-                        self.create_closure(heap, pool, frame, child_chunk_id),
-                        frame_idx,
-                        ip
-                    );
-                    self.stack.push(Value::from_gc(cl_ref));
-                }
-                Op::Call(argc) => {
-                    let argc = argc as usize;
-                    if self.stack.len() < local_end + argc + 1 {
-                        self.rollback_to_entry(
-                            heap,
-                            entry_frame_depth,
-                            entry_stack_len,
-                            entry_try_len,
-                        );
-                        return Err(VmError::Internal("Stack underflow on Call".into()));
-                    }
-                    self.frames[frame_idx].ip = ip;
-                    let inc = self.pending_budget_steps.max(1);
-                    self.pending_budget_steps = 0;
-                    if let Err(err) = host.check_budget(inc) {
-                        self.rollback_to_entry(
-                            heap,
-                            entry_frame_depth,
-                            entry_stack_len,
-                            entry_try_len,
-                        );
-                        return Err(err);
-                    }
-                    if heap.should_collect() {
-                        self.gc_safepoint(heap, pool);
-                    }
-
-                    let call_base = self.stack.len() - argc - 1;
-                    let callee = self.stack[call_base];
-                    if let Some((cl_ref, cl_chunk_id, cl_is_arrow)) =
-                        extract_closure(heap, callee)
-                    {
-                        let this_val = if cl_is_arrow {
-                            frame.this_val
-                        } else {
-                            Value::UNDEFINED
-                        };
-                        try_vm!(
-                            self.push_closure_call(
-                                pool,
-                                host,
-                                cl_ref,
-                                cl_chunk_id,
-                                this_val,
-                                call_base,
-                                call_base + 1,
-                                argc,
-                            ),
-                            frame_idx,
-                            ip
-                        );
-                        continue;
-                    }
-
-                    let args_copy: Vec<Value> = self.stack[call_base + 1..].to_vec();
-                    let res = host.call_host(heap, callee, Value::UNDEFINED, &args_copy);
-                    self.stack.truncate(call_base);
-                    let ret = try_vm!(res, frame_idx, ip);
-                    self.stack.push(ret);
-                }
-                Op::CallMethodIC(atom_raw, ic_idx, argc) => {
-                    let argc = argc as usize;
-                    if self.stack.len() < local_end + argc + 1 {
-                        self.rollback_to_entry(
-                            heap,
-                            entry_frame_depth,
-                            entry_stack_len,
-                            entry_try_len,
-                        );
-                        return Err(VmError::Internal("Stack underflow on CallMethodIC".into()));
-                    }
-                    self.frames[frame_idx].ip = ip;
-                    let inc = self.pending_budget_steps.max(1);
-                    self.pending_budget_steps = 0;
-                    if let Err(err) = host.check_budget(inc) {
-                        self.rollback_to_entry(
-                            heap,
-                            entry_frame_depth,
-                            entry_stack_len,
-                            entry_try_len,
-                        );
-                        return Err(err);
-                    }
-                    if heap.should_collect() {
-                        self.gc_safepoint(heap, pool);
-                    }
-
-                    let call_base = self.stack.len() - argc - 1;
-                    let receiver = self.stack[call_base];
-                    let key = AtomId(atom_raw);
-
-                    if receiver.is_nullish() {
-                        self.stack.truncate(call_base);
-                        let err = VmError::TypeError(format!(
-                            "Cannot read properties of {} (reading '{}')",
-                            if receiver.is_null() { "null" } else { "undefined" },
-                            heap.interner.get(key)
-                        ));
-                        if let Some(fatal) = self.unwind_or_fail(
-                            heap,
-                            entry_frame_depth,
-                            entry_stack_len,
-                            entry_try_len,
-                            err,
-                        ) {
-                            return Err(fatal);
-                        }
-                        continue;
-                    }
-
-                    if let Some(arr_ref) = receiver.as_gc() {
-                        if matches!(heap.get(arr_ref), Some(GcKind::Array(_))) {
-                            match heap.interner.get(key) {
-                                "push" => {
-                                    let new_len = {
-                                        let args_slice = &self.stack[call_base + 1..];
-                                        if let Some(GcKind::Array(elems)) = heap.get_mut(arr_ref) {
-                                            elems.extend_from_slice(args_slice);
-                                            elems.len()
-                                        } else {
-                                            0
-                                        }
-                                    };
-                                    self.stack.truncate(call_base);
-                                    self.stack.push(Value::from_number(new_len as f64));
-                                    continue;
-                                }
-                                "pop" => {
-                                    let popped = if let Some(GcKind::Array(elems)) =
-                                        heap.get_mut(arr_ref)
-                                    {
-                                        elems.pop().unwrap_or(Value::UNDEFINED)
-                                    } else {
-                                        Value::UNDEFINED
-                                    };
-                                    self.stack.truncate(call_base);
-                                    self.stack.push(popped);
-                                    continue;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-
-                    let callee_res = resolve_method_ic(
-                        heap,
-                        pool,
-                        host,
-                        chunk_id,
-                        ic_idx,
-                        key,
-                        receiver,
-                    );
-                    let callee = match callee_res {
-                        Ok(c) => c,
-                        Err(err) => {
-                            self.stack.truncate(call_base);
-                            if let Some(fatal) = self.unwind_or_fail(
-                                heap,
-                                entry_frame_depth,
-                                entry_stack_len,
-                                entry_try_len,
-                                err,
-                            ) {
-                                return Err(fatal);
-                            }
-                            continue;
-                        }
-                    };
-
-                    if let Some((cl_ref, cl_chunk_id, cl_is_arrow)) =
-                        extract_closure(heap, callee)
-                    {
-                        let this_val = if cl_is_arrow {
-                            frame.this_val
-                        } else {
-                            receiver
-                        };
-                        try_vm!(
-                            self.push_closure_call(
-                                pool,
-                                host,
-                                cl_ref,
-                                cl_chunk_id,
-                                this_val,
-                                call_base,
-                                call_base + 1,
-                                argc,
-                            ),
-                            frame_idx,
-                            ip
-                        );
-                        continue;
-                    }
-
-                    if callee.is_undefined() {
-                        self.stack.truncate(call_base);
-                        let err = VmError::TypeError(format!(
-                            "'{}' is not a function",
-                            heap.interner.get(key)
-                        ));
-                        if let Some(fatal) = self.unwind_or_fail(
-                            heap,
-                            entry_frame_depth,
-                            entry_stack_len,
-                            entry_try_len,
-                            err,
-                        ) {
-                            return Err(fatal);
-                        }
-                        continue;
-                    }
-
-                    let args_copy: Vec<Value> = self.stack[call_base + 1..].to_vec();
-                    let res = host.call_host(heap, callee, receiver, &args_copy);
-                    self.stack.truncate(call_base);
-                    let ret = try_vm!(res, frame_idx, ip);
-                    self.stack.push(ret);
-                }
-                Op::CallWithThis(argc) => {
-                    let argc = argc as usize;
-                    if self.stack.len() < local_end + argc + 2 {
-                        self.rollback_to_entry(
-                            heap,
-                            entry_frame_depth,
-                            entry_stack_len,
-                            entry_try_len,
-                        );
-                        return Err(VmError::Internal("Stack underflow on CallWithThis".into()));
-                    }
-                    self.frames[frame_idx].ip = ip;
-                    let inc = self.pending_budget_steps.max(1);
-                    self.pending_budget_steps = 0;
-                    if let Err(err) = host.check_budget(inc) {
-                        self.rollback_to_entry(
-                            heap,
-                            entry_frame_depth,
-                            entry_stack_len,
-                            entry_try_len,
-                        );
-                        return Err(err);
-                    }
-                    if heap.should_collect() {
-                        self.gc_safepoint(heap, pool);
-                    }
-
-                    let call_base = self.stack.len() - argc - 2;
-                    let receiver = self.stack[call_base];
-                    let callee = self.stack[call_base + 1];
-
-                    if let Some((cl_ref, cl_chunk_id, cl_is_arrow)) =
-                        extract_closure(heap, callee)
-                    {
-                        let this_val = if cl_is_arrow {
-                            frame.this_val
-                        } else {
-                            receiver
-                        };
-                        try_vm!(
-                            self.push_closure_call(
-                                pool,
-                                host,
-                                cl_ref,
-                                cl_chunk_id,
-                                this_val,
-                                call_base,
-                                call_base + 2,
-                                argc,
-                            ),
-                            frame_idx,
-                            ip
-                        );
-                        continue;
-                    }
-
-                    let args_copy: Vec<Value> = self.stack[call_base + 2..].to_vec();
-                    let res = host.call_host(heap, callee, receiver, &args_copy);
-                    self.stack.truncate(call_base);
-                    let ret = try_vm!(res, frame_idx, ip);
-                    self.stack.push(ret);
-                }
-                Op::Return => {
-                    let ret_val = if self.stack.len() > local_end {
-                        self.stack.pop().unwrap_or(Value::UNDEFINED)
-                    } else {
-                        Value::UNDEFINED
-                    };
-                    if let Some(final_val) = self.finish_frame(heap, entry_frame_depth, ret_val) {
-                        return Ok(final_val);
-                    }
-                    continue;
-                }
-
-                Op::TryPush(catch_ip) => {
-                    self.try_stack.push(TryHandler {
-                        frame_idx,
-                        stack_len: self.stack.len(),
-                        catch_ip: catch_ip as usize,
-                    });
-                }
-                Op::TryPop => {
-                    if self.try_stack.len() > frame.try_base {
-                        self.try_stack.pop();
-                    }
-                }
-                Op::Throw => {
-                    let val = try_vm!(self.pop_operand(local_end), frame_idx, ip);
-                    self.frames[frame_idx].ip = ip;
-                    if let Some(fatal) = self.unwind_or_fail(
-                        heap,
-                        entry_frame_depth,
-                        entry_stack_len,
-                        entry_try_len,
-                        VmError::Throw(val),
-                    ) {
-                        return Err(fatal);
-                    }
-                    continue;
-                }
-            }
-
-            self.frames[frame_idx].ip = ip;
-        }
+            core: Some(boxed),
+        };
+        VmCore::call_closure_reentrant(&mut guard.core, host, closure_ref, this_val, args)
     }
 
     #[inline]
@@ -1413,19 +641,25 @@ impl Vm {
         ret_val: Value,
     ) -> Option<Value> {
         let frame = self.frames.pop()?;
+        let effective_ret = match frame.construct_instance {
+            Some(inst) if !is_object_like(heap, ret_val) => inst,
+            _ => ret_val,
+        };
         self.close_upvalues_from(heap, frame.base);
         self.try_stack.truncate(frame.try_base);
         self.stack.truncate(frame.base);
         if self.frames.len() == entry_frame_depth {
-            Some(ret_val)
+            Some(effective_ret)
         } else {
-            self.stack.push(ret_val);
+            self.stack.push(effective_ret);
             None
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_closure_call(
         &mut self,
+        heap: &mut GcHeap,
         pool: &mut ChunkPool,
         host: &mut dyn VmHost,
         cl_ref: GcRef,
@@ -1434,26 +668,34 @@ impl Vm {
         call_base: usize,
         args_start: usize,
         argc: usize,
+        construct_instance: Option<Value>,
     ) -> Result<(), VmError> {
         if self.frames.len() >= MAX_VM_FRAMES {
             return Err(VmError::RangeError(
                 "Maximum call stack size exceeded".into(),
             ));
         }
-        let (local_count, is_strict, hot_count) = {
+        let (arity, rest_slot, local_count, is_strict, hot_count) = {
             let chunk = pool.get_mut(cl_chunk_id).ok_or_else(|| {
                 VmError::Internal(format!("Invalid closure chunk id {cl_chunk_id}"))
             })?;
             chunk.hot_count = chunk.hot_count.saturating_add(1);
-            (chunk_local_slots(chunk), chunk.is_strict, chunk.hot_count)
+            (
+                chunk.arity as usize,
+                chunk.rest_slot,
+                chunk_local_slots(chunk),
+                chunk.is_strict,
+                chunk.hot_count,
+            )
         };
 
-        if hot_count >= JIT_TIER_UP_THRESHOLD {
+        if construct_instance.is_none() && rest_slot.is_none() && hot_count >= JIT_TIER_UP_THRESHOLD
+        {
             if let Some((entry_fn, jit_locals_n, consts_ptr)) =
                 self.jit_cache
                     .get_or_compile(pool, cl_chunk_id, &mut self.jit_compiled_chunks)
             {
-                let copy_n = argc.min(jit_locals_n);
+                let copy_n = argc.min(arity).min(jit_locals_n);
                 self.jit_locals.clear();
                 self.jit_locals.extend(
                     self.stack[args_start..args_start + copy_n]
@@ -1470,7 +712,18 @@ impl Vm {
             }
         }
 
-        let copy_n = argc.min(local_count);
+        let rest_val = if rest_slot.is_some() {
+            let rest_elems = if argc > arity {
+                self.stack[args_start + arity..args_start + argc].to_vec()
+            } else {
+                Vec::new()
+            };
+            Some(Value::from_gc(heap.alloc_array(rest_elems)))
+        } else {
+            None
+        };
+
+        let copy_n = argc.min(arity).min(local_count);
         if copy_n > 0 && args_start != call_base {
             self.stack
                 .copy_within(args_start..args_start + copy_n, call_base);
@@ -1480,7 +733,11 @@ impl Vm {
             self.stack
                 .resize(call_base + local_count, Value::UNDEFINED);
         }
+        if let (Some(rslot), Some(rval)) = (rest_slot, rest_val) {
+            self.stack[call_base + rslot as usize] = rval;
+        }
 
+        let host_env = self.closure_envs.get(&cl_ref).copied().unwrap_or(0);
         let try_base = self.try_stack.len();
         self.frames.push(CallFrame {
             chunk_id: cl_chunk_id,
@@ -1488,9 +745,103 @@ impl Vm {
             base: call_base,
             local_count,
             closure: Some(cl_ref),
+            host_env,
             this_val,
             is_strict,
             try_base,
+            construct_instance,
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_closure_call_slice(
+        &mut self,
+        heap: &mut GcHeap,
+        pool: &mut ChunkPool,
+        host: &mut dyn VmHost,
+        cl_ref: GcRef,
+        cl_chunk_id: u32,
+        this_val: Value,
+        call_base: usize,
+        args: &[Value],
+        construct_instance: Option<Value>,
+    ) -> Result<(), VmError> {
+        if self.frames.len() >= MAX_VM_FRAMES {
+            return Err(VmError::RangeError(
+                "Maximum call stack size exceeded".into(),
+            ));
+        }
+        let (arity, rest_slot, local_count, is_strict, hot_count) = {
+            let chunk = pool.get_mut(cl_chunk_id).ok_or_else(|| {
+                VmError::Internal(format!("Invalid closure chunk id {cl_chunk_id}"))
+            })?;
+            chunk.hot_count = chunk.hot_count.saturating_add(1);
+            (
+                chunk.arity as usize,
+                chunk.rest_slot,
+                chunk_local_slots(chunk),
+                chunk.is_strict,
+                chunk.hot_count,
+            )
+        };
+
+        if construct_instance.is_none() && rest_slot.is_none() && hot_count >= JIT_TIER_UP_THRESHOLD
+        {
+            if let Some((entry_fn, jit_locals_n, consts_ptr)) =
+                self.jit_cache
+                    .get_or_compile(pool, cl_chunk_id, &mut self.jit_compiled_chunks)
+            {
+                let copy_n = args.len().min(arity).min(jit_locals_n);
+                self.jit_locals.clear();
+                self.jit_locals
+                    .extend(args[..copy_n].iter().map(|v| v.raw_bits()));
+                self.jit_locals
+                    .resize(jit_locals_n, Value::UNDEFINED.raw_bits());
+                if let Some(val) = self.run_jit_prepared(entry_fn, consts_ptr, host)? {
+                    self.stack.truncate(call_base);
+                    self.stack.push(val);
+                    return Ok(());
+                }
+            }
+        }
+
+        let rest_val = if rest_slot.is_some() {
+            let rest_elems = if args.len() > arity {
+                args[arity..].to_vec()
+            } else {
+                Vec::new()
+            };
+            Some(Value::from_gc(heap.alloc_array(rest_elems)))
+        } else {
+            None
+        };
+
+        let copy_n = args.len().min(arity).min(local_count);
+        self.stack.truncate(call_base);
+        self.stack.reserve(local_count);
+        self.stack.extend_from_slice(&args[..copy_n]);
+        if local_count > copy_n {
+            self.stack
+                .resize(call_base + local_count, Value::UNDEFINED);
+        }
+        if let (Some(rslot), Some(rval)) = (rest_slot, rest_val) {
+            self.stack[call_base + rslot as usize] = rval;
+        }
+
+        let host_env = self.closure_envs.get(&cl_ref).copied().unwrap_or(0);
+        let try_base = self.try_stack.len();
+        self.frames.push(CallFrame {
+            chunk_id: cl_chunk_id,
+            ip: 0,
+            base: call_base,
+            local_count,
+            closure: Some(cl_ref),
+            host_env,
+            this_val,
+            is_strict,
+            try_base,
+            construct_instance,
         });
         Ok(())
     }
@@ -1561,6 +912,9 @@ impl Vm {
             is_strict,
             props: None,
         });
+        if frame.host_env != 0 {
+            self.closure_envs.insert(cl_ref, frame.host_env);
+        }
         Ok(cl_ref)
     }
 
@@ -1666,60 +1020,2523 @@ impl Vm {
         entry_frame_depth: usize,
         entry_stack_len: usize,
         entry_try_len: usize,
+        entry_temp_roots_len: usize,
     ) {
         self.close_upvalues_from(heap, entry_stack_len);
         self.frames.truncate(entry_frame_depth);
         self.stack.truncate(entry_stack_len);
         self.try_stack.truncate(entry_try_len);
+        self.temp_roots.truncate(entry_temp_roots_len);
     }
+}
 
-    fn unwind_or_fail(
-        &mut self,
-        heap: &mut GcHeap,
+pub fn closure_meta(heap: &GcHeap, pool: &ChunkPool, r: GcRef) -> Option<(String, usize, bool)> {
+    let GcKind::Closure(cl) = heap.get(r)? else {
+        return None;
+    };
+    let chunk = pool.get(cl.chunk_id)?;
+    let name = if chunk.name.is_valid() {
+        heap.interner.get(chunk.name).to_owned()
+    } else {
+        String::new()
+    };
+    Some((name, chunk.arity as usize, chunk.is_arrow))
+}
+
+impl VmCore {
+    #[allow(clippy::too_many_arguments)]
+    fn unwind_or_fail_with_host(
+        core: &mut Option<Box<Self>>,
+        host: &mut dyn VmHost,
         entry_frame_depth: usize,
         entry_stack_len: usize,
         entry_try_len: usize,
+        entry_temp_roots_len: usize,
+        frame_idx: usize,
+        ip: usize,
         err: VmError,
     ) -> Option<VmError> {
-        if matches!(err, VmError::BudgetExceeded(_) | VmError::Internal(_)) {
-            self.rollback_to_entry(heap, entry_frame_depth, entry_stack_len, entry_try_len);
-            return Some(err);
-        }
-
-        let has_handler = self
-            .try_stack
-            .last()
-            .is_some_and(|h| h.frame_idx >= entry_frame_depth);
-        if !has_handler {
-            self.rollback_to_entry(heap, entry_frame_depth, entry_stack_len, entry_try_len);
-            return Some(err);
-        }
-
-        let thrown_val = match err {
-            VmError::Throw(v) => v,
-            VmError::TypeError(msg) => alloc_error_object(heap, "TypeError", &msg),
-            VmError::ReferenceError(msg) => alloc_error_object(heap, "ReferenceError", &msg),
-            VmError::RangeError(msg) => alloc_error_object(heap, "RangeError", &msg),
-            VmError::BudgetExceeded(_) | VmError::Internal(_) => unreachable!(),
+        let pending = {
+            let Some(c) = core.as_deref_mut() else {
+                return Some(err);
+            };
+            if let Some(f) = c.vm.frames.get_mut(frame_idx) {
+                f.ip = ip;
+            }
+            if matches!(err, VmError::BudgetExceeded(_) | VmError::Internal(_)) {
+                c.vm.rollback_to_entry(
+                    &mut c.heap,
+                    entry_frame_depth,
+                    entry_stack_len,
+                    entry_try_len,
+                    entry_temp_roots_len,
+                );
+                return Some(err);
+            }
+            let has_handler = c
+                .vm
+                .try_stack
+                .last()
+                .is_some_and(|h| h.frame_idx >= entry_frame_depth);
+            if !has_handler {
+                c.vm.rollback_to_entry(
+                    &mut c.heap,
+                    entry_frame_depth,
+                    entry_stack_len,
+                    entry_try_len,
+                    entry_temp_roots_len,
+                );
+                return Some(err);
+            }
+            match &err {
+                VmError::Throw(v) => Ok(*v),
+                VmError::TypeError(msg) => Err(("TypeError", msg.clone())),
+                VmError::ReferenceError(msg) => Err(("ReferenceError", msg.clone())),
+                VmError::RangeError(msg) => Err(("RangeError", msg.clone())),
+                VmError::BudgetExceeded(_) | VmError::Internal(_) => unreachable!(),
+            }
         };
 
-        let handler = self.try_stack.pop().unwrap();
-        while self.frames.len() > handler.frame_idx + 1 {
-            if let Some(f) = self.frames.pop() {
-                self.close_upvalues_from(heap, f.base);
+        let thrown_val = match pending {
+            Ok(v) => v,
+            Err((name, msg)) => {
+                if let Some(host_err) = host.make_host_error(core, name, &msg) {
+                    host_err
+                } else {
+                    let Some(c) = core.as_deref_mut() else {
+                        return Some(err);
+                    };
+                    alloc_error_object(&mut c.heap, name, &msg)
+                }
+            }
+        };
+
+        let Some(c) = core.as_deref_mut() else {
+            return Some(err);
+        };
+        let handler = c.vm.try_stack.pop().unwrap();
+        while c.vm.frames.len() > handler.frame_idx + 1 {
+            if let Some(f) = c.vm.frames.pop() {
+                c.vm.close_upvalues_from(&mut c.heap, f.base);
             }
         }
-        self.close_upvalues_from(heap, handler.stack_len);
-        self.stack.truncate(handler.stack_len);
-        self.stack.push(thrown_val);
-        self.frames[handler.frame_idx].ip = handler.catch_ip;
+        c.vm.close_upvalues_from(&mut c.heap, handler.stack_len);
+        c.vm.stack.truncate(handler.stack_len);
+        c.vm.stack.push(thrown_val);
+        c.vm.frames[handler.frame_idx].ip = handler.catch_ip;
         None
+    }
+
+    pub fn execute_chunk_with_env(
+        core: &mut Option<Box<Self>>,
+        host: &mut dyn VmHost,
+        chunk_id: u32,
+        host_env: u32,
+        this_val: Value,
+        args: &[Value],
+    ) -> Result<Value, VmError> {
+        Self::enter_frame(core, host, chunk_id, None, host_env, this_val, args, None)
+    }
+
+    pub fn call_closure_reentrant(
+        core: &mut Option<Box<Self>>,
+        host: &mut dyn VmHost,
+        closure_ref: GcRef,
+        this_val: Value,
+        args: &[Value],
+    ) -> Result<Value, VmError> {
+        let (chunk_id, host_env) = {
+            let c = core_mut(core)?;
+            let chunk_id = match c.heap.get(closure_ref) {
+                Some(GcKind::Closure(cl)) => cl.chunk_id,
+                _ => return Err(VmError::TypeError("Value is not a function".into())),
+            };
+            let host_env = c.vm.closure_envs.get(&closure_ref).copied().unwrap_or(0);
+            (chunk_id, host_env)
+        };
+        Self::enter_frame(
+            core,
+            host,
+            chunk_id,
+            Some(closure_ref),
+            host_env,
+            this_val,
+            args,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enter_frame(
+        core: &mut Option<Box<Self>>,
+        host: &mut dyn VmHost,
+        chunk_id: u32,
+        closure: Option<GcRef>,
+        host_env: u32,
+        this_val: Value,
+        args: &[Value],
+        construct_instance: Option<Value>,
+    ) -> Result<Value, VmError> {
+        let (entry_frame_depth, entry_stack_len, entry_try_len, entry_temp_roots_len) = {
+            let c = core_mut(core)?;
+            if c.vm.frames.len() >= MAX_VM_FRAMES {
+                return Err(VmError::RangeError(
+                    "Maximum call stack size exceeded".into(),
+                ));
+            }
+            let (arity, rest_slot, local_count, is_strict, hot_count) = {
+                let chunk = c.pool.get_mut(chunk_id).ok_or_else(|| {
+                    VmError::Internal(format!("Invalid bytecode chunk id {chunk_id}"))
+                })?;
+                chunk.hot_count = chunk.hot_count.saturating_add(1);
+                (
+                    chunk.arity as usize,
+                    chunk.rest_slot,
+                    chunk_local_slots(chunk),
+                    chunk.is_strict,
+                    chunk.hot_count,
+                )
+            };
+
+            if construct_instance.is_none()
+                && rest_slot.is_none()
+                && hot_count >= JIT_TIER_UP_THRESHOLD
+            {
+                if let Some((entry_fn, jit_locals_n, consts_ptr)) =
+                    c.vm
+                        .jit_cache
+                        .get_or_compile(&c.pool, chunk_id, &mut c.vm.jit_compiled_chunks)
+                {
+                    let copy_n = args.len().min(arity).min(jit_locals_n);
+                    c.vm.jit_locals.clear();
+                    c.vm.jit_locals
+                        .extend(args[..copy_n].iter().map(|v| v.raw_bits()));
+                    c.vm.jit_locals
+                        .resize(jit_locals_n, Value::UNDEFINED.raw_bits());
+                    if let Some(val) = c.vm.run_jit_prepared(entry_fn, consts_ptr, host)? {
+                        return Ok(val);
+                    }
+                }
+            }
+
+            let entry_frame_depth = c.vm.frames.len();
+            let entry_stack_len = c.vm.stack.len();
+            let entry_try_len = c.vm.try_stack.len();
+            let entry_temp_roots_len = c.vm.temp_roots.len();
+
+            let rest_val = if rest_slot.is_some() {
+                let rest_elems = if args.len() > arity {
+                    args[arity..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                Some(Value::from_gc(c.heap.alloc_array(rest_elems)))
+            } else {
+                None
+            };
+
+            let copy_n = args.len().min(arity).min(local_count);
+            c.vm.stack.reserve(local_count);
+            c.vm.stack.extend_from_slice(&args[..copy_n]);
+            if local_count > copy_n {
+                c.vm.stack
+                    .resize(entry_stack_len + local_count, Value::UNDEFINED);
+            }
+            if let (Some(rslot), Some(rval)) = (rest_slot, rest_val) {
+                c.vm.stack[entry_stack_len + rslot as usize] = rval;
+            }
+
+            c.vm.frames.push(CallFrame {
+                chunk_id,
+                ip: 0,
+                base: entry_stack_len,
+                local_count,
+                closure,
+                host_env,
+                this_val,
+                is_strict,
+                try_base: entry_try_len,
+                construct_instance,
+            });
+            (
+                entry_frame_depth,
+                entry_stack_len,
+                entry_try_len,
+                entry_temp_roots_len,
+            )
+        };
+
+        Self::run_loop(
+            core,
+            host,
+            entry_frame_depth,
+            entry_stack_len,
+            entry_try_len,
+            entry_temp_roots_len,
+        )
+    }
+
+    fn run_loop(
+        core: &mut Option<Box<Self>>,
+        host: &mut dyn VmHost,
+        entry_frame_depth: usize,
+        entry_stack_len: usize,
+        entry_try_len: usize,
+        entry_temp_roots_len: usize,
+    ) -> Result<Value, VmError> {
+        macro_rules! rollback_in {
+            ($c:expr, $err:expr) => {{
+                $c.vm.rollback_to_entry(
+                    &mut $c.heap,
+                    entry_frame_depth,
+                    entry_stack_len,
+                    entry_try_len,
+                    entry_temp_roots_len,
+                );
+                return Err($err);
+            }};
+        }
+
+        macro_rules! unwind_vm {
+            ($err:expr, $frame_idx:expr, $ip:expr) => {{
+                if let Some(fatal) = Self::unwind_or_fail_with_host(
+                    core,
+                    host,
+                    entry_frame_depth,
+                    entry_stack_len,
+                    entry_try_len,
+                    entry_temp_roots_len,
+                    $frame_idx,
+                    $ip,
+                    $err,
+                ) {
+                    return Err(fatal);
+                }
+                continue;
+            }};
+        }
+
+        macro_rules! try_vm_in {
+            ($c:expr, $expr:expr, $frame_idx:expr, $ip:expr) => {
+                match $expr {
+                    Ok(v) => v,
+                    Err(err) => {
+                        unwind_vm!(err, $frame_idx, $ip);
+                    }
+                }
+            };
+        }
+
+        macro_rules! try_vm {
+            ($expr:expr, $frame_idx:expr, $ip:expr) => {
+                match $expr {
+                    Ok(v) => v,
+                    Err(err) => {
+                        unwind_vm!(err, $frame_idx, $ip);
+                    }
+                }
+            };
+        }
+
+        loop {
+            let (frame_idx, frame, op, mut ip) = {
+                let c = core_mut(core)?;
+                let frame_idx = c.vm.frames.len() - 1;
+                let frame = c.vm.frames[frame_idx];
+                let mut ip = frame.ip;
+                let op = {
+                    let Some(chunk) = c.pool.get(frame.chunk_id) else {
+                        rollback_in!(
+                            c,
+                            VmError::Internal(format!(
+                                "Missing bytecode chunk id {}",
+                                frame.chunk_id
+                            ))
+                        );
+                    };
+                    if ip >= chunk.code.len() {
+                        if let Some(ret_val) =
+                            c.vm.finish_frame(&mut c.heap, entry_frame_depth, Value::UNDEFINED)
+                        {
+                            return Ok(ret_val);
+                        }
+                        continue;
+                    }
+                    chunk.code[ip]
+                };
+                ip += 1;
+
+                c.vm.step_count = c.vm.step_count.wrapping_add(1);
+                c.vm.pending_budget_steps += 1;
+                if c.vm.pending_budget_steps >= BUDGET_BATCH_STRIDE {
+                    let inc = c.vm.pending_budget_steps;
+                    c.vm.pending_budget_steps = 0;
+                    if let Err(err) = host.check_budget(inc) {
+                        rollback_in!(c, err);
+                    }
+                }
+                (frame_idx, frame, op, ip)
+            };
+
+            let chunk_id = frame.chunk_id;
+            let base = frame.base;
+            let local_end = base + frame.local_count;
+            let is_strict = frame.is_strict;
+            let host_env = frame.host_env;
+
+            match op {
+                Op::LoadConst(idx) => {
+                    let c = core_mut(core)?;
+                    let val = {
+                        let Some(chunk) = c.pool.get(chunk_id) else {
+                            rollback_in!(c, VmError::Internal("Missing chunk".into()));
+                        };
+                        match chunk.consts.get(idx as usize).copied() {
+                            Some(v) => v,
+                            None => {
+                                rollback_in!(
+                                    c,
+                                    VmError::Internal(format!(
+                                        "Constant index {idx} out of bounds"
+                                    ))
+                                );
+                            }
+                        }
+                    };
+                    c.vm.stack.push(val);
+                }
+                Op::LoadUndef => core_mut(core)?.vm.stack.push(Value::UNDEFINED),
+                Op::LoadNull => core_mut(core)?.vm.stack.push(Value::NULL),
+                Op::LoadTrue => core_mut(core)?.vm.stack.push(Value::TRUE),
+                Op::LoadFalse => core_mut(core)?.vm.stack.push(Value::FALSE),
+                Op::LoadI32(v) => core_mut(core)?.vm.stack.push(Value::from_i32(v)),
+                Op::LoadThis => core_mut(core)?.vm.stack.push(frame.this_val),
+                Op::Pop => {
+                    let c = core_mut(core)?;
+                    try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                }
+                Op::Dup => {
+                    let c = core_mut(core)?;
+                    let val = try_vm_in!(c, c.vm.peek_operand(local_end), frame_idx, ip);
+                    c.vm.stack.push(val);
+                }
+                Op::Swap => {
+                    let c = core_mut(core)?;
+                    let len = c.vm.stack.len();
+                    if len < local_end + 2 {
+                        rollback_in!(c, VmError::Internal("Stack underflow on Swap".into()));
+                    }
+                    c.vm.stack.swap(len - 1, len - 2);
+                }
+
+                Op::LoadLocal(slot) => {
+                    let c = core_mut(core)?;
+                    let abs = base + slot as usize;
+                    if abs >= local_end {
+                        rollback_in!(
+                            c,
+                            VmError::Internal(format!("Local slot {slot} out of bounds"))
+                        );
+                    }
+                    let val = c.vm.stack[abs];
+                    c.vm.stack.push(val);
+                }
+                Op::StoreLocal(slot) => {
+                    let c = core_mut(core)?;
+                    let val = try_vm_in!(c, c.vm.peek_operand(local_end), frame_idx, ip);
+                    let abs = base + slot as usize;
+                    if abs >= local_end {
+                        rollback_in!(
+                            c,
+                            VmError::Internal(format!("Local slot {slot} out of bounds"))
+                        );
+                    }
+                    c.vm.stack[abs] = val;
+                }
+                Op::IncLocal(slot, delta) => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let abs = base + slot as usize;
+                        if abs >= local_end {
+                            rollback_in!(
+                                c,
+                                VmError::Internal(format!("Local slot {slot} out of bounds"))
+                            );
+                        }
+                        let cur = c.vm.stack[abs];
+                        if let Some(i) = cur.as_i32() {
+                            let next = match i.checked_add(delta as i32) {
+                                Some(n) => Value::from_i32(n),
+                                None => Value::from_f64(i as f64 + delta as f64),
+                            };
+                            c.vm.stack[abs] = next;
+                            c.vm.stack.push(next);
+                            None
+                        } else if !needs_host_to_primitive(&c.heap, cur) {
+                            let n = try_vm_in!(c, to_number(&c.heap, cur), frame_idx, ip);
+                            let next = Value::from_number(n + delta as f64);
+                            c.vm.stack[abs] = next;
+                            c.vm.stack.push(next);
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some((abs, cur))
+                        }
+                    };
+                    if let Some((abs, cur)) = slow {
+                        let n = try_vm!(to_number_single(core, host, cur), frame_idx, ip);
+                        let next = Value::from_number(n + delta as f64);
+                        let c = core_mut(core)?;
+                        c.vm.stack[abs] = next;
+                        c.vm.stack.push(next);
+                    }
+                }
+                Op::PostIncLocal(slot, delta) => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let abs = base + slot as usize;
+                        if abs >= local_end {
+                            rollback_in!(
+                                c,
+                                VmError::Internal(format!("Local slot {slot} out of bounds"))
+                            );
+                        }
+                        let cur = c.vm.stack[abs];
+                        if let Some(i) = cur.as_i32() {
+                            let next = match i.checked_add(delta as i32) {
+                                Some(n) => Value::from_i32(n),
+                                None => Value::from_f64(i as f64 + delta as f64),
+                            };
+                            c.vm.stack[abs] = next;
+                            c.vm.stack.push(cur);
+                            None
+                        } else if !needs_host_to_primitive(&c.heap, cur) {
+                            let n = try_vm_in!(c, to_number(&c.heap, cur), frame_idx, ip);
+                            let old_val = Value::from_number(n);
+                            let next = Value::from_number(n + delta as f64);
+                            c.vm.stack[abs] = next;
+                            c.vm.stack.push(old_val);
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some((abs, cur))
+                        }
+                    };
+                    if let Some((abs, cur)) = slow {
+                        let n = try_vm!(to_number_single(core, host, cur), frame_idx, ip);
+                        let old_val = Value::from_number(n);
+                        let next = Value::from_number(n + delta as f64);
+                        let c = core_mut(core)?;
+                        c.vm.stack[abs] = next;
+                        c.vm.stack.push(old_val);
+                    }
+                }
+                Op::LoadUpvalue(idx) => {
+                    let c = core_mut(core)?;
+                    let val = try_vm_in!(
+                        c,
+                        c.vm.read_upvalue(&c.heap, frame.closure, idx),
+                        frame_idx,
+                        ip
+                    );
+                    c.vm.stack.push(val);
+                }
+                Op::StoreUpvalue(idx) => {
+                    let c = core_mut(core)?;
+                    let val = try_vm_in!(c, c.vm.peek_operand(local_end), frame_idx, ip);
+                    try_vm_in!(
+                        c,
+                        c.vm.write_upvalue(&mut c.heap, frame.closure, idx, val),
+                        frame_idx,
+                        ip
+                    );
+                }
+                Op::CloseUpvalue(slot) => {
+                    let c = core_mut(core)?;
+                    c.vm.close_upvalue_at(&mut c.heap, base + slot as usize);
+                }
+
+                Op::LoadGlobal(atom_raw) => {
+                    core_mut(core)?.vm.frames[frame_idx].ip = ip;
+                    let val = try_vm!(
+                        host.get_global(core, host_env, AtomId(atom_raw)),
+                        frame_idx,
+                        ip
+                    );
+                    core_mut(core)?.vm.stack.push(val);
+                }
+                Op::StoreGlobal(atom_raw) => {
+                    let val = {
+                        let c = core_mut(core)?;
+                        let val = try_vm_in!(c, c.vm.peek_operand(local_end), frame_idx, ip);
+                        c.vm.frames[frame_idx].ip = ip;
+                        val
+                    };
+                    try_vm!(
+                        with_temp_roots(core, &[val], |core| {
+                            host.set_global(core, host_env, AtomId(atom_raw), val)
+                        }),
+                        frame_idx,
+                        ip
+                    );
+                }
+                Op::TypeOfGlobal(atom_raw) => {
+                    core_mut(core)?.vm.frames[frame_idx].ip = ip;
+                    let atom = AtomId(atom_raw);
+                    let val = match host.get_global(core, host_env, atom) {
+                        Ok(v) => v,
+                        Err(VmError::ReferenceError(_)) => Value::UNDEFINED,
+                        Err(err) => {
+                            unwind_vm!(err, frame_idx, ip);
+                        }
+                    };
+                    let c = core_mut(core)?;
+                    let tag = typeof_str(&c.heap, host, val);
+                    let tag_atom = c.heap.interner.intern(tag);
+                    c.vm.stack.push(Value::from_atom(tag_atom));
+                }
+
+                Op::Add => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if !needs_host_to_primitive(&c.heap, a)
+                            && !needs_host_to_primitive(&c.heap, b)
+                        {
+                            let out = try_vm_in!(c, eval_add(&mut c.heap, a, b), frame_idx, ip);
+                            c.vm.stack.push(out);
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some((a, b))
+                        }
+                    };
+                    if let Some((a, b)) = slow {
+                        let out = try_vm!(eval_add_host(core, host, a, b), frame_idx, ip);
+                        core_mut(core)?.vm.stack.push(out);
+                    }
+                }
+                Op::Sub => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if let (Some(ai), Some(bi)) = (a.as_i32(), b.as_i32()) {
+                            let out = match ai.checked_sub(bi) {
+                                Some(r) => Value::from_i32(r),
+                                None => Value::from_f64(ai as f64 - bi as f64),
+                            };
+                            c.vm.stack.push(out);
+                            None
+                        } else if !needs_host_to_primitive(&c.heap, a)
+                            && !needs_host_to_primitive(&c.heap, b)
+                        {
+                            let af = try_vm_in!(c, to_number(&c.heap, a), frame_idx, ip);
+                            let bf = try_vm_in!(c, to_number(&c.heap, b), frame_idx, ip);
+                            c.vm.stack.push(Value::from_number(af - bf));
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some((a, b))
+                        }
+                    };
+                    if let Some((a, b)) = slow {
+                        let (af, bf) = try_vm!(to_number_pair(core, host, a, b), frame_idx, ip);
+                        core_mut(core)?.vm.stack.push(Value::from_number(af - bf));
+                    }
+                }
+                Op::Mul => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if let (Some(ai), Some(bi)) = (a.as_i32(), b.as_i32()) {
+                            let out = if (ai == 0 && bi < 0) || (bi == 0 && ai < 0) {
+                                Value::from_f64(-0.0)
+                            } else {
+                                match ai.checked_mul(bi) {
+                                    Some(r) => Value::from_i32(r),
+                                    None => Value::from_f64(ai as f64 * bi as f64),
+                                }
+                            };
+                            c.vm.stack.push(out);
+                            None
+                        } else if !needs_host_to_primitive(&c.heap, a)
+                            && !needs_host_to_primitive(&c.heap, b)
+                        {
+                            let af = try_vm_in!(c, to_number(&c.heap, a), frame_idx, ip);
+                            let bf = try_vm_in!(c, to_number(&c.heap, b), frame_idx, ip);
+                            c.vm.stack.push(Value::from_number(af * bf));
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some((a, b))
+                        }
+                    };
+                    if let Some((a, b)) = slow {
+                        let (af, bf) = try_vm!(to_number_pair(core, host, a, b), frame_idx, ip);
+                        core_mut(core)?.vm.stack.push(Value::from_number(af * bf));
+                    }
+                }
+                Op::Div => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if !needs_host_to_primitive(&c.heap, a)
+                            && !needs_host_to_primitive(&c.heap, b)
+                        {
+                            let af = try_vm_in!(c, to_number(&c.heap, a), frame_idx, ip);
+                            let bf = try_vm_in!(c, to_number(&c.heap, b), frame_idx, ip);
+                            c.vm.stack.push(Value::from_number(af / bf));
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some((a, b))
+                        }
+                    };
+                    if let Some((a, b)) = slow {
+                        let (af, bf) = try_vm!(to_number_pair(core, host, a, b), frame_idx, ip);
+                        core_mut(core)?.vm.stack.push(Value::from_number(af / bf));
+                    }
+                }
+                Op::Mod => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        match (a.as_i32(), b.as_i32()) {
+                            (Some(ai), Some(bi)) if ai > 0 && bi > 0 => {
+                                c.vm.stack.push(Value::from_i32(ai % bi));
+                                None
+                            }
+                            _ if !needs_host_to_primitive(&c.heap, a)
+                                && !needs_host_to_primitive(&c.heap, b) =>
+                            {
+                                let af = try_vm_in!(c, to_number(&c.heap, a), frame_idx, ip);
+                                let bf = try_vm_in!(c, to_number(&c.heap, b), frame_idx, ip);
+                                c.vm.stack.push(Value::from_number(af % bf));
+                                None
+                            }
+                            _ => {
+                                c.vm.frames[frame_idx].ip = ip;
+                                Some((a, b))
+                            }
+                        }
+                    };
+                    if let Some((a, b)) = slow {
+                        let (af, bf) = try_vm!(to_number_pair(core, host, a, b), frame_idx, ip);
+                        core_mut(core)?.vm.stack.push(Value::from_number(af % bf));
+                    }
+                }
+                Op::Pow => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if !needs_host_to_primitive(&c.heap, a)
+                            && !needs_host_to_primitive(&c.heap, b)
+                        {
+                            let af = try_vm_in!(c, to_number(&c.heap, a), frame_idx, ip);
+                            let bf = try_vm_in!(c, to_number(&c.heap, b), frame_idx, ip);
+                            c.vm.stack.push(eval_pow_f64(af, bf));
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some((a, b))
+                        }
+                    };
+                    if let Some((a, b)) = slow {
+                        let (af, bf) = try_vm!(to_number_pair(core, host, a, b), frame_idx, ip);
+                        core_mut(core)?.vm.stack.push(eval_pow_f64(af, bf));
+                    }
+                }
+                Op::Neg => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if let Some(i) = a.as_i32() {
+                            let out = if i == 0 {
+                                Value::from_f64(-0.0)
+                            } else if i == i32::MIN {
+                                Value::from_f64(-(i as f64))
+                            } else {
+                                Value::from_i32(-i)
+                            };
+                            c.vm.stack.push(out);
+                            None
+                        } else if !needs_host_to_primitive(&c.heap, a) {
+                            let af = try_vm_in!(c, to_number(&c.heap, a), frame_idx, ip);
+                            c.vm.stack.push(Value::from_number(-af));
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some(a)
+                        }
+                    };
+                    if let Some(a) = slow {
+                        let af = try_vm!(to_number_single(core, host, a), frame_idx, ip);
+                        core_mut(core)?.vm.stack.push(Value::from_number(-af));
+                    }
+                }
+                Op::Pos => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if a.is_number() {
+                            c.vm.stack.push(a);
+                            None
+                        } else if !needs_host_to_primitive(&c.heap, a) {
+                            let af = try_vm_in!(c, to_number(&c.heap, a), frame_idx, ip);
+                            c.vm.stack.push(Value::from_number(af));
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some(a)
+                        }
+                    };
+                    if let Some(a) = slow {
+                        let af = try_vm!(to_number_single(core, host, a), frame_idx, ip);
+                        core_mut(core)?.vm.stack.push(Value::from_number(af));
+                    }
+                }
+                Op::Not => {
+                    let c = core_mut(core)?;
+                    let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                    let b = !is_truthy(&c.heap, a);
+                    c.vm.stack.push(Value::from_bool(b));
+                }
+                Op::BitNot => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if let Some(i) = a.as_i32() {
+                            c.vm.stack.push(Value::from_i32(!i));
+                            None
+                        } else if !needs_host_to_primitive(&c.heap, a) {
+                            let af = try_vm_in!(c, to_number(&c.heap, a), frame_idx, ip);
+                            c.vm.stack.push(Value::from_i32(!to_int32(af)));
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some(a)
+                        }
+                    };
+                    if let Some(a) = slow {
+                        let af = try_vm!(to_number_single(core, host, a), frame_idx, ip);
+                        core_mut(core)?.vm.stack.push(Value::from_i32(!to_int32(af)));
+                    }
+                }
+                Op::TypeOf => {
+                    let c = core_mut(core)?;
+                    let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                    let tag = typeof_str(&c.heap, host, a);
+                    let tag_atom = c.heap.interner.intern(tag);
+                    c.vm.stack.push(Value::from_atom(tag_atom));
+                }
+                Op::Void => {
+                    let c = core_mut(core)?;
+                    try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                    c.vm.stack.push(Value::UNDEFINED);
+                }
+
+                Op::BitAnd => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if let (Some(ai), Some(bi)) = (a.as_i32(), b.as_i32()) {
+                            c.vm.stack.push(Value::from_i32(ai & bi));
+                            None
+                        } else if !needs_host_to_primitive(&c.heap, a)
+                            && !needs_host_to_primitive(&c.heap, b)
+                        {
+                            let ai = to_int32(try_vm_in!(c, to_number(&c.heap, a), frame_idx, ip));
+                            let bi = to_int32(try_vm_in!(c, to_number(&c.heap, b), frame_idx, ip));
+                            c.vm.stack.push(Value::from_i32(ai & bi));
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some((a, b))
+                        }
+                    };
+                    if let Some((a, b)) = slow {
+                        let (af, bf) = try_vm!(to_number_pair(core, host, a, b), frame_idx, ip);
+                        core_mut(core)?
+                            .vm
+                            .stack
+                            .push(Value::from_i32(to_int32(af) & to_int32(bf)));
+                    }
+                }
+                Op::BitOr => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if let (Some(ai), Some(bi)) = (a.as_i32(), b.as_i32()) {
+                            c.vm.stack.push(Value::from_i32(ai | bi));
+                            None
+                        } else if !needs_host_to_primitive(&c.heap, a)
+                            && !needs_host_to_primitive(&c.heap, b)
+                        {
+                            let ai = to_int32(try_vm_in!(c, to_number(&c.heap, a), frame_idx, ip));
+                            let bi = to_int32(try_vm_in!(c, to_number(&c.heap, b), frame_idx, ip));
+                            c.vm.stack.push(Value::from_i32(ai | bi));
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some((a, b))
+                        }
+                    };
+                    if let Some((a, b)) = slow {
+                        let (af, bf) = try_vm!(to_number_pair(core, host, a, b), frame_idx, ip);
+                        core_mut(core)?
+                            .vm
+                            .stack
+                            .push(Value::from_i32(to_int32(af) | to_int32(bf)));
+                    }
+                }
+                Op::BitXor => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if let (Some(ai), Some(bi)) = (a.as_i32(), b.as_i32()) {
+                            c.vm.stack.push(Value::from_i32(ai ^ bi));
+                            None
+                        } else if !needs_host_to_primitive(&c.heap, a)
+                            && !needs_host_to_primitive(&c.heap, b)
+                        {
+                            let ai = to_int32(try_vm_in!(c, to_number(&c.heap, a), frame_idx, ip));
+                            let bi = to_int32(try_vm_in!(c, to_number(&c.heap, b), frame_idx, ip));
+                            c.vm.stack.push(Value::from_i32(ai ^ bi));
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some((a, b))
+                        }
+                    };
+                    if let Some((a, b)) = slow {
+                        let (af, bf) = try_vm!(to_number_pair(core, host, a, b), frame_idx, ip);
+                        core_mut(core)?
+                            .vm
+                            .stack
+                            .push(Value::from_i32(to_int32(af) ^ to_int32(bf)));
+                    }
+                }
+                Op::Shl => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if let (Some(ai), Some(bi)) = (a.as_i32(), b.as_i32()) {
+                            c.vm.stack.push(Value::from_i32(ai.wrapping_shl((bi as u32) & 31)));
+                            None
+                        } else if !needs_host_to_primitive(&c.heap, a)
+                            && !needs_host_to_primitive(&c.heap, b)
+                        {
+                            let ai = to_int32(try_vm_in!(c, to_number(&c.heap, a), frame_idx, ip));
+                            let bu =
+                                to_uint32(try_vm_in!(c, to_number(&c.heap, b), frame_idx, ip))
+                                    & 31;
+                            c.vm.stack.push(Value::from_i32(ai.wrapping_shl(bu)));
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some((a, b))
+                        }
+                    };
+                    if let Some((a, b)) = slow {
+                        let (af, bf) = try_vm!(to_number_pair(core, host, a, b), frame_idx, ip);
+                        let out = to_int32(af).wrapping_shl(to_uint32(bf) & 31);
+                        core_mut(core)?.vm.stack.push(Value::from_i32(out));
+                    }
+                }
+                Op::Shr => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if let (Some(ai), Some(bi)) = (a.as_i32(), b.as_i32()) {
+                            c.vm.stack.push(Value::from_i32(ai.wrapping_shr((bi as u32) & 31)));
+                            None
+                        } else if !needs_host_to_primitive(&c.heap, a)
+                            && !needs_host_to_primitive(&c.heap, b)
+                        {
+                            let ai = to_int32(try_vm_in!(c, to_number(&c.heap, a), frame_idx, ip));
+                            let bu =
+                                to_uint32(try_vm_in!(c, to_number(&c.heap, b), frame_idx, ip))
+                                    & 31;
+                            c.vm.stack.push(Value::from_i32(ai.wrapping_shr(bu)));
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some((a, b))
+                        }
+                    };
+                    if let Some((a, b)) = slow {
+                        let (af, bf) = try_vm!(to_number_pair(core, host, a, b), frame_idx, ip);
+                        let out = to_int32(af).wrapping_shr(to_uint32(bf) & 31);
+                        core_mut(core)?.vm.stack.push(Value::from_i32(out));
+                    }
+                }
+                Op::Ushr => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if !needs_host_to_primitive(&c.heap, a)
+                            && !needs_host_to_primitive(&c.heap, b)
+                        {
+                            let au = if let Some(ai) = a.as_i32() {
+                                ai as u32
+                            } else {
+                                to_uint32(try_vm_in!(c, to_number(&c.heap, a), frame_idx, ip))
+                            };
+                            let bu = if let Some(bi) = b.as_i32() {
+                                (bi as u32) & 31
+                            } else {
+                                to_uint32(try_vm_in!(c, to_number(&c.heap, b), frame_idx, ip)) & 31
+                            };
+                            let res = au.wrapping_shr(bu);
+                            let out = if res <= i32::MAX as u32 {
+                                Value::from_i32(res as i32)
+                            } else {
+                                Value::from_f64(res as f64)
+                            };
+                            c.vm.stack.push(out);
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some((a, b))
+                        }
+                    };
+                    if let Some((a, b)) = slow {
+                        let (af, bf) = try_vm!(to_number_pair(core, host, a, b), frame_idx, ip);
+                        let res = to_uint32(af).wrapping_shr(to_uint32(bf) & 31);
+                        let out = if res <= i32::MAX as u32 {
+                            Value::from_i32(res as i32)
+                        } else {
+                            Value::from_f64(res as f64)
+                        };
+                        core_mut(core)?.vm.stack.push(out);
+                    }
+                }
+
+                Op::StrictEq => {
+                    let c = core_mut(core)?;
+                    let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                    let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                    let eq = strict_eq(&c.heap, a, b);
+                    c.vm.stack.push(Value::from_bool(eq));
+                }
+                Op::StrictNe => {
+                    let c = core_mut(core)?;
+                    let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                    let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                    let eq = strict_eq(&c.heap, a, b);
+                    c.vm.stack.push(Value::from_bool(!eq));
+                }
+                Op::Eq => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if !needs_host_to_primitive(&c.heap, a)
+                            && !needs_host_to_primitive(&c.heap, b)
+                        {
+                            let eq = loose_eq(&c.heap, a, b);
+                            c.vm.stack.push(Value::from_bool(eq));
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some((a, b))
+                        }
+                    };
+                    if let Some((a, b)) = slow {
+                        let eq = try_vm!(loose_eq_host(core, host, a, b), frame_idx, ip);
+                        core_mut(core)?.vm.stack.push(Value::from_bool(eq));
+                    }
+                }
+                Op::Ne => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if !needs_host_to_primitive(&c.heap, a)
+                            && !needs_host_to_primitive(&c.heap, b)
+                        {
+                            let eq = loose_eq(&c.heap, a, b);
+                            c.vm.stack.push(Value::from_bool(!eq));
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some((a, b))
+                        }
+                    };
+                    if let Some((a, b)) = slow {
+                        let eq = try_vm!(loose_eq_host(core, host, a, b), frame_idx, ip);
+                        core_mut(core)?.vm.stack.push(Value::from_bool(!eq));
+                    }
+                }
+                Op::Lt => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if !needs_host_to_primitive(&c.heap, a)
+                            && !needs_host_to_primitive(&c.heap, b)
+                        {
+                            let res = try_vm_in!(c, eval_lt(&c.heap, a, b), frame_idx, ip);
+                            c.vm.stack.push(Value::from_bool(res));
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some((a, b))
+                        }
+                    };
+                    if let Some((a, b)) = slow {
+                        let (af, bf) = try_vm!(to_number_pair(core, host, a, b), frame_idx, ip);
+                        core_mut(core)?.vm.stack.push(Value::from_bool(af < bf));
+                    }
+                }
+                Op::Le => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if !needs_host_to_primitive(&c.heap, a)
+                            && !needs_host_to_primitive(&c.heap, b)
+                        {
+                            let res = try_vm_in!(c, eval_le(&c.heap, a, b), frame_idx, ip);
+                            c.vm.stack.push(Value::from_bool(res));
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some((a, b))
+                        }
+                    };
+                    if let Some((a, b)) = slow {
+                        let (af, bf) = try_vm!(to_number_pair(core, host, a, b), frame_idx, ip);
+                        core_mut(core)?.vm.stack.push(Value::from_bool(af <= bf));
+                    }
+                }
+                Op::Gt => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if !needs_host_to_primitive(&c.heap, a)
+                            && !needs_host_to_primitive(&c.heap, b)
+                        {
+                            let res = try_vm_in!(c, eval_lt(&c.heap, b, a), frame_idx, ip);
+                            c.vm.stack.push(Value::from_bool(res));
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some((a, b))
+                        }
+                    };
+                    if let Some((a, b)) = slow {
+                        let (af, bf) = try_vm!(to_number_pair(core, host, a, b), frame_idx, ip);
+                        core_mut(core)?.vm.stack.push(Value::from_bool(af > bf));
+                    }
+                }
+                Op::Ge => {
+                    let slow = {
+                        let c = core_mut(core)?;
+                        let b = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let a = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        if !needs_host_to_primitive(&c.heap, a)
+                            && !needs_host_to_primitive(&c.heap, b)
+                        {
+                            let res = try_vm_in!(c, eval_le(&c.heap, b, a), frame_idx, ip);
+                            c.vm.stack.push(Value::from_bool(res));
+                            None
+                        } else {
+                            c.vm.frames[frame_idx].ip = ip;
+                            Some((a, b))
+                        }
+                    };
+                    if let Some((a, b)) = slow {
+                        let (af, bf) = try_vm!(to_number_pair(core, host, a, b), frame_idx, ip);
+                        core_mut(core)?.vm.stack.push(Value::from_bool(af >= bf));
+                    }
+                }
+                Op::In => {
+                    let (lhs, rhs) = {
+                        let c = core_mut(core)?;
+                        let rhs = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let lhs = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        c.vm.frames[frame_idx].ip = ip;
+                        (lhs, rhs)
+                    };
+                    let found = try_vm!(eval_in(core, host, lhs, rhs), frame_idx, ip);
+                    core_mut(core)?.vm.stack.push(Value::from_bool(found));
+                }
+                Op::InstanceOf => {
+                    let (lhs, rhs) = {
+                        let c = core_mut(core)?;
+                        let rhs = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let lhs = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        c.vm.frames[frame_idx].ip = ip;
+                        (lhs, rhs)
+                    };
+                    let fast_match = {
+                        let c = core_mut(core)?;
+                        check_vm_instance_of(&c.vm, &c.heap, lhs, rhs)
+                    };
+                    let res = if fast_match {
+                        true
+                    } else {
+                        try_vm!(
+                            with_temp_roots(core, &[lhs, rhs], |core| {
+                                host.instance_of(core, lhs, rhs)
+                            }),
+                            frame_idx,
+                            ip
+                        )
+                    };
+                    core_mut(core)?.vm.stack.push(Value::from_bool(res));
+                }
+
+                Op::Jump(off) => {
+                    ip = try_vm!(apply_jump(ip, off), frame_idx, ip);
+                }
+                Op::JumpIfFalse(off) => {
+                    let c = core_mut(core)?;
+                    let cond = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                    if !is_truthy(&c.heap, cond) {
+                        ip = try_vm_in!(c, apply_jump(ip, off), frame_idx, ip);
+                    }
+                }
+                Op::JumpIfTrue(off) => {
+                    let c = core_mut(core)?;
+                    let cond = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                    if is_truthy(&c.heap, cond) {
+                        ip = try_vm_in!(c, apply_jump(ip, off), frame_idx, ip);
+                    }
+                }
+                Op::JumpIfFalseKeep(off) => {
+                    let c = core_mut(core)?;
+                    let cond = try_vm_in!(c, c.vm.peek_operand(local_end), frame_idx, ip);
+                    if !is_truthy(&c.heap, cond) {
+                        ip = try_vm_in!(c, apply_jump(ip, off), frame_idx, ip);
+                    } else {
+                        c.vm.stack.pop();
+                    }
+                }
+                Op::JumpIfTrueKeep(off) => {
+                    let c = core_mut(core)?;
+                    let cond = try_vm_in!(c, c.vm.peek_operand(local_end), frame_idx, ip);
+                    if is_truthy(&c.heap, cond) {
+                        ip = try_vm_in!(c, apply_jump(ip, off), frame_idx, ip);
+                    } else {
+                        c.vm.stack.pop();
+                    }
+                }
+                Op::JumpIfNotNullishKeep(off) => {
+                    let c = core_mut(core)?;
+                    let val = try_vm_in!(c, c.vm.peek_operand(local_end), frame_idx, ip);
+                    if !val.is_nullish() {
+                        ip = try_vm_in!(c, apply_jump(ip, off), frame_idx, ip);
+                    } else {
+                        c.vm.stack.pop();
+                    }
+                }
+                Op::JumpIfNullishUndef(off) => {
+                    let c = core_mut(core)?;
+                    let val = try_vm_in!(c, c.vm.peek_operand(local_end), frame_idx, ip);
+                    if val.is_nullish() {
+                        if let Some(top) = c.vm.stack.last_mut() {
+                            *top = Value::UNDEFINED;
+                        }
+                        ip = try_vm_in!(c, apply_jump(ip, off), frame_idx, ip);
+                    }
+                }
+                Op::LoopCheck => {
+                    let c = core_mut(core)?;
+                    c.vm.frames[frame_idx].ip = ip;
+                    let inc = c.vm.pending_budget_steps.max(1);
+                    c.vm.pending_budget_steps = 0;
+                    if let Err(err) = host.check_budget(inc) {
+                        rollback_in!(c, err);
+                    }
+                    if c.heap.should_collect() {
+                        c.vm.gc_safepoint(&mut c.heap, &c.pool);
+                    }
+                }
+
+                Op::NewObject => {
+                    let c = core_mut(core)?;
+                    let obj_ref = c.heap.alloc_object(None);
+                    c.vm.stack.push(Value::from_gc(obj_ref));
+                }
+                Op::NewArray(count) => {
+                    let c = core_mut(core)?;
+                    let n = count as usize;
+                    if c.vm.stack.len() < local_end + n {
+                        rollback_in!(c, VmError::Internal("Stack underflow on NewArray".into()));
+                    }
+                    let start = c.vm.stack.len() - n;
+                    let elems: Vec<Value> = c.vm.stack.drain(start..).collect();
+                    let arr_ref = c.heap.alloc_array(elems);
+                    c.vm.stack.push(Value::from_gc(arr_ref));
+                }
+                Op::ArrayPush => {
+                    let c = core_mut(core)?;
+                    if c.vm.stack.len() < local_end + 2 {
+                        rollback_in!(c, VmError::Internal("Stack underflow on ArrayPush".into()));
+                    }
+                    let val = c.vm.stack.pop().unwrap_or(Value::UNDEFINED);
+                    let arr = *c.vm.stack.last().unwrap_or(&Value::UNDEFINED);
+                    let Some(arr_ref) = arr.as_gc() else {
+                        rollback_in!(c, VmError::Internal("ArrayPush target is not an array".into()));
+                    };
+                    match c.heap.get_mut(arr_ref) {
+                        Some(GcKind::Array(elems)) => elems.push(val),
+                        _ => {
+                            rollback_in!(
+                                c,
+                                VmError::Internal("ArrayPush target is not an array".into())
+                            );
+                        }
+                    }
+                }
+                Op::ArrayPushSpread => {
+                    let iterable = {
+                        let c = core_mut(core)?;
+                        if c.vm.stack.len() < local_end + 2 {
+                            rollback_in!(
+                                c,
+                                VmError::Internal("Stack underflow on ArrayPushSpread".into())
+                            );
+                        }
+                        let iterable = c.vm.stack.pop().unwrap_or(Value::UNDEFINED);
+                        c.vm.frames[frame_idx].ip = ip;
+                        iterable
+                    };
+                    let items = try_vm!(collect_iterable(core, host, iterable), frame_idx, ip);
+                    let c = core_mut(core)?;
+                    let arr = try_vm_in!(c, c.vm.peek_operand(local_end), frame_idx, ip);
+                    let Some(arr_ref) = arr.as_gc() else {
+                        rollback_in!(
+                            c,
+                            VmError::Internal("ArrayPushSpread target is not an array".into())
+                        );
+                    };
+                    match c.heap.get_mut(arr_ref) {
+                        Some(GcKind::Array(elems)) => elems.extend_from_slice(&items),
+                        _ => {
+                            rollback_in!(
+                                c,
+                                VmError::Internal("ArrayPushSpread target is not an array".into())
+                            );
+                        }
+                    }
+                }
+                Op::ArraySlice(start) => {
+                    let c = core_mut(core)?;
+                    let arr = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                    let sliced = if let Some(r) = arr.as_gc() {
+                        match c.heap.get(r) {
+                            Some(GcKind::Array(elems)) => {
+                                let s = start as usize;
+                                if s < elems.len() {
+                                    elems[s..]
+                                        .iter()
+                                        .map(|&v| if v.is_hole() { Value::UNDEFINED } else { v })
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                }
+                            }
+                            _ => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    let new_ref = c.heap.alloc_array(sliced);
+                    c.vm.stack.push(Value::from_gc(new_ref));
+                }
+                Op::CopyDataProps => {
+                    let (dst, src) = {
+                        let c = core_mut(core)?;
+                        if c.vm.stack.len() < local_end + 2 {
+                            rollback_in!(
+                                c,
+                                VmError::Internal("Stack underflow on CopyDataProps".into())
+                            );
+                        }
+                        let src = c.vm.stack.pop().unwrap_or(Value::UNDEFINED);
+                        let dst = *c.vm.stack.last().unwrap_or(&Value::UNDEFINED);
+                        c.vm.frames[frame_idx].ip = ip;
+                        (dst, src)
+                    };
+                    try_vm!(exec_copy_data_props(core, host, dst, src), frame_idx, ip);
+                }
+                Op::ObjectRest(excl_count) => {
+                    let n = excl_count as usize;
+                    let (base_pos, src) = {
+                        let c = core_mut(core)?;
+                        if c.vm.stack.len() < local_end + n + 1 {
+                            rollback_in!(
+                                c,
+                                VmError::Internal("Stack underflow on ObjectRest".into())
+                            );
+                        }
+                        let base_pos = c.vm.stack.len() - n - 1;
+                        let src = c.vm.stack[base_pos];
+                        c.vm.frames[frame_idx].ip = ip;
+                        (base_pos, src)
+                    };
+                    if src.is_nullish() {
+                        core_mut(core)?.vm.stack.truncate(base_pos);
+                        unwind_vm!(
+                            VmError::TypeError(
+                                "Cannot destructure property of null or undefined".into()
+                            ),
+                            frame_idx,
+                            ip
+                        );
+                    }
+                    let (src_host_only, mut excl_slice) = {
+                        let c = core_mut(core)?;
+                        let host_only = src.is_node()
+                            || src.as_gc().is_some_and(|r| match c.heap.get(r) {
+                                Some(GcKind::HostBridge(_)) => true,
+                                Some(GcKind::Closure(_)) => c.vm.closure_host_bridge(r).is_some(),
+                                _ => false,
+                            });
+                        (host_only, c.vm.stack[base_pos + 1..].to_vec())
+                    };
+                    if !src_host_only {
+                        for k in &mut excl_slice {
+                            let needs = {
+                                let c = core_mut(core)?;
+                                !k.is_symbol() && needs_host_to_primitive(&c.heap, *k)
+                            };
+                            if needs {
+                                let atom = try_vm!(
+                                    value_to_atom_with_host(core, host, *k, &[]),
+                                    frame_idx,
+                                    ip
+                                );
+                                *k = Value::from_atom(atom);
+                            }
+                        }
+                    }
+                    let native_res = if src_host_only {
+                        None
+                    } else {
+                        let c = core_mut(core)?;
+                        try_native_object_rest(&c.vm, &mut c.heap, src, &excl_slice)
+                    };
+                    let out = match native_res {
+                        Some(v) => {
+                            core_mut(core)?.vm.stack.truncate(base_pos);
+                            v
+                        }
+                        None => {
+                            let res = host.object_rest(core, src, &excl_slice);
+                            core_mut(core)?.vm.stack.truncate(base_pos);
+                            try_vm!(res, frame_idx, ip)
+                        }
+                    };
+                    core_mut(core)?.vm.stack.push(out);
+                }
+                Op::IterToArray => {
+                    let iterable = {
+                        let c = core_mut(core)?;
+                        let v = try_vm_in!(c, c.vm.peek_operand(local_end), frame_idx, ip);
+                        c.vm.frames[frame_idx].ip = ip;
+                        v
+                    };
+                    let items = try_vm!(collect_iterable(core, host, iterable), frame_idx, ip);
+                    let c = core_mut(core)?;
+                    let arr_ref = c.heap.alloc_array(items);
+                    if let Some(top) = c.vm.stack.last_mut() {
+                        *top = Value::from_gc(arr_ref);
+                    }
+                }
+                Op::ForInKeys => {
+                    let target = {
+                        let c = core_mut(core)?;
+                        let v = try_vm_in!(c, c.vm.peek_operand(local_end), frame_idx, ip);
+                        c.vm.frames[frame_idx].ip = ip;
+                        v
+                    };
+                    let keys = try_vm!(collect_for_in_keys(core, host, target), frame_idx, ip);
+                    let c = core_mut(core)?;
+                    let arr_ref = c.heap.alloc_array(keys);
+                    if let Some(top) = c.vm.stack.last_mut() {
+                        *top = Value::from_gc(arr_ref);
+                    }
+                }
+                Op::NewRegExp(pat_c, flags_c) => {
+                    let (pat, flags) = {
+                        let c = core_mut(core)?;
+                        c.vm.frames[frame_idx].ip = ip;
+                        let Some(chunk) = c.pool.get(chunk_id) else {
+                            rollback_in!(c, VmError::Internal("Missing chunk".into()));
+                        };
+                        let Some(&pat_val) = chunk.consts.get(pat_c as usize) else {
+                            rollback_in!(
+                                c,
+                                VmError::Internal(format!(
+                                    "RegExp pattern const {pat_c} out of bounds"
+                                ))
+                            );
+                        };
+                        let Some(&flags_val) = chunk.consts.get(flags_c as usize) else {
+                            rollback_in!(
+                                c,
+                                VmError::Internal(format!(
+                                    "RegExp flags const {flags_c} out of bounds"
+                                ))
+                            );
+                        };
+                        let pat = c
+                            .heap
+                            .get_str(pat_val)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| value_to_string(&c.heap, pat_val));
+                        let flags = c
+                            .heap
+                            .get_str(flags_val)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| value_to_string(&c.heap, flags_val));
+                        (pat, flags)
+                    };
+                    let val = try_vm!(host.new_regexp(core, &pat, &flags), frame_idx, ip);
+                    core_mut(core)?.vm.stack.push(val);
+                }
+
+                Op::GetPropIC(atom_raw, ic_idx) => {
+                    let obj = {
+                        let c = core_mut(core)?;
+                        let obj = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        c.vm.frames[frame_idx].ip = ip;
+                        obj
+                    };
+                    let val = try_vm!(
+                        exec_get_prop_ic(core, host, chunk_id, ic_idx, AtomId(atom_raw), obj, false),
+                        frame_idx,
+                        ip
+                    );
+                    core_mut(core)?.vm.stack.push(val);
+                }
+                Op::GetPropOptIC(atom_raw, ic_idx) => {
+                    let obj = {
+                        let c = core_mut(core)?;
+                        let obj = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        c.vm.frames[frame_idx].ip = ip;
+                        obj
+                    };
+                    let val = try_vm!(
+                        exec_get_prop_ic(core, host, chunk_id, ic_idx, AtomId(atom_raw), obj, true),
+                        frame_idx,
+                        ip
+                    );
+                    core_mut(core)?.vm.stack.push(val);
+                }
+                Op::SetPropIC(atom_raw, ic_idx) => {
+                    let (obj, val) = {
+                        let c = core_mut(core)?;
+                        let val = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let obj = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        c.vm.frames[frame_idx].ip = ip;
+                        (obj, val)
+                    };
+                    try_vm!(
+                        exec_set_prop_ic(
+                            core,
+                            host,
+                            chunk_id,
+                            ic_idx,
+                            AtomId(atom_raw),
+                            obj,
+                            val,
+                            is_strict,
+                        ),
+                        frame_idx,
+                        ip
+                    );
+                    core_mut(core)?.vm.stack.push(val);
+                }
+                Op::GetElem => {
+                    let (obj, key) = {
+                        let c = core_mut(core)?;
+                        let key = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let obj = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        c.vm.frames[frame_idx].ip = ip;
+                        (obj, key)
+                    };
+                    let val = try_vm!(exec_get_elem(core, host, obj, key), frame_idx, ip);
+                    core_mut(core)?.vm.stack.push(val);
+                }
+                Op::SetElem => {
+                    let (obj, key, val) = {
+                        let c = core_mut(core)?;
+                        let val = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let key = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let obj = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        c.vm.frames[frame_idx].ip = ip;
+                        (obj, key, val)
+                    };
+                    try_vm!(
+                        exec_set_elem(core, host, obj, key, val, is_strict),
+                        frame_idx,
+                        ip
+                    );
+                    core_mut(core)?.vm.stack.push(val);
+                }
+                Op::DeleteProp(atom_raw) => {
+                    let obj = {
+                        let c = core_mut(core)?;
+                        let obj = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        c.vm.frames[frame_idx].ip = ip;
+                        obj
+                    };
+                    let deleted = try_vm!(
+                        exec_delete_prop(core, host, obj, AtomId(atom_raw), is_strict),
+                        frame_idx,
+                        ip
+                    );
+                    core_mut(core)?.vm.stack.push(Value::from_bool(deleted));
+                }
+                Op::DeleteElem => {
+                    let (obj, key) = {
+                        let c = core_mut(core)?;
+                        let key = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        let obj = try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip);
+                        c.vm.frames[frame_idx].ip = ip;
+                        (obj, key)
+                    };
+                    let deleted = try_vm!(
+                        exec_delete_elem(core, host, obj, key, is_strict),
+                        frame_idx,
+                        ip
+                    );
+                    core_mut(core)?.vm.stack.push(Value::from_bool(deleted));
+                }
+
+                Op::CreateClosure(child_chunk_id) => {
+                    let c = core_mut(core)?;
+                    let cl_ref = try_vm_in!(
+                        c,
+                        c.vm.create_closure(&mut c.heap, &c.pool, frame, child_chunk_id),
+                        frame_idx,
+                        ip
+                    );
+                    c.vm.stack.push(Value::from_gc(cl_ref));
+                }
+                Op::Call(argc) => {
+                    let argc = argc as usize;
+                    let (call_base, callee, closure_info) = {
+                        let c = core_mut(core)?;
+                        if c.vm.stack.len() < local_end + argc + 1 {
+                            rollback_in!(c, VmError::Internal("Stack underflow on Call".into()));
+                        }
+                        c.vm.frames[frame_idx].ip = ip;
+                        let inc = c.vm.pending_budget_steps.max(1);
+                        c.vm.pending_budget_steps = 0;
+                        if let Err(err) = host.check_budget(inc) {
+                            rollback_in!(c, err);
+                        }
+                        if c.heap.should_collect() {
+                            c.vm.gc_safepoint(&mut c.heap, &c.pool);
+                        }
+                        let call_base = c.vm.stack.len() - argc - 1;
+                        let callee = c.vm.stack[call_base];
+                        let closure_info = extract_closure(&c.heap, callee);
+                        (call_base, callee, closure_info)
+                    };
+
+                    if let Some((cl_ref, cl_chunk_id, cl_is_arrow)) = closure_info {
+                        let this_val = if cl_is_arrow {
+                            frame.this_val
+                        } else {
+                            Value::UNDEFINED
+                        };
+                        let c = core_mut(core)?;
+                        try_vm_in!(
+                            c,
+                            c.vm.push_closure_call(
+                                &mut c.heap,
+                                &mut c.pool,
+                                host,
+                                cl_ref,
+                                cl_chunk_id,
+                                this_val,
+                                call_base,
+                                call_base + 1,
+                                argc,
+                                None,
+                            ),
+                            frame_idx,
+                            ip
+                        );
+                        continue;
+                    }
+
+                    let args_copy: Vec<Value> = core_mut(core)?.vm.stack[call_base + 1..].to_vec();
+                    let res = host.call_host(core, callee, Value::UNDEFINED, &args_copy);
+                    core_mut(core)?.vm.stack.truncate(call_base);
+                    let ret = try_vm!(res, frame_idx, ip);
+                    core_mut(core)?.vm.stack.push(ret);
+                }
+                Op::CallApply => {
+                    let (call_base, callee, args_vec, closure_info) = {
+                        let c = core_mut(core)?;
+                        if c.vm.stack.len() < local_end + 2 {
+                            rollback_in!(
+                                c,
+                                VmError::Internal("Stack underflow on CallApply".into())
+                            );
+                        }
+                        c.vm.frames[frame_idx].ip = ip;
+                        let inc = c.vm.pending_budget_steps.max(1);
+                        c.vm.pending_budget_steps = 0;
+                        if let Err(err) = host.check_budget(inc) {
+                            rollback_in!(c, err);
+                        }
+                        if c.heap.should_collect() {
+                            c.vm.gc_safepoint(&mut c.heap, &c.pool);
+                        }
+                        let call_base = c.vm.stack.len() - 2;
+                        let callee = c.vm.stack[call_base];
+                        let args_arr = c.vm.stack[call_base + 1];
+                        let args_vec = try_vm_in!(
+                            c,
+                            extract_args_array(&c.heap, args_arr),
+                            frame_idx,
+                            ip
+                        );
+                        let closure_info = extract_closure(&c.heap, callee);
+                        (call_base, callee, args_vec, closure_info)
+                    };
+
+                    if let Some((cl_ref, cl_chunk_id, cl_is_arrow)) = closure_info {
+                        let this_val = if cl_is_arrow {
+                            frame.this_val
+                        } else {
+                            Value::UNDEFINED
+                        };
+                        let c = core_mut(core)?;
+                        try_vm_in!(
+                            c,
+                            c.vm.push_closure_call_slice(
+                                &mut c.heap,
+                                &mut c.pool,
+                                host,
+                                cl_ref,
+                                cl_chunk_id,
+                                this_val,
+                                call_base,
+                                &args_vec,
+                                None,
+                            ),
+                            frame_idx,
+                            ip
+                        );
+                        continue;
+                    }
+
+                    let res = host.call_host(core, callee, Value::UNDEFINED, &args_vec);
+                    core_mut(core)?.vm.stack.truncate(call_base);
+                    let ret = try_vm!(res, frame_idx, ip);
+                    core_mut(core)?.vm.stack.push(ret);
+                }
+                Op::CallMethodIC(atom_raw, ic_idx, argc) => {
+                    let argc = argc as usize;
+                    let key = AtomId(atom_raw);
+                    let (call_base, receiver) = {
+                        let c = core_mut(core)?;
+                        if c.vm.stack.len() < local_end + argc + 1 {
+                            rollback_in!(
+                                c,
+                                VmError::Internal("Stack underflow on CallMethodIC".into())
+                            );
+                        }
+                        c.vm.frames[frame_idx].ip = ip;
+                        let inc = c.vm.pending_budget_steps.max(1);
+                        c.vm.pending_budget_steps = 0;
+                        if let Err(err) = host.check_budget(inc) {
+                            rollback_in!(c, err);
+                        }
+                        if c.heap.should_collect() {
+                            c.vm.gc_safepoint(&mut c.heap, &c.pool);
+                        }
+                        let call_base = c.vm.stack.len() - argc - 1;
+                        let receiver = c.vm.stack[call_base];
+                        (call_base, receiver)
+                    };
+
+                    if receiver.is_nullish() {
+                        let err = {
+                            let c = core_mut(core)?;
+                            c.vm.stack.truncate(call_base);
+                            VmError::TypeError(format!(
+                                "Cannot read properties of {} (reading '{}')",
+                                if receiver.is_null() {
+                                    "null"
+                                } else {
+                                    "undefined"
+                                },
+                                c.heap.interner.get(key)
+                            ))
+                        };
+                        unwind_vm!(err, frame_idx, ip);
+                    }
+
+                    let fast_arr_done = {
+                        let c = core_mut(core)?;
+                        if let Some(arr_ref) = receiver.as_gc() {
+                            if matches!(c.heap.get(arr_ref), Some(GcKind::Array(_))) {
+                                match c.heap.interner.get(key) {
+                                    "push" => {
+                                        let new_len = {
+                                            let args_slice = &c.vm.stack[call_base + 1..];
+                                            if let Some(GcKind::Array(elems)) =
+                                                c.heap.get_mut(arr_ref)
+                                            {
+                                                elems.extend_from_slice(args_slice);
+                                                elems.len()
+                                            } else {
+                                                0
+                                            }
+                                        };
+                                        c.vm.stack.truncate(call_base);
+                                        c.vm.stack.push(Value::from_number(new_len as f64));
+                                        true
+                                    }
+                                    "pop" => {
+                                        let popped = if let Some(GcKind::Array(elems)) =
+                                            c.heap.get_mut(arr_ref)
+                                        {
+                                            let v = elems.pop().unwrap_or(Value::UNDEFINED);
+                                            if v.is_hole() {
+                                                Value::UNDEFINED
+                                            } else {
+                                                v
+                                            }
+                                        } else {
+                                            Value::UNDEFINED
+                                        };
+                                        c.vm.stack.truncate(call_base);
+                                        c.vm.stack.push(popped);
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if fast_arr_done {
+                        continue;
+                    }
+
+                    let direct_closure = {
+                        let c = core_mut(core)?;
+                        resolve_direct_closure_method(&c.vm, &c.heap, host, receiver, key)
+                    };
+                    match direct_closure {
+                        Some(ClosureDirectMethod::Call {
+                            cl_ref,
+                            cl_chunk_id,
+                            cl_is_arrow,
+                        }) => {
+                            let c = core_mut(core)?;
+                            let target_this = if argc >= 1 {
+                                c.vm.stack[call_base + 1]
+                            } else {
+                                Value::UNDEFINED
+                            };
+                            let this_val = if cl_is_arrow {
+                                frame.this_val
+                            } else {
+                                target_this
+                            };
+                            let forward_argc = argc.saturating_sub(1);
+                            let args_start = if forward_argc > 0 {
+                                call_base + 2
+                            } else {
+                                call_base + 1
+                            };
+                            try_vm_in!(
+                                c,
+                                c.vm.push_closure_call(
+                                    &mut c.heap,
+                                    &mut c.pool,
+                                    host,
+                                    cl_ref,
+                                    cl_chunk_id,
+                                    this_val,
+                                    call_base,
+                                    args_start,
+                                    forward_argc,
+                                    None,
+                                ),
+                                frame_idx,
+                                ip
+                            );
+                            continue;
+                        }
+                        Some(ClosureDirectMethod::Apply {
+                            cl_ref,
+                            cl_chunk_id,
+                            cl_is_arrow,
+                        }) => {
+                            let direct_apply = {
+                                let c = core_mut(core)?;
+                                let target_this = if argc >= 1 {
+                                    c.vm.stack[call_base + 1]
+                                } else {
+                                    Value::UNDEFINED
+                                };
+                                let arg_array = if argc >= 2 {
+                                    c.vm.stack[call_base + 2]
+                                } else {
+                                    Value::UNDEFINED
+                                };
+                                extract_direct_apply_args(&c.heap, arg_array)
+                                    .map(|forward_args| (target_this, forward_args))
+                            };
+                            if let Some((target_this, forward_args)) = direct_apply {
+                                let this_val = if cl_is_arrow {
+                                    frame.this_val
+                                } else {
+                                    target_this
+                                };
+                                let c = core_mut(core)?;
+                                try_vm_in!(
+                                    c,
+                                    c.vm.push_closure_call_slice(
+                                        &mut c.heap,
+                                        &mut c.pool,
+                                        host,
+                                        cl_ref,
+                                        cl_chunk_id,
+                                        this_val,
+                                        call_base,
+                                        &forward_args,
+                                        None,
+                                    ),
+                                    frame_idx,
+                                    ip
+                                );
+                                continue;
+                            }
+                        }
+                        None => {}
+                    }
+
+                    let callee = match resolve_method_ic(core, host, chunk_id, ic_idx, key, receiver)
+                    {
+                        Ok(callee) => callee,
+                        Err(err) => {
+                            core_mut(core)?.vm.stack.truncate(call_base);
+                            unwind_vm!(err, frame_idx, ip);
+                        }
+                    };
+
+                    let closure_info = extract_closure(&core_mut(core)?.heap, callee);
+                    if let Some((cl_ref, cl_chunk_id, cl_is_arrow)) = closure_info {
+                        let this_val = if cl_is_arrow {
+                            frame.this_val
+                        } else {
+                            receiver
+                        };
+                        let c = core_mut(core)?;
+                        try_vm_in!(
+                            c,
+                            c.vm.push_closure_call(
+                                &mut c.heap,
+                                &mut c.pool,
+                                host,
+                                cl_ref,
+                                cl_chunk_id,
+                                this_val,
+                                call_base,
+                                call_base + 1,
+                                argc,
+                                None,
+                            ),
+                            frame_idx,
+                            ip
+                        );
+                        continue;
+                    }
+
+                    if callee.is_undefined() {
+                        let err = {
+                            let c = core_mut(core)?;
+                            c.vm.stack.truncate(call_base);
+                            VmError::TypeError(format!(
+                                "'{}' is not a function",
+                                c.heap.interner.get(key)
+                            ))
+                        };
+                        unwind_vm!(err, frame_idx, ip);
+                    }
+
+                    let args_copy: Vec<Value> = core_mut(core)?.vm.stack[call_base + 1..].to_vec();
+                    let res = with_temp_roots(core, &[callee], |core| {
+                        host.call_host(core, callee, receiver, &args_copy)
+                    });
+                    core_mut(core)?.vm.stack.truncate(call_base);
+                    let ret = try_vm!(res, frame_idx, ip);
+                    core_mut(core)?.vm.stack.push(ret);
+                }
+                Op::CallMethodApply(atom_raw, ic_idx) => {
+                    let key = AtomId(atom_raw);
+                    let (call_base, receiver, args_vec) = {
+                        let c = core_mut(core)?;
+                        if c.vm.stack.len() < local_end + 2 {
+                            rollback_in!(
+                                c,
+                                VmError::Internal("Stack underflow on CallMethodApply".into())
+                            );
+                        }
+                        c.vm.frames[frame_idx].ip = ip;
+                        let inc = c.vm.pending_budget_steps.max(1);
+                        c.vm.pending_budget_steps = 0;
+                        if let Err(err) = host.check_budget(inc) {
+                            rollback_in!(c, err);
+                        }
+                        if c.heap.should_collect() {
+                            c.vm.gc_safepoint(&mut c.heap, &c.pool);
+                        }
+                        let call_base = c.vm.stack.len() - 2;
+                        let receiver = c.vm.stack[call_base];
+                        let args_arr = c.vm.stack[call_base + 1];
+                        let args_vec = try_vm_in!(
+                            c,
+                            extract_args_array(&c.heap, args_arr),
+                            frame_idx,
+                            ip
+                        );
+                        (call_base, receiver, args_vec)
+                    };
+
+                    if receiver.is_nullish() {
+                        let err = {
+                            let c = core_mut(core)?;
+                            c.vm.stack.truncate(call_base);
+                            VmError::TypeError(format!(
+                                "Cannot read properties of {} (reading '{}')",
+                                if receiver.is_null() {
+                                    "null"
+                                } else {
+                                    "undefined"
+                                },
+                                c.heap.interner.get(key)
+                            ))
+                        };
+                        unwind_vm!(err, frame_idx, ip);
+                    }
+
+                    let fast_arr_done = {
+                        let c = core_mut(core)?;
+                        if let Some(arr_ref) = receiver.as_gc() {
+                            if matches!(c.heap.get(arr_ref), Some(GcKind::Array(_))) {
+                                match c.heap.interner.get(key) {
+                                    "push" => {
+                                        let new_len = if let Some(GcKind::Array(elems)) =
+                                            c.heap.get_mut(arr_ref)
+                                        {
+                                            elems.extend_from_slice(&args_vec);
+                                            elems.len()
+                                        } else {
+                                            0
+                                        };
+                                        c.vm.stack.truncate(call_base);
+                                        c.vm.stack.push(Value::from_number(new_len as f64));
+                                        true
+                                    }
+                                    "pop" => {
+                                        let popped = if let Some(GcKind::Array(elems)) =
+                                            c.heap.get_mut(arr_ref)
+                                        {
+                                            let v = elems.pop().unwrap_or(Value::UNDEFINED);
+                                            if v.is_hole() {
+                                                Value::UNDEFINED
+                                            } else {
+                                                v
+                                            }
+                                        } else {
+                                            Value::UNDEFINED
+                                        };
+                                        c.vm.stack.truncate(call_base);
+                                        c.vm.stack.push(popped);
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if fast_arr_done {
+                        continue;
+                    }
+
+                    let direct_closure = {
+                        let c = core_mut(core)?;
+                        resolve_direct_closure_method(&c.vm, &c.heap, host, receiver, key)
+                    };
+                    match direct_closure {
+                        Some(ClosureDirectMethod::Call {
+                            cl_ref,
+                            cl_chunk_id,
+                            cl_is_arrow,
+                        }) => {
+                            let target_this = args_vec.first().copied().unwrap_or(Value::UNDEFINED);
+                            let forward_args = if args_vec.len() > 1 {
+                                &args_vec[1..]
+                            } else {
+                                &[]
+                            };
+                            let this_val = if cl_is_arrow {
+                                frame.this_val
+                            } else {
+                                target_this
+                            };
+                            let c = core_mut(core)?;
+                            try_vm_in!(
+                                c,
+                                c.vm.push_closure_call_slice(
+                                    &mut c.heap,
+                                    &mut c.pool,
+                                    host,
+                                    cl_ref,
+                                    cl_chunk_id,
+                                    this_val,
+                                    call_base,
+                                    forward_args,
+                                    None,
+                                ),
+                                frame_idx,
+                                ip
+                            );
+                            continue;
+                        }
+                        Some(ClosureDirectMethod::Apply {
+                            cl_ref,
+                            cl_chunk_id,
+                            cl_is_arrow,
+                        }) => {
+                            let target_this = args_vec.first().copied().unwrap_or(Value::UNDEFINED);
+                            let arg_array = args_vec.get(1).copied().unwrap_or(Value::UNDEFINED);
+                            let direct_apply = {
+                                let c = core_mut(core)?;
+                                extract_direct_apply_args(&c.heap, arg_array)
+                            };
+                            if let Some(forward_args) = direct_apply {
+                                let this_val = if cl_is_arrow {
+                                    frame.this_val
+                                } else {
+                                    target_this
+                                };
+                                let c = core_mut(core)?;
+                                try_vm_in!(
+                                    c,
+                                    c.vm.push_closure_call_slice(
+                                        &mut c.heap,
+                                        &mut c.pool,
+                                        host,
+                                        cl_ref,
+                                        cl_chunk_id,
+                                        this_val,
+                                        call_base,
+                                        &forward_args,
+                                        None,
+                                    ),
+                                    frame_idx,
+                                    ip
+                                );
+                                continue;
+                            }
+                        }
+                        None => {}
+                    }
+
+                    let callee = match resolve_method_ic(core, host, chunk_id, ic_idx, key, receiver)
+                    {
+                        Ok(callee) => callee,
+                        Err(err) => {
+                            core_mut(core)?.vm.stack.truncate(call_base);
+                            unwind_vm!(err, frame_idx, ip);
+                        }
+                    };
+
+                    let closure_info = extract_closure(&core_mut(core)?.heap, callee);
+                    if let Some((cl_ref, cl_chunk_id, cl_is_arrow)) = closure_info {
+                        let this_val = if cl_is_arrow {
+                            frame.this_val
+                        } else {
+                            receiver
+                        };
+                        let c = core_mut(core)?;
+                        try_vm_in!(
+                            c,
+                            c.vm.push_closure_call_slice(
+                                &mut c.heap,
+                                &mut c.pool,
+                                host,
+                                cl_ref,
+                                cl_chunk_id,
+                                this_val,
+                                call_base,
+                                &args_vec,
+                                None,
+                            ),
+                            frame_idx,
+                            ip
+                        );
+                        continue;
+                    }
+
+                    if callee.is_undefined() {
+                        let err = {
+                            let c = core_mut(core)?;
+                            c.vm.stack.truncate(call_base);
+                            VmError::TypeError(format!(
+                                "'{}' is not a function",
+                                c.heap.interner.get(key)
+                            ))
+                        };
+                        unwind_vm!(err, frame_idx, ip);
+                    }
+
+                    let res = with_temp_roots(core, &[callee], |core| {
+                        host.call_host(core, callee, receiver, &args_vec)
+                    });
+                    core_mut(core)?.vm.stack.truncate(call_base);
+                    let ret = try_vm!(res, frame_idx, ip);
+                    core_mut(core)?.vm.stack.push(ret);
+                }
+                Op::CallWithThis(argc) => {
+                    let argc = argc as usize;
+                    let (call_base, receiver, callee, closure_info) = {
+                        let c = core_mut(core)?;
+                        if c.vm.stack.len() < local_end + argc + 2 {
+                            rollback_in!(
+                                c,
+                                VmError::Internal("Stack underflow on CallWithThis".into())
+                            );
+                        }
+                        c.vm.frames[frame_idx].ip = ip;
+                        let inc = c.vm.pending_budget_steps.max(1);
+                        c.vm.pending_budget_steps = 0;
+                        if let Err(err) = host.check_budget(inc) {
+                            rollback_in!(c, err);
+                        }
+                        if c.heap.should_collect() {
+                            c.vm.gc_safepoint(&mut c.heap, &c.pool);
+                        }
+                        let call_base = c.vm.stack.len() - argc - 2;
+                        let receiver = c.vm.stack[call_base];
+                        let callee = c.vm.stack[call_base + 1];
+                        let closure_info = extract_closure(&c.heap, callee);
+                        (call_base, receiver, callee, closure_info)
+                    };
+
+                    if let Some((cl_ref, cl_chunk_id, cl_is_arrow)) = closure_info {
+                        let this_val = if cl_is_arrow {
+                            frame.this_val
+                        } else {
+                            receiver
+                        };
+                        let c = core_mut(core)?;
+                        try_vm_in!(
+                            c,
+                            c.vm.push_closure_call(
+                                &mut c.heap,
+                                &mut c.pool,
+                                host,
+                                cl_ref,
+                                cl_chunk_id,
+                                this_val,
+                                call_base,
+                                call_base + 2,
+                                argc,
+                                None,
+                            ),
+                            frame_idx,
+                            ip
+                        );
+                        continue;
+                    }
+
+                    let args_copy: Vec<Value> = core_mut(core)?.vm.stack[call_base + 2..].to_vec();
+                    let res = host.call_host(core, callee, receiver, &args_copy);
+                    core_mut(core)?.vm.stack.truncate(call_base);
+                    let ret = try_vm!(res, frame_idx, ip);
+                    core_mut(core)?.vm.stack.push(ret);
+                }
+                Op::CallWithThisApply => {
+                    let (call_base, receiver, callee, args_vec, closure_info) = {
+                        let c = core_mut(core)?;
+                        if c.vm.stack.len() < local_end + 3 {
+                            rollback_in!(
+                                c,
+                                VmError::Internal("Stack underflow on CallWithThisApply".into())
+                            );
+                        }
+                        c.vm.frames[frame_idx].ip = ip;
+                        let inc = c.vm.pending_budget_steps.max(1);
+                        c.vm.pending_budget_steps = 0;
+                        if let Err(err) = host.check_budget(inc) {
+                            rollback_in!(c, err);
+                        }
+                        if c.heap.should_collect() {
+                            c.vm.gc_safepoint(&mut c.heap, &c.pool);
+                        }
+                        let call_base = c.vm.stack.len() - 3;
+                        let receiver = c.vm.stack[call_base];
+                        let callee = c.vm.stack[call_base + 1];
+                        let args_arr = c.vm.stack[call_base + 2];
+                        let args_vec = try_vm_in!(
+                            c,
+                            extract_args_array(&c.heap, args_arr),
+                            frame_idx,
+                            ip
+                        );
+                        let closure_info = extract_closure(&c.heap, callee);
+                        (call_base, receiver, callee, args_vec, closure_info)
+                    };
+
+                    if let Some((cl_ref, cl_chunk_id, cl_is_arrow)) = closure_info {
+                        let this_val = if cl_is_arrow {
+                            frame.this_val
+                        } else {
+                            receiver
+                        };
+                        let c = core_mut(core)?;
+                        try_vm_in!(
+                            c,
+                            c.vm.push_closure_call_slice(
+                                &mut c.heap,
+                                &mut c.pool,
+                                host,
+                                cl_ref,
+                                cl_chunk_id,
+                                this_val,
+                                call_base,
+                                &args_vec,
+                                None,
+                            ),
+                            frame_idx,
+                            ip
+                        );
+                        continue;
+                    }
+
+                    let res = host.call_host(core, callee, receiver, &args_vec);
+                    core_mut(core)?.vm.stack.truncate(call_base);
+                    let ret = try_vm!(res, frame_idx, ip);
+                    core_mut(core)?.vm.stack.push(ret);
+                }
+                Op::Construct(argc) => {
+                    let argc = argc as usize;
+                    let (call_base, callee, closure_info) = {
+                        let c = core_mut(core)?;
+                        if c.vm.stack.len() < local_end + argc + 1 {
+                            rollback_in!(
+                                c,
+                                VmError::Internal("Stack underflow on Construct".into())
+                            );
+                        }
+                        c.vm.frames[frame_idx].ip = ip;
+                        let inc = c.vm.pending_budget_steps.max(1);
+                        c.vm.pending_budget_steps = 0;
+                        if let Err(err) = host.check_budget(inc) {
+                            rollback_in!(c, err);
+                        }
+                        if c.heap.should_collect() {
+                            c.vm.gc_safepoint(&mut c.heap, &c.pool);
+                        }
+                        let call_base = c.vm.stack.len() - argc - 1;
+                        let callee = c.vm.stack[call_base];
+                        let closure_info = extract_closure(&c.heap, callee);
+                        (call_base, callee, closure_info)
+                    };
+
+                    if let Some((cl_ref, cl_chunk_id, cl_is_arrow)) = closure_info {
+                        if cl_is_arrow {
+                            core_mut(core)?.vm.stack.truncate(call_base);
+                            unwind_vm!(
+                                VmError::TypeError("Value is not a constructor".into()),
+                                frame_idx,
+                                ip
+                            );
+                        }
+                        let native_inst = {
+                            let c = core_mut(core)?;
+                            prepare_vm_construct_instance(&c.vm, &mut c.heap, cl_ref)
+                        };
+                        if let Some(inst) = native_inst {
+                            let c = core_mut(core)?;
+                            try_vm_in!(
+                                c,
+                                c.vm.push_closure_call(
+                                    &mut c.heap,
+                                    &mut c.pool,
+                                    host,
+                                    cl_ref,
+                                    cl_chunk_id,
+                                    inst,
+                                    call_base,
+                                    call_base + 1,
+                                    argc,
+                                    Some(inst),
+                                ),
+                                frame_idx,
+                                ip
+                            );
+                            continue;
+                        }
+                    }
+
+                    let args_copy: Vec<Value> = core_mut(core)?.vm.stack[call_base + 1..].to_vec();
+                    let res = host.construct_host(core, callee, &args_copy);
+                    core_mut(core)?.vm.stack.truncate(call_base);
+                    let ret = try_vm!(res, frame_idx, ip);
+                    core_mut(core)?.vm.stack.push(ret);
+                }
+                Op::ConstructApply => {
+                    let (call_base, callee, args_vec, closure_info) = {
+                        let c = core_mut(core)?;
+                        if c.vm.stack.len() < local_end + 2 {
+                            rollback_in!(
+                                c,
+                                VmError::Internal("Stack underflow on ConstructApply".into())
+                            );
+                        }
+                        c.vm.frames[frame_idx].ip = ip;
+                        let inc = c.vm.pending_budget_steps.max(1);
+                        c.vm.pending_budget_steps = 0;
+                        if let Err(err) = host.check_budget(inc) {
+                            rollback_in!(c, err);
+                        }
+                        if c.heap.should_collect() {
+                            c.vm.gc_safepoint(&mut c.heap, &c.pool);
+                        }
+                        let call_base = c.vm.stack.len() - 2;
+                        let callee = c.vm.stack[call_base];
+                        let args_arr = c.vm.stack[call_base + 1];
+                        let args_vec = try_vm_in!(
+                            c,
+                            extract_args_array(&c.heap, args_arr),
+                            frame_idx,
+                            ip
+                        );
+                        let closure_info = extract_closure(&c.heap, callee);
+                        (call_base, callee, args_vec, closure_info)
+                    };
+
+                    if let Some((cl_ref, cl_chunk_id, cl_is_arrow)) = closure_info {
+                        if cl_is_arrow {
+                            core_mut(core)?.vm.stack.truncate(call_base);
+                            unwind_vm!(
+                                VmError::TypeError("Value is not a constructor".into()),
+                                frame_idx,
+                                ip
+                            );
+                        }
+                        let native_inst = {
+                            let c = core_mut(core)?;
+                            prepare_vm_construct_instance(&c.vm, &mut c.heap, cl_ref)
+                        };
+                        if let Some(inst) = native_inst {
+                            let c = core_mut(core)?;
+                            try_vm_in!(
+                                c,
+                                c.vm.push_closure_call_slice(
+                                    &mut c.heap,
+                                    &mut c.pool,
+                                    host,
+                                    cl_ref,
+                                    cl_chunk_id,
+                                    inst,
+                                    call_base,
+                                    &args_vec,
+                                    Some(inst),
+                                ),
+                                frame_idx,
+                                ip
+                            );
+                            continue;
+                        }
+                    }
+
+                    let res = host.construct_host(core, callee, &args_vec);
+                    core_mut(core)?.vm.stack.truncate(call_base);
+                    let ret = try_vm!(res, frame_idx, ip);
+                    core_mut(core)?.vm.stack.push(ret);
+                }
+
+                Op::Return => {
+                    let c = core_mut(core)?;
+                    let ret_val = if c.vm.stack.len() > local_end {
+                        c.vm.stack.pop().unwrap_or(Value::UNDEFINED)
+                    } else {
+                        Value::UNDEFINED
+                    };
+                    if let Some(final_val) =
+                        c.vm.finish_frame(&mut c.heap, entry_frame_depth, ret_val)
+                    {
+                        return Ok(final_val);
+                    }
+                    continue;
+                }
+
+                Op::TryPush(catch_ip) => {
+                    let c = core_mut(core)?;
+                    let stack_len = c.vm.stack.len();
+                    c.vm.try_stack.push(TryHandler {
+                        frame_idx,
+                        stack_len,
+                        catch_ip: catch_ip as usize,
+                    });
+                }
+                Op::TryPop => {
+                    let c = core_mut(core)?;
+                    if c.vm.try_stack.len() > frame.try_base {
+                        c.vm.try_stack.pop();
+                    }
+                }
+                Op::Throw => {
+                    let val = {
+                        let c = core_mut(core)?;
+                        try_vm_in!(c, c.vm.pop_operand(local_end), frame_idx, ip)
+                    };
+                    unwind_vm!(VmError::Throw(val), frame_idx, ip);
+                }
+            }
+
+            core_mut(core)?.vm.frames[frame_idx].ip = ip;
+        }
     }
 }
 
 #[inline]
 fn chunk_local_slots(chunk: &BytecodeChunk) -> usize {
-    (chunk.local_count as usize).max(chunk.arity as usize)
+    let mut slots = (chunk.local_count as usize).max(chunk.arity as usize);
+    if let Some(rslot) = chunk.rest_slot {
+        slots = slots.max(rslot as usize + 1);
+    }
+    slots
 }
 
 #[inline]
@@ -1794,7 +3611,7 @@ fn is_string(heap: &GcHeap, val: Value) -> bool {
 }
 
 #[inline]
-fn typeof_str(heap: &GcHeap, val: Value) -> &'static str {
+fn typeof_str(heap: &GcHeap, host: &dyn VmHost, val: Value) -> &'static str {
     if val.is_undefined() || val.is_hole() {
         "undefined"
     } else if val.is_null() {
@@ -1811,6 +3628,7 @@ fn typeof_str(heap: &GcHeap, val: Value) -> &'static str {
         match heap.get(r) {
             Some(GcKind::String(_)) => "string",
             Some(GcKind::Closure(_)) => "function",
+            Some(GcKind::HostBridge(_)) => host.typeof_host(heap, val),
             _ => "object",
         }
     } else {
@@ -2077,6 +3895,335 @@ fn is_object_like(heap: &GcHeap, val: Value) -> bool {
     !matches!(heap.get(r), Some(GcKind::String(_)) | None)
 }
 
+#[inline]
+fn has_own_prop(heap: &GcHeap, obj_ref: GcRef, key: AtomId) -> bool {
+    let Some(obj) = heap.get_object(obj_ref) else {
+        return false;
+    };
+    if let Some(ref dict) = obj.dict {
+        dict.contains_key(key)
+    } else {
+        heap.shapes.lookup(obj.shape, key).is_some()
+    }
+}
+
+#[inline]
+fn has_host_proto(heap: &GcHeap, obj_ref: GcRef) -> bool {
+    let mut cur = heap.get_object(obj_ref).and_then(|o| o.proto);
+    for _ in 0..64 {
+        let Some(p) = cur else {
+            return false;
+        };
+        match heap.get(p) {
+            Some(GcKind::HostBridge(_)) => return true,
+            Some(GcKind::Object(o)) => cur = o.proto,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn needs_host_to_primitive(heap: &GcHeap, val: Value) -> bool {
+    let Some(r) = val.as_gc() else {
+        return false;
+    };
+    match heap.get(r) {
+        Some(GcKind::HostBridge(_)) => true,
+        Some(GcKind::Object(_)) => {
+            if let Some(k) = heap.interner.lookup("toString") {
+                if heap.get_prop(r, k).is_some() {
+                    return true;
+                }
+            }
+            if let Some(k) = heap.interner.lookup("valueOf") {
+                if heap.get_prop(r, k).is_some() {
+                    return true;
+                }
+            }
+            has_host_proto(heap, r)
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn eval_pow_f64(af: f64, bf: f64) -> Value {
+    if bf.is_nan() {
+        Value::NAN
+    } else if bf == 0.0 {
+        Value::from_i32(1)
+    } else if af.abs() == 1.0 && bf.is_infinite() {
+        Value::NAN
+    } else {
+        Value::from_number(af.powf(bf))
+    }
+}
+
+#[inline]
+fn to_number_single(
+    core: &mut Option<Box<VmCore>>,
+    host: &mut dyn VmHost,
+    val: Value,
+) -> Result<f64, VmError> {
+    let fast = {
+        let c = core_mut(core)?;
+        if !needs_host_to_primitive(&c.heap, val) {
+            Some(to_number(&c.heap, val)?)
+        } else {
+            None
+        }
+    };
+    match fast {
+        Some(n) => Ok(n),
+        None => with_temp_roots(core, &[val], |core| host.to_primitive_number(core, val)),
+    }
+}
+
+#[inline]
+fn to_number_pair(
+    core: &mut Option<Box<VmCore>>,
+    host: &mut dyn VmHost,
+    a: Value,
+    b: Value,
+) -> Result<(f64, f64), VmError> {
+    let af = {
+        let c = core_mut(core)?;
+        if !needs_host_to_primitive(&c.heap, a) {
+            Some(to_number(&c.heap, a)?)
+        } else {
+            None
+        }
+    };
+    let af = match af {
+        Some(n) => n,
+        None => with_temp_roots(core, &[a, b], |core| host.to_primitive_number(core, a))?,
+    };
+    let bf = {
+        let c = core_mut(core)?;
+        if !needs_host_to_primitive(&c.heap, b) {
+            Some(to_number(&c.heap, b)?)
+        } else {
+            None
+        }
+    };
+    let bf = match bf {
+        Some(n) => n,
+        None => with_temp_roots(core, &[b], |core| host.to_primitive_number(core, b))?,
+    };
+    Ok((af, bf))
+}
+
+fn to_number_with_host(
+    core: &mut Option<Box<VmCore>>,
+    host: &mut dyn VmHost,
+    val: Value,
+    extra_roots: &[Value],
+) -> Result<f64, VmError> {
+    let fast = {
+        let c = core_mut(core)?;
+        if !needs_host_to_primitive(&c.heap, val) {
+            Some(to_number(&c.heap, val)?)
+        } else {
+            None
+        }
+    };
+    if let Some(n) = fast {
+        return Ok(n);
+    }
+    if extra_roots.is_empty() {
+        with_temp_roots(core, &[val], |core| host.to_primitive_number(core, val))
+    } else {
+        let mut roots = Vec::with_capacity(extra_roots.len() + 1);
+        roots.push(val);
+        roots.extend_from_slice(extra_roots);
+        with_temp_roots(core, &roots, |core| host.to_primitive_number(core, val))
+    }
+}
+
+fn value_to_string_with_host(
+    core: &mut Option<Box<VmCore>>,
+    host: &mut dyn VmHost,
+    val: Value,
+    extra_root: Option<Value>,
+) -> Result<String, VmError> {
+    let fast = {
+        let c = core_mut(core)?;
+        if !needs_host_to_primitive(&c.heap, val) {
+            Some(value_to_string(&c.heap, val))
+        } else {
+            None
+        }
+    };
+    match fast {
+        Some(s) => Ok(s),
+        None => match extra_root {
+            Some(other) => with_temp_roots(core, &[val, other], |core| {
+                host.to_primitive_string(core, val)
+            }),
+            None => with_temp_roots(core, &[val], |core| host.to_primitive_string(core, val)),
+        },
+    }
+}
+
+fn value_to_atom_with_host(
+    core: &mut Option<Box<VmCore>>,
+    host: &mut dyn VmHost,
+    key: Value,
+    extra_roots: &[Value],
+) -> Result<AtomId, VmError> {
+    let fast = {
+        let c = core_mut(core)?;
+        if !needs_host_to_primitive(&c.heap, key) {
+            Some(value_to_atom(&mut c.heap, key))
+        } else {
+            None
+        }
+    };
+    if let Some(atom) = fast {
+        return Ok(atom);
+    }
+    let s = if extra_roots.is_empty() {
+        with_temp_roots(core, &[key], |core| host.to_primitive_string(core, key))?
+    } else {
+        let mut roots = Vec::with_capacity(extra_roots.len() + 1);
+        roots.push(key);
+        roots.extend_from_slice(extra_roots);
+        with_temp_roots(core, &roots, |core| host.to_primitive_string(core, key))?
+    };
+    let c = core_mut(core)?;
+    Ok(c.heap.interner.intern(&s))
+}
+
+fn eval_add_host(
+    core: &mut Option<Box<VmCore>>,
+    host: &mut dyn VmHost,
+    a: Value,
+    b: Value,
+) -> Result<Value, VmError> {
+    if a.is_symbol() || b.is_symbol() {
+        return Err(VmError::TypeError(
+            "Cannot convert a Symbol value to a primitive".into(),
+        ));
+    }
+    let sa = value_to_string_with_host(core, host, a, Some(b))?;
+    let sb = value_to_string_with_host(core, host, b, None)?;
+    let mut out = String::with_capacity(sa.len() + sb.len());
+    out.push_str(&sa);
+    out.push_str(&sb);
+    let c = core_mut(core)?;
+    Ok(alloc_concat_str(&mut c.heap, out))
+}
+
+fn loose_eq_host(
+    core: &mut Option<Box<VmCore>>,
+    host: &mut dyn VmHost,
+    a: Value,
+    b: Value,
+) -> Result<bool, VmError> {
+    enum EqPlan {
+        Done(bool),
+        ObjStr { obj: Value, str_val: Value },
+        ObjNum { obj: Value, num: f64 },
+    }
+
+    let plan = {
+        let c = core_mut(core)?;
+        if a.raw_bits() == b.raw_bits() {
+            EqPlan::Done(a != Value::NAN)
+        } else if a.is_nullish() || b.is_nullish() {
+            EqPlan::Done(false)
+        } else if is_object_like(&c.heap, a) && is_object_like(&c.heap, b) {
+            EqPlan::Done(false)
+        } else if a.is_symbol() || b.is_symbol() {
+            EqPlan::Done(false)
+        } else if needs_host_to_primitive(&c.heap, a) {
+            if is_string(&c.heap, b) {
+                EqPlan::ObjStr { obj: a, str_val: b }
+            } else if let Some(bf) = b.as_f64() {
+                EqPlan::ObjNum { obj: a, num: bf }
+            } else if let Some(bb) = b.as_bool() {
+                EqPlan::ObjNum {
+                    obj: a,
+                    num: if bb { 1.0 } else { 0.0 },
+                }
+            } else {
+                EqPlan::Done(false)
+            }
+        } else if needs_host_to_primitive(&c.heap, b) {
+            if is_string(&c.heap, a) {
+                EqPlan::ObjStr { obj: b, str_val: a }
+            } else if let Some(af) = a.as_f64() {
+                EqPlan::ObjNum { obj: b, num: af }
+            } else if let Some(ab) = a.as_bool() {
+                EqPlan::ObjNum {
+                    obj: b,
+                    num: if ab { 1.0 } else { 0.0 },
+                }
+            } else {
+                EqPlan::Done(false)
+            }
+        } else {
+            EqPlan::Done(loose_eq(&c.heap, a, b))
+        }
+    };
+
+    match plan {
+        EqPlan::Done(res) => Ok(res),
+        EqPlan::ObjStr { obj, str_val } => {
+            let s_obj = with_temp_roots(core, &[obj, str_val], |core| {
+                host.to_primitive_string(core, obj)
+            })?;
+            let c = core_mut(core)?;
+            Ok(s_obj == c.heap.get_str(str_val).unwrap_or(""))
+        }
+        EqPlan::ObjNum { obj, num } => {
+            let n_obj =
+                with_temp_roots(core, &[obj], |core| host.to_primitive_number(core, obj))?;
+            Ok(n_obj == num)
+        }
+    }
+}
+
+fn try_set_object_proto(
+    heap: &mut GcHeap,
+    obj_ref: GcRef,
+    val: Value,
+) -> Result<bool, VmError> {
+    if val.is_null() {
+        if !heap.set_proto(obj_ref, None) {
+            return Err(VmError::TypeError(
+                "Cannot set prototype of non-extensible object".into(),
+            ));
+        }
+        return Ok(true);
+    }
+    if val.is_node() {
+        return Ok(false);
+    }
+    let Some(proto_ref) = val.as_gc() else {
+        return Ok(true);
+    };
+    if matches!(heap.get(proto_ref), Some(GcKind::String(_)) | None) {
+        return Ok(true);
+    }
+    let mut cur = Some(proto_ref);
+    for _ in 0..64 {
+        let Some(p) = cur else {
+            break;
+        };
+        if p == obj_ref {
+            return Err(VmError::TypeError("Cyclic __proto__ value".into()));
+        }
+        cur = heap.get_object(p).and_then(|o| o.proto);
+    }
+    if !heap.set_proto(obj_ref, Some(proto_ref)) {
+        return Err(VmError::TypeError(
+            "Cannot set prototype of non-extensible object".into(),
+        ));
+    }
+    Ok(true)
+}
+
 fn eval_add(heap: &mut GcHeap, a: Value, b: Value) -> Result<Value, VmError> {
     if let (Some(ai), Some(bi)) = (a.as_i32(), b.as_i32()) {
         return Ok(match ai.checked_add(bi) {
@@ -2283,52 +4430,721 @@ fn utf16_char_at(heap: &mut GcHeap, s: &str, idx: usize) -> Value {
     Value::from_gc(heap.alloc_string(ch_str))
 }
 
-fn eval_in(
-    heap: &mut GcHeap,
-    host: &mut dyn VmHost,
-    lhs: Value,
-    rhs: Value,
-) -> Result<bool, VmError> {
-    if !is_object_like(heap, rhs) {
-        return Err(VmError::TypeError(
-            "Cannot use 'in' operator to search in a non-object".into(),
-        ));
-    }
-    if let Some(r) = rhs.as_gc() {
-        match heap.get(r) {
-            Some(GcKind::Object(_)) => {
-                let key = value_to_atom(heap, lhs);
-                return Ok(heap.get_prop(r, key).is_some());
-            }
-            Some(GcKind::Array(elems)) => {
-                if let Some(idx) = value_as_array_index(heap, lhs) {
-                    return Ok(elems.get(idx).is_some_and(|v| !v.is_hole()));
-                }
-                let key = value_to_atom(heap, lhs);
-                return Ok(heap.interner.get(key) == "length");
-            }
-            Some(GcKind::Closure(cl)) => {
-                let props = cl.props;
-                let key = value_to_atom(heap, lhs);
-                let name = heap.interner.get(key);
-                if name == "length" || name == "name" {
-                    return Ok(true);
-                }
-                if let Some(p_ref) = props {
-                    return Ok(heap.get_prop(p_ref, key).is_some());
-                }
-                return Ok(false);
-            }
-            _ => {}
+fn extract_args_array(heap: &GcHeap, val: Value) -> Result<Vec<Value>, VmError> {
+    if let Some(r) = val.as_gc() {
+        if let Some(GcKind::Array(elems)) = heap.get(r) {
+            return Ok(elems
+                .iter()
+                .map(|&v| if v.is_hole() { Value::UNDEFINED } else { v })
+                .collect());
         }
     }
-    let key = value_to_atom(heap, lhs);
-    Ok(!host.get_host_prop(heap, rhs, key)?.is_undefined())
+    Err(VmError::Internal(
+        "Expected arguments array for apply opcode".into(),
+    ))
 }
 
-fn exec_get_prop_ic(
+#[derive(Clone, Copy)]
+enum ClosureDirectMethod {
+    Call {
+        cl_ref: GcRef,
+        cl_chunk_id: u32,
+        cl_is_arrow: bool,
+    },
+    Apply {
+        cl_ref: GcRef,
+        cl_chunk_id: u32,
+        cl_is_arrow: bool,
+    },
+}
+
+#[inline]
+fn resolve_direct_closure_method(
+    vm: &Vm,
+    heap: &GcHeap,
+    host: &dyn VmHost,
+    receiver: Value,
+    key: AtomId,
+) -> Option<ClosureDirectMethod> {
+    let cl_ref = receiver.as_gc()?;
+    let GcKind::Closure(cl) = heap.get(cl_ref)? else {
+        return None;
+    };
+    let is_call = match heap.interner.get(key) {
+        "call" => true,
+        "apply" => false,
+        _ => return None,
+    };
+    if cl.props.is_some_and(|p_ref| has_own_prop(heap, p_ref, key)) {
+        return None;
+    }
+    if vm.closure_host_bridge(cl_ref).is_some() && host.closure_has_own_prop(heap, cl_ref, key) {
+        return None;
+    }
+    if is_call {
+        Some(ClosureDirectMethod::Call {
+            cl_ref,
+            cl_chunk_id: cl.chunk_id,
+            cl_is_arrow: cl.is_arrow,
+        })
+    } else {
+        Some(ClosureDirectMethod::Apply {
+            cl_ref,
+            cl_chunk_id: cl.chunk_id,
+            cl_is_arrow: cl.is_arrow,
+        })
+    }
+}
+
+#[inline]
+fn extract_direct_apply_args(heap: &GcHeap, arg_array: Value) -> Option<Vec<Value>> {
+    if arg_array.is_nullish() {
+        return Some(Vec::new());
+    }
+    let r = arg_array.as_gc()?;
+    match heap.get(r) {
+        Some(GcKind::Array(elems)) => Some(
+            elems
+                .iter()
+                .map(|&v| if v.is_hole() { Value::UNDEFINED } else { v })
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+fn ensure_closure_prototype(heap: &mut GcHeap, cl_ref: GcRef) -> Value {
+    let proto_atom = heap.interner.intern("prototype");
+    let existing_props = match heap.get(cl_ref) {
+        Some(GcKind::Closure(cl)) => cl.props,
+        _ => return Value::UNDEFINED,
+    };
+    if let Some(p_ref) = existing_props {
+        if let Some(val) = heap.get_prop(p_ref, proto_atom) {
+            return val;
+        }
+    }
+    let proto_obj = heap.alloc_object(None);
+    let ctor_atom = heap.interner.intern("constructor");
+    heap.set_prop_detailed(proto_obj, ctor_atom, Value::from_gc(cl_ref));
+    let proto_val = Value::from_gc(proto_obj);
+    let props_ref = match existing_props {
+        Some(p) => p,
+        None => {
+            let p = heap.alloc_object(None);
+            if let Some(GcKind::Closure(cl_mut)) = heap.get_mut(cl_ref) {
+                cl_mut.props = Some(p);
+            }
+            p
+        }
+    };
+    heap.set_prop_detailed(props_ref, proto_atom, proto_val);
+    proto_val
+}
+
+fn prepare_vm_construct_instance(vm: &Vm, heap: &mut GcHeap, cl_ref: GcRef) -> Option<Value> {
+    if vm.closure_host_bridge(cl_ref).is_some() {
+        return None;
+    }
+    let proto_val = ensure_closure_prototype(heap, cl_ref);
+    if let Some(proto_ref) = proto_val.as_gc() {
+        if matches!(heap.get(proto_ref), Some(GcKind::Object(_))) {
+            return Some(Value::from_gc(heap.alloc_object(Some(proto_ref))));
+        }
+        return None;
+    }
+    if !is_object_like(heap, proto_val) {
+        return Some(Value::from_gc(heap.alloc_object(None)));
+    }
+    None
+}
+
+fn check_vm_instance_of(vm: &Vm, heap: &GcHeap, lhs: Value, rhs: Value) -> bool {
+    let (Some(lhs_ref), Some(rhs_ref)) = (lhs.as_gc(), rhs.as_gc()) else {
+        return false;
+    };
+    if !matches!(heap.get(lhs_ref), Some(GcKind::Object(_))) {
+        return false;
+    }
+    let Some(GcKind::Closure(cl)) = heap.get(rhs_ref) else {
+        return false;
+    };
+    if cl.is_arrow || vm.closure_host_bridge(rhs_ref).is_some() {
+        return false;
+    }
+    let Some(props_ref) = cl.props else {
+        return false;
+    };
+    let Some(proto_atom) = heap.interner.lookup("prototype") else {
+        return false;
+    };
+    let Some(target_proto) = heap
+        .get_prop(props_ref, proto_atom)
+        .and_then(Value::as_gc)
+    else {
+        return false;
+    };
+    if !matches!(heap.get(target_proto), Some(GcKind::Object(_))) {
+        return false;
+    }
+    let mut cur = heap.get_object(lhs_ref).and_then(|o| o.proto);
+    for _ in 0..64 {
+        let Some(p) = cur else {
+            break;
+        };
+        if p == target_proto {
+            return true;
+        }
+        cur = heap.get_object(p).and_then(|o| o.proto);
+    }
+    false
+}
+
+#[inline]
+fn parse_array_index_str(s: &str) -> Option<u32> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    if bytes.len() > 1 && bytes[0] == b'0' {
+        return None;
+    }
+    let n = s.parse::<u32>().ok()?;
+    (n < u32::MAX).then_some(n)
+}
+
+fn sort_prop_entries_indices_first<T>(heap: &GcHeap, entries: &mut Vec<(AtomId, T)>) {
+    let has_idx = entries
+        .iter()
+        .any(|(k, _)| parse_array_index_str(heap.interner.get(*k)).is_some());
+    if !has_idx {
+        return;
+    }
+    let mut indexed: Vec<(u32, AtomId, T)> = Vec::new();
+    let mut named: Vec<(AtomId, T)> = Vec::with_capacity(entries.len());
+    for (k, v) in entries.drain(..) {
+        if let Some(idx) = parse_array_index_str(heap.interner.get(k)) {
+            indexed.push((idx, k, v));
+        } else {
+            named.push((k, v));
+        }
+    }
+    indexed.sort_by_key(|(idx, _, _)| *idx);
+    entries.extend(indexed.into_iter().map(|(_, k, v)| (k, v)));
+    entries.extend(named);
+}
+
+fn collect_own_enumerable_props(heap: &mut GcHeap, obj_ref: GcRef) -> Option<Vec<(AtomId, Value)>> {
+    let (flags, has_elements, is_dict, shape) = {
+        let obj = heap.get_object(obj_ref)?;
+        (
+            obj.flags,
+            !obj.elements.is_empty(),
+            obj.dict.is_some(),
+            obj.shape,
+        )
+    };
+    if (flags & (OBJ_FLAG_HAS_ACCESSORS | OBJ_FLAG_EXOTIC)) != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    if has_elements {
+        let elems: Vec<(usize, Value)> = heap
+            .get_object(obj_ref)?
+            .elements
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| (!v.is_hole()).then_some((i, v)))
+            .collect();
+        for (i, v) in elems {
+            let k = heap.interner.intern(&i.to_string());
+            out.push((k, v));
+        }
+    }
+    if is_dict {
+        let obj = heap.get_object(obj_ref)?;
+        if let Some(ref dict) = obj.dict {
+            for (k, v, attrs) in dict.iter_live() {
+                if (attrs & PROP_ENUMERABLE) != 0 {
+                    out.push((k, v));
+                }
+            }
+        }
+    } else {
+        let ordered = heap.shapes.keys_in_order(shape);
+        let obj = heap.get_object(obj_ref)?;
+        for (k, slot) in ordered {
+            if (slot.attrs & PROP_ENUMERABLE) != 0 {
+                let v = obj
+                    .slots
+                    .get(slot.offset as usize)
+                    .copied()
+                    .unwrap_or(Value::UNDEFINED);
+                out.push((k, v));
+            }
+        }
+    }
+    sort_prop_entries_indices_first(heap, &mut out);
+    Some(out)
+}
+
+fn collect_iterable(
+    core: &mut Option<Box<VmCore>>,
+    host: &mut dyn VmHost,
+    val: Value,
+) -> Result<Vec<Value>, VmError> {
+    if val.is_nullish() {
+        return Err(VmError::TypeError("Value is not iterable".into()));
+    }
+    let native = {
+        let c = core_mut(core)?;
+        if let Some(atom) = val.as_atom() {
+            let owned = c.heap.interner.get(atom).to_owned();
+            let mut out = Vec::with_capacity(owned.len());
+            let mut buf = [0u8; 4];
+            for ch in owned.chars() {
+                let s = ch.encode_utf8(&mut buf);
+                out.push(Value::from_atom(c.heap.interner.intern(s)));
+            }
+            Some(out)
+        } else if let Some(r) = val.as_gc() {
+            match c.heap.get(r) {
+                Some(GcKind::Array(elems)) => Some(
+                    elems
+                        .iter()
+                        .map(|&v| if v.is_hole() { Value::UNDEFINED } else { v })
+                        .collect(),
+                ),
+                Some(GcKind::String(s)) => {
+                    let owned = s.to_owned();
+                    let mut out = Vec::with_capacity(owned.len());
+                    let mut buf = [0u8; 4];
+                    for ch in owned.chars() {
+                        let cs = ch.encode_utf8(&mut buf);
+                        out.push(Value::from_atom(c.heap.interner.intern(cs)));
+                    }
+                    Some(out)
+                }
+                Some(GcKind::Set(set)) => Some(set.iter().collect()),
+                Some(GcKind::Map(map)) => {
+                    let pairs: Vec<(Value, Value)> = map.iter().collect();
+                    let mut out = Vec::with_capacity(pairs.len());
+                    for (k, v) in pairs {
+                        let pair_ref = c.heap.alloc_array(vec![k, v]);
+                        out.push(Value::from_gc(pair_ref));
+                    }
+                    Some(out)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(items) = native {
+        return Ok(items);
+    }
+    with_temp_roots(core, &[val], |core| host.iter_to_array(core, val))
+}
+
+fn collect_for_in_keys(
+    core: &mut Option<Box<VmCore>>,
+    host: &mut dyn VmHost,
+    val: Value,
+) -> Result<Vec<Value>, VmError> {
+    if val.is_nullish() {
+        return Ok(Vec::new());
+    }
+    let native = {
+        let c = core_mut(core)?;
+        if val.is_bool() || val.is_number() || val.is_symbol() {
+            Some(Vec::new())
+        } else if let Some(atom) = val.as_atom() {
+            let len = utf16_len(c.heap.interner.get(atom));
+            let mut out = Vec::with_capacity(len);
+            for i in 0..len {
+                out.push(Value::from_atom(c.heap.interner.intern(&i.to_string())));
+            }
+            Some(out)
+        } else if let Some(r) = val.as_gc() {
+            match c.heap.get(r) {
+                Some(GcKind::Array(elems)) => {
+                    let indices: Vec<usize> = elems
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, v)| (!v.is_hole()).then_some(i))
+                        .collect();
+                    let mut out = Vec::with_capacity(indices.len());
+                    for i in indices {
+                        out.push(Value::from_atom(c.heap.interner.intern(&i.to_string())));
+                    }
+                    Some(out)
+                }
+                Some(GcKind::String(s)) => {
+                    let len = utf16_len(s);
+                    let mut out = Vec::with_capacity(len);
+                    for i in 0..len {
+                        out.push(Value::from_atom(c.heap.interner.intern(&i.to_string())));
+                    }
+                    Some(out)
+                }
+                Some(GcKind::Object(_)) => {
+                    let mut seen = HashSet::new();
+                    let mut out = Vec::new();
+                    let mut cur = Some(r);
+                    let mut ok = true;
+                    for _ in 0..64 {
+                        let Some(obj_ref) = cur else {
+                            break;
+                        };
+                        let Some((flags, proto, is_dict, shape, elem_indices)) =
+                            c.heap.get_object(obj_ref).map(|o| {
+                                let ei: Vec<usize> = o
+                                    .elements
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(i, v)| (!v.is_hole()).then_some(i))
+                                    .collect();
+                                (o.flags, o.proto, o.dict.is_some(), o.shape, ei)
+                            })
+                        else {
+                            ok = false;
+                            break;
+                        };
+                        if (flags & (OBJ_FLAG_HAS_ACCESSORS | OBJ_FLAG_EXOTIC)) != 0 {
+                            ok = false;
+                            break;
+                        }
+                        let mut level: Vec<(AtomId, bool)> = Vec::new();
+                        for idx in elem_indices {
+                            let k = c.heap.interner.intern(&idx.to_string());
+                            level.push((k, true));
+                        }
+                        if is_dict {
+                            if let Some(obj) = c.heap.get_object(obj_ref) {
+                                if let Some(ref dict) = obj.dict {
+                                    for (k, _, attrs) in dict.iter_live() {
+                                        level.push((k, (attrs & PROP_ENUMERABLE) != 0));
+                                    }
+                                }
+                            }
+                        } else {
+                            for (k, slot) in c.heap.shapes.keys_in_order(shape) {
+                                level.push((k, (slot.attrs & PROP_ENUMERABLE) != 0));
+                            }
+                        }
+                        sort_prop_entries_indices_first(&c.heap, &mut level);
+                        for (k, is_enum) in level {
+                            if seen.insert(k) && is_enum {
+                                out.push(Value::from_atom(k));
+                            }
+                        }
+                        cur = proto;
+                    }
+                    ok.then_some(out)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(keys) = native {
+        return Ok(keys);
+    }
+    with_temp_roots(core, &[val], |core| host.for_in_keys(core, val))
+}
+
+fn exec_copy_data_props(
+    core: &mut Option<Box<VmCore>>,
+    host: &mut dyn VmHost,
+    dst: Value,
+    src: Value,
+) -> Result<(), VmError> {
+    if src.is_nullish() {
+        return Ok(());
+    }
+    let handled = {
+        let c = core_mut(core)?;
+        if let Some(dst_ref) = dst.as_gc() {
+            if matches!(c.heap.get(dst_ref), Some(GcKind::Object(_))) {
+                if src.is_bool() || src.is_number() || src.is_symbol() {
+                    true
+                } else if let Some(atom) = src.as_atom() {
+                    let owned = c.heap.interner.get(atom).to_owned();
+                    let len = utf16_len(&owned);
+                    for i in 0..len {
+                        let k = c.heap.interner.intern(&i.to_string());
+                        let ch = utf16_char_at(&mut c.heap, &owned, i);
+                        c.heap.set_prop_detailed(dst_ref, k, ch);
+                    }
+                    true
+                } else if let Some(src_ref) = src.as_gc() {
+                    match c.heap.get(src_ref) {
+                        Some(GcKind::Object(_)) => {
+                            if let Some(props) = collect_own_enumerable_props(&mut c.heap, src_ref)
+                            {
+                                for (k, v) in props {
+                                    c.heap.set_prop_detailed(dst_ref, k, v);
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Some(GcKind::Array(elems)) => {
+                            let pairs: Vec<(usize, Value)> = elems
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, &v)| (!v.is_hole()).then_some((i, v)))
+                                .collect();
+                            for (i, v) in pairs {
+                                let k = c.heap.interner.intern(&i.to_string());
+                                c.heap.set_prop_detailed(dst_ref, k, v);
+                            }
+                            true
+                        }
+                        Some(GcKind::String(s)) => {
+                            let owned = s.to_owned();
+                            let len = utf16_len(&owned);
+                            for i in 0..len {
+                                let k = c.heap.interner.intern(&i.to_string());
+                                let ch = utf16_char_at(&mut c.heap, &owned, i);
+                                c.heap.set_prop_detailed(dst_ref, k, ch);
+                            }
+                            true
+                        }
+                        Some(GcKind::Closure(cl)) => {
+                            if c.vm.closure_host_bridge(src_ref).is_some() {
+                                false
+                            } else {
+                                let props_opt = cl.props;
+                                if let Some(p_ref) = props_opt {
+                                    if let Some(props) =
+                                        collect_own_enumerable_props(&mut c.heap, p_ref)
+                                    {
+                                        for (k, v) in props {
+                                            c.heap.set_prop_detailed(dst_ref, k, v);
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    true
+                                }
+                            }
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if handled {
+        return Ok(());
+    }
+    with_temp_roots(core, &[dst, src], |core| {
+        host.copy_data_props(core, dst, src)
+    })
+}
+
+fn try_native_object_rest(
+    vm: &Vm,
     heap: &mut GcHeap,
-    pool: &mut ChunkPool,
+    src: Value,
+    excluded: &[Value],
+) -> Option<Value> {
+    if src.is_bool() || src.is_number() || src.is_symbol() {
+        return Some(Value::from_gc(heap.alloc_object(None)));
+    }
+    let build_excluded = |heap: &mut GcHeap| -> HashSet<AtomId> {
+        let mut set = HashSet::with_capacity(excluded.len());
+        for &k in excluded {
+            if !k.is_symbol() {
+                set.insert(value_to_atom(heap, k));
+            }
+        }
+        set
+    };
+    if let Some(atom) = src.as_atom() {
+        let excl = build_excluded(heap);
+        let owned = heap.interner.get(atom).to_owned();
+        let len = utf16_len(&owned);
+        let dst = heap.alloc_object(None);
+        for i in 0..len {
+            let k = heap.interner.intern(&i.to_string());
+            if !excl.contains(&k) {
+                let ch = utf16_char_at(heap, &owned, i);
+                heap.set_prop_detailed(dst, k, ch);
+            }
+        }
+        return Some(Value::from_gc(dst));
+    }
+    let src_ref = src.as_gc()?;
+    match heap.get(src_ref) {
+        Some(GcKind::Object(_)) => {
+            let props = collect_own_enumerable_props(heap, src_ref)?;
+            let excl = build_excluded(heap);
+            let dst = heap.alloc_object(None);
+            for (k, v) in props {
+                if !excl.contains(&k) {
+                    heap.set_prop_detailed(dst, k, v);
+                }
+            }
+            Some(Value::from_gc(dst))
+        }
+        Some(GcKind::Array(elems)) => {
+            let pairs: Vec<(usize, Value)> = elems
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &v)| (!v.is_hole()).then_some((i, v)))
+                .collect();
+            let excl = build_excluded(heap);
+            let dst = heap.alloc_object(None);
+            for (i, v) in pairs {
+                let k = heap.interner.intern(&i.to_string());
+                if !excl.contains(&k) {
+                    heap.set_prop_detailed(dst, k, v);
+                }
+            }
+            Some(Value::from_gc(dst))
+        }
+        Some(GcKind::String(s)) => {
+            let owned = s.to_owned();
+            let excl = build_excluded(heap);
+            let len = utf16_len(&owned);
+            let dst = heap.alloc_object(None);
+            for i in 0..len {
+                let k = heap.interner.intern(&i.to_string());
+                if !excl.contains(&k) {
+                    let ch = utf16_char_at(heap, &owned, i);
+                    heap.set_prop_detailed(dst, k, ch);
+                }
+            }
+            Some(Value::from_gc(dst))
+        }
+        Some(GcKind::Closure(cl)) => {
+            if vm.closure_host_bridge(src_ref).is_some() {
+                return None;
+            }
+            let props_opt = cl.props;
+            let dst = heap.alloc_object(None);
+            if let Some(p_ref) = props_opt {
+                let props = collect_own_enumerable_props(heap, p_ref)?;
+                let excl = build_excluded(heap);
+                for (k, v) in props {
+                    if !excl.contains(&k) {
+                        heap.set_prop_detailed(dst, k, v);
+                    }
+                }
+            }
+            Some(Value::from_gc(dst))
+        }
+        _ => None,
+    }
+}
+
+fn eval_in(
+    core: &mut Option<Box<VmCore>>,
+    host: &mut dyn VmHost,
+    mut lhs: Value,
+    rhs: Value,
+) -> Result<bool, VmError> {
+    let (direct_host, coerce_lhs) = {
+        let c = core_mut(core)?;
+        if !is_object_like(&c.heap, rhs) {
+            return Err(VmError::TypeError(
+                "Cannot use 'in' operator to search in a non-object".into(),
+            ));
+        }
+        if lhs.is_symbol() {
+            (true, false)
+        } else {
+            let direct = rhs.is_node()
+                || rhs.as_gc().is_some_and(|r| match c.heap.get(r) {
+                    Some(GcKind::HostBridge(_)) => true,
+                    Some(GcKind::Closure(_)) => c.vm.closure_host_bridge(r).is_some(),
+                    _ => false,
+                });
+            (direct, !direct && needs_host_to_primitive(&c.heap, lhs))
+        }
+    };
+    if direct_host {
+        return with_temp_roots(core, &[lhs, rhs], |core| host.has_host_prop(core, rhs, lhs));
+    }
+    if coerce_lhs {
+        let atom = value_to_atom_with_host(core, host, lhs, &[rhs])?;
+        lhs = Value::from_atom(atom);
+    }
+
+    let fast = {
+        let c = core_mut(core)?;
+        if let Some(r) = rhs.as_gc() {
+            match c.heap.get(r) {
+                Some(GcKind::Object(_)) => {
+                    let key = value_to_atom(&mut c.heap, lhs);
+                    if c.heap.get_prop(r, key).is_some() {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                }
+                Some(GcKind::Array(elems)) => {
+                    if let Some(idx) = value_as_array_index(&c.heap, lhs) {
+                        Some(elems.get(idx).is_some_and(|v| !v.is_hole()))
+                    } else {
+                        let key = value_to_atom(&mut c.heap, lhs);
+                        if c.heap.interner.get(key) == "length" {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    }
+                }
+                Some(GcKind::Closure(cl)) => {
+                    if c.vm.closure_host_bridge(r).is_some() {
+                        None
+                    } else {
+                        let props = cl.props;
+                        let is_arrow = cl.is_arrow;
+                        let key = value_to_atom(&mut c.heap, lhs);
+                        let name = c.heap.interner.get(key);
+                        if name == "length" || name == "name" || (!is_arrow && name == "prototype")
+                        {
+                            Some(true)
+                        } else if let Some(p_ref) = props {
+                            if c.heap.get_prop(p_ref, key).is_some() {
+                                Some(true)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(found) = fast {
+        return Ok(found);
+    }
+    with_temp_roots(core, &[lhs, rhs], |core| host.has_host_prop(core, rhs, lhs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_get_prop_ic(
+    core: &mut Option<Box<VmCore>>,
     host: &mut dyn VmHost,
     chunk_id: u32,
     ic_idx: u16,
@@ -2340,123 +5156,150 @@ fn exec_get_prop_ic(
         if optional {
             return Ok(Value::UNDEFINED);
         }
+        let c = core_mut(core)?;
         return Err(VmError::TypeError(format!(
             "Cannot read properties of {} (reading '{}')",
             if obj.is_null() { "null" } else { "undefined" },
-            heap.interner.get(key)
+            c.heap.interner.get(key)
         )));
     }
 
-    if let Some(obj_ref) = obj.as_gc() {
-        match heap.get(obj_ref) {
-            Some(GcKind::Object(_)) => {
-                let found = if let Some(chunk) = pool.get_mut(chunk_id) {
-                    if let Some(ic) = chunk.get_ics.get_mut(ic_idx as usize) {
-                        ic.get(heap, obj_ref, key)
-                    } else {
-                        heap.get_prop(obj_ref, key)
-                    }
-                } else {
-                    heap.get_prop(obj_ref, key)
-                };
-                if let Some(val) = found {
-                    return Ok(val);
-                }
-                return host.get_host_prop(heap, obj, key);
-            }
-            Some(GcKind::Array(elems)) => {
-                if heap.interner.get(key) == "length" {
-                    return Ok(Value::from_number(elems.len() as f64));
-                }
-                return host.get_host_prop(heap, obj, key);
-            }
-            Some(GcKind::String(s)) => {
-                if heap.interner.get(key) == "length" {
-                    return Ok(Value::from_number(utf16_len(s) as f64));
-                }
-                return host.get_host_prop(heap, obj, key);
-            }
-            Some(GcKind::Closure(cl)) => {
-                let arity = cl.arity;
-                let name = cl.name;
-                let props = cl.props;
-                match heap.interner.get(key) {
-                    "length" => return Ok(Value::from_i32(arity as i32)),
-                    "name" => {
-                        return Ok(if name.is_valid() {
-                            Value::from_atom(name)
+    let fast = {
+        let c = core_mut(core)?;
+        if let Some(obj_ref) = obj.as_gc() {
+            match c.heap.get(obj_ref) {
+                Some(GcKind::Object(_)) => {
+                    if let Some(chunk) = c.pool.get_mut(chunk_id) {
+                        if let Some(ic) = chunk.get_ics.get_mut(ic_idx as usize) {
+                            ic.get(&c.heap, obj_ref, key)
                         } else {
-                            Value::from_atom(heap.interner.intern(""))
-                        });
-                    }
-                    _ => {
-                        if let Some(p_ref) = props {
-                            if let Some(val) = heap.get_prop(p_ref, key) {
-                                return Ok(val);
-                            }
+                            c.heap.get_prop(obj_ref, key)
                         }
-                        return host.get_host_prop(heap, obj, key);
+                    } else {
+                        c.heap.get_prop(obj_ref, key)
                     }
                 }
-            }
-            Some(GcKind::Map(m)) => {
-                if heap.interner.get(key) == "size" {
-                    return Ok(Value::from_number(m.len() as f64));
+                Some(GcKind::Array(elems)) => {
+                    if c.heap.interner.get(key) == "length" {
+                        Some(Value::from_number(elems.len() as f64))
+                    } else {
+                        None
+                    }
                 }
-                return host.get_host_prop(heap, obj, key);
-            }
-            Some(GcKind::Set(s)) => {
-                if heap.interner.get(key) == "size" {
-                    return Ok(Value::from_number(s.len() as f64));
+                Some(GcKind::String(s)) => {
+                    if c.heap.interner.get(key) == "length" {
+                        Some(Value::from_number(utf16_len(s) as f64))
+                    } else {
+                        None
+                    }
                 }
-                return host.get_host_prop(heap, obj, key);
+                Some(GcKind::Closure(cl)) => {
+                    if c.vm.closure_host_bridge(obj_ref).is_some() {
+                        None
+                    } else {
+                        let arity = cl.arity;
+                        let name = cl.name;
+                        let props = cl.props;
+                        let is_arrow = cl.is_arrow;
+                        let special = match c.heap.interner.get(key) {
+                            "length" => 1u8,
+                            "name" => 2u8,
+                            "prototype" if !is_arrow => 3u8,
+                            _ => 0u8,
+                        };
+                        match special {
+                            1 => Some(Value::from_i32(arity as i32)),
+                            2 => Some(if name.is_valid() {
+                                Value::from_atom(name)
+                            } else {
+                                Value::from_atom(c.heap.interner.intern(""))
+                            }),
+                            3 => Some(ensure_closure_prototype(&mut c.heap, obj_ref)),
+                            _ => props.and_then(|p_ref| c.heap.get_prop(p_ref, key)),
+                        }
+                    }
+                }
+                Some(GcKind::Map(m)) => {
+                    if c.heap.interner.get(key) == "size" {
+                        Some(Value::from_number(m.len() as f64))
+                    } else {
+                        None
+                    }
+                }
+                Some(GcKind::Set(s)) => {
+                    if c.heap.interner.get(key) == "size" {
+                        Some(Value::from_number(s.len() as f64))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
             }
-            _ => return host.get_host_prop(heap, obj, key),
+        } else if let Some(atom) = obj.as_atom() {
+            if c.heap.interner.get(key) == "length" {
+                let len = utf16_len(c.heap.interner.get(atom));
+                Some(Value::from_number(len as f64))
+            } else {
+                None
+            }
+        } else {
+            None
         }
-    }
+    };
 
-    if let Some(atom) = obj.as_atom() {
-        if heap.interner.get(key) == "length" {
-            let len = utf16_len(heap.interner.get(atom));
-            return Ok(Value::from_number(len as f64));
-        }
+    if let Some(val) = fast {
+        return Ok(val);
     }
-
-    host.get_host_prop(heap, obj, key)
+    with_temp_roots(core, &[obj], |core| host.get_host_prop(core, obj, key))
 }
 
 fn resolve_method_ic(
-    heap: &mut GcHeap,
-    pool: &mut ChunkPool,
+    core: &mut Option<Box<VmCore>>,
     host: &mut dyn VmHost,
     chunk_id: u32,
     ic_idx: u16,
     key: AtomId,
     receiver: Value,
 ) -> Result<Value, VmError> {
-    if let Some(obj_ref) = receiver.as_gc() {
-        if matches!(heap.get(obj_ref), Some(GcKind::Object(_))) {
-            let found = if let Some(chunk) = pool.get_mut(chunk_id) {
-                if let Some(ic) = chunk.call_ics.get_mut(ic_idx as usize) {
-                    ic.lookup(heap, obj_ref, key)
-                } else {
-                    heap.get_prop(obj_ref, key)
+    let fast = {
+        let c = core_mut(core)?;
+        if let Some(obj_ref) = receiver.as_gc() {
+            match c.heap.get(obj_ref) {
+                Some(GcKind::Object(_)) => {
+                    if let Some(chunk) = c.pool.get_mut(chunk_id) {
+                        if let Some(ic) = chunk.call_ics.get_mut(ic_idx as usize) {
+                            ic.lookup(&c.heap, obj_ref, key)
+                        } else {
+                            c.heap.get_prop(obj_ref, key)
+                        }
+                    } else {
+                        c.heap.get_prop(obj_ref, key)
+                    }
                 }
-            } else {
-                heap.get_prop(obj_ref, key)
-            };
-            if let Some(val) = found {
-                return Ok(val);
+                Some(GcKind::Closure(cl)) => {
+                    if c.vm.closure_host_bridge(obj_ref).is_some() {
+                        None
+                    } else {
+                        cl.props.and_then(|p_ref| c.heap.get_prop(p_ref, key))
+                    }
+                }
+                _ => None,
             }
+        } else {
+            None
         }
+    };
+    if let Some(val) = fast {
+        return Ok(val);
     }
-    host.get_host_prop(heap, receiver, key)
+    with_temp_roots(core, &[receiver], |core| {
+        host.get_host_prop(core, receiver, key)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn exec_set_prop_ic(
-    heap: &mut GcHeap,
-    pool: &mut ChunkPool,
+    core: &mut Option<Box<VmCore>>,
     host: &mut dyn VmHost,
     chunk_id: u32,
     ic_idx: u16,
@@ -2466,79 +5309,116 @@ fn exec_set_prop_ic(
     is_strict: bool,
 ) -> Result<(), VmError> {
     if obj.is_nullish() {
+        let c = core_mut(core)?;
         return Err(VmError::TypeError(format!(
             "Cannot set properties of {} (setting '{}')",
             if obj.is_null() { "null" } else { "undefined" },
-            heap.interner.get(key)
+            c.heap.interner.get(key)
         )));
     }
 
-    if let Some(obj_ref) = obj.as_gc() {
-        match heap.get(obj_ref) {
-            Some(GcKind::Object(_)) => {
-                let ok = if let Some(chunk) = pool.get_mut(chunk_id) {
-                    if let Some(ic) = chunk.set_ics.get_mut(ic_idx as usize) {
-                        ic.set(heap, obj_ref, key, val)
-                    } else {
-                        heap.set_prop_detailed(obj_ref, key, val).0
-                    }
-                } else {
-                    heap.set_prop_detailed(obj_ref, key, val).0
-                };
-                if !ok && is_strict {
-                    return Err(VmError::TypeError(format!(
-                        "Cannot assign to read-only or non-extensible property '{}'",
-                        heap.interner.get(key)
-                    )));
-                }
-                return Ok(());
-            }
-            Some(GcKind::Array(_)) => {
-                if heap.interner.get(key) == "length" {
-                    return set_array_length(heap, obj_ref, val);
-                }
-                return host.set_host_prop(heap, obj, key, val);
-            }
-            Some(GcKind::Closure(cl)) => {
-                let existing_props = cl.props;
-                let props_ref = match existing_props {
-                    Some(p) => p,
-                    None => {
-                        let p = heap.alloc_object(None);
-                        if let Some(GcKind::Closure(cl_mut)) = heap.get_mut(obj_ref) {
-                            cl_mut.props = Some(p);
+    enum SetPropAction {
+        Done,
+        ArrayLength(GcRef),
+        HostProp,
+    }
+
+    let action = {
+        let c = core_mut(core)?;
+        if let Some(obj_ref) = obj.as_gc() {
+            match c.heap.get(obj_ref) {
+                Some(GcKind::Object(_)) => {
+                    if c.heap.interner.get(key) == "__proto__" {
+                        if try_set_object_proto(&mut c.heap, obj_ref, val)? {
+                            SetPropAction::Done
+                        } else {
+                            SetPropAction::HostProp
                         }
-                        p
+                    } else if has_host_proto(&c.heap, obj_ref)
+                        && !has_own_prop(&c.heap, obj_ref, key)
+                    {
+                        SetPropAction::HostProp
+                    } else {
+                        let ok = if let Some(chunk) = c.pool.get_mut(chunk_id) {
+                            if let Some(ic) = chunk.set_ics.get_mut(ic_idx as usize) {
+                                ic.set(&mut c.heap, obj_ref, key, val)
+                            } else {
+                                c.heap.set_prop_detailed(obj_ref, key, val).0
+                            }
+                        } else {
+                            c.heap.set_prop_detailed(obj_ref, key, val).0
+                        };
+                        if !ok && is_strict {
+                            return Err(VmError::TypeError(format!(
+                                "Cannot assign to read-only or non-extensible property '{}'",
+                                c.heap.interner.get(key)
+                            )));
+                        }
+                        SetPropAction::Done
                     }
-                };
-                let ok = heap.set_prop_detailed(props_ref, key, val).0;
-                if !ok && is_strict {
-                    return Err(VmError::TypeError(format!(
-                        "Cannot assign to property '{}'",
-                        heap.interner.get(key)
-                    )));
                 }
-                return Ok(());
+                Some(GcKind::Array(_)) => {
+                    if c.heap.interner.get(key) == "length" {
+                        SetPropAction::ArrayLength(obj_ref)
+                    } else {
+                        SetPropAction::HostProp
+                    }
+                }
+                Some(GcKind::Closure(cl)) => {
+                    if c.vm.closure_host_bridge(obj_ref).is_some() {
+                        SetPropAction::HostProp
+                    } else {
+                        let existing_props = cl.props;
+                        let props_ref = match existing_props {
+                            Some(p) => p,
+                            None => {
+                                let p = c.heap.alloc_object(None);
+                                if let Some(GcKind::Closure(cl_mut)) = c.heap.get_mut(obj_ref) {
+                                    cl_mut.props = Some(p);
+                                }
+                                p
+                            }
+                        };
+                        let ok = c.heap.set_prop_detailed(props_ref, key, val).0;
+                        if !ok && is_strict {
+                            return Err(VmError::TypeError(format!(
+                                "Cannot assign to property '{}'",
+                                c.heap.interner.get(key)
+                            )));
+                        }
+                        SetPropAction::Done
+                    }
+                }
+                _ => SetPropAction::HostProp,
             }
-            _ => return host.set_host_prop(heap, obj, key, val),
+        } else if obj.is_node() {
+            SetPropAction::HostProp
+        } else if is_strict {
+            return Err(VmError::TypeError(format!(
+                "Cannot create property '{}' on primitive",
+                c.heap.interner.get(key)
+            )));
+        } else {
+            SetPropAction::HostProp
         }
-    }
+    };
 
-    if obj.is_node() {
-        return host.set_host_prop(heap, obj, key, val);
+    match action {
+        SetPropAction::Done => Ok(()),
+        SetPropAction::ArrayLength(arr_ref) => set_array_length(core, host, arr_ref, val),
+        SetPropAction::HostProp => with_temp_roots(core, &[obj, val], |core| {
+            host.set_host_prop(core, obj, key, val)
+        }),
     }
-
-    if is_strict {
-        return Err(VmError::TypeError(format!(
-            "Cannot create property '{}' on primitive",
-            heap.interner.get(key)
-        )));
-    }
-    host.set_host_prop(heap, obj, key, val)
 }
 
-fn set_array_length(heap: &mut GcHeap, arr_ref: GcRef, val: Value) -> Result<(), VmError> {
-    let n = to_number(heap, val)?;
+fn set_array_length(
+    core: &mut Option<Box<VmCore>>,
+    host: &mut dyn VmHost,
+    arr_ref: GcRef,
+    val: Value,
+) -> Result<(), VmError> {
+    let n = to_number_with_host(core, host, val, &[Value::from_gc(arr_ref)])?;
     if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
         return Err(VmError::RangeError("Invalid array length".into()));
     }
@@ -2546,17 +5426,18 @@ fn set_array_length(heap: &mut GcHeap, arr_ref: GcRef, val: Value) -> Result<(),
     if new_len > MAX_ARRAY_AUTO_EXTEND {
         return Err(VmError::RangeError("Invalid array length".into()));
     }
-    if let Some(GcKind::Array(elems)) = heap.get_mut(arr_ref) {
+    let c = core_mut(core)?;
+    if let Some(GcKind::Array(elems)) = c.heap.get_mut(arr_ref) {
         elems.resize(new_len, Value::UNDEFINED);
     }
     Ok(())
 }
 
 fn exec_get_elem(
-    heap: &mut GcHeap,
+    core: &mut Option<Box<VmCore>>,
     host: &mut dyn VmHost,
     obj: Value,
-    key: Value,
+    mut key: Value,
 ) -> Result<Value, VmError> {
     if obj.is_nullish() {
         return Err(VmError::TypeError(format!(
@@ -2565,75 +5446,162 @@ fn exec_get_elem(
         )));
     }
 
-    if let Some(obj_ref) = obj.as_gc() {
-        match heap.get(obj_ref) {
-            Some(GcKind::Array(elems)) => {
-                if let Some(idx) = key.as_i32() {
-                    if idx >= 0 {
-                        let v = elems.get(idx as usize).copied().unwrap_or(Value::UNDEFINED);
-                        return Ok(if v.is_hole() { Value::UNDEFINED } else { v });
-                    }
-                } else if let Some(idx) = value_as_array_index(heap, key) {
-                    let v = elems.get(idx).copied().unwrap_or(Value::UNDEFINED);
-                    return Ok(if v.is_hole() { Value::UNDEFINED } else { v });
-                }
-                let atom = value_to_atom(heap, key);
-                if heap.interner.get(atom) == "length" {
-                    if let Some(GcKind::Array(elems)) = heap.get(obj_ref) {
-                        return Ok(Value::from_number(elems.len() as f64));
-                    }
-                }
-                return host.get_host_prop(heap, obj, atom);
-            }
-            Some(GcKind::Object(_)) => {
-                let atom = value_to_atom(heap, key);
-                if let Some(val) = heap.get_prop(obj_ref, atom) {
-                    return Ok(val);
-                }
-                return host.get_host_prop(heap, obj, atom);
-            }
-            Some(GcKind::String(s)) => {
-                if let Some(idx) = value_as_array_index(heap, key) {
-                    let owned = s.to_owned();
-                    return Ok(utf16_char_at(heap, &owned, idx));
-                }
-                let atom = value_to_atom(heap, key);
-                if heap.interner.get(atom) == "length" {
-                    if let Some(GcKind::String(s)) = heap.get(obj_ref) {
-                        return Ok(Value::from_number(utf16_len(s) as f64));
-                    }
-                }
-                return host.get_host_prop(heap, obj, atom);
-            }
-            _ => {
-                let atom = value_to_atom(heap, key);
-                return host.get_host_prop(heap, obj, atom);
-            }
-        }
+    if key.is_symbol() {
+        return with_temp_roots(core, &[obj, key], |core| host.get_host_elem(core, obj, key));
     }
 
-    if let Some(str_atom) = obj.as_atom() {
-        if let Some(idx) = value_as_array_index(heap, key) {
-            let owned = heap.interner.get(str_atom).to_owned();
-            return Ok(utf16_char_at(heap, &owned, idx));
-        }
-        let atom = value_to_atom(heap, key);
-        if heap.interner.get(atom) == "length" {
-            let len = utf16_len(heap.interner.get(str_atom));
-            return Ok(Value::from_number(len as f64));
-        }
-        return host.get_host_prop(heap, obj, atom);
+    let (direct_host_elem, coerce_key) = {
+        let c = core_mut(core)?;
+        let direct = obj.is_node()
+            || obj.as_gc().is_some_and(|obj_ref| match c.heap.get(obj_ref) {
+                Some(GcKind::HostBridge(_)) => true,
+                Some(GcKind::Closure(_)) => c.vm.closure_host_bridge(obj_ref).is_some(),
+                _ => false,
+            });
+        (direct, !direct && needs_host_to_primitive(&c.heap, key))
+    };
+    if direct_host_elem {
+        return with_temp_roots(core, &[obj, key], |core| host.get_host_elem(core, obj, key));
+    }
+    if coerce_key {
+        let atom = value_to_atom_with_host(core, host, key, &[obj])?;
+        key = Value::from_atom(atom);
     }
 
-    let atom = value_to_atom(heap, key);
-    host.get_host_prop(heap, obj, atom)
+    enum GetElemAction {
+        Value(Value),
+        HostProp(AtomId),
+        HostElem,
+    }
+
+    let action = {
+        let c = core_mut(core)?;
+        if let Some(obj_ref) = obj.as_gc() {
+            match c.heap.get(obj_ref) {
+                Some(GcKind::Array(elems)) => {
+                    if let Some(idx) = key.as_i32() {
+                        if idx >= 0 {
+                            let v = elems.get(idx as usize).copied().unwrap_or(Value::UNDEFINED);
+                            GetElemAction::Value(if v.is_hole() { Value::UNDEFINED } else { v })
+                        } else {
+                            GetElemAction::HostProp(value_to_atom(&mut c.heap, key))
+                        }
+                    } else if let Some(idx) = value_as_array_index(&c.heap, key) {
+                        let v = elems.get(idx).copied().unwrap_or(Value::UNDEFINED);
+                        GetElemAction::Value(if v.is_hole() { Value::UNDEFINED } else { v })
+                    } else {
+                        let atom = value_to_atom(&mut c.heap, key);
+                        if c.heap.interner.get(atom) == "length" {
+                            if let Some(GcKind::Array(elems)) = c.heap.get(obj_ref) {
+                                GetElemAction::Value(Value::from_number(elems.len() as f64))
+                            } else {
+                                GetElemAction::HostProp(atom)
+                            }
+                        } else {
+                            GetElemAction::HostProp(atom)
+                        }
+                    }
+                }
+                Some(GcKind::Object(_)) => {
+                    let atom = value_to_atom(&mut c.heap, key);
+                    if let Some(val) = c.heap.get_prop(obj_ref, atom) {
+                        GetElemAction::Value(val)
+                    } else {
+                        GetElemAction::HostProp(atom)
+                    }
+                }
+                Some(GcKind::String(s)) => {
+                    if let Some(idx) = value_as_array_index(&c.heap, key) {
+                        let owned = s.to_owned();
+                        GetElemAction::Value(utf16_char_at(&mut c.heap, &owned, idx))
+                    } else {
+                        let atom = value_to_atom(&mut c.heap, key);
+                        if c.heap.interner.get(atom) == "length" {
+                            if let Some(GcKind::String(s)) = c.heap.get(obj_ref) {
+                                GetElemAction::Value(Value::from_number(utf16_len(s) as f64))
+                            } else {
+                                GetElemAction::HostProp(atom)
+                            }
+                        } else {
+                            GetElemAction::HostProp(atom)
+                        }
+                    }
+                }
+                Some(GcKind::Closure(cl)) => {
+                    if c.vm.closure_host_bridge(obj_ref).is_some() {
+                        GetElemAction::HostElem
+                    } else {
+                        let arity = cl.arity;
+                        let name = cl.name;
+                        let props = cl.props;
+                        let is_arrow = cl.is_arrow;
+                        let atom = value_to_atom(&mut c.heap, key);
+                        let special = match c.heap.interner.get(atom) {
+                            "length" => 1u8,
+                            "name" => 2u8,
+                            "prototype" if !is_arrow => 3u8,
+                            _ => 0u8,
+                        };
+                        match special {
+                            1 => GetElemAction::Value(Value::from_i32(arity as i32)),
+                            2 => GetElemAction::Value(if name.is_valid() {
+                                Value::from_atom(name)
+                            } else {
+                                Value::from_atom(c.heap.interner.intern(""))
+                            }),
+                            3 => GetElemAction::Value(ensure_closure_prototype(
+                                &mut c.heap,
+                                obj_ref,
+                            )),
+                            _ => {
+                                if let Some(val) = props.and_then(|p| c.heap.get_prop(p, atom)) {
+                                    GetElemAction::Value(val)
+                                } else {
+                                    GetElemAction::HostProp(atom)
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(GcKind::HostBridge(_)) => GetElemAction::HostElem,
+                _ => GetElemAction::HostProp(value_to_atom(&mut c.heap, key)),
+            }
+        } else if let Some(str_atom) = obj.as_atom() {
+            if let Some(idx) = value_as_array_index(&c.heap, key) {
+                let owned = c.heap.interner.get(str_atom).to_owned();
+                GetElemAction::Value(utf16_char_at(&mut c.heap, &owned, idx))
+            } else {
+                let atom = value_to_atom(&mut c.heap, key);
+                if c.heap.interner.get(atom) == "length" {
+                    let len = utf16_len(c.heap.interner.get(str_atom));
+                    GetElemAction::Value(Value::from_number(len as f64))
+                } else {
+                    GetElemAction::HostProp(atom)
+                }
+            }
+        } else if obj.is_node() {
+            GetElemAction::HostElem
+        } else {
+            GetElemAction::HostProp(value_to_atom(&mut c.heap, key))
+        }
+    };
+
+    match action {
+        GetElemAction::Value(v) => Ok(v),
+        GetElemAction::HostProp(atom) => {
+            with_temp_roots(core, &[obj], |core| host.get_host_prop(core, obj, atom))
+        }
+        GetElemAction::HostElem => {
+            with_temp_roots(core, &[obj, key], |core| host.get_host_elem(core, obj, key))
+        }
+    }
 }
 
 fn exec_set_elem(
-    heap: &mut GcHeap,
+    core: &mut Option<Box<VmCore>>,
     host: &mut dyn VmHost,
     obj: Value,
-    key: Value,
+    mut key: Value,
     val: Value,
     is_strict: bool,
 ) -> Result<(), VmError> {
@@ -2644,56 +5612,142 @@ fn exec_set_elem(
         )));
     }
 
-    if let Some(obj_ref) = obj.as_gc() {
-        match heap.get(obj_ref) {
-            Some(GcKind::Array(_)) => {
-                if let Some(idx) = value_as_array_index(heap, key) {
-                    if idx >= MAX_ARRAY_AUTO_EXTEND {
-                        return Err(VmError::RangeError("Invalid array length".into()));
-                    }
-                    if let Some(GcKind::Array(elems)) = heap.get_mut(obj_ref) {
-                        if idx >= elems.len() {
-                            elems.resize(idx + 1, Value::UNDEFINED);
-                        }
-                        elems[idx] = val;
-                    }
-                    return Ok(());
-                }
-                let atom = value_to_atom(heap, key);
-                if heap.interner.get(atom) == "length" {
-                    return set_array_length(heap, obj_ref, val);
-                }
-                return host.set_host_prop(heap, obj, atom, val);
-            }
-            Some(GcKind::Object(_)) => {
-                let atom = value_to_atom(heap, key);
-                let ok = heap.set_prop_detailed(obj_ref, atom, val).0;
-                if !ok && is_strict {
-                    return Err(VmError::TypeError(format!(
-                        "Cannot assign to read-only or non-extensible property '{}'",
-                        heap.interner.get(atom)
-                    )));
-                }
-                return Ok(());
-            }
-            _ => {
-                let atom = value_to_atom(heap, key);
-                return host.set_host_prop(heap, obj, atom, val);
-            }
-        }
+    if key.is_symbol() {
+        return with_temp_roots(core, &[obj, key, val], |core| {
+            host.set_host_elem(core, obj, key, val)
+        });
     }
 
-    if is_strict {
-        return Err(VmError::TypeError(
-            "Cannot create property on primitive".into(),
-        ));
+    let (direct_host_elem, coerce_key) = {
+        let c = core_mut(core)?;
+        let direct = obj.is_node()
+            || obj.as_gc().is_some_and(|obj_ref| match c.heap.get(obj_ref) {
+                Some(GcKind::HostBridge(_)) => true,
+                Some(GcKind::Closure(_)) => c.vm.closure_host_bridge(obj_ref).is_some(),
+                _ => false,
+            });
+        (direct, !direct && needs_host_to_primitive(&c.heap, key))
+    };
+    if direct_host_elem {
+        return with_temp_roots(core, &[obj, key, val], |core| {
+            host.set_host_elem(core, obj, key, val)
+        });
     }
-    let atom = value_to_atom(heap, key);
-    host.set_host_prop(heap, obj, atom, val)
+    if coerce_key {
+        let atom = value_to_atom_with_host(core, host, key, &[obj, val])?;
+        key = Value::from_atom(atom);
+    }
+
+    enum SetElemAction {
+        Done,
+        ArrayLength(GcRef),
+        HostProp(AtomId),
+        HostElem,
+    }
+
+    let action = {
+        let c = core_mut(core)?;
+        if let Some(obj_ref) = obj.as_gc() {
+            match c.heap.get(obj_ref) {
+                Some(GcKind::Array(_)) => {
+                    if let Some(idx) = value_as_array_index(&c.heap, key) {
+                        if idx >= MAX_ARRAY_AUTO_EXTEND {
+                            return Err(VmError::RangeError("Invalid array length".into()));
+                        }
+                        if let Some(GcKind::Array(elems)) = c.heap.get_mut(obj_ref) {
+                            if idx >= elems.len() {
+                                elems.resize(idx + 1, Value::UNDEFINED);
+                            }
+                            elems[idx] = val;
+                        }
+                        SetElemAction::Done
+                    } else {
+                        let atom = value_to_atom(&mut c.heap, key);
+                        if c.heap.interner.get(atom) == "length" {
+                            SetElemAction::ArrayLength(obj_ref)
+                        } else {
+                            SetElemAction::HostProp(atom)
+                        }
+                    }
+                }
+                Some(GcKind::Object(_)) => {
+                    let atom = value_to_atom(&mut c.heap, key);
+                    if c.heap.interner.get(atom) == "__proto__" {
+                        if try_set_object_proto(&mut c.heap, obj_ref, val)? {
+                            SetElemAction::Done
+                        } else {
+                            SetElemAction::HostProp(atom)
+                        }
+                    } else if has_host_proto(&c.heap, obj_ref)
+                        && !has_own_prop(&c.heap, obj_ref, atom)
+                    {
+                        SetElemAction::HostProp(atom)
+                    } else {
+                        let ok = c.heap.set_prop_detailed(obj_ref, atom, val).0;
+                        if !ok && is_strict {
+                            return Err(VmError::TypeError(format!(
+                                "Cannot assign to read-only or non-extensible property '{}'",
+                                c.heap.interner.get(atom)
+                            )));
+                        }
+                        SetElemAction::Done
+                    }
+                }
+                Some(GcKind::Closure(cl)) => {
+                    if c.vm.closure_host_bridge(obj_ref).is_some() {
+                        SetElemAction::HostElem
+                    } else {
+                        let existing_props = cl.props;
+                        let atom = value_to_atom(&mut c.heap, key);
+                        let props_ref = match existing_props {
+                            Some(p) => p,
+                            None => {
+                                let p = c.heap.alloc_object(None);
+                                if let Some(GcKind::Closure(cl_mut)) = c.heap.get_mut(obj_ref) {
+                                    cl_mut.props = Some(p);
+                                }
+                                p
+                            }
+                        };
+                        let ok = c.heap.set_prop_detailed(props_ref, atom, val).0;
+                        if !ok && is_strict {
+                            return Err(VmError::TypeError(format!(
+                                "Cannot assign to property '{}'",
+                                c.heap.interner.get(atom)
+                            )));
+                        }
+                        SetElemAction::Done
+                    }
+                }
+                Some(GcKind::HostBridge(_)) => SetElemAction::HostElem,
+                _ => SetElemAction::HostProp(value_to_atom(&mut c.heap, key)),
+            }
+        } else if obj.is_node() {
+            SetElemAction::HostElem
+        } else if is_strict {
+            return Err(VmError::TypeError(
+                "Cannot create property on primitive".into(),
+            ));
+        } else {
+            SetElemAction::HostProp(value_to_atom(&mut c.heap, key))
+        }
+    };
+
+    match action {
+        SetElemAction::Done => Ok(()),
+        SetElemAction::ArrayLength(arr_ref) => set_array_length(core, host, arr_ref, val),
+        SetElemAction::HostProp(atom) => with_temp_roots(core, &[obj, val], |core| {
+            host.set_host_prop(core, obj, atom, val)
+        }),
+        SetElemAction::HostElem => with_temp_roots(core, &[obj, key, val], |core| {
+            host.set_host_elem(core, obj, key, val)
+        }),
+    }
 }
 
 fn exec_delete_prop(
-    heap: &mut GcHeap,
+    core: &mut Option<Box<VmCore>>,
+    host: &mut dyn VmHost,
     obj: Value,
     key: AtomId,
     is_strict: bool,
@@ -2703,35 +5757,67 @@ fn exec_delete_prop(
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    let deleted = if let Some(obj_ref) = obj.as_gc() {
-        match heap.get(obj_ref) {
-            Some(GcKind::Object(_)) => heap.delete_prop(obj_ref, key),
-            Some(GcKind::Array(_)) => heap.interner.get(key) != "length",
-            Some(GcKind::Closure(cl)) => {
-                let props = cl.props;
-                match props {
-                    Some(p_ref) => heap.delete_prop(p_ref, key),
-                    None => !matches!(heap.interner.get(key), "length" | "name"),
+    let native = {
+        let c = core_mut(core)?;
+        if let Some(obj_ref) = obj.as_gc() {
+            match c.heap.get(obj_ref) {
+                Some(GcKind::Object(_)) => Some(c.heap.delete_prop(obj_ref, key)),
+                Some(GcKind::Array(_)) => Some(c.heap.interner.get(key) != "length"),
+                Some(GcKind::Closure(cl)) => {
+                    if c.vm.closure_host_bridge(obj_ref).is_some() {
+                        None
+                    } else {
+                        let props = cl.props;
+                        let is_arrow = cl.is_arrow;
+                        let (is_proto, is_len_or_name) = {
+                            let key_str = c.heap.interner.get(key);
+                            (
+                                !is_arrow && key_str == "prototype",
+                                matches!(key_str, "length" | "name"),
+                            )
+                        };
+                        if is_proto {
+                            Some(false)
+                        } else {
+                            match props {
+                                Some(p_ref) => Some(c.heap.delete_prop(p_ref, key)),
+                                None => Some(!is_len_or_name),
+                            }
+                        }
+                    }
                 }
+                Some(GcKind::String(_)) => Some(c.heap.interner.get(key) != "length"),
+                _ => None,
             }
-            _ => true,
+        } else if obj.is_node() {
+            None
+        } else if obj.is_atom() {
+            Some(c.heap.interner.get(key) != "length")
+        } else {
+            Some(true)
         }
-    } else {
-        true
+    };
+    let deleted = match native {
+        Some(d) => d,
+        None => with_temp_roots(core, &[obj], |core| {
+            host.delete_host_prop(core, obj, Value::from_atom(key))
+        })?,
     };
     if !deleted && is_strict {
+        let c = core_mut(core)?;
         return Err(VmError::TypeError(format!(
             "Cannot delete property '{}'",
-            heap.interner.get(key)
+            c.heap.interner.get(key)
         )));
     }
     Ok(deleted)
 }
 
 fn exec_delete_elem(
-    heap: &mut GcHeap,
+    core: &mut Option<Box<VmCore>>,
+    host: &mut dyn VmHost,
     obj: Value,
-    key: Value,
+    mut key: Value,
     is_strict: bool,
 ) -> Result<bool, VmError> {
     if obj.is_nullish() {
@@ -2739,29 +5825,95 @@ fn exec_delete_elem(
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    let deleted = if let Some(obj_ref) = obj.as_gc() {
-        match heap.get(obj_ref) {
-            Some(GcKind::Array(_)) => {
-                if let Some(idx) = value_as_array_index(heap, key) {
-                    if let Some(GcKind::Array(elems)) = heap.get_mut(obj_ref) {
-                        if idx < elems.len() {
-                            elems[idx] = Value::UNDEFINED;
-                        }
-                    }
-                    true
-                } else {
-                    let atom = value_to_atom(heap, key);
-                    heap.interner.get(atom) != "length"
-                }
-            }
-            Some(GcKind::Object(_)) => {
-                let atom = value_to_atom(heap, key);
-                heap.delete_prop(obj_ref, atom)
-            }
-            _ => true,
-        }
+    let deleted = if key.is_symbol() {
+        with_temp_roots(core, &[obj, key], |core| {
+            host.delete_host_prop(core, obj, key)
+        })?
     } else {
-        true
+        let (direct_host, coerce_key) = {
+            let c = core_mut(core)?;
+            let direct = obj.is_node()
+                || obj.as_gc().is_some_and(|obj_ref| match c.heap.get(obj_ref) {
+                    Some(GcKind::HostBridge(_)) => true,
+                    Some(GcKind::Closure(_)) => c.vm.closure_host_bridge(obj_ref).is_some(),
+                    _ => false,
+                });
+            (direct, !direct && needs_host_to_primitive(&c.heap, key))
+        };
+        if direct_host {
+            with_temp_roots(core, &[obj, key], |core| {
+                host.delete_host_prop(core, obj, key)
+            })?
+        } else {
+            if coerce_key {
+                let atom = value_to_atom_with_host(core, host, key, &[obj])?;
+                key = Value::from_atom(atom);
+            }
+            let native = {
+                let c = core_mut(core)?;
+                if let Some(obj_ref) = obj.as_gc() {
+                    match c.heap.get(obj_ref) {
+                        Some(GcKind::Array(_)) => {
+                            if let Some(idx) = value_as_array_index(&c.heap, key) {
+                                if let Some(GcKind::Array(elems)) = c.heap.get_mut(obj_ref) {
+                                    if idx < elems.len() {
+                                        elems[idx] = Value::HOLE;
+                                    }
+                                }
+                                Some(true)
+                            } else {
+                                let atom = value_to_atom(&mut c.heap, key);
+                                if c.heap.interner.get(atom) == "length" {
+                                    Some(false)
+                                } else {
+                                    None
+                                }
+                            }
+                        }
+                        Some(GcKind::Object(_)) => {
+                            let atom = value_to_atom(&mut c.heap, key);
+                            Some(c.heap.delete_prop(obj_ref, atom))
+                        }
+                        Some(GcKind::Closure(cl)) => {
+                            if c.vm.closure_host_bridge(obj_ref).is_some() {
+                                None
+                            } else {
+                                let props = cl.props;
+                                let is_arrow = cl.is_arrow;
+                                let atom = value_to_atom(&mut c.heap, key);
+                                let (is_proto, is_len_or_name) = {
+                                    let key_str = c.heap.interner.get(atom);
+                                    (
+                                        !is_arrow && key_str == "prototype",
+                                        matches!(key_str, "length" | "name"),
+                                    )
+                                };
+                                if is_proto {
+                                    Some(false)
+                                } else {
+                                    match props {
+                                        Some(p_ref) => Some(c.heap.delete_prop(p_ref, atom)),
+                                        None => Some(!is_len_or_name),
+                                    }
+                                }
+                            }
+                        }
+                        Some(GcKind::String(_)) => Some(true),
+                        _ => None,
+                    }
+                } else if obj.is_node() {
+                    None
+                } else {
+                    Some(true)
+                }
+            };
+            match native {
+                Some(d) => d,
+                None => with_temp_roots(core, &[obj, key], |core| {
+                    host.delete_host_prop(core, obj, key)
+                })?,
+            }
+        }
     };
     if !deleted && is_strict {
         return Err(VmError::TypeError("Cannot delete property".into()));
@@ -2779,6 +5931,9 @@ mod tests {
 
     struct TestHost {
         globals: HashMap<AtomId, Value>,
+        env_globals: HashMap<(u32, AtomId), Value>,
+        sym_props: HashMap<(u64, u32), Value>,
+        host_fn_ids: HashSet<u32>,
         steps: usize,
         max_steps: usize,
     }
@@ -2787,6 +5942,9 @@ mod tests {
         fn new(max_steps: usize) -> Self {
             Self {
                 globals: HashMap::new(),
+                env_globals: HashMap::new(),
+                sym_props: HashMap::new(),
+                host_fn_ids: HashSet::new(),
                 steps: 0,
                 max_steps,
             }
@@ -2799,23 +5957,41 @@ mod tests {
     }
 
     impl VmHost for TestHost {
-        fn get_global(&mut self, heap: &mut GcHeap, name: AtomId) -> Result<Value, VmError> {
-            self.globals
-                .get(&name)
-                .copied()
-                .ok_or_else(|| {
-                    VmError::ReferenceError(format!("{} is not defined", heap.interner.get(name)))
-                })
+        fn get_global(
+            &mut self,
+            core: &mut Option<Box<VmCore>>,
+            env_id: u32,
+            name: AtomId,
+        ) -> Result<Value, VmError> {
+            if env_id != 0 {
+                if let Some(&v) = self.env_globals.get(&(env_id, name)) {
+                    return Ok(v);
+                }
+            }
+            self.globals.get(&name).copied().ok_or_else(|| {
+                let msg = core
+                    .as_deref()
+                    .map(|c| format!("{} is not defined", c.heap.interner.get(name)))
+                    .unwrap_or_else(|| "Reference is not defined".into());
+                VmError::ReferenceError(msg)
+            })
         }
 
         fn set_global(
             &mut self,
-            heap: &mut GcHeap,
+            core: &mut Option<Box<VmCore>>,
+            env_id: u32,
             name: AtomId,
             val: Value,
         ) -> Result<(), VmError> {
-            if let Some(old) = self.globals.insert(name, val) {
-                if let Some(old_ref) = old.as_gc() {
+            let heap = &mut core_mut(core)?.heap;
+            let old = if env_id != 0 && self.env_globals.contains_key(&(env_id, name)) {
+                self.env_globals.insert((env_id, name), val)
+            } else {
+                self.globals.insert(name, val)
+            };
+            if let Some(old_val) = old {
+                if let Some(old_ref) = old_val.as_gc() {
                     heap.remove_root(old_ref);
                 }
             }
@@ -2827,17 +6003,34 @@ mod tests {
 
         fn call_host(
             &mut self,
-            _heap: &mut GcHeap,
-            _callee: Value,
+            core: &mut Option<Box<VmCore>>,
+            callee: Value,
             _this_val: Value,
-            _args: &[Value],
+            args: &[Value],
         ) -> Result<Value, VmError> {
-            Err(VmError::TypeError("Host callee is not a function".into()))
+            let bridge_id = callee.as_gc().and_then(|r| {
+                core.as_deref().and_then(|c| match c.heap.get(r) {
+                    Some(GcKind::HostBridge(id)) => Some(*id),
+                    _ => None,
+                })
+            });
+            match bridge_id {
+                Some(1) => {
+                    // Re-entrant callback invoker: invoke(fn, ...args)
+                    let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
+                    let cb_ref = cb
+                        .as_gc()
+                        .ok_or_else(|| VmError::TypeError("Callback is not a function".into()))?;
+                    let cb_args = if args.len() > 1 { &args[1..] } else { &[] };
+                    VmCore::call_closure_reentrant(core, self, cb_ref, Value::UNDEFINED, cb_args)
+                }
+                _ => Err(VmError::TypeError("Host callee is not a function".into())),
+            }
         }
 
         fn get_host_prop(
             &mut self,
-            _heap: &mut GcHeap,
+            _core: &mut Option<Box<VmCore>>,
             _obj: Value,
             _key: AtomId,
         ) -> Result<Value, VmError> {
@@ -2846,11 +6039,17 @@ mod tests {
 
         fn set_host_prop(
             &mut self,
-            _heap: &mut GcHeap,
+            core: &mut Option<Box<VmCore>>,
             _obj: Value,
             _key: AtomId,
             _val: Value,
         ) -> Result<(), VmError> {
+            // Force a GC check on host property writes when heap is hot to test temp_roots.
+            if let Some(c) = core.as_deref_mut() {
+                if c.heap.should_collect() {
+                    c.vm.gc_safepoint(&mut c.heap, &c.pool);
+                }
+            }
             Ok(())
         }
 
@@ -2865,8 +6064,87 @@ mod tests {
             Ok(())
         }
 
-        fn has_global(&self, _heap: &GcHeap, name: AtomId) -> bool {
-            self.globals.contains_key(&name)
+        fn has_global(&self, _heap: &GcHeap, env_id: u32, name: AtomId) -> bool {
+            (env_id != 0 && self.env_globals.contains_key(&(env_id, name)))
+                || self.globals.contains_key(&name)
+        }
+
+        fn typeof_host(&self, heap: &GcHeap, val: Value) -> &'static str {
+            if let Some(r) = val.as_gc() {
+                if let Some(GcKind::HostBridge(id)) = heap.get(r) {
+                    if self.host_fn_ids.contains(id) {
+                        return "function";
+                    }
+                }
+            }
+            "object"
+        }
+
+        fn get_host_elem(
+            &mut self,
+            core: &mut Option<Box<VmCore>>,
+            obj: Value,
+            key: Value,
+        ) -> Result<Value, VmError> {
+            if let Some(sym_id) = key.as_symbol() {
+                return Ok(self
+                    .sym_props
+                    .get(&(obj.raw_bits(), sym_id))
+                    .copied()
+                    .unwrap_or(Value::UNDEFINED));
+            }
+            let atom = {
+                let heap = &mut core_mut(core)?.heap;
+                value_to_atom(heap, key)
+            };
+            self.get_host_prop(core, obj, atom)
+        }
+
+        fn set_host_elem(
+            &mut self,
+            core: &mut Option<Box<VmCore>>,
+            obj: Value,
+            key: Value,
+            val: Value,
+        ) -> Result<(), VmError> {
+            if let Some(sym_id) = key.as_symbol() {
+                self.sym_props.insert((obj.raw_bits(), sym_id), val);
+                return Ok(());
+            }
+            let atom = {
+                let heap = &mut core_mut(core)?.heap;
+                value_to_atom(heap, key)
+            };
+            self.set_host_prop(core, obj, atom, val)
+        }
+
+        fn delete_host_prop(
+            &mut self,
+            _core: &mut Option<Box<VmCore>>,
+            obj: Value,
+            key: Value,
+        ) -> Result<bool, VmError> {
+            if let Some(sym_id) = key.as_symbol() {
+                self.sym_props.remove(&(obj.raw_bits(), sym_id));
+            }
+            Ok(true)
+        }
+
+        fn new_regexp(
+            &mut self,
+            core: &mut Option<Box<VmCore>>,
+            pattern: &str,
+            flags: &str,
+        ) -> Result<Value, VmError> {
+            let heap = &mut core_mut(core)?.heap;
+            let obj = heap.alloc_object(None);
+            let k_src = heap.interner.intern("source");
+            let k_flags = heap.interner.intern("flags");
+            let v_src = Value::from_gc(heap.alloc_string(pattern));
+            let v_flags = Value::from_gc(heap.alloc_string(flags));
+            heap.set_prop_detailed(obj, k_src, v_src);
+            heap.set_prop_detailed(obj, k_flags, v_flags);
+            Ok(Value::from_gc(obj))
         }
     }
 
@@ -3133,5 +6411,1017 @@ mod tests {
             matches!(try_res, Err(VmError::BudgetExceeded(_))),
             "expected BudgetExceeded to bypass JS try/catch, got {try_res:?}"
         );
+    }
+
+    #[test]
+    fn phase9a1_destructuring_rest_spread_optional_chaining_and_loops() {
+        let mut heap = GcHeap::new();
+        let mut pool = ChunkPool::new();
+        let mut host = TestHost::new(5_000_000);
+        let mut vm = Vm::new();
+
+        let src = r#"
+            function sumRest(base, ...nums) {
+                let s = base;
+                for (let n of nums) {
+                    s += n;
+                }
+                return s;
+            }
+            var r1 = sumRest(10, 1, 2, 3, 4);
+
+            function destructParam({ a, b = 5, ...rest }, [x, , y = 9, ...tail]) {
+                return a + b + (rest.c ?? 0) + x + y + tail.length;
+            }
+            var r2 = destructParam({ a: 2, c: 7, d: 1 }, [3, 99, undefined, 8, 9]);
+
+            const [h0, , h2] = [10, , 30];
+            const arrSpread = [1, ...[2, 3], , 5];
+            const baseObj = { a: 1, b: 2, c: 3 };
+            const objSpread = { ...baseObj, b: 20, d: 4 };
+            const { a: oa, ...oRest } = objSpread;
+
+            let swA = 1;
+            let swB = 2;
+            [swA, swB] = [swB, swA];
+
+            let sideEffects = 0;
+            function bump() { sideEffects += 1; return 0; }
+            const box = {
+                v: 40,
+                getV(d) { return this.v + d; },
+                sub: { k: 7 },
+                nil: null
+            };
+            const o1 = box?.getV(2);
+            const o2 = box?.getV?.(5);
+            const o3 = box.nil?.getV(bump());
+            const o4 = box.nil?.[bump()];
+            const o5 = box.missing?.(bump());
+            const o6 = box?.["getV"](3);
+            const fnVar = (x, y) => x * y;
+            const o7 = fnVar?.(...[6, 7]);
+            const o8 = box.getV(...[8]);
+
+            let closures = [];
+            for (let x of [1, 2, 3, 4]) {
+                if (x === 2) continue;
+                closures.push(() => x * 10);
+            }
+            let forOfClosureSum = 0;
+            for (let fn of closures) {
+                forOfClosureSum += fn();
+            }
+
+            let forInCount = 0;
+            for (let k in objSpread) {
+                if (k === "a" || k === "b" || k === "c" || k === "d") {
+                    forInCount += 1;
+                }
+            }
+
+            let labelSum = 0;
+            outer: for (let i = 0; i < 4; i++) {
+                for (let j = 0; j < 4; j++) {
+                    if (j === 2) continue outer;
+                    if (i === 3) break outer;
+                    labelSum += 1;
+                }
+            }
+
+            let blockBroken = 0;
+            blk: {
+                blockBroken = 1;
+                break blk;
+                blockBroken = 99;
+            }
+
+            let catchDestruct = 0;
+            try {
+                throw { code: 404, msg: "not found" };
+            } catch ({ code }) {
+                catchDestruct = code;
+            }
+
+            function Point(x, y) {
+                this.x = x;
+                this.y = y;
+            }
+            Point.prototype.sum = function() { return this.x + this.y; };
+            const pt = new Point(...[11, 22]);
+            const ptOk = (pt instanceof Point) ? pt.sum() : -1;
+
+            const rx = /abc+/gi;
+            const rxLen = rx.source.length + rx.flags.length;
+
+            r1 + r2 + h0 + (h2 ?? 0) + arrSpread.length + oa + oRest.b + oRest.c + oRest.d
+                + swA * 10 + swB + sideEffects + o1 + o2 + (o3 === undefined ? 1 : 0)
+                + (o4 === undefined ? 1 : 0) + (o5 === undefined ? 1 : 0)
+                + o6 + o7 + o8 + forOfClosureSum + forInCount + labelSum
+                + blockBroken + catchDestruct + ptOk + rxLen;
+        "#;
+
+        let chunk_id = compile_js(&mut heap, &mut pool, src);
+        let res = vm
+            .execute_chunk(&mut heap, &mut pool, &mut host, chunk_id, Value::UNDEFINED, &[])
+            .expect("phase9a1 script failed");
+
+        // r1=20, r2=2+5+7+3+9+2=28, h0=10, h2=30, arrSpread.length=5, oa=1, oRest=20+3+4=27
+        // swA*10+swB=21, sideEffects=0, o1=42, o2=45, o3/o4/o5=1+1+1=3, o6=43, o7=42, o8=48
+        // forOfClosureSum=10+30+40=80, forInCount=4, labelSum=6, blockBroken=1,
+        // catchDestruct=404, ptOk=33, rxLen=4+2=6
+        let expected = 20 + 28 + 10 + 30 + 5 + 1 + 27 + 21 + 0 + 42 + 45 + 3 + 43 + 42 + 48
+            + 80 + 4 + 6 + 1 + 404 + 33 + 6;
+        assert_eq!(res, Value::from_i32(expected));
+        assert!(vm.is_idle());
+    }
+
+    #[test]
+    fn phase9a1_reentrant_vm_core_lexical_env_and_symbol_host_hooks() {
+        let mut core = Some(Box::new(VmCore::new()));
+        let mut host = TestHost::new(5_000_000);
+
+        // Register host re-entrant bridge function `invoke` (bridge id 1), symbol `SYM`, and env 7 binding.
+        {
+            let c = core.as_deref_mut().unwrap();
+            let invoke_atom = c.heap.interner.intern("invoke");
+            let sym_atom = c.heap.interner.intern("SYM");
+            let env_val_atom = c.heap.interner.intern("envSecret");
+
+            let invoke_ref = c.heap.alloc(GcKind::HostBridge(1));
+            c.heap.add_root(invoke_ref);
+            host.host_fn_ids.insert(1);
+            host.globals.insert(invoke_atom, Value::from_gc(invoke_ref));
+            host.globals.insert(sym_atom, Value::from_symbol(42));
+            host.env_globals
+                .insert((7, env_val_atom), Value::from_i32(100));
+        }
+
+        let make_closure_src = r#"
+            const make = (offset) => (x) => envSecret + offset + x;
+            make(23);
+        "#;
+        let chunk_id = {
+            let c = core.as_deref_mut().unwrap();
+            compile_js(&mut c.heap, &mut c.pool, make_closure_src)
+        };
+
+        let clos_val = VmCore::execute_chunk_with_env(
+            &mut core,
+            &mut host,
+            chunk_id,
+            7,
+            Value::UNDEFINED,
+            &[],
+        )
+        .expect("execute_chunk_with_env failed");
+        let clos_ref = clos_val.as_gc().expect("expected closure GcRef");
+
+        {
+            let c = core.as_deref().unwrap();
+            assert!(c.vm.is_idle());
+            assert!(c.vm.has_env_closures());
+            let mut live_envs = HashSet::new();
+            c.vm.live_env_ids(&mut live_envs);
+            assert!(live_envs.contains(&7));
+        }
+
+        // Store closure as global `cb` and call it re-entrantly from inside another VM chunk via `invoke(cb, 5)`!
+        let call_src = r#"
+            const t = typeof invoke;
+            const o = {};
+            o[SYM] = 9;
+            const symVal = o[SYM];
+            delete o[SYM];
+            const afterDel = o[SYM] === undefined ? 1 : 0;
+            const reentrant = invoke(cb, 5);
+            (t === "function" ? 1000 : 0) + symVal * 10 + afterDel + reentrant;
+        "#;
+        let call_chunk = {
+            let c = core.as_deref_mut().unwrap();
+            let cb_atom = c.heap.interner.intern("cb");
+            c.heap.add_root(clos_ref);
+            host.globals.insert(cb_atom, clos_val);
+            compile_js(&mut c.heap, &mut c.pool, call_src)
+        };
+
+        let out = VmCore::execute_chunk_with_env(
+            &mut core,
+            &mut host,
+            call_chunk,
+            0,
+            Value::UNDEFINED,
+            &[],
+        )
+        .expect("reentrant execution failed");
+        // t == "function" -> 1000, symVal*10 = 90, afterDel = 1, reentrant = 100 + 23 + 5 = 128
+        assert_eq!(out, Value::from_i32(1000 + 90 + 1 + 128));
+
+        // Remove closure root and trigger GC safepoint -> closure_envs must prune env 7!
+        {
+            let c = core.as_deref_mut().unwrap();
+            let cb_atom = c.heap.interner.intern("cb");
+            host.globals.remove(&cb_atom);
+            c.heap.remove_root(clos_ref);
+            for _ in 0..1200 {
+                let _ = c.heap.alloc_object(None);
+            }
+            c.vm.gc_safepoint(&mut c.heap, &c.pool);
+            assert!(!c.vm.has_env_closures());
+            let mut live_envs = HashSet::new();
+            c.vm.live_env_ids(&mut live_envs);
+            assert!(live_envs.is_empty());
+        }
+    }
+
+    #[test]
+    fn vm_closure_methods_proto_meta_host_primitives_and_errors() {
+        struct HookTestHost {
+            globals: HashMap<AtomId, Value>,
+            host_props: HashMap<(u64, AtomId), Value>,
+            prim_strings: HashMap<u32, String>,
+            prim_numbers: HashMap<u32, f64>,
+            host_set_log: Vec<(u64, String)>,
+            host_construct_count: usize,
+            host_instanceof_count: usize,
+            host_errors_created: Vec<(String, String)>,
+            use_host_error: bool,
+            steps: usize,
+        }
+
+        impl HookTestHost {
+            fn new() -> Self {
+                Self {
+                    globals: HashMap::new(),
+                    host_props: HashMap::new(),
+                    prim_strings: HashMap::new(),
+                    prim_numbers: HashMap::new(),
+                    host_set_log: Vec::new(),
+                    host_construct_count: 0,
+                    host_instanceof_count: 0,
+                    host_errors_created: Vec::new(),
+                    use_host_error: true,
+                    steps: 0,
+                }
+            }
+
+            fn bridge_id(core: &Option<Box<VmCore>>, val: Value) -> Option<u32> {
+                let r = val.as_gc()?;
+                match core.as_deref()?.heap.get(r) {
+                    Some(GcKind::HostBridge(id)) => Some(*id),
+                    _ => None,
+                }
+            }
+        }
+
+        impl VmHost for HookTestHost {
+            fn get_global(
+                &mut self,
+                core: &mut Option<Box<VmCore>>,
+                _env_id: u32,
+                name: AtomId,
+            ) -> Result<Value, VmError> {
+                self.globals.get(&name).copied().ok_or_else(|| {
+                    let msg = core
+                        .as_deref()
+                        .map(|c| format!("{} is not defined", c.heap.interner.get(name)))
+                        .unwrap_or_else(|| "Reference is not defined".into());
+                    VmError::ReferenceError(msg)
+                })
+            }
+
+            fn set_global(
+                &mut self,
+                core: &mut Option<Box<VmCore>>,
+                _env_id: u32,
+                name: AtomId,
+                val: Value,
+            ) -> Result<(), VmError> {
+                let heap = &mut core_mut(core)?.heap;
+                if let Some(old) = self.globals.insert(name, val) {
+                    if let Some(r) = old.as_gc() {
+                        heap.remove_root(r);
+                    }
+                }
+                if let Some(r) = val.as_gc() {
+                    heap.add_root(r);
+                }
+                Ok(())
+            }
+
+            fn call_host(
+                &mut self,
+                _core: &mut Option<Box<VmCore>>,
+                _callee: Value,
+                _this_val: Value,
+                _args: &[Value],
+            ) -> Result<Value, VmError> {
+                Err(VmError::TypeError("Not callable".into()))
+            }
+
+            fn get_host_prop(
+                &mut self,
+                _core: &mut Option<Box<VmCore>>,
+                obj: Value,
+                key: AtomId,
+            ) -> Result<Value, VmError> {
+                Ok(self
+                    .host_props
+                    .get(&(obj.raw_bits(), key))
+                    .copied()
+                    .unwrap_or(Value::UNDEFINED))
+            }
+
+            fn set_host_prop(
+                &mut self,
+                core: &mut Option<Box<VmCore>>,
+                obj: Value,
+                key: AtomId,
+                val: Value,
+            ) -> Result<(), VmError> {
+                let key_name = core_mut(core)?.heap.interner.get(key).to_owned();
+                self.host_set_log.push((obj.raw_bits(), key_name));
+                self.host_props.insert((obj.raw_bits(), key), val);
+                Ok(())
+            }
+
+            fn check_budget(&mut self, step_inc: usize) -> Result<(), VmError> {
+                self.steps = self.steps.saturating_add(step_inc);
+                Ok(())
+            }
+
+            fn construct_host(
+                &mut self,
+                core: &mut Option<Box<VmCore>>,
+                _callee: Value,
+                _args: &[Value],
+            ) -> Result<Value, VmError> {
+                self.host_construct_count += 1;
+                let obj = core_mut(core)?.heap.alloc_object(None);
+                Ok(Value::from_gc(obj))
+            }
+
+            fn instance_of(
+                &mut self,
+                _core: &mut Option<Box<VmCore>>,
+                _lhs: Value,
+                _rhs: Value,
+            ) -> Result<bool, VmError> {
+                self.host_instanceof_count += 1;
+                Ok(true)
+            }
+
+            fn to_primitive_string(
+                &mut self,
+                core: &mut Option<Box<VmCore>>,
+                val: Value,
+            ) -> Result<String, VmError> {
+                if let Some(c) = core.as_deref_mut() {
+                    if c.heap.should_collect() {
+                        c.vm.gc_safepoint(&mut c.heap, &c.pool);
+                    }
+                }
+                if let Some(id) = Self::bridge_id(core, val) {
+                    if let Some(s) = self.prim_strings.get(&id) {
+                        return Ok(s.clone());
+                    }
+                }
+                Ok("[object Object]".into())
+            }
+
+            fn to_primitive_number(
+                &mut self,
+                core: &mut Option<Box<VmCore>>,
+                val: Value,
+            ) -> Result<f64, VmError> {
+                if let Some(id) = Self::bridge_id(core, val) {
+                    if let Some(&n) = self.prim_numbers.get(&id) {
+                        return Ok(n);
+                    }
+                }
+                Ok(f64::NAN)
+            }
+
+            fn make_host_error(
+                &mut self,
+                core: &mut Option<Box<VmCore>>,
+                name: &str,
+                msg: &str,
+            ) -> Option<Value> {
+                if !self.use_host_error {
+                    return None;
+                }
+                self.host_errors_created
+                    .push((name.to_owned(), msg.to_owned()));
+                let heap = &mut core.as_deref_mut()?.heap;
+                let obj = heap.alloc_object(None);
+                let k_name = heap.interner.intern("name");
+                let k_msg = heap.interner.intern("message");
+                let k_host = heap.interner.intern("isHostError");
+                let v_name = Value::from_atom(heap.interner.intern(name));
+                let v_msg = Value::from_gc(heap.alloc_string(msg));
+                heap.set_prop_detailed(obj, k_name, v_name);
+                heap.set_prop_detailed(obj, k_msg, v_msg);
+                heap.set_prop_detailed(obj, k_host, Value::TRUE);
+                Some(Value::from_gc(obj))
+            }
+        }
+
+        let mut core = Some(Box::new(VmCore::new()));
+        let mut host = HookTestHost::new();
+
+        // 1. Setup HostBridge primitives: urlObj -> "https://example.com", numObj -> 12 / "12",
+        //    keyObj -> "alpha", hostProto (HostBridge prototype).
+        let host_proto_val = {
+            let c = core.as_deref_mut().unwrap();
+            let url_ref = c.heap.alloc(GcKind::HostBridge(10));
+            let num_ref = c.heap.alloc(GcKind::HostBridge(11));
+            let key_ref = c.heap.alloc(GcKind::HostBridge(12));
+            let proto_ref = c.heap.alloc(GcKind::HostBridge(13));
+            for r in [url_ref, num_ref, key_ref, proto_ref] {
+                c.heap.add_root(r);
+            }
+            host.prim_strings
+                .insert(10, "https://example.com".to_owned());
+            host.prim_strings.insert(11, "12".to_owned());
+            host.prim_numbers.insert(11, 12.0);
+            host.prim_strings.insert(12, "alpha".to_owned());
+
+            for (name, val) in [
+                ("urlObj", Value::from_gc(url_ref)),
+                ("numObj", Value::from_gc(num_ref)),
+                ("keyObj", Value::from_gc(key_ref)),
+                ("hostProto", Value::from_gc(proto_ref)),
+            ] {
+                let a = c.heap.interner.intern(name);
+                host.globals.insert(a, val);
+            }
+            Value::from_gc(proto_ref)
+        };
+
+        // 2. Test resolve_method_ic on GcClosure.props, __proto__ handling (SetPropIC + SetElem),
+        //    HostBridge prototype setter delegation, HostBridge primitive coercions, and make_host_error.
+        let src = r#"
+            function req(id) { return id * 2; }
+            req.r = function(x) { return x + 100; };
+            req.d = function(a, b) { return this(a) + b; };
+            var webpackRes = req.r(5) + req.d(3, 4);
+
+            const base = { inherited: 77 };
+            const child = { own: 1 };
+            child.__proto__ = base;
+            var protoHit = child.inherited;
+            var ownKeysWithProto = 0;
+            for (let k in child) {
+                if (k === "__proto__") ownKeysWithProto += 1;
+            }
+            const spreadChild = { ...child };
+            var spreadHasProto = "__proto__" in spreadChild ? 1 : 0;
+
+            const child2 = {};
+            child2["__proto__"] = base;
+            var elemProtoHit = child2.inherited;
+            child.__proto__ = null;
+            var afterNullProto = child.inherited === undefined ? 1 : 0;
+
+            var cyclicCaught = 0;
+            try {
+                child.__proto__ = child;
+            } catch (e) {
+                if (e.name === "TypeError" && e.isHostError === true) {
+                    cyclicCaught = 1;
+                }
+            }
+
+            const hostChild = {};
+            hostChild.__proto__ = hostProto;
+            hostChild.setterProp = 99;
+
+            var strConcat = "" + urlObj + "/api";
+            var tmplStr = `${urlObj}/v2`;
+            var arithRes = (numObj - 2) + (numObj * 3) + (numObj / 4) + (+numObj) + (numObj | 3);
+            var cmpOk = (numObj > 10 && numObj >= 12 && numObj < 20 && numObj <= 12) ? 1 : 0;
+            var eqOk = (urlObj == "https://example.com" && numObj == 12 && numObj != 13 && numObj != null) ? 1 : 0;
+
+            const dict = {};
+            dict[keyObj] = 55;
+            var elemGet = dict[keyObj];
+            var inOk = (keyObj in dict) ? 1 : 0;
+            delete dict[keyObj];
+            var delOk = !(keyObj in dict) ? 1 : 0;
+
+            var refErrHost = 0;
+            try {
+                let z = nonexistent_global_xyz;
+            } catch (e) {
+                if (e.name === "ReferenceError" && e.isHostError === true) {
+                    refErrHost = 1;
+                }
+            }
+
+            const namedFn = function myFn(a, b, c) { return a + b + c; };
+            namedFn.hostMethod = function() { return 999; };
+            const hostMethodReplacement = function() { return 42; };
+            const arrowFn = (x, y) => x + y;
+            var savedNamed = namedFn;
+            var savedHostMethod = hostMethodReplacement;
+            var savedArrow = arrowFn;
+            var savedPlainChild = child;
+            var savedChildObj = hostChild;
+            webpackRes;
+        "#;
+
+        let chunk_id = {
+            let c = core.as_deref_mut().unwrap();
+            compile_js(&mut c.heap, &mut c.pool, src)
+        };
+        let ret = VmCore::execute_chunk_with_env(
+            &mut core,
+            &mut host,
+            chunk_id,
+            0,
+            Value::UNDEFINED,
+            &[],
+        )
+        .expect("vm feature test script failed");
+
+        assert_eq!(ret, Value::from_i32(105 + 10));
+        {
+            let c = core.as_deref().unwrap();
+            let g = |name: &str| {
+                let a = c.heap.interner.lookup(name).unwrap();
+                *host.globals.get(&a).unwrap()
+            };
+            assert_eq!(g("protoHit"), Value::from_i32(77));
+            assert_eq!(g("ownKeysWithProto"), Value::from_i32(0));
+            assert_eq!(g("spreadHasProto"), Value::from_i32(0));
+            assert_eq!(g("elemProtoHit"), Value::from_i32(77));
+            assert_eq!(g("afterNullProto"), Value::from_i32(1));
+            assert_eq!(g("cyclicCaught"), Value::from_i32(1));
+            assert_eq!(c.heap.get_str(g("strConcat")), Some("https://example.com/api"));
+            assert_eq!(c.heap.get_str(g("tmplStr")), Some("https://example.com/v2"));
+            // (12-2) + (12*3) + (12/4) + 12 + (12|3) = 10 + 36 + 3 + 12 + 15 = 76
+            assert_eq!(g("arithRes"), Value::from_i32(76));
+            assert_eq!(g("cmpOk"), Value::from_i32(1));
+            assert_eq!(g("eqOk"), Value::from_i32(1));
+            assert_eq!(g("elemGet"), Value::from_i32(55));
+            assert_eq!(g("inOk"), Value::from_i32(1));
+            assert_eq!(g("delOk"), Value::from_i32(1));
+            assert_eq!(g("refErrHost"), Value::from_i32(1));
+            assert_eq!(host.host_errors_created.len(), 2);
+
+            let plain_child_ref = g("savedPlainChild").as_gc().unwrap();
+            let proto_atom = c.heap.interner.lookup("__proto__").unwrap();
+            assert!(!has_own_prop(&c.heap, plain_child_ref, proto_atom));
+            assert_eq!(c.heap.get_object(plain_child_ref).unwrap().proto, None);
+
+            // Verify hostChild.setterProp delegated to host.set_host_prop instead of bypassing HostBridge proto.
+            let host_child_val = g("savedChildObj");
+            assert_eq!(
+                c.heap.get_object(host_child_val.as_gc().unwrap()).unwrap().proto,
+                host_proto_val.as_gc()
+            );
+            assert!(
+                host.host_set_log
+                    .iter()
+                    .any(|(bits, k)| *bits == host_child_val.raw_bits() && k == "setterProp"),
+                "expected write on object with HostBridge proto to delegate to host.set_host_prop"
+            );
+
+            // Verify closure_meta returns exact (name, arity, is_arrow) and None for non-closures.
+            let named_ref = g("savedNamed").as_gc().unwrap();
+            let arrow_ref = g("savedArrow").as_gc().unwrap();
+            assert_eq!(
+                closure_meta(&c.heap, &c.pool, named_ref),
+                Some(("myFn".to_owned(), 3, false))
+            );
+            assert_eq!(
+                closure_meta(&c.heap, &c.pool, arrow_ref),
+                Some(("".to_owned(), 2, true))
+            );
+            assert_eq!(
+                closure_meta(&c.heap, &c.pool, host_child_val.as_gc().unwrap()),
+                None
+            );
+        }
+
+        // 3. Verify mark_closure_bridged delegates method/prop/construct/instanceof to host and prunes on GC.
+        let named_val = {
+            let c = core.as_deref_mut().unwrap();
+            let a = c.heap.interner.lookup("savedNamed").unwrap();
+            let v = *host.globals.get(&a).unwrap();
+            let r = v.as_gc().unwrap();
+            let hm_atom = c.heap.interner.lookup("savedHostMethod").unwrap();
+            let hm_val = *host.globals.get(&hm_atom).unwrap();
+            c.vm.mark_closure_bridged(r, 777);
+            assert_eq!(c.vm.closure_host_bridge(r), Some(777));
+            let k_tag = c.heap.interner.intern("hostTag");
+            let k_method = c.heap.interner.intern("hostMethod");
+            host.host_props
+                .insert((v.raw_bits(), k_tag), Value::from_i32(321));
+            host.host_props.insert((v.raw_bits(), k_method), hm_val);
+            v
+        };
+        let bridge_src = r#"
+            var bridgedProp = savedNamed.hostTag;
+            var bridgedMethodRes = savedNamed.hostMethod();
+            var bridgedInst = new savedNamed();
+            var bridgedIsInst = (bridgedInst instanceof savedNamed) ? 1 : 0;
+            bridgedProp + bridgedMethodRes + bridgedIsInst;
+        "#;
+        let bridge_chunk = {
+            let c = core.as_deref_mut().unwrap();
+            compile_js(&mut c.heap, &mut c.pool, bridge_src)
+        };
+        let bridge_ret = VmCore::execute_chunk_with_env(
+            &mut core,
+            &mut host,
+            bridge_chunk,
+            0,
+            Value::UNDEFINED,
+            &[],
+        )
+        .expect("bridged closure test failed");
+        assert_eq!(bridge_ret, Value::from_i32(321 + 42 + 1));
+        assert_eq!(host.host_construct_count, 1);
+        assert_eq!(host.host_instanceof_count, 1);
+
+        // Verify fallback to alloc_error_object when make_host_error returns None.
+        host.use_host_error = false;
+        let fallback_err_chunk = {
+            let c = core.as_deref_mut().unwrap();
+            compile_js(
+                &mut c.heap,
+                &mut c.pool,
+                r#"
+                    var fb = 0;
+                    try {
+                        let q = missing_fallback_var;
+                    } catch (e) {
+                        if (e.name === "ReferenceError" && e.isHostError === undefined) {
+                            fb = 1;
+                        }
+                    }
+                    fb;
+                "#,
+            )
+        };
+        let fb_ret = VmCore::execute_chunk_with_env(
+            &mut core,
+            &mut host,
+            fallback_err_chunk,
+            0,
+            Value::UNDEFINED,
+            &[],
+        )
+        .expect("fallback error test failed");
+        assert_eq!(fb_ret, Value::from_i32(1));
+
+        // Verify gc_safepoint prunes dead bridged_closures entries.
+        {
+            let c = core.as_deref_mut().unwrap();
+            let r = named_val.as_gc().unwrap();
+            let a = c.heap.interner.lookup("savedNamed").unwrap();
+            host.globals.remove(&a);
+            c.heap.remove_root(r);
+            for _ in 0..1200 {
+                let _ = c.heap.alloc_object(None);
+            }
+            c.vm.gc_safepoint(&mut c.heap, &c.pool);
+            assert_eq!(c.vm.closure_host_bridge(r), None);
+        }
+
+        // 4. Verify nested arrow `this` inside a top-level VM-compiled arrow captures lexical `this`.
+        let (top_arrow_chunk, this_obj) = {
+            let c = core.as_deref_mut().unwrap();
+            let fn_src = "function outer() { return () => this.v; }";
+            let tokens = lex_spanned_with_deadline(fn_src, 0, None).unwrap();
+            let stmts = Parser::with_source(tokens, fn_src).parse_program().unwrap();
+            let body = match &stmts[0] {
+                super::super::Stmt::FnDecl { body, .. } => body,
+                other => panic!("expected FnDecl, got {other:?}"),
+            };
+            let top_arrow_chunk =
+                compiler::try_compile_function(&mut c.heap, &mut c.pool, "outer", &[], body, true)
+                    .expect("top-level arrow compile failed");
+            let this_obj = c.heap.alloc_object(None);
+            let k_v = c.heap.interner.intern("v");
+            c.heap.set_prop_detailed(this_obj, k_v, Value::from_i32(888));
+            c.heap.add_root(this_obj);
+            (top_arrow_chunk, this_obj)
+        };
+        let inner_arrow = VmCore::execute_chunk_with_env(
+            &mut core,
+            &mut host,
+            top_arrow_chunk,
+            0,
+            Value::from_gc(this_obj),
+            &[],
+        )
+        .expect("top-level arrow execution failed");
+        let inner_ref = inner_arrow.as_gc().expect("expected inner arrow closure");
+        let out_v = VmCore::call_closure_reentrant(
+            &mut core,
+            &mut host,
+            inner_ref,
+            Value::UNDEFINED,
+            &[],
+        )
+        .expect("inner arrow call failed");
+        assert_eq!(out_v, Value::from_i32(888));
+    }
+
+    #[test]
+    fn vm_direct_closure_call_and_apply_deep_chain() {
+        struct DirectCallHost {
+            globals: HashMap<AtomId, Value>,
+            host_props: HashMap<(u64, AtomId), Value>,
+            bridged_own_props: HashSet<(GcRef, AtomId)>,
+            call_host_count: usize,
+            get_host_prop_count: usize,
+            steps: usize,
+        }
+
+        impl DirectCallHost {
+            fn new() -> Self {
+                Self {
+                    globals: HashMap::new(),
+                    host_props: HashMap::new(),
+                    bridged_own_props: HashSet::new(),
+                    call_host_count: 0,
+                    get_host_prop_count: 0,
+                    steps: 0,
+                }
+            }
+        }
+
+        impl VmHost for DirectCallHost {
+            fn get_global(
+                &mut self,
+                core: &mut Option<Box<VmCore>>,
+                _env_id: u32,
+                name: AtomId,
+            ) -> Result<Value, VmError> {
+                self.globals.get(&name).copied().ok_or_else(|| {
+                    let msg = core
+                        .as_deref()
+                        .map(|c| format!("{} is not defined", c.heap.interner.get(name)))
+                        .unwrap_or_else(|| "Reference is not defined".into());
+                    VmError::ReferenceError(msg)
+                })
+            }
+
+            fn set_global(
+                &mut self,
+                core: &mut Option<Box<VmCore>>,
+                _env_id: u32,
+                name: AtomId,
+                val: Value,
+            ) -> Result<(), VmError> {
+                let heap = &mut core_mut(core)?.heap;
+                if let Some(old) = self.globals.insert(name, val) {
+                    if let Some(r) = old.as_gc() {
+                        heap.remove_root(r);
+                    }
+                }
+                if let Some(r) = val.as_gc() {
+                    heap.add_root(r);
+                }
+                Ok(())
+            }
+
+            fn call_host(
+                &mut self,
+                _core: &mut Option<Box<VmCore>>,
+                _callee: Value,
+                _this_val: Value,
+                _args: &[Value],
+            ) -> Result<Value, VmError> {
+                self.call_host_count += 1;
+                Err(VmError::TypeError("Unexpected host call".into()))
+            }
+
+            fn get_host_prop(
+                &mut self,
+                _core: &mut Option<Box<VmCore>>,
+                obj: Value,
+                key: AtomId,
+            ) -> Result<Value, VmError> {
+                self.get_host_prop_count += 1;
+                Ok(self
+                    .host_props
+                    .get(&(obj.raw_bits(), key))
+                    .copied()
+                    .unwrap_or(Value::UNDEFINED))
+            }
+
+            fn set_host_prop(
+                &mut self,
+                _core: &mut Option<Box<VmCore>>,
+                obj: Value,
+                key: AtomId,
+                val: Value,
+            ) -> Result<(), VmError> {
+                self.host_props.insert((obj.raw_bits(), key), val);
+                Ok(())
+            }
+
+            fn check_budget(&mut self, step_inc: usize) -> Result<(), VmError> {
+                self.steps = self.steps.saturating_add(step_inc);
+                Ok(())
+            }
+
+            fn closure_has_own_prop(
+                &self,
+                _heap: &GcHeap,
+                closure_ref: GcRef,
+                name: AtomId,
+            ) -> bool {
+                self.bridged_own_props.contains(&(closure_ref, name))
+            }
+        }
+
+        let mut core = Some(Box::new(VmCore::new()));
+        let mut host = DirectCallHost::new();
+
+        let src = r#"
+            function sumCall(n) {
+                if (n <= 0) return this.base;
+                return this.step + sumCall.call(this, n - 1);
+            }
+            function sumApply(n) {
+                if (n <= 0) return this.base;
+                return this.step + sumApply.apply(this, [n - 1]);
+            }
+            function sumSpreadCall(n) {
+                if (n <= 0) return this.base;
+                const args = [this, n - 1];
+                return this.step + sumSpreadCall.call(...args);
+            }
+            function sumSpreadApply(n) {
+                if (n <= 0) return this.base;
+                const args = [this, [n - 1]];
+                return this.step + sumSpreadApply.apply(...args);
+            }
+
+            const ctxA = { base: 7, step: 2 };
+            const ctxB = { base: 11, step: 3 };
+            var resCall = sumCall.call(ctxA, 120);
+            var resApply = sumApply.apply(ctxB, [120]);
+            var resSpreadCall = sumSpreadCall.call(...[ctxA, 60]);
+            var resSpreadApply = sumSpreadApply.apply(...[ctxB, [60]]);
+
+            function countAndThis(a, b, ...rest) {
+                return (this ? this.tag : 0)
+                    + (a === undefined ? 100 : a)
+                    + (b === undefined ? 10 : b)
+                    + rest.length;
+            }
+            const tagCtx = { tag: 1000 };
+            var applyNull = countAndThis.apply(tagCtx, null);
+            var applyUndef = countAndThis.apply(tagCtx, undefined);
+            var applyNoArg = countAndThis.apply(tagCtx);
+            var callNoArg = countAndThis.call();
+            var callWithRest = countAndThis.call(tagCtx, 1, 2, 3, 4);
+            var spreadApplyNull = countAndThis.apply(...[tagCtx, null]);
+            var spreadCallNoArg = countAndThis.call(...[]);
+
+            const sparse = [5, 9, 4];
+            delete sparse[1];
+            var applySparse = countAndThis.apply(tagCtx, sparse);
+
+            const holder = {
+                v: 55,
+                makeArrow: function() {
+                    return (x) => this.v + x;
+                }
+            };
+            const arrow = holder.makeArrow();
+            var arrowCall = arrow.call({ v: 999 }, 5);
+            var arrowApply = arrow.apply({ v: 999 }, [7]);
+
+            function target(x) {
+                return this.v + x;
+            }
+            target.call = () => 99;
+            var overriddenCall = target.call({ v: 1 }, 2);
+            var overriddenSpreadCall = target.call(...[{ v: 1 }, 2]);
+            delete target.call;
+            var restoredCall = target.call({ v: 10 }, 5);
+
+            target.apply = () => 88;
+            var overriddenApply = target.apply({ v: 1 }, [2]);
+            var overriddenSpreadApply = target.apply(...[{ v: 1 }, [2]]);
+            delete target.apply;
+            var restoredApply = target.apply({ v: 10 }, [6]);
+
+            var savedBridged = function(x) { return this.v + x; };
+            var hostOverrideFn = function() { return 777; };
+            resCall + resApply;
+        "#;
+
+        let chunk_id = {
+            let c = core.as_deref_mut().unwrap();
+            compile_js(&mut c.heap, &mut c.pool, src)
+        };
+        let ret = VmCore::execute_chunk_with_env(
+            &mut core,
+            &mut host,
+            chunk_id,
+            0,
+            Value::UNDEFINED,
+            &[],
+        )
+        .expect("vm direct call/apply test failed");
+
+        assert_eq!(ret, Value::from_i32(247 + 371));
+        assert_eq!(host.call_host_count, 0);
+        assert_eq!(host.get_host_prop_count, 0);
+
+        {
+            let c = core.as_deref().unwrap();
+            let g = |name: &str| {
+                let a = c.heap.interner.lookup(name).unwrap();
+                *host.globals.get(&a).unwrap()
+            };
+            assert_eq!(g("resCall"), Value::from_i32(247));
+            assert_eq!(g("resApply"), Value::from_i32(371));
+            assert_eq!(g("resSpreadCall"), Value::from_i32(127));
+            assert_eq!(g("resSpreadApply"), Value::from_i32(191));
+            assert_eq!(g("applyNull"), Value::from_i32(1110));
+            assert_eq!(g("applyUndef"), Value::from_i32(1110));
+            assert_eq!(g("applyNoArg"), Value::from_i32(1110));
+            assert_eq!(g("callNoArg"), Value::from_i32(110));
+            assert_eq!(g("callWithRest"), Value::from_i32(1005));
+            assert_eq!(g("spreadApplyNull"), Value::from_i32(1110));
+            assert_eq!(g("spreadCallNoArg"), Value::from_i32(110));
+            assert_eq!(g("applySparse"), Value::from_i32(1016));
+            assert_eq!(g("arrowCall"), Value::from_i32(60));
+            assert_eq!(g("arrowApply"), Value::from_i32(62));
+            assert_eq!(g("overriddenCall"), Value::from_i32(99));
+            assert_eq!(g("overriddenSpreadCall"), Value::from_i32(99));
+            assert_eq!(g("restoredCall"), Value::from_i32(15));
+            assert_eq!(g("overriddenApply"), Value::from_i32(88));
+            assert_eq!(g("overriddenSpreadApply"), Value::from_i32(88));
+            assert_eq!(g("restoredApply"), Value::from_i32(16));
+        }
+
+        let (bridged_val, bridged_ref, override_val, k_call) = {
+            let c = core.as_deref_mut().unwrap();
+            let a_b = c.heap.interner.lookup("savedBridged").unwrap();
+            let a_o = c.heap.interner.lookup("hostOverrideFn").unwrap();
+            let bv = *host.globals.get(&a_b).unwrap();
+            let ov = *host.globals.get(&a_o).unwrap();
+            let br = bv.as_gc().unwrap();
+            c.vm.mark_closure_bridged(br, 42);
+            let k_call = c.heap.interner.intern("call");
+            (bv, br, ov, k_call)
+        };
+
+        let bridged_direct_chunk = {
+            let c = core.as_deref_mut().unwrap();
+            compile_js(
+                &mut c.heap,
+                &mut c.pool,
+                "savedBridged.call({ v: 30 }, 12) + savedBridged.apply({ v: 30 }, [12]);",
+            )
+        };
+        let bridged_direct_ret = VmCore::execute_chunk_with_env(
+            &mut core,
+            &mut host,
+            bridged_direct_chunk,
+            0,
+            Value::UNDEFINED,
+            &[],
+        )
+        .expect("bridged direct call/apply failed");
+        assert_eq!(bridged_direct_ret, Value::from_i32(84));
+        assert_eq!(host.call_host_count, 0);
+        assert_eq!(host.get_host_prop_count, 0);
+
+        host.bridged_own_props.insert((bridged_ref, k_call));
+        host.host_props
+            .insert((bridged_val.raw_bits(), k_call), override_val);
+
+        let bridged_override_chunk = {
+            let c = core.as_deref_mut().unwrap();
+            compile_js(
+                &mut c.heap,
+                &mut c.pool,
+                "savedBridged.call({ v: 30 }, 12) + savedBridged.apply({ v: 30 }, [12]);",
+            )
+        };
+        let bridged_override_ret = VmCore::execute_chunk_with_env(
+            &mut core,
+            &mut host,
+            bridged_override_chunk,
+            0,
+            Value::UNDEFINED,
+            &[],
+        )
+        .expect("bridged override call failed");
+        assert_eq!(bridged_override_ret, Value::from_i32(777 + 42));
+        assert_eq!(host.get_host_prop_count, 1);
+        assert_eq!(host.call_host_count, 0);
     }
 }

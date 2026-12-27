@@ -175,7 +175,7 @@ impl ElemData {
         if low == "checked" {
             self.checked = true;
         }
-        if let Some((_, v)) = self.attrs.iter_mut().find(|(k, _)| *k == low) {
+        if let Some((_, v)) = self.attrs.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(&low)) {
             *v = value.to_string();
         } else {
             self.attrs.push((low, value.to_string()));
@@ -1087,6 +1087,63 @@ impl Document {
         false
     }
 
+    fn is_composed_ancestor(&self, cand: NodeId, mut node: NodeId) -> bool {
+        let mut steps = 0usize;
+        while steps < self.nodes.len() {
+            steps += 1;
+            let Some(p) = self.parent_or_shadow_host(node) else {
+                break;
+            };
+            if p == cand {
+                return true;
+            }
+            node = p;
+        }
+        false
+    }
+
+    fn find_svg_ref_target(&self, svg_id: NodeId, ref_id: &str) -> Option<NodeId> {
+        let mut cur = svg_id;
+        let mut hops = 0usize;
+        while hops < 32 {
+            hops += 1;
+            let Some((sr_id, host)) = self.owning_shadow_root(cur) else {
+                break;
+            };
+            if let Some(found) = self
+                .iter_elements(sr_id)
+                .into_iter()
+                .find(|&n| self.elem(n).and_then(ElemData::id) == Some(ref_id))
+            {
+                return Some(found);
+            }
+            cur = host;
+        }
+        if let Some(found) = self.get_element_by_id(ref_id) {
+            return Some(found);
+        }
+        let mut stack = vec![self.root];
+        while let Some(nid) = stack.pop() {
+            let Some(n) = self.nodes.get(nid.0) else {
+                continue;
+            };
+            if let Some(sr) = n.shadow_root {
+                if let Some(found) = self
+                    .iter_elements(sr)
+                    .into_iter()
+                    .find(|&m| self.elem(m).and_then(ElemData::id) == Some(ref_id))
+                {
+                    return Some(found);
+                }
+                stack.push(sr);
+            }
+            for &c in n.children.iter().rev() {
+                stack.push(c);
+            }
+        }
+        None
+    }
+
     pub fn elem(&self, id: NodeId) -> Option<&ElemData> {
         match &self.nodes.get(id.0)?.kind {
             NodeKind::Element(e) => Some(e),
@@ -1214,7 +1271,7 @@ impl Document {
         if let Some(e) = self.elem_mut(id) {
             old_value = e.get_attr(&low).map(str::to_string);
             let before = e.attrs.len();
-            e.attrs.retain(|(k, _)| *k != low);
+            e.attrs.retain(|(k, _)| !k.eq_ignore_ascii_case(&low));
             if low == "checked" && e.checked {
                 e.checked = false;
                 changed = true;
@@ -1531,19 +1588,26 @@ impl Document {
             .map(|s| s.color.to_hex())
             .unwrap_or_else(|| "#000000".to_string());
         let mut local_ids: HashSet<String> = HashSet::new();
-        let mut has_use = false;
+        let mut need_xlink_ns = false;
         let mut use_refs: Vec<(String, String)> = Vec::new();
         let mut scan_stack = vec![id];
         while let Some(nid) = scan_stack.pop() {
             let Some(node) = self.nodes.get(nid.0) else { continue };
             if let NodeKind::Element(e) = &node.kind {
+                if !need_xlink_ns
+                    && e.attrs.iter().any(|(k, _)| {
+                        k.len() >= 6 && k.as_bytes()[..6].eq_ignore_ascii_case(b"xlink:")
+                    })
+                {
+                    need_xlink_ns = true;
+                }
                 if let Some(el_id) = e.id() {
                     if !el_id.is_empty() {
                         local_ids.insert(el_id.to_string());
                     }
                 }
                 if e.tag == "use" {
-                    has_use = true;
+                    need_xlink_ns = true;
                     let href = e.get_attr("href").or_else(|| e.get_attr("xlink:href"));
                     if let Some(ref_id) = href.and_then(|h| h.trim().strip_prefix('#')) {
                         if !ref_id.is_empty() {
@@ -1568,8 +1632,8 @@ impl Document {
             if external_defs.len() >= 64 || !seen_refs.insert(ref_id.clone()) {
                 continue;
             }
-            let Some(target) = self.get_element_by_id(&ref_id) else { continue };
-            if target == id || self.is_ancestor(target, id) {
+            let Some(target) = self.find_svg_ref_target(id, &ref_id) else { continue };
+            if target == id || self.is_composed_ancestor(target, id) {
                 continue;
             }
             if self.elem(target).is_some_and(|e| matches!(e.tag.as_str(), "script" | "style")) {
@@ -1580,8 +1644,15 @@ impl Document {
             while let Some(sub) = sub_stack.pop() {
                 let Some(sn) = self.nodes.get(sub.0) else { continue };
                 if let NodeKind::Element(se) = &sn.kind {
+                    if !need_xlink_ns
+                        && se.attrs.iter().any(|(k, _)| {
+                            k.len() >= 6 && k.as_bytes()[..6].eq_ignore_ascii_case(b"xlink:")
+                        })
+                    {
+                        need_xlink_ns = true;
+                    }
                     if se.tag == "use" {
-                        has_use = true;
+                        need_xlink_ns = true;
                         let href = se.get_attr("href").or_else(|| se.get_attr("xlink:href"));
                         if let Some(nested) = href.and_then(|h| h.trim().strip_prefix('#')) {
                             if !nested.is_empty() && !seen_refs.contains(nested) {
@@ -1604,7 +1675,7 @@ impl Document {
             styles,
             &root_hex,
             None,
-            has_use,
+            need_xlink_ns,
             &external_defs,
             &mut out,
             0,
@@ -1712,24 +1783,30 @@ impl Document {
                 };
                 out.push('<');
                 out.push_str(tag);
+                let mut emitted_attrs: Vec<&str> = Vec::with_capacity(e.attrs.len() + 6);
                 if is_root && tag == "svg" {
                     if e.get_attr("xmlns").is_none() {
                         out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+                        emitted_attrs.push("xmlns");
                     }
                     if need_xlink_ns && e.get_attr("xmlns:xlink").is_none() {
                         out.push_str(" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
+                        emitted_attrs.push("xmlns:xlink");
                     }
                     if e.get_attr("color").is_none() {
                         out.push_str(" color=\"");
                         escape_attr(&cur_hex, out);
                         out.push('"');
+                        emitted_attrs.push("color");
                     }
                 } else if e.tag == "symbol" {
                     if e.get_attr("width").is_none() {
                         out.push_str(" width=\"100%\"");
+                        emitted_attrs.push("width");
                     }
                     if e.get_attr("height").is_none() {
                         out.push_str(" height=\"100%\"");
+                        emitted_attrs.push("height");
                     }
                 }
 
@@ -1766,8 +1843,27 @@ impl Document {
                 let mut attr_fill_alpha: Option<f32> = None;
                 let mut attr_stroke_alpha: Option<f32> = None;
                 for (k, v) in &e.attrs {
+                    let xml_name = svg_attr_name(k);
+                    if !is_valid_svg_xml_attr_name(xml_name) || emitted_attrs.contains(&xml_name) {
+                        continue;
+                    }
+                    if k.eq_ignore_ascii_case("style") {
+                        let replaced = replace_current_color(v, &cur_hex);
+                        let sanitized = rewrite_svg_style_attr(&replaced, is_root && tag == "svg");
+                        if sanitized.trim().is_empty() {
+                            continue;
+                        }
+                        emitted_attrs.push(xml_name);
+                        out.push(' ');
+                        out.push_str(xml_name);
+                        out.push_str("=\"");
+                        escape_attr(&sanitized, out);
+                        out.push('"');
+                        continue;
+                    }
+                    emitted_attrs.push(xml_name);
                     out.push(' ');
-                    out.push_str(svg_attr_name(k));
+                    out.push_str(xml_name);
                     out.push_str("=\"");
                     if k.eq_ignore_ascii_case("fill") {
                         let is_cc = v.trim().eq_ignore_ascii_case("currentcolor");
@@ -1797,10 +1893,6 @@ impl Document {
                             }
                             escape_attr(&paint, out);
                         }
-                    } else if k.eq_ignore_ascii_case("style") {
-                        let replaced = replace_current_color(v, &cur_hex);
-                        let sanitized = rewrite_svg_style_attr(&replaced);
-                        escape_attr(&sanitized, out);
                     } else if is_root && tag == "svg" && k.eq_ignore_ascii_case("color") {
                         let replaced = replace_current_color(v, &cur_hex);
                         let (paint, _) = crate::web::css::split_svg_paint(&replaced);
@@ -1811,7 +1903,8 @@ impl Document {
                     out.push('"');
                 }
                 if let Some(a) = attr_fill_alpha {
-                    if !has_fill_opacity_attr {
+                    if !has_fill_opacity_attr && !emitted_attrs.contains(&"fill-opacity") {
+                        emitted_attrs.push("fill-opacity");
                         let _ = std::fmt::Write::write_fmt(
                             out,
                             format_args!(" fill-opacity=\"{a:.3}\""),
@@ -1819,7 +1912,8 @@ impl Document {
                     }
                 }
                 if let Some(a) = attr_stroke_alpha {
-                    if !has_stroke_opacity_attr {
+                    if !has_stroke_opacity_attr && !emitted_attrs.contains(&"stroke-opacity") {
+                        emitted_attrs.push("stroke-opacity");
                         let _ = std::fmt::Write::write_fmt(
                             out,
                             format_args!(" stroke-opacity=\"{a:.3}\""),
@@ -1829,12 +1923,14 @@ impl Document {
 
                 if e.tag == "use" {
                     if let Some(hv) = use_href_val {
-                        if !has_xlink_href {
+                        if !has_xlink_href && !emitted_attrs.contains(&"xlink:href") {
+                            emitted_attrs.push("xlink:href");
                             out.push_str(" xlink:href=\"");
                             escape_attr(hv, out);
                             out.push('"');
                         }
-                        if !has_href {
+                        if !has_href && !emitted_attrs.contains(&"href") {
+                            emitted_attrs.push("href");
                             out.push_str(" href=\"");
                             escape_attr(hv, out);
                             out.push('"');
@@ -1851,15 +1947,17 @@ impl Document {
                     || e.tag.eq_ignore_ascii_case("line")
                     || e.tag.eq_ignore_ascii_case("ellipse")
                     || e.tag.eq_ignore_ascii_case("g")
-                    || e.tag.eq_ignore_ascii_case("text");
+                    || e.tag.eq_ignore_ascii_case("text")
+                    || e.tag.eq_ignore_ascii_case("use");
                 if is_paintable && override_color.is_none() {
                     if let Some(st) = styles.get(id.0) {
-                        if !has_fill_attr {
+                        if !has_fill_attr && !emitted_attrs.contains(&"fill") {
                             if let Some(ref css_fill) = st.svg_fill {
                                 let is_cc = css_fill.trim().eq_ignore_ascii_case("currentcolor");
                                 let resolved = replace_current_color(css_fill, &cur_hex);
                                 let (paint, alpha) = crate::web::css::split_svg_paint(&resolved);
                                 let eff_alpha = alpha.or(if is_cc { cur_alpha } else { None });
+                                emitted_attrs.push("fill");
                                 out.push_str(" fill=\"");
                                 if is_cc && cur_transparent {
                                     out.push_str("none");
@@ -1868,7 +1966,8 @@ impl Document {
                                 }
                                 out.push('"');
                                 if let Some(a) = eff_alpha {
-                                    if !has_fill_opacity_attr {
+                                    if !has_fill_opacity_attr && !emitted_attrs.contains(&"fill-opacity") {
+                                        emitted_attrs.push("fill-opacity");
                                         let _ = std::fmt::Write::write_fmt(
                                             out,
                                             format_args!(" fill-opacity=\"{a:.3}\""),
@@ -1877,12 +1976,13 @@ impl Document {
                                 }
                             }
                         }
-                        if !has_stroke_attr {
+                        if !has_stroke_attr && !emitted_attrs.contains(&"stroke") {
                             if let Some(ref css_stroke) = st.svg_stroke {
                                 let is_cc = css_stroke.trim().eq_ignore_ascii_case("currentcolor");
                                 let resolved = replace_current_color(css_stroke, &cur_hex);
                                 let (paint, alpha) = crate::web::css::split_svg_paint(&resolved);
                                 let eff_alpha = alpha.or(if is_cc { cur_alpha } else { None });
+                                emitted_attrs.push("stroke");
                                 out.push_str(" stroke=\"");
                                 if is_cc && cur_transparent {
                                     out.push_str("none");
@@ -1891,7 +1991,8 @@ impl Document {
                                 }
                                 out.push('"');
                                 if let Some(a) = eff_alpha {
-                                    if !has_stroke_opacity_attr {
+                                    if !has_stroke_opacity_attr && !emitted_attrs.contains(&"stroke-opacity") {
+                                        emitted_attrs.push("stroke-opacity");
                                         let _ = std::fmt::Write::write_fmt(
                                             out,
                                             format_args!(" stroke-opacity=\"{a:.3}\""),
@@ -1902,7 +2003,7 @@ impl Document {
                         }
                     }
                 }
-                if !is_root && !has_opacity_attr && !is_svg_def_tag(&e.tag) {
+                if !is_root && !has_opacity_attr && !is_svg_def_tag(&e.tag) && !emitted_attrs.contains(&"opacity") {
                     if let Some(st) = styles.get(id.0) {
                         if st.opacity.is_finite() && st.opacity < 0.999 {
                             let op = st.opacity.clamp(0.0, 1.0);
@@ -5011,11 +5112,60 @@ fn is_svg_def_tag(tag: &str) -> bool {
         || tag.eq_ignore_ascii_case("metadata")
 }
 
-fn rewrite_svg_style_attr<'a>(val: &'a str) -> std::borrow::Cow<'a, str> {
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn is_valid_svg_xml_attr_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let is_name_start = |ch: char| ch.is_ascii_alphabetic() || ch == '_' || ch as u32 >= 0xC0;
+    let is_name_char = |ch: char| {
+        ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') || ch as u32 >= 0xC0
+    };
+    if let Some((prefix, local)) = name.split_once(':') {
+        if local.is_empty() || local.contains(':') {
+            return false;
+        }
+        let mut lchars = local.chars();
+        if !lchars.next().is_some_and(is_name_start) || !lchars.all(is_name_char) {
+            return false;
+        }
+        prefix == "xlink" || prefix == "xml" || (prefix == "xmlns" && local == "xlink")
+    } else {
+        let mut chars = name.chars();
+        chars.next().is_some_and(is_name_start) && chars.all(is_name_char)
+    }
+}
+
+fn is_html_layout_svg_root_css_prop(prop: &str) -> bool {
+    let p = prop.trim();
+    p.eq_ignore_ascii_case("display")
+        || p.eq_ignore_ascii_case("width")
+        || p.eq_ignore_ascii_case("height")
+        || p.eq_ignore_ascii_case("pointer-events")
+        || p.eq_ignore_ascii_case("position")
+        || p.eq_ignore_ascii_case("vertical-align")
+        || p.eq_ignore_ascii_case("cursor")
+        || p.eq_ignore_ascii_case("box-sizing")
+        || p.eq_ignore_ascii_case("user-select")
+        || p.eq_ignore_ascii_case("-webkit-user-select")
+        || starts_with_ascii_ci(p, "margin")
+        || starts_with_ascii_ci(p, "padding")
+        || starts_with_ascii_ci(p, "max-")
+        || starts_with_ascii_ci(p, "min-")
+        || starts_with_ascii_ci(p, "flex")
+        || starts_with_ascii_ci(p, "overflow")
+        || starts_with_ascii_ci(p, "transition")
+        || starts_with_ascii_ci(p, "animation")
+}
+
+fn rewrite_svg_style_attr<'a>(val: &'a str, strip_html_layout: bool) -> std::borrow::Cow<'a, str> {
     let bytes = val.as_bytes();
     let has_paint = bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"fill"))
         || bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"stroke"));
-    if !has_paint {
+    if !has_paint && !strip_html_layout {
         return std::borrow::Cow::Borrowed(val);
     }
     let mut has_fill_op = false;
@@ -5038,13 +5188,13 @@ fn rewrite_svg_style_attr<'a>(val: &'a str) -> std::borrow::Cow<'a, str> {
         if trimmed.is_empty() {
             continue;
         }
-        if !first {
-            out.push_str("; ");
-        }
-        first = false;
         if let Some((prop, raw_v)) = trimmed.split_once(':') {
             let p = prop.trim();
             let v = raw_v.trim();
+            if strip_html_layout && is_html_layout_svg_root_css_prop(p) {
+                changed = true;
+                continue;
+            }
             if p.eq_ignore_ascii_case("fill") || p.eq_ignore_ascii_case("stroke") {
                 let v_clean = if v.len() >= 10
                     && v.is_char_boundary(v.len() - 10)
@@ -5057,6 +5207,10 @@ fn rewrite_svg_style_attr<'a>(val: &'a str) -> std::borrow::Cow<'a, str> {
                 let (paint, alpha) = crate::web::css::split_svg_paint(v_clean);
                 if alpha.is_some() || paint.as_ref() != v_clean {
                     changed = true;
+                    if !first {
+                        out.push_str("; ");
+                    }
+                    first = false;
                     out.push_str(p);
                     out.push_str(": ");
                     out.push_str(&paint);
@@ -5074,6 +5228,10 @@ fn rewrite_svg_style_attr<'a>(val: &'a str) -> std::borrow::Cow<'a, str> {
                 }
             }
         }
+        if !first {
+            out.push_str("; ");
+        }
+        first = false;
         out.push_str(trimmed);
     }
     if changed {
@@ -6647,5 +6805,85 @@ mod tests {
         assert_eq!(compiled.len(), 2);
         assert_eq!(compiled[0].0, "div.a");
         assert_eq!(compiled[1].0, "#b > span");
+    }
+
+    #[test]
+    fn phase9_svg_attr_dedup_xlink_xml_clean_and_shadow_use() {
+        let mut doc = html::parse_html("<html><body><div id=\"host\"></div></body></html>");
+        let svg_dedup = doc.create_element(
+            "svg",
+            vec![
+                ("viewBox".into(), "0 0 24 24".into()),
+                ("style".into(), "pointer-events: none; display: inherit; width: 100%; height: 100%;".into()),
+                ("inkscape:label".into(), "layer1".into()),
+                ("123bad".into(), "x".into()),
+            ],
+        );
+        doc.set_attr(svg_dedup, "viewBox", "0 0 32 32");
+        assert_eq!(
+            doc.elem(svg_dedup)
+                .unwrap()
+                .attrs
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("viewbox"))
+                .count(),
+            1
+        );
+        let img_child = doc.create_element("image", vec![("xlink:href".into(), "pic.png".into())]);
+        doc.append_child(svg_dedup, img_child);
+        let host = doc.get_element_by_id("host").unwrap();
+        doc.append_child(host, svg_dedup);
+
+        let styles = crate::web::css::compute_styles(&doc, &[], false, 800.0, 600.0, None, None);
+        let xml_dedup = doc.serialize_svg_xml_styled(svg_dedup, &styles);
+        assert_eq!(xml_dedup.matches("viewBox=").count(), 1, "got: {xml_dedup}");
+        assert!(xml_dedup.contains("viewBox=\"0 0 32 32\""), "got: {xml_dedup}");
+        assert!(xml_dedup.contains("xmlns:xlink=\"http://www.w3.org/1999/xlink\""), "got: {xml_dedup}");
+        assert!(!xml_dedup.contains("pointer-events"), "got: {xml_dedup}");
+        assert!(!xml_dedup.contains("style="), "empty stripped root style should be omitted: {xml_dedup}");
+        assert!(!xml_dedup.contains("inkscape:label"), "undeclared ns must be skipped: {xml_dedup}");
+        assert!(!xml_dedup.contains("123bad"), "invalid XML attr must be skipped: {xml_dedup}");
+
+        doc.remove_attr(svg_dedup, "viewbox");
+        assert!(doc.elem(svg_dedup).unwrap().get_attr("viewBox").is_none());
+
+        let sr = doc.attach_shadow(host, true).unwrap();
+        let sr_style = doc.create_element("style", Vec::new());
+        let sr_style_txt = doc.create_text("use { fill: currentColor; }");
+        doc.append_child(sr_style, sr_style_txt);
+        doc.append_child(sr, sr_style);
+        let sr_defs_svg = doc.create_element("svg", vec![("style".into(), "display:none".into())]);
+        let sr_sym = doc.create_element(
+            "symbol",
+            vec![("id".into(), "sh-icon".into()), ("viewBox".into(), "0 0 24 24".into())],
+        );
+        let sr_path = doc.create_element("path", vec![("d".into(), "M1 1h20v20z".into())]);
+        doc.append_child(sr_sym, sr_path);
+        doc.append_child(sr_defs_svg, sr_sym);
+        doc.append_child(sr, sr_defs_svg);
+
+        let sr_icon_svg = doc.create_element(
+            "svg",
+            vec![
+                ("viewBox".into(), "0 0 24 24".into()),
+                ("style".into(), "color:#224466; pointer-events:none;".into()),
+            ],
+        );
+        let sr_use = doc.create_element(
+            "use",
+            vec![
+                ("href".into(), "#sh-icon".into()),
+                ("style".into(), "color:#224466;".into()),
+            ],
+        );
+        doc.append_child(sr_icon_svg, sr_use);
+        doc.append_child(sr, sr_icon_svg);
+
+        let sr_styles = crate::web::css::compute_styles(&doc, &[], false, 800.0, 600.0, None, None);
+        let sr_xml = doc.serialize_svg_xml_styled(sr_icon_svg, &sr_styles);
+        assert!(sr_xml.contains("<defs>") && sr_xml.contains("id=\"sh-icon\""), "shadow <use> must resolve symbol: {sr_xml}");
+        assert!(sr_xml.contains("M1 1h20v20z"), "shadow <use> symbol path missing: {sr_xml}");
+        assert!(sr_xml.contains("<use ") && sr_xml.contains("fill=\"#224466\""), "<use> must receive CSS fill: {sr_xml}");
+        assert!(!sr_xml.contains("pointer-events"), "root HTML layout CSS stripped: {sr_xml}");
     }
 }

@@ -4,14 +4,14 @@ use crate::web::dom::NodeId;
 use crate::web::ext_runtime::TabSnap;
 use crate::web::gpu::{self, GpuSurface};
 use crate::web::net::CookieJar;
-use crate::web::os_media::MediaPlayer;
+use crate::web::os_media::{MediaPlayer, MseAppendMode, MseEndError, MseEvent};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DeleteDC, GetDeviceCaps, InvalidateRect, ScreenToClient, SetBrushOrgEx, SetDIBitsToDevice,
     SetStretchBltMode, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
@@ -231,6 +231,64 @@ pub enum MediaUiOp {
         autoplay: bool,
         loop_on: bool,
     },
+    MseOpen {
+        node: NodeId,
+        ms_id: u64,
+        has_video: bool,
+        muted: bool,
+        volume: f32,
+        rate: f32,
+        autoplay: bool,
+        loop_on: bool,
+    },
+    MseAddSourceBuffer {
+        node: NodeId,
+        sb_id: u64,
+        mime_type: String,
+    },
+    MseRemoveSourceBuffer {
+        node: NodeId,
+        sb_id: u64,
+    },
+    MseAppendBuffer {
+        node: NodeId,
+        sb_id: u64,
+        bytes: Vec<u8>,
+    },
+    MseRemoveRange {
+        node: NodeId,
+        sb_id: u64,
+        start: f64,
+        end: f64,
+    },
+    MseAbort {
+        node: NodeId,
+        sb_id: u64,
+    },
+    MseSetMode {
+        node: NodeId,
+        sb_id: u64,
+        mode: MseAppendMode,
+    },
+    MseSetTimestampOffset {
+        node: NodeId,
+        sb_id: u64,
+        offset: f64,
+    },
+    MseSetAppendWindow {
+        node: NodeId,
+        sb_id: u64,
+        start: f64,
+        end: f64,
+    },
+    MseSetDuration {
+        node: NodeId,
+        duration: f64,
+    },
+    MseEndOfStream {
+        node: NodeId,
+        err: MseEndError,
+    },
     Play(NodeId),
     Pause(NodeId),
     Seek(NodeId, f64),
@@ -258,6 +316,12 @@ pub struct MediaUiSnap {
     pub pip_closed: bool,
     pub video_width: u32,
     pub video_height: u32,
+    pub ready_state: u16,
+    pub network_state: u16,
+    pub buffered: Vec<(f64, f64)>,
+    pub seekable: Vec<(f64, f64)>,
+    pub time_updated: bool,
+    pub mse_events: Vec<MseEvent>,
 }
 
 #[allow(dead_code)]
@@ -642,6 +706,7 @@ pub struct UiTabState {
     pub committed: Option<CommittedFrame>,
     pub media_players: HashMap<NodeId, MediaPlayer>,
     media_meta: HashMap<NodeId, MediaMeta>,
+    pending_mse_events: HashMap<NodeId, Vec<MseEvent>>,
     last_surface_size: (u32, u32),
 }
 
@@ -660,6 +725,7 @@ impl UiTabState {
             committed: None,
             media_players: HashMap::new(),
             media_meta: HashMap::new(),
+            pending_mse_events: HashMap::new(),
             last_surface_size: (0, 0),
         }
     }
@@ -754,6 +820,7 @@ impl UiTabState {
 
     pub fn shutdown_media(&mut self) {
         self.media_meta.clear();
+        self.pending_mse_events.clear();
         for (_, mut mp) in self.media_players.drain() {
             mp.shutdown();
         }
@@ -813,6 +880,17 @@ pub fn with_ui_tab_mut<R>(hwnd_key: isize, f: impl FnOnce(&mut UiTabState) -> R)
 }
 
 #[allow(dead_code)]
+pub fn release_tab_surface(hwnd_key: usize) {
+    let _ = with_ui_tab_mut(hwnd_key as isize, |tab| {
+        if tab.gpu_surface.is_some() || tab.committed.is_some() {
+            tab.gpu_surface = None;
+            tab.last_surface_size = (0, 0);
+            tab.committed = None;
+        }
+    });
+}
+
+#[allow(dead_code)]
 pub fn clear_ui_tabs() {
     let drained: Vec<UiTabState> = UI_TABS.with(|m| {
         m.try_borrow_mut()
@@ -827,6 +905,19 @@ pub fn clear_ui_tabs() {
 
 static UI_SYNC_QUEUE: OnceLock<Mutex<VecDeque<UiMsg>>> = OnceLock::new();
 static UI_SYNC_POSTED: AtomicBool = AtomicBool::new(false);
+static MSE_WAKE_POSTED: AtomicBool = AtomicBool::new(false);
+
+fn wake_ui_for_mse() {
+    if !MSE_WAKE_POSTED.swap(true, Ordering::SeqCst) {
+        let raw = main_hwnd_raw();
+        if raw == 0
+            || unsafe { PostMessageW(Some(HWND(raw as _)), WM_ENGINE, WPARAM(0), LPARAM(0)) }
+                .is_err()
+        {
+            MSE_WAKE_POSTED.store(false, Ordering::SeqCst);
+        }
+    }
+}
 
 fn ui_sync_queue() -> &'static Mutex<VecDeque<UiMsg>> {
     UI_SYNC_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()))
@@ -1130,6 +1221,7 @@ fn install_or_fail_media_player(
                     }
                 }
                 tab.media_meta.insert(node, meta);
+                tab.pending_mse_events.remove(&node);
                 tab.media_players.insert(node, player)
             })
             .flatten();
@@ -1143,6 +1235,7 @@ fn install_or_fail_media_player(
         None => {
             let old = with_ui_tab_mut(hwnd_key, |tab| {
                 tab.media_meta.remove(&node);
+                tab.pending_mse_events.remove(&node);
                 tab.media_players.remove(&node)
             })
             .flatten();
@@ -1161,9 +1254,34 @@ fn install_or_fail_media_player(
                 pip_closed: false,
                 video_width: 0,
                 video_height: 0,
+                ready_state: 0,
+                network_state: 3,
+                buffered: Vec::new(),
+                seekable: Vec::new(),
+                time_updated: false,
+                mse_events: Vec::new(),
             });
         }
     }
+}
+
+fn run_mse_op(
+    hwnd_key: isize,
+    node: NodeId,
+    sb_id: u64,
+    f: impl FnOnce(&MediaPlayer) -> Result<(), String>,
+) {
+    let _ = with_ui_tab_mut(hwnd_key, |tab| {
+        if let Some(Err(_)) = tab.media_players.get(&node).map(f) {
+            tab.pending_mse_events
+                .entry(node)
+                .or_default()
+                .push(MseEvent::Error {
+                    sb_id,
+                    hr: E_FAIL.0,
+                });
+        }
+    });
 }
 
 fn apply_media_ops(
@@ -1221,6 +1339,91 @@ fn apply_media_ops(
                     loop_on,
                 };
                 install_or_fail_media_player(hwnd_key, node, meta, player, &mut error_snaps);
+            }
+            MediaUiOp::MseOpen {
+                node,
+                ms_id: _,
+                has_video,
+                muted,
+                volume,
+                rate,
+                autoplay,
+                loop_on,
+            } => {
+                let Some(hwnd) = ui_tab_hwnd(hwnd_key) else {
+                    continue;
+                };
+                let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(wake_ui_for_mse);
+                let player =
+                    MediaPlayer::open_mse_multi(hwnd, has_video, autoplay, Some(wake_cb)).ok();
+                let meta = MediaMeta {
+                    has_video,
+                    muted,
+                    volume,
+                    rate,
+                    loop_on,
+                };
+                install_or_fail_media_player(hwnd_key, node, meta, player, &mut error_snaps);
+            }
+            MediaUiOp::MseAddSourceBuffer {
+                node,
+                sb_id,
+                mime_type,
+            } => {
+                run_mse_op(hwnd_key, node, sb_id, |mp| {
+                    mp.mse_add_source_buffer(sb_id, &mime_type)
+                });
+            }
+            MediaUiOp::MseRemoveSourceBuffer { node, sb_id } => {
+                run_mse_op(hwnd_key, node, sb_id, |mp| {
+                    mp.mse_remove_source_buffer(sb_id)
+                });
+            }
+            MediaUiOp::MseAppendBuffer { node, sb_id, bytes } => {
+                run_mse_op(hwnd_key, node, sb_id, |mp| {
+                    mp.mse_append_buffer(sb_id, bytes)
+                });
+            }
+            MediaUiOp::MseRemoveRange {
+                node,
+                sb_id,
+                start,
+                end,
+            } => {
+                run_mse_op(hwnd_key, node, sb_id, |mp| {
+                    mp.mse_remove_range(sb_id, start, end)
+                });
+            }
+            MediaUiOp::MseAbort { node, sb_id } => {
+                run_mse_op(hwnd_key, node, sb_id, |mp| mp.mse_abort(sb_id));
+            }
+            MediaUiOp::MseSetMode { node, sb_id, mode } => {
+                run_mse_op(hwnd_key, node, sb_id, |mp| mp.mse_set_mode(sb_id, mode));
+            }
+            MediaUiOp::MseSetTimestampOffset {
+                node,
+                sb_id,
+                offset,
+            } => {
+                run_mse_op(hwnd_key, node, sb_id, |mp| {
+                    mp.mse_set_timestamp_offset(sb_id, offset)
+                });
+            }
+            MediaUiOp::MseSetAppendWindow {
+                node,
+                sb_id,
+                start,
+                end,
+            } => {
+                run_mse_op(hwnd_key, node, sb_id, |mp| {
+                    mp.mse_set_append_window(sb_id, start, end)
+                });
+            }
+            MediaUiOp::MseSetDuration { node, duration } => {
+                run_mse_op(hwnd_key, node, 0, |mp| mp.mse_set_duration(duration));
+            }
+            MediaUiOp::MseEndOfStream { node, err } => {
+                run_mse_op(hwnd_key, node, 0, |mp| mp.mse_end_of_stream(err));
             }
             MediaUiOp::Play(node) => {
                 let _ = with_ui_tab(hwnd_key, |tab| {
@@ -1293,6 +1496,7 @@ fn apply_media_ops(
             MediaUiOp::Remove(node) => {
                 let old = with_ui_tab_mut(hwnd_key, |tab| {
                     tab.media_meta.remove(&node);
+                    tab.pending_mse_events.remove(&node);
                     tab.media_players.remove(&node)
                 })
                 .flatten();
@@ -1303,6 +1507,7 @@ fn apply_media_ops(
             MediaUiOp::ShutdownAll => {
                 let drained: Vec<MediaPlayer> = with_ui_tab_mut(hwnd_key, |tab| {
                     tab.media_meta.clear();
+                    tab.pending_mse_events.clear();
                     tab.media_players.drain().map(|(_, mp)| mp).collect()
                 })
                 .unwrap_or_default();
@@ -1324,6 +1529,7 @@ fn apply_media_ops(
 
 #[allow(dead_code)]
 pub fn poll_ui_media(worker_tx: &mpsc::Sender<WorkerCmd>) -> bool {
+    MSE_WAKE_POSTED.store(false, Ordering::SeqCst);
     let mut updates: Vec<(isize, Vec<MediaUiSnap>)> = Vec::new();
     let _ = UI_TABS.try_with(|m| {
         let Ok(mut map) = m.try_borrow_mut() else {
@@ -1336,16 +1542,24 @@ pub fn poll_ui_media(worker_tx: &mpsc::Sender<WorkerCmd>) -> bool {
             let mut snaps = Vec::with_capacity(tab.media_players.len());
             for (&node, mp) in tab.media_players.iter_mut() {
                 let meta = tab.media_meta.get(&node).copied().unwrap_or_default();
-                if mp.take_mediaitem_set() {
+                let mediaitem_set = mp.take_mediaitem_set();
+                let first_frame_ready = mp.take_first_frame_ready();
+                if mediaitem_set {
                     mp.set_mute(meta.muted);
                     mp.set_volume(meta.volume);
                     mp.set_rate(meta.rate);
-                    if meta.has_video {
-                        if let Some(surface) = tab.gpu_surface.as_ref() {
-                            let _ = mp.attach_dcomp_surface(surface);
-                        }
+                }
+                if (mediaitem_set || first_frame_ready) && meta.has_video {
+                    mp.update_video();
+                    if let Some(surface) = tab.gpu_surface.as_ref() {
+                        let _ = mp.attach_dcomp_surface(surface);
                     }
                 }
+                let mut mse_events = tab
+                    .pending_mse_events
+                    .remove(&node)
+                    .unwrap_or_default();
+                mse_events.extend(mp.mse_pump_and_take_events());
                 let pip_closed = mp.poll_pip_closed();
                 let has_error = mp.has_error();
                 let mut ended = mp.is_ended();
@@ -1375,6 +1589,12 @@ pub fn poll_ui_media(worker_tx: &mpsc::Sender<WorkerCmd>) -> bool {
                     pip_closed,
                     video_width,
                     video_height,
+                    ready_state: mp.ready_state(),
+                    network_state: mp.network_state(),
+                    buffered: mp.buffered_ranges(),
+                    seekable: mp.seekable_ranges(),
+                    time_updated: mp.take_time_update(),
+                    mse_events,
                 });
             }
             if !snaps.is_empty() {
@@ -2194,5 +2414,31 @@ mod tests {
         assert_eq!(get_shared_memory_report(), rows);
         set_shared_memory_report(Vec::new());
         assert!(get_shared_memory_report().is_empty());
+    }
+
+    #[test]
+    fn release_tab_surface_clears_committed_and_is_idempotent() {
+        let hwnd = HWND(0x1234usize as *mut _);
+        let key = hwnd.0 as isize;
+        register_ui_tab(hwnd, 42, 0x00ff_ffff);
+        let empty_fonts: Arc<[Arc<[u8]>]> = Arc::from(Vec::new());
+        let frame = CommittedFrame {
+            display_list: Arc::new(DisplayList::empty(320, 240, 0xffff_ffff)),
+            webfonts: (0, empty_fonts),
+        };
+        with_ui_tab_mut(key, |tab| {
+            tab.committed = Some(frame);
+            tab.last_surface_size = (320, 240);
+        });
+        release_tab_surface(hwnd.0 as usize);
+        let cleared = with_ui_tab(key, |tab| {
+            tab.gpu_surface.is_none()
+                && tab.committed.is_none()
+                && tab.last_surface_size == (0, 0)
+        });
+        assert_eq!(cleared, Some(true));
+        release_tab_surface(hwnd.0 as usize);
+        release_tab_surface(0);
+        remove_ui_tab(key);
     }
 }

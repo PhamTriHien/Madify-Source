@@ -1,7 +1,7 @@
 use crate::gfx::{Image, PbgraImage};
 use crate::web::css::{
-    parse_color, BackgroundImage, BgPos, BgRepeat, BgSize, Color, ComputedStyle, GradientStop,
-    ObjectFit, Overflow, Position, SizeVal, TextDeco, Visibility,
+    parse_color, BackgroundImage, BgPos, BgRepeat, BgSize, Color, ComputedStyle, FilterOp,
+    GradientStop, ObjectFit, Overflow, Position, SizeVal, TextDeco, Visibility,
 };
 use crate::web::display_list::{
     argb_from_rgb, DisplayList, DisplayRecorder, TextAlign, TextFontSpec,
@@ -253,7 +253,7 @@ impl TextMetrics for SmartMetrics<'_> {
         &self,
         text: &str,
         font_px: f32,
-        bold: bool,
+        weight: u16,
         italic: bool,
         mono: bool,
         families: &[String],
@@ -265,7 +265,7 @@ impl TextMetrics for SmartMetrics<'_> {
             return (0.0, font_px * 1.2);
         }
         let fc = self.cached;
-        let weight = if bold { 700 } else { 400 };
+        let weight = weight.clamp(100, 900);
         let spec = build_font_spec(
             &fc.webfonts,
             families,
@@ -789,6 +789,132 @@ fn effective_border_radius(st: &ComputedStyle, w: f32, h: f32) -> f32 {
     }
 }
 
+fn filter_bounds_padding(filters: &[FilterOp]) -> (f32, f32, f32, f32) {
+    let mut pad_l = 0.0f32;
+    let mut pad_t = 0.0f32;
+    let mut pad_r = 0.0f32;
+    let mut pad_b = 0.0f32;
+    for op in filters {
+        match *op {
+            FilterOp::Blur(r) if r.is_finite() && r > 0.0 => {
+                let p = (r * 3.0).ceil();
+                pad_l += p;
+                pad_t += p;
+                pad_r += p;
+                pad_b += p;
+            }
+            FilterOp::DropShadow {
+                dx,
+                dy,
+                blur,
+                color,
+            } if color.a > 0 => {
+                let p = if blur.is_finite() && blur > 0.0 {
+                    (blur * 1.5).ceil()
+                } else {
+                    0.0
+                };
+                let dx = if dx.is_finite() { dx } else { 0.0 };
+                let dy = if dy.is_finite() { dy } else { 0.0 };
+                pad_l += (-dx + p).max(0.0);
+                pad_t += (-dy + p).max(0.0);
+                pad_r += (dx + p).max(0.0);
+                pad_b += (dy + p).max(0.0);
+            }
+            _ => {}
+        }
+    }
+    (pad_l, pad_t, pad_r, pad_b)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_unclipped_desc_bounds(
+    b: &LayoutBox,
+    sx: f32,
+    sy: f32,
+    sticky: f32,
+    parent_tf: Option<Mat2D>,
+    l: &mut f32,
+    t: &mut f32,
+    r: &mut f32,
+    bot: &mut f32,
+    budget: &mut usize,
+) {
+    if *budget == 0 {
+        return;
+    }
+    let child_sx = sx + b.scroll_x;
+    let child_sy = sy + b.scroll_y;
+    for child in &b.children {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        let child_sr = RectF {
+            x: child.rect.x - child_sx,
+            y: child.rect.y - child_sy + sticky,
+            w: child.rect.w,
+            h: child.rect.h,
+        };
+        let child_tf = if !child.style.transform.is_empty() {
+            let local = Mat2D::for_box(child_sr, &child.style);
+            Some(match parent_tf {
+                Some(pm) => pm.mul(local),
+                None => local,
+            })
+        } else {
+            parent_tf
+        };
+        if child_sr.w > 0.0 && child_sr.h > 0.0 {
+            let (bx0, by0, bx1, by1) = if let Some(m) = child_tf {
+                let (x0, y0) = m.apply(child_sr.x, child_sr.y);
+                let (x1, y1) = m.apply(child_sr.x + child_sr.w, child_sr.y);
+                let (x2, y2) = m.apply(child_sr.x, child_sr.y + child_sr.h);
+                let (x3, y3) = m.apply(child_sr.x + child_sr.w, child_sr.y + child_sr.h);
+                let min_x = x0.min(x1).min(x2).min(x3);
+                let min_y = y0.min(y1).min(y2).min(y3);
+                let max_x = x0.max(x1).max(x2).max(x3);
+                let max_y = y0.max(y1).max(y2).max(y3);
+                if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()
+                {
+                    (min_x, min_y, max_x, max_y)
+                } else {
+                    (child_sr.x, child_sr.y, child_sr.x + child_sr.w, child_sr.y + child_sr.h)
+                }
+            } else {
+                (child_sr.x, child_sr.y, child_sr.x + child_sr.w, child_sr.y + child_sr.h)
+            };
+            if bx1 > bx0 && by1 > by0 {
+                if *r <= *l || *bot <= *t {
+                    *l = bx0;
+                    *t = by0;
+                    *r = bx1;
+                    *bot = by1;
+                } else {
+                    *l = l.min(bx0);
+                    *t = t.min(by0);
+                    *r = r.max(bx1);
+                    *bot = bot.max(by1);
+                }
+            }
+        }
+        if !child.style.clips_overflow() {
+            expand_unclipped_desc_bounds(
+                child,
+                child_sx,
+                child_sy,
+                sticky,
+                child_tf,
+                l,
+                t,
+                r,
+                bot,
+                budget,
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_box(
     rec: &mut DisplayRecorder,
@@ -804,7 +930,17 @@ fn paint_box(
     fonts: &FontCache,
     depth: usize,
 ) {
-    if depth > MAX_PAINT_DEPTH || b.style.opacity <= 0.001 {
+    let (folded_filter_opacity, active_filters): (f32, Option<&[FilterOp]>) =
+        match b.style.filters.as_slice() {
+            [] => (1.0, None),
+            [FilterOp::Opacity(a)] => (
+                if a.is_finite() { a.clamp(0.0, 1.0) } else { 1.0 },
+                None,
+            ),
+            ops => (1.0, Some(ops)),
+        };
+    let eff_opacity = b.style.opacity * folded_filter_opacity;
+    if depth > MAX_PAINT_DEPTH || eff_opacity <= 0.001 {
         return;
     }
     let is_fixed = b.style.position == Position::Fixed;
@@ -823,6 +959,7 @@ fn paint_box(
     let can_cull = !b.has_special_desc
         && b.style.transform.is_empty()
         && b.style.box_shadows.is_empty()
+        && active_filters.is_none()
         && !is_fixed
         && b.style.position == Position::Static;
     let can_cull_x = can_cull && (b.children.is_empty() || (depth > 0 && b.style.clips_overflow()));
@@ -833,16 +970,55 @@ fn paint_box(
         return;
     }
 
-    let next_tf_cb = has_transform_cb || !b.style.transform.is_empty();
+    let next_tf_cb = has_transform_cb || !b.style.transform.is_empty() || !b.style.filters.is_empty();
     let mat = (!b.style.transform.is_empty()).then(|| Mat2D::for_box(screen_rect, &b.style));
     let has_tf = mat.is_some();
     if let Some(m) = mat {
         rec.push_transform(m.0);
     }
 
-    let has_opacity = b.style.opacity < 0.999;
+    let filter_bounds = active_filters.map(|ops| {
+        let mut l = screen_rect.x;
+        let mut t = screen_rect.y;
+        let mut r = screen_rect.x + screen_rect.w;
+        let mut bot = screen_rect.y + screen_rect.h;
+        if !b.style.clips_overflow() && !b.children.is_empty() {
+            let mut budget = 256usize;
+            expand_unclipped_desc_bounds(
+                b,
+                eff_sx,
+                eff_sy,
+                next_sticky,
+                None,
+                &mut l,
+                &mut t,
+                &mut r,
+                &mut bot,
+                &mut budget,
+            );
+        }
+        for sh in &b.style.box_shadows {
+            if !sh.inset && sh.color.a > 0 {
+                let pad = (sh.blur.max(0.0) * 1.5).ceil() + sh.spread.max(0.0);
+                l = l.min(screen_rect.x + sh.offset_x - pad);
+                t = t.min(screen_rect.y + sh.offset_y - pad);
+                r = r.max(screen_rect.x + screen_rect.w + sh.offset_x + pad);
+                bot = bot.max(screen_rect.y + screen_rect.h + sh.offset_y + pad);
+            }
+        }
+        let (pad_l, pad_t, pad_r, pad_b) = filter_bounds_padding(ops);
+        l -= pad_l;
+        t -= pad_t;
+        r += pad_r;
+        bot += pad_b;
+        (l, t, (r - l).max(0.0), (bot - t).max(0.0))
+    });
+
+    let has_opacity = eff_opacity < 0.999;
     if has_opacity {
-        let (ox, oy, ow, oh) = if (!b.style.clips_overflow() && b.has_special_desc)
+        let (ox, oy, ow, oh) = if let Some(fb) = filter_bounds {
+            fb
+        } else if (!b.style.clips_overflow() && b.has_special_desc)
             || screen_rect.w <= 0.0
             || screen_rect.h <= 0.0
         {
@@ -863,7 +1039,11 @@ fn paint_box(
             }
             (l, t, (r - l).max(0.0), (bot - t).max(0.0))
         };
-        rec.push_opacity(ox, oy, ow, oh, b.style.opacity);
+        rec.push_opacity(ox, oy, ow, oh, eff_opacity);
+    }
+
+    if let (Some(ops), Some((fx, fy, fw, fh))) = (active_filters, filter_bounds) {
+        rec.push_filter(fx, fy, fw, fh, ops.to_vec());
     }
 
     paint_box_contents(
@@ -882,6 +1062,9 @@ fn paint_box(
         depth,
     );
 
+    if active_filters.is_some() {
+        rec.pop_filter();
+    }
     if has_opacity {
         rec.pop_opacity();
     }
@@ -937,7 +1120,7 @@ fn paint_stacking_path(
         } else {
             (sx, sy, st + sticky_delta_in_port(anc, sp_top), sp_top)
         };
-        let anc_has_tf = !anc.style.transform.is_empty();
+        let anc_has_tf = !anc.style.transform.is_empty() || !anc.style.filters.is_empty();
         if anc.style.clips_overflow() && (!target_is_fixed || tf_cb || anc_has_tf) {
             let sr = RectF {
                 x: anc.rect.x - eff_sx,
@@ -4272,5 +4455,216 @@ mod tests {
             })
             .expect("expected cached DrawImage on second paint");
         assert!(Arc::ptr_eq(&tinted, &tinted2), "tinted mask bitmap should hit bounded cache");
+    }
+
+    #[test]
+    fn phase9_paint_filter_recording_opacity_folding_and_weight_metrics() {
+        fn set_filters_for_node(b: &mut LayoutBox, target: NodeId, filters: Vec<FilterOp>) -> bool {
+            if b.node == target {
+                b.style.filters = filters;
+                return true;
+            }
+            for ch in &mut b.children {
+                if set_filters_for_node(ch, target, filters.clone()) {
+                    return true;
+                }
+            }
+            false
+        }
+
+        let html = r##"<!doctype html>
+        <html>
+        <body style="margin:0;padding:0;background:#ffffff;">
+            <div id="op-only" style="width:60px;height:30px;background:#ef4444;"></div>
+            <div id="filtered" style="width:80px;height:40px;background:#2563eb;"></div>
+        </body>
+        </html>"##;
+        let doc = crate::web::html::parse_html(html);
+        let op_node = doc.get_element_by_id("op-only").expect("op-only node");
+        let filt_node = doc.get_element_by_id("filtered").expect("filtered node");
+        let vw = 240i32;
+        let vh = 160i32;
+        let styles =
+            crate::web::css::compute_styles(&doc, &[], false, vw as f32, vh as f32, None, None);
+        let mut fonts = FontCache::default();
+        let img_sizes = HashMap::new();
+        let (mut root, total_h) = {
+            let metrics = fonts.metrics();
+            let (w400, _) = metrics.measure("MMMMMMMM", 18.0, 400, false, false, &[]);
+            let (w700, _) = metrics.measure("MMMMMMMM", 18.0, 700, false, false, &[]);
+            assert!(w400 > 0.0 && w700 >= w400, "w400={w400}, w700={w700}");
+            crate::web::layout::build_layout(
+                &doc,
+                &styles,
+                vw as f32,
+                vh as f32,
+                1.0,
+                None,
+                &metrics,
+                &img_sizes,
+            )
+        };
+
+        assert!(set_filters_for_node(
+            &mut root,
+            op_node,
+            vec![FilterOp::Opacity(0.5)]
+        ));
+        assert!(set_filters_for_node(
+            &mut root,
+            filt_node,
+            vec![
+                FilterOp::Blur(4.0),
+                FilterOp::DropShadow {
+                    dx: 6.0,
+                    dy: 8.0,
+                    blur: 4.0,
+                    color: Color::BLACK,
+                },
+            ],
+        ));
+
+        let iframes = HashMap::new();
+        let images = HashMap::new();
+        let overlay = PaintOverlay {
+            selection_2d: None,
+            find_matches: &[],
+            find_cur: 0,
+            caret: None,
+            ime_preedit: None,
+            iframes: &iframes,
+        };
+        let dl = record_page_v2(
+            &root,
+            &images,
+            vw,
+            vh,
+            0.0,
+            0.0,
+            vw as f32,
+            total_h,
+            &overlay,
+            None,
+            None,
+            0x00ff_ffff,
+            &mut fonts,
+            None,
+            None,
+        );
+
+        let push_op = dl
+            .cmds
+            .iter()
+            .filter(|c| matches!(c, DisplayCmd::PushOpacity { alpha, .. } if (*alpha - 0.5).abs() < 0.01))
+            .count();
+        let pop_op = dl
+            .cmds
+            .iter()
+            .filter(|c| matches!(c, DisplayCmd::PopOpacity))
+            .count();
+        assert_eq!(push_op, 1, "standalone FilterOp::Opacity must fold into PushOpacity");
+        assert_eq!(pop_op, 1);
+
+        let mut push_filters = Vec::new();
+        let mut pop_filters = 0usize;
+        for cmd in &dl.cmds {
+            match cmd {
+                DisplayCmd::PushFilter { x, y, w, h, filters } => {
+                    push_filters.push((*x, *y, *w, *h, filters.len()));
+                }
+                DisplayCmd::PopFilter => pop_filters += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(push_filters.len(), 1, "only non-opacity filter box should emit PushFilter");
+        assert_eq!(pop_filters, 1, "PushFilter/PopFilter must be balanced");
+        let (fx, fy, fw, fh, n) = push_filters[0];
+        assert_eq!(n, 2);
+        // Blur(4.0) adds 12px on all sides; DropShadow(6, 8, 4) adds 0/0 left/top and 12/14 right/bottom.
+        assert!(fx <= -11.5 && fy <= 18.5, "filter bounds should expand outward: ({fx},{fy})");
+        assert!(fw >= 80.0 + 36.0 - 0.5 && fh >= 40.0 + 38.0 - 0.5, "expanded size=({fw},{fh})");
+
+        let html2 = r##"<!doctype html>
+        <html>
+        <body style="margin:0;padding:0;background:#ffffff;">
+            <div style="height:40px;"></div>
+            <div id="flt-cb" style="position:relative;width:200px;height:80px;filter:blur(2px);">
+                <div id="flt-fixed" style="position:fixed;top:10px;left:15px;width:30px;height:20px;background:#ef4444;"></div>
+            </div>
+            <div id="flt-nf" style="width:80px;height:40px;filter:blur(2px);">
+                <div style="width:150px;height:60px;background:#10b981;"></div>
+            </div>
+            <div id="flt-tf" style="width:80px;height:40px;filter:blur(2px);">
+                <div style="width:30px;height:20px;transform:translate(160px, 50px);background:#f59e0b;"></div>
+            </div>
+        </body>
+        </html>"##;
+        let doc2 = crate::web::html::parse_html(html2);
+        let vw2 = 320i32;
+        let vh2 = 320i32;
+        let styles2 =
+            crate::web::css::compute_styles(&doc2, &[], false, vw2 as f32, vh2 as f32, None, None);
+        let (root2, total_h2) = {
+            let metrics = fonts.metrics();
+            crate::web::layout::build_layout(
+                &doc2,
+                &styles2,
+                vw2 as f32,
+                vh2 as f32,
+                1.0,
+                None,
+                &metrics,
+                &img_sizes,
+            )
+        };
+        let dl2 = record_page_v2(
+            &root2,
+            &images,
+            vw2,
+            vh2,
+            0.0,
+            20.0,
+            vw2 as f32,
+            total_h2,
+            &overlay,
+            None,
+            None,
+            0x00ff_ffff,
+            &mut fonts,
+            None,
+            None,
+        );
+        let fixed_rect = dl2
+            .cmds
+            .iter()
+            .find_map(|c| match c {
+                DisplayCmd::FillRect { x, y, color: 0xFFEF_4444, .. } => Some((*x, *y)),
+                _ => None,
+            })
+            .expect("expected FillRect for fixed child inside filtered CB");
+        assert!(
+            (fixed_rect.0 - 15.0).abs() < 0.5 && (fixed_rect.1 - 30.0).abs() < 0.5,
+            "fixed child inside filtered CB must scroll with CB at (15,30), got {:?}",
+            fixed_rect
+        );
+        let pf2: Vec<(f32, f32, f32, f32)> = dl2
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                DisplayCmd::PushFilter { x, y, w, h, .. } => Some((*x, *y, *w, *h)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pf2.len(), 3, "expected 3 PushFilter boxes, got {:?}", pf2);
+        assert!(
+            pf2[1].2 >= 150.0 + 12.0 - 0.5 && pf2[1].3 >= 60.0 + 12.0 - 0.5,
+            "unclipped normal-flow child must expand filter bounds, got {:?}",
+            pf2[1]
+        );
+        assert!(
+            pf2[2].2 >= 190.0 + 12.0 - 0.5 && pf2[2].3 >= 70.0 + 12.0 - 0.5,
+            "translated child must expand filter bounds, got {:?}",
+            pf2[2]
+        );
     }
 }

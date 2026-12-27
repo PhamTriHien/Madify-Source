@@ -65,9 +65,18 @@ pub enum Op {
     JumpIfFalseKeep(i32),
     JumpIfTrueKeep(i32),
     JumpIfNotNullishKeep(i32),
+    JumpIfNullishUndef(i32),
     LoopCheck,
     NewObject,
     NewArray(u16),
+    ArrayPush,
+    ArrayPushSpread,
+    ArraySlice(u16),
+    CopyDataProps,
+    ObjectRest(u16),
+    IterToArray,
+    ForInKeys,
+    NewRegExp(u16, u16),
     GetPropIC(u32, u16),
     SetPropIC(u32, u16),
     GetPropOptIC(u32, u16),
@@ -79,6 +88,11 @@ pub enum Op {
     Call(u16),
     CallMethodIC(u32, u16, u16),
     CallWithThis(u16),
+    CallApply,
+    CallMethodApply(u32, u16),
+    CallWithThisApply,
+    Construct(u16),
+    ConstructApply,
     Return,
     TryPush(u32),
     TryPop,
@@ -89,6 +103,7 @@ pub enum Op {
 pub struct BytecodeChunk {
     pub name: AtomId,
     pub arity: u16,
+    pub rest_slot: Option<u16>,
     pub local_count: u16,
     pub is_arrow: bool,
     pub is_strict: bool,
@@ -106,6 +121,7 @@ impl BytecodeChunk {
         Self {
             name,
             arity,
+            rest_slot: None,
             local_count: arity,
             is_arrow,
             is_strict: false,
@@ -184,7 +200,8 @@ impl BytecodeChunk {
             | Op::JumpIfTrue(off)
             | Op::JumpIfFalseKeep(off)
             | Op::JumpIfTrueKeep(off)
-            | Op::JumpIfNotNullishKeep(off) => {
+            | Op::JumpIfNotNullishKeep(off)
+            | Op::JumpIfNullishUndef(off) => {
                 *off = rel;
                 Some(())
             }

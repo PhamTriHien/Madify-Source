@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
 use std::ptr;
@@ -931,6 +931,30 @@ impl PartitionedHttpCacheDb {
 }
 
 #[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdbStoreMeta {
+    pub key_path_json: Option<String>,
+    pub auto_inc: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdbIndexMeta {
+    pub index_name: String,
+    pub key_path_json: String,
+    pub unique: bool,
+    pub multi_entry: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdbIndexEntry {
+    pub index_key_json: String,
+    pub primary_key_json: String,
+    pub val_json: String,
+}
+
+#[allow(dead_code)]
 pub struct IndexedDbStore {
     db: Mutex<SqliteDb>,
 }
@@ -961,9 +985,72 @@ impl IndexedDbStore {
                 key_json TEXT NOT NULL, \
                 val_json TEXT NOT NULL, \
                 PRIMARY KEY (origin, db_name, store_name, key_json)\
-            );",
+            );\
+            CREATE TABLE IF NOT EXISTS idb_indexes (\
+                origin TEXT NOT NULL, \
+                db_name TEXT NOT NULL, \
+                store_name TEXT NOT NULL, \
+                index_name TEXT NOT NULL, \
+                key_path_json TEXT NOT NULL, \
+                unique_flag INTEGER NOT NULL DEFAULT 0, \
+                multi_entry INTEGER NOT NULL DEFAULT 0, \
+                PRIMARY KEY (origin, db_name, store_name, index_name)\
+            );\
+            CREATE TABLE IF NOT EXISTS idb_index_entries (\
+                origin TEXT NOT NULL, \
+                db_name TEXT NOT NULL, \
+                store_name TEXT NOT NULL, \
+                index_name TEXT NOT NULL, \
+                index_key_json TEXT NOT NULL, \
+                primary_key_json TEXT NOT NULL, \
+                PRIMARY KEY (origin, db_name, store_name, index_name, index_key_json, primary_key_json)\
+            );\
+            CREATE INDEX IF NOT EXISTS idx_idb_entries_pk \
+                ON idb_index_entries (origin, db_name, store_name, primary_key_json);",
         )?;
         Ok(Self { db: Mutex::new(db) })
+    }
+
+    fn next_auto_inc_for_explicit_key(explicit: &str) -> Option<i64> {
+        let trimmed = explicit.trim();
+        if let Ok(num) = trimmed.parse::<i64>() {
+            return (num >= 1).then(|| num.saturating_add(1));
+        }
+        if let Ok(num) = trimmed.parse::<f64>() {
+            if num.is_finite() && num >= 1.0 {
+                const MAX_IDB_KEY_GEN: f64 = 9_007_199_254_740_992.0;
+                let floored = num.min(MAX_IDB_KEY_GEN).floor() as i64;
+                return Some(floored.saturating_add(1));
+            }
+        }
+        None
+    }
+
+    fn load_indexes_tx(
+        db: &SqliteDb,
+        origin: &str,
+        db_name: &str,
+        store_name: &str,
+    ) -> Result<Vec<IdbIndexMeta>, String> {
+        let mut stmt = db.prepare(
+            "SELECT index_name, key_path_json, unique_flag, multi_entry \
+             FROM idb_indexes \
+             WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3 \
+             ORDER BY index_name ASC",
+        )?;
+        stmt.bind_text(1, origin)?;
+        stmt.bind_text(2, db_name)?;
+        stmt.bind_text(3, store_name)?;
+        let mut out = Vec::new();
+        while stmt.step()? {
+            out.push(IdbIndexMeta {
+                index_name: stmt.col_text(0),
+                key_path_json: stmt.col_text(1),
+                unique: stmt.col_i64(2) != 0,
+                multi_entry: stmt.col_i64(3) != 0,
+            });
+        }
+        Ok(out)
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -1006,6 +1093,8 @@ impl IndexedDbStore {
         let db = lock_db(&self.db)?;
         db.with_tx(|tx| {
             for sql in [
+                "DELETE FROM idb_index_entries WHERE origin = ?1 AND db_name = ?2",
+                "DELETE FROM idb_indexes WHERE origin = ?1 AND db_name = ?2",
                 "DELETE FROM idb_records WHERE origin = ?1 AND db_name = ?2",
                 "DELETE FROM idb_stores WHERE origin = ?1 AND db_name = ?2",
                 "DELETE FROM idb_meta WHERE origin = ?1 AND db_name = ?2",
@@ -1032,6 +1121,30 @@ impl IndexedDbStore {
             out.push(stmt.col_text(0));
         }
         Ok(out)
+    }
+
+    pub fn get_store_meta(
+        &self,
+        origin: &str,
+        db_name: &str,
+        store_name: &str,
+    ) -> Result<Option<IdbStoreMeta>, String> {
+        let db = lock_db(&self.db)?;
+        let mut stmt = db.prepare(
+            "SELECT key_path, auto_inc FROM idb_stores \
+             WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3",
+        )?;
+        stmt.bind_text(1, origin)?;
+        stmt.bind_text(2, db_name)?;
+        stmt.bind_text(3, store_name)?;
+        if stmt.step()? {
+            Ok(Some(IdbStoreMeta {
+                key_path_json: stmt.col_opt_text(0),
+                auto_inc: stmt.col_i64(1) != 0,
+            }))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn create_store(
@@ -1068,6 +1181,8 @@ impl IndexedDbStore {
         let db = lock_db(&self.db)?;
         db.with_tx(|tx| {
             for sql in [
+                "DELETE FROM idb_index_entries WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3",
+                "DELETE FROM idb_indexes WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3",
                 "DELETE FROM idb_records WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3",
                 "DELETE FROM idb_stores WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3",
             ] {
@@ -1078,6 +1193,162 @@ impl IndexedDbStore {
                 stmt.step()?;
             }
             Ok(())
+        })
+    }
+
+    pub fn list_indexes(
+        &self,
+        origin: &str,
+        db_name: &str,
+        store_name: &str,
+    ) -> Result<Vec<IdbIndexMeta>, String> {
+        let db = lock_db(&self.db)?;
+        Self::load_indexes_tx(&db, origin, db_name, store_name)
+    }
+
+    pub fn get_index(
+        &self,
+        origin: &str,
+        db_name: &str,
+        store_name: &str,
+        index_name: &str,
+    ) -> Result<Option<IdbIndexMeta>, String> {
+        let db = lock_db(&self.db)?;
+        let mut stmt = db.prepare(
+            "SELECT index_name, key_path_json, unique_flag, multi_entry \
+             FROM idb_indexes \
+             WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3 AND index_name = ?4",
+        )?;
+        stmt.bind_text(1, origin)?;
+        stmt.bind_text(2, db_name)?;
+        stmt.bind_text(3, store_name)?;
+        stmt.bind_text(4, index_name)?;
+        if stmt.step()? {
+            Ok(Some(IdbIndexMeta {
+                index_name: stmt.col_text(0),
+                key_path_json: stmt.col_text(1),
+                unique: stmt.col_i64(2) != 0,
+                multi_entry: stmt.col_i64(3) != 0,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn create_index(
+        &self,
+        origin: &str,
+        db_name: &str,
+        store_name: &str,
+        index_name: &str,
+        key_path_json: &str,
+        unique: bool,
+        multi_entry: bool,
+        initial_entries: &[(String, String)],
+    ) -> Result<(), String> {
+        let db = lock_db(&self.db)?;
+        db.with_tx(|tx| {
+            {
+                let mut exists = tx.prepare(
+                    "SELECT 1 FROM idb_indexes \
+                     WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3 AND index_name = ?4 \
+                     LIMIT 1",
+                )?;
+                exists.bind_text(1, origin)?;
+                exists.bind_text(2, db_name)?;
+                exists.bind_text(3, store_name)?;
+                exists.bind_text(4, index_name)?;
+                if exists.step()? {
+                    return Err("ConstraintError: Index already exists".to_string());
+                }
+            }
+
+            if unique {
+                let mut seen_keys: HashMap<&str, &str> = HashMap::new();
+                for (index_key_json, primary_key_json) in initial_entries {
+                    if let Some(&prev_pk) = seen_keys.get(index_key_json.as_str()) {
+                        if !multi_entry || prev_pk != primary_key_json.as_str() {
+                            return Err(
+                                "ConstraintError: Unique index constraint violated".to_string(),
+                            );
+                        }
+                    } else {
+                        seen_keys.insert(index_key_json.as_str(), primary_key_json.as_str());
+                    }
+                }
+            }
+
+            {
+                let mut ins_meta = tx.prepare(
+                    "INSERT INTO idb_indexes \
+                        (origin, db_name, store_name, index_name, key_path_json, unique_flag, multi_entry) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )?;
+                ins_meta.bind_text(1, origin)?;
+                ins_meta.bind_text(2, db_name)?;
+                ins_meta.bind_text(3, store_name)?;
+                ins_meta.bind_text(4, index_name)?;
+                ins_meta.bind_text(5, key_path_json)?;
+                ins_meta.bind_i64(6, i64::from(unique))?;
+                ins_meta.bind_i64(7, i64::from(multi_entry))?;
+                ins_meta.step()?;
+            }
+
+            if !initial_entries.is_empty() {
+                let mut ins_entry = tx.prepare(
+                    "INSERT OR IGNORE INTO idb_index_entries \
+                        (origin, db_name, store_name, index_name, index_key_json, primary_key_json) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                for (index_key_json, primary_key_json) in initial_entries {
+                    ins_entry.bind_text(1, origin)?;
+                    ins_entry.bind_text(2, db_name)?;
+                    ins_entry.bind_text(3, store_name)?;
+                    ins_entry.bind_text(4, index_name)?;
+                    ins_entry.bind_text(5, index_key_json)?;
+                    ins_entry.bind_text(6, primary_key_json)?;
+                    ins_entry.step()?;
+                    ins_entry.reset()?;
+                }
+            }
+
+            Ok(())
+        })
+    }
+
+    pub fn delete_index(
+        &self,
+        origin: &str,
+        db_name: &str,
+        store_name: &str,
+        index_name: &str,
+    ) -> Result<bool, String> {
+        let db = lock_db(&self.db)?;
+        db.with_tx(|tx| {
+            {
+                let mut del_entries = tx.prepare(
+                    "DELETE FROM idb_index_entries \
+                     WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3 AND index_name = ?4",
+                )?;
+                del_entries.bind_text(1, origin)?;
+                del_entries.bind_text(2, db_name)?;
+                del_entries.bind_text(3, store_name)?;
+                del_entries.bind_text(4, index_name)?;
+                del_entries.step()?;
+            }
+            let removed_meta = {
+                let mut del_meta = tx.prepare(
+                    "DELETE FROM idb_indexes \
+                     WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3 AND index_name = ?4",
+                )?;
+                del_meta.bind_text(1, origin)?;
+                del_meta.bind_text(2, db_name)?;
+                del_meta.bind_text(3, store_name)?;
+                del_meta.bind_text(4, index_name)?;
+                del_meta.step()?;
+                tx.changes()
+            };
+            Ok(removed_meta > 0)
         })
     }
 
@@ -1170,6 +1441,200 @@ impl IndexedDbStore {
         })
     }
 
+    pub fn put_with_indexes<F>(
+        &self,
+        origin: &str,
+        db_name: &str,
+        store_name: &str,
+        key_json: Option<&str>,
+        val_json: &str,
+        is_add: bool,
+        index_entries_fn: F,
+    ) -> Result<String, String>
+    where
+        F: FnOnce(&str, &str, &[IdbIndexMeta]) -> Result<(String, Vec<(String, Vec<String>)>), String>,
+    {
+        let db = lock_db(&self.db)?;
+        db.with_tx(|tx| {
+            let (auto_inc, cur_next_id) = {
+                let mut sel = tx.prepare(
+                    "SELECT auto_inc, next_id FROM idb_stores \
+                     WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3",
+                )?;
+                sel.bind_text(1, origin)?;
+                sel.bind_text(2, db_name)?;
+                sel.bind_text(3, store_name)?;
+                if sel.step()? {
+                    (sel.col_i64(0) != 0, sel.col_i64(1).max(1))
+                } else {
+                    return Err("NotFoundError: Object store not found".to_string());
+                }
+            };
+
+            let resolved_key = match key_json {
+                Some(explicit) => {
+                    if auto_inc {
+                        if let Some(next) = Self::next_auto_inc_for_explicit_key(explicit) {
+                            if next > cur_next_id {
+                                let mut upd = tx.prepare(
+                                    "UPDATE idb_stores SET next_id = MAX(next_id, ?1) \
+                                     WHERE origin = ?2 AND db_name = ?3 AND store_name = ?4 \
+                                       AND auto_inc != 0",
+                                )?;
+                                upd.bind_i64(1, next)?;
+                                upd.bind_text(2, origin)?;
+                                upd.bind_text(3, db_name)?;
+                                upd.bind_text(4, store_name)?;
+                                upd.step()?;
+                            }
+                        }
+                    }
+                    explicit.to_string()
+                }
+                None => {
+                    if !auto_inc {
+                        return Err(
+                            "DataError: Key is required when autoIncrement is false".to_string(),
+                        );
+                    }
+                    let mut upd = tx.prepare(
+                        "UPDATE idb_stores SET next_id = ?1 \
+                         WHERE origin = ?2 AND db_name = ?3 AND store_name = ?4",
+                    )?;
+                    upd.bind_i64(1, cur_next_id.saturating_add(1))?;
+                    upd.bind_text(2, origin)?;
+                    upd.bind_text(3, db_name)?;
+                    upd.bind_text(4, store_name)?;
+                    upd.step()?;
+                    cur_next_id.to_string()
+                }
+            };
+
+            if is_add {
+                let mut exists = tx.prepare(
+                    "SELECT 1 FROM idb_records \
+                     WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3 AND key_json = ?4 \
+                     LIMIT 1",
+                )?;
+                exists.bind_text(1, origin)?;
+                exists.bind_text(2, db_name)?;
+                exists.bind_text(3, store_name)?;
+                exists.bind_text(4, &resolved_key)?;
+                if exists.step()? {
+                    return Err("ConstraintError: Key already exists".to_string());
+                }
+            }
+
+            let indexes = Self::load_indexes_tx(tx, origin, db_name, store_name)?;
+            let (final_val_json, per_index_keys) =
+                index_entries_fn(&resolved_key, val_json, &indexes)?;
+
+            {
+                let mut del_old = tx.prepare(
+                    "DELETE FROM idb_index_entries \
+                     WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3 \
+                       AND primary_key_json = ?4",
+                )?;
+                del_old.bind_text(1, origin)?;
+                del_old.bind_text(2, db_name)?;
+                del_old.bind_text(3, store_name)?;
+                del_old.bind_text(4, &resolved_key)?;
+                del_old.step()?;
+            }
+
+            {
+                let index_by_name: HashMap<&str, &IdbIndexMeta> = indexes
+                    .iter()
+                    .map(|meta| (meta.index_name.as_str(), meta))
+                    .collect();
+                let mut check_unique = if indexes.iter().any(|meta| meta.unique) {
+                    Some(tx.prepare(
+                        "SELECT 1 FROM idb_index_entries \
+                         WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3 \
+                           AND index_name = ?4 AND index_key_json = ?5 AND primary_key_json != ?6 \
+                         LIMIT 1",
+                    )?)
+                } else {
+                    None
+                };
+                let mut seen_unique: HashMap<&str, HashSet<&str>> = HashMap::new();
+                for (index_name, keys) in &per_index_keys {
+                    let meta = index_by_name
+                        .get(index_name.as_str())
+                        .copied()
+                        .ok_or_else(|| "NotFoundError: Index not found".to_string())?;
+                    if !meta.unique {
+                        continue;
+                    }
+                    let seen = seen_unique.entry(index_name.as_str()).or_default();
+                    if let Some(stmt) = check_unique.as_mut() {
+                        for index_key_json in keys {
+                            if !seen.insert(index_key_json.as_str()) {
+                                if !meta.multi_entry {
+                                    return Err(
+                                        "ConstraintError: Unique index constraint violated"
+                                            .to_string(),
+                                    );
+                                }
+                                continue;
+                            }
+                            stmt.bind_text(1, origin)?;
+                            stmt.bind_text(2, db_name)?;
+                            stmt.bind_text(3, store_name)?;
+                            stmt.bind_text(4, index_name)?;
+                            stmt.bind_text(5, index_key_json)?;
+                            stmt.bind_text(6, &resolved_key)?;
+                            let conflict = stmt.step()?;
+                            stmt.reset()?;
+                            if conflict {
+                                return Err(
+                                    "ConstraintError: Unique index constraint violated".to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            {
+                let mut upsert = tx.prepare(
+                    "INSERT INTO idb_records (origin, db_name, store_name, key_json, val_json) \
+                     VALUES (?1, ?2, ?3, ?4, ?5) \
+                     ON CONFLICT(origin, db_name, store_name, key_json) DO UPDATE SET \
+                        val_json = excluded.val_json",
+                )?;
+                upsert.bind_text(1, origin)?;
+                upsert.bind_text(2, db_name)?;
+                upsert.bind_text(3, store_name)?;
+                upsert.bind_text(4, &resolved_key)?;
+                upsert.bind_text(5, &final_val_json)?;
+                upsert.step()?;
+            }
+
+            if per_index_keys.iter().any(|(_, keys)| !keys.is_empty()) {
+                let mut ins = tx.prepare(
+                    "INSERT OR IGNORE INTO idb_index_entries \
+                        (origin, db_name, store_name, index_name, index_key_json, primary_key_json) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                for (index_name, keys) in &per_index_keys {
+                    for index_key_json in keys {
+                        ins.bind_text(1, origin)?;
+                        ins.bind_text(2, db_name)?;
+                        ins.bind_text(3, store_name)?;
+                        ins.bind_text(4, index_name)?;
+                        ins.bind_text(5, index_key_json)?;
+                        ins.bind_text(6, &resolved_key)?;
+                        ins.step()?;
+                        ins.reset()?;
+                    }
+                }
+            }
+
+            Ok(resolved_key)
+        })
+    }
+
     pub fn get(
         &self,
         origin: &str,
@@ -1201,28 +1666,114 @@ impl IndexedDbStore {
         key_json: &str,
     ) -> Result<(), String> {
         let db = lock_db(&self.db)?;
-        let mut stmt = db.prepare(
-            "DELETE FROM idb_records \
-             WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3 AND key_json = ?4",
-        )?;
-        stmt.bind_text(1, origin)?;
-        stmt.bind_text(2, db_name)?;
-        stmt.bind_text(3, store_name)?;
-        stmt.bind_text(4, key_json)?;
-        stmt.step()?;
-        Ok(())
+        db.with_tx(|tx| {
+            for sql in [
+                "DELETE FROM idb_index_entries \
+                 WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3 AND primary_key_json = ?4",
+                "DELETE FROM idb_records \
+                 WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3 AND key_json = ?4",
+            ] {
+                let mut stmt = tx.prepare(sql)?;
+                stmt.bind_text(1, origin)?;
+                stmt.bind_text(2, db_name)?;
+                stmt.bind_text(3, store_name)?;
+                stmt.bind_text(4, key_json)?;
+                stmt.step()?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn delete_keys(
+        &self,
+        origin: &str,
+        db_name: &str,
+        store_name: &str,
+        primary_keys: &[String],
+    ) -> Result<(), String> {
+        if primary_keys.is_empty() {
+            return Ok(());
+        }
+        let db = lock_db(&self.db)?;
+        db.with_tx(|tx| {
+            let mut del_entries = tx.prepare(
+                "DELETE FROM idb_index_entries \
+                 WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3 AND primary_key_json = ?4",
+            )?;
+            let mut del_records = tx.prepare(
+                "DELETE FROM idb_records \
+                 WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3 AND key_json = ?4",
+            )?;
+            for pk in primary_keys {
+                del_entries.bind_text(1, origin)?;
+                del_entries.bind_text(2, db_name)?;
+                del_entries.bind_text(3, store_name)?;
+                del_entries.bind_text(4, pk)?;
+                del_entries.step()?;
+                del_entries.reset()?;
+
+                del_records.bind_text(1, origin)?;
+                del_records.bind_text(2, db_name)?;
+                del_records.bind_text(3, store_name)?;
+                del_records.bind_text(4, pk)?;
+                del_records.step()?;
+                del_records.reset()?;
+            }
+            Ok(())
+        })
     }
 
     pub fn clear(&self, origin: &str, db_name: &str, store_name: &str) -> Result<(), String> {
         let db = lock_db(&self.db)?;
+        db.with_tx(|tx| {
+            for sql in [
+                "DELETE FROM idb_index_entries \
+                 WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3",
+                "DELETE FROM idb_records \
+                 WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3",
+            ] {
+                let mut stmt = tx.prepare(sql)?;
+                stmt.bind_text(1, origin)?;
+                stmt.bind_text(2, db_name)?;
+                stmt.bind_text(3, store_name)?;
+                stmt.step()?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn get_index_entries(
+        &self,
+        origin: &str,
+        db_name: &str,
+        store_name: &str,
+        index_name: &str,
+    ) -> Result<Vec<IdbIndexEntry>, String> {
+        let db = lock_db(&self.db)?;
         let mut stmt = db.prepare(
-            "DELETE FROM idb_records WHERE origin = ?1 AND db_name = ?2 AND store_name = ?3",
+            "SELECT e.index_key_json, e.primary_key_json, r.val_json \
+             FROM idb_index_entries e \
+             INNER JOIN idb_records r \
+                ON r.origin = e.origin \
+               AND r.db_name = e.db_name \
+               AND r.store_name = e.store_name \
+               AND r.key_json = e.primary_key_json \
+             WHERE e.origin = ?1 AND e.db_name = ?2 AND e.store_name = ?3 AND e.index_name = ?4 \
+             ORDER BY e.index_key_json ASC, e.primary_key_json ASC",
         )?;
         stmt.bind_text(1, origin)?;
         stmt.bind_text(2, db_name)?;
         stmt.bind_text(3, store_name)?;
-        stmt.step()?;
-        Ok(())
+        stmt.bind_text(4, index_name)?;
+        let mut out = Vec::new();
+        while stmt.step()? {
+            out.push(IdbIndexEntry {
+                index_key_json: stmt.col_text(0),
+                primary_key_json: stmt.col_text(1),
+                val_json: stmt.col_text(2),
+            });
+        }
+        Ok(out)
     }
 
     pub fn get_all(
@@ -1923,6 +2474,659 @@ mod tests {
             let mem_cs = CacheStorageDb::open_in_memory().expect("in-memory cache_storage");
             mem_cs.ensure_cache(origin, "ephemeral").expect("ensure mem");
             assert!(mem_cs.has_cache(origin, "ephemeral").expect("has mem"));
+        }
+    }
+
+    #[test]
+    fn phase9_idb_secondary_indexes_unique_rollback_multi_entry_and_cascade_delete() {
+        assert!(is_available(), "winsqlite3.dll must be available on Windows");
+        let tmp = TempDir::new("madify_phase9_idb_indexes");
+        let idb_path = tmp.path.join("indexeddb_phase9.db");
+        let origin = "https://app.example";
+        let other_origin = "https://other.example";
+        let db_name = "main_db";
+
+        {
+            let idb = IndexedDbStore::open(&idb_path).expect("open idb");
+            idb.set_db_version(origin, db_name, 1).expect("set ver");
+            assert_eq!(
+                idb.get_store_meta(origin, db_name, "users")
+                    .expect("missing store meta"),
+                None
+            );
+
+            idb.create_store(origin, db_name, "users", Some("\"id\""), true)
+                .expect("create users");
+            idb.create_store(
+                origin,
+                db_name,
+                "composite",
+                Some(r#"["tenant","id"]"#),
+                false,
+            )
+            .expect("create composite");
+            idb.create_store(origin, db_name, "kv", None, false)
+                .expect("create kv");
+            idb.create_store(other_origin, db_name, "users", Some("\"id\""), true)
+                .expect("create other origin users");
+
+            assert_eq!(
+                idb.get_store_meta(origin, db_name, "users")
+                    .expect("users meta"),
+                Some(IdbStoreMeta {
+                    key_path_json: Some("\"id\"".to_string()),
+                    auto_inc: true,
+                })
+            );
+            assert_eq!(
+                idb.get_store_meta(origin, db_name, "composite")
+                    .expect("composite meta"),
+                Some(IdbStoreMeta {
+                    key_path_json: Some(r#"["tenant","id"]"#.to_string()),
+                    auto_inc: false,
+                })
+            );
+            assert_eq!(
+                idb.get_store_meta(origin, db_name, "kv").expect("kv meta"),
+                Some(IdbStoreMeta {
+                    key_path_json: None,
+                    auto_inc: false,
+                })
+            );
+
+            // Seed a pre-existing record so create_index backfills initial_entries atomically.
+            let seed_key = idb
+                .put(
+                    origin,
+                    db_name,
+                    "users",
+                    None,
+                    r#"{"id":1,"email":"alice@example.com","tags":["rust","web"]}"#,
+                )
+                .expect("seed user 1");
+            assert_eq!(seed_key, "1");
+
+            // Reject unique create_index with duplicate index_key_json and verify rollback.
+            let dup_init_err = idb
+                .create_index(
+                    origin,
+                    db_name,
+                    "users",
+                    "by_email",
+                    "\"email\"",
+                    true,
+                    false,
+                    &[
+                        ("\"dup@example.com\"".to_string(), "1".to_string()),
+                        ("\"dup@example.com\"".to_string(), "2".to_string()),
+                    ],
+                )
+                .expect_err("duplicate unique initial entries must fail");
+            assert_eq!(
+                dup_init_err,
+                "ConstraintError: Unique index constraint violated"
+            );
+            assert_eq!(
+                idb.get_index(origin, db_name, "users", "by_email")
+                    .expect("get rolled-back index"),
+                None
+            );
+
+            // Create indexes out of order and verify ASC ordering and initial deduplication.
+            idb.create_index(
+                origin,
+                db_name,
+                "users",
+                "by_tags",
+                "\"tags\"",
+                false,
+                true,
+                &[
+                    ("\"rust\"".to_string(), "1".to_string()),
+                    ("\"web\"".to_string(), "1".to_string()),
+                    ("\"rust\"".to_string(), "1".to_string()),
+                ],
+            )
+            .expect("create by_tags");
+            idb.create_index(
+                origin,
+                db_name,
+                "users",
+                "by_email",
+                "\"email\"",
+                true,
+                false,
+                &[("\"alice@example.com\"".to_string(), "1".to_string())],
+            )
+            .expect("create by_email");
+            idb.create_index(
+                origin,
+                db_name,
+                "users",
+                "by_handle",
+                "\"handles\"",
+                true,
+                true,
+                &[
+                    ("\"alice_h\"".to_string(), "1".to_string()),
+                    ("\"alice_h\"".to_string(), "1".to_string()),
+                ],
+            )
+            .expect("create unique multiEntry by_handle");
+            idb.create_index(
+                origin,
+                db_name,
+                "users",
+                "by_compound",
+                r#"["role","email"]"#,
+                false,
+                false,
+                &[],
+            )
+            .expect("create by_compound");
+            idb.create_index(
+                other_origin,
+                db_name,
+                "users",
+                "by_email",
+                "\"email\"",
+                true,
+                false,
+                &[],
+            )
+            .expect("create other origin by_email");
+
+            let dup_name_err = idb
+                .create_index(
+                    origin,
+                    db_name,
+                    "users",
+                    "by_email",
+                    "\"email\"",
+                    true,
+                    false,
+                    &[],
+                )
+                .expect_err("duplicate index_name must fail");
+            assert_eq!(dup_name_err, "ConstraintError: Index already exists");
+
+            assert_eq!(
+                idb.list_indexes(origin, db_name, "users")
+                    .expect("list indexes"),
+                vec![
+                    IdbIndexMeta {
+                        index_name: "by_compound".to_string(),
+                        key_path_json: r#"["role","email"]"#.to_string(),
+                        unique: false,
+                        multi_entry: false,
+                    },
+                    IdbIndexMeta {
+                        index_name: "by_email".to_string(),
+                        key_path_json: "\"email\"".to_string(),
+                        unique: true,
+                        multi_entry: false,
+                    },
+                    IdbIndexMeta {
+                        index_name: "by_handle".to_string(),
+                        key_path_json: "\"handles\"".to_string(),
+                        unique: true,
+                        multi_entry: true,
+                    },
+                    IdbIndexMeta {
+                        index_name: "by_tags".to_string(),
+                        key_path_json: "\"tags\"".to_string(),
+                        unique: false,
+                        multi_entry: true,
+                    },
+                ]
+            );
+            assert_eq!(
+                idb.get_index_entries(origin, db_name, "users", "by_tags")
+                    .expect("initial by_tags"),
+                vec![
+                    IdbIndexEntry {
+                        index_key_json: "\"rust\"".to_string(),
+                        primary_key_json: "1".to_string(),
+                        val_json:
+                            r#"{"id":1,"email":"alice@example.com","tags":["rust","web"]}"#
+                                .to_string(),
+                    },
+                    IdbIndexEntry {
+                        index_key_json: "\"web\"".to_string(),
+                        primary_key_json: "1".to_string(),
+                        val_json:
+                            r#"{"id":1,"email":"alice@example.com","tags":["rust","web"]}"#
+                                .to_string(),
+                    },
+                ]
+            );
+
+            // Missing store and missing key on non-autoInc store must error.
+            assert!(idb
+                .put_with_indexes(origin, db_name, "missing", Some("1"), "{}", false, |_, v, _| {
+                    Ok((v.to_string(), Vec::new()))
+                })
+                .is_err());
+            assert!(idb
+                .put_with_indexes(origin, db_name, "kv", None, "{}", false, |_, v, _| {
+                    Ok((v.to_string(), Vec::new()))
+                })
+                .is_err());
+
+            // is_add rejects existing primary key without mutating records or indexes.
+            let add_dup = idb
+                .put_with_indexes(
+                    origin,
+                    db_name,
+                    "users",
+                    Some("1"),
+                    r#"{"id":1,"email":"other@example.com"}"#,
+                    true,
+                    |_, v, _| {
+                        Ok((
+                            v.to_string(),
+                            vec![("by_email".to_string(), vec!["\"other@example.com\"".to_string()])],
+                        ))
+                    },
+                )
+                .expect_err("add existing primary key must fail");
+            assert_eq!(add_dup, "ConstraintError: Key already exists");
+
+            // Auto-increment put_with_indexes with unique collision rolls back next_id, record, and sibling indexes.
+            let unique_fail = idb
+                .put_with_indexes(
+                    origin,
+                    db_name,
+                    "users",
+                    None,
+                    r#"{"email":"alice@example.com","tags":["rolled_back"]}"#,
+                    true,
+                    |rk, _v, indexes| {
+                        assert_eq!(rk, "2");
+                        assert_eq!(indexes.len(), 4);
+                        Ok((
+                            format!(r#"{{"id":{rk},"email":"alice@example.com"}}"#),
+                            vec![
+                                ("by_tags".to_string(), vec!["\"rolled_back\"".to_string()]),
+                                (
+                                    "by_email".to_string(),
+                                    vec!["\"alice@example.com\"".to_string()],
+                                ),
+                            ],
+                        ))
+                    },
+                )
+                .expect_err("colliding unique email must roll back");
+            assert_eq!(
+                unique_fail,
+                "ConstraintError: Unique index constraint violated"
+            );
+            assert!(idb.get(origin, db_name, "users", "2").expect("get 2").is_none());
+            assert_eq!(
+                idb.get_index_entries(origin, db_name, "users", "by_tags")
+                    .expect("by_tags after rollback")
+                    .len(),
+                2
+            );
+
+            // Next auto-increment insert gets id 2 because failed tx rolled back next_id.
+            let k2 = idb
+                .put_with_indexes(
+                    origin,
+                    db_name,
+                    "users",
+                    None,
+                    r#"{"email":"bob@example.com","tags":["rust","sql","rust"]}"#,
+                    true,
+                    |rk, _v, _| {
+                        Ok((
+                            format!(
+                                r#"{{"id":{rk},"email":"bob@example.com","tags":["rust","sql","rust"]}}"#
+                            ),
+                            vec![
+                                (
+                                    "by_email".to_string(),
+                                    vec!["\"bob@example.com\"".to_string()],
+                                ),
+                                (
+                                    "by_handle".to_string(),
+                                    vec!["\"bob_h\"".to_string(), "\"bob_h\"".to_string()],
+                                ),
+                                (
+                                    "by_tags".to_string(),
+                                    vec![
+                                        "\"rust\"".to_string(),
+                                        "\"sql\"".to_string(),
+                                        "\"rust\"".to_string(),
+                                    ],
+                                ),
+                            ],
+                        ))
+                    },
+                )
+                .expect("put user 2");
+            assert_eq!(k2, "2");
+
+            // Explicit numeric key 10 advances next_id to 11.
+            let k10 = idb
+                .put_with_indexes(
+                    origin,
+                    db_name,
+                    "users",
+                    Some("10"),
+                    r#"{"id":10,"email":"carol@example.com"}"#,
+                    true,
+                    |_, v, _| {
+                        Ok((
+                            v.to_string(),
+                            vec![(
+                                "by_email".to_string(),
+                                vec!["\"carol@example.com\"".to_string()],
+                            )],
+                        ))
+                    },
+                )
+                .expect("put user 10");
+            assert_eq!(k10, "10");
+
+            let k11 = idb
+                .put_with_indexes(
+                    origin,
+                    db_name,
+                    "users",
+                    None,
+                    r#"{"email":"dave@example.com"}"#,
+                    true,
+                    |rk, _, _| {
+                        Ok((
+                            format!(r#"{{"id":{rk},"email":"dave@example.com"}}"#),
+                            vec![(
+                                "by_email".to_string(),
+                                vec!["\"dave@example.com\"".to_string()],
+                            )],
+                        ))
+                    },
+                )
+                .expect("put user 11");
+            assert_eq!(k11, "11");
+
+            // Updating an existing record to collide with another record's unique multiEntry key rolls back cleanly.
+            let update_conflict = idb
+                .put_with_indexes(
+                    origin,
+                    db_name,
+                    "users",
+                    Some("2"),
+                    r#"{"id":2,"email":"bob@example.com","handles":["alice_h"]}"#,
+                    false,
+                    |_, v, _| {
+                        Ok((
+                            v.to_string(),
+                            vec![
+                                (
+                                    "by_email".to_string(),
+                                    vec!["\"bob@example.com\"".to_string()],
+                                ),
+                                (
+                                    "by_handle".to_string(),
+                                    vec!["\"alice_h\"".to_string()],
+                                ),
+                                ("by_tags".to_string(), vec!["\"changed\"".to_string()]),
+                            ],
+                        ))
+                    },
+                )
+                .expect_err("colliding unique multiEntry update must roll back");
+            assert_eq!(
+                update_conflict,
+                "ConstraintError: Unique index constraint violated"
+            );
+            assert!(idb
+                .get_index_entries(origin, db_name, "users", "by_tags")
+                .expect("by_tags preserved after update rollback")
+                .iter()
+                .any(|e| e.primary_key_json == "2" && e.index_key_json == "\"sql\""));
+
+            // Updating an existing record with the same unique email and new tags replaces old tags cleanly.
+            idb.put_with_indexes(
+                origin,
+                db_name,
+                "users",
+                Some("2"),
+                r#"{"id":2,"email":"bob@example.com","tags":["sqlite"]}"#,
+                false,
+                |_, v, _| {
+                    Ok((
+                        v.to_string(),
+                        vec![
+                            (
+                                "by_email".to_string(),
+                                vec!["\"bob@example.com\"".to_string()],
+                            ),
+                            ("by_handle".to_string(), vec!["\"bob_h\"".to_string()]),
+                            ("by_tags".to_string(), vec!["\"sqlite\"".to_string()]),
+                        ],
+                    ))
+                },
+            )
+            .expect("update user 2 without self-conflict");
+            let tags_after_update = idb
+                .get_index_entries(origin, db_name, "users", "by_tags")
+                .expect("by_tags after update");
+            assert_eq!(
+                tags_after_update
+                    .iter()
+                    .filter(|e| e.primary_key_json == "2")
+                    .map(|e| e.index_key_json.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["\"sqlite\""]
+            );
+
+            // Non-multiEntry unique index rejects duplicate keys in the same batch.
+            let batch_dup = idb
+                .put_with_indexes(
+                    origin,
+                    db_name,
+                    "users",
+                    Some("10"),
+                    r#"{"id":10,"email":"carol@example.com"}"#,
+                    false,
+                    |_, v, _| {
+                        Ok((
+                            v.to_string(),
+                            vec![(
+                                "by_email".to_string(),
+                                vec![
+                                    "\"carol@example.com\"".to_string(),
+                                    "\"carol@example.com\"".to_string(),
+                                ],
+                            )],
+                        ))
+                    },
+                )
+                .expect_err("duplicate batch keys on non-multiEntry unique index must fail");
+            assert_eq!(
+                batch_dup,
+                "ConstraintError: Unique index constraint violated"
+            );
+
+            // Insert into other origin to confirm isolation during cascades.
+            idb.put_with_indexes(
+                other_origin,
+                db_name,
+                "users",
+                None,
+                r#"{"email":"alice@example.com"}"#,
+                true,
+                |rk, _, _| {
+                    Ok((
+                        format!(r#"{{"id":{rk},"email":"alice@example.com"}}"#),
+                        vec![(
+                            "by_email".to_string(),
+                            vec!["\"alice@example.com\"".to_string()],
+                        )],
+                    ))
+                },
+            )
+            .expect("other origin put");
+        }
+
+        // Reopen from disk and verify persistence + delete/delete_keys/clear/delete_index/delete_store/delete_db cascades.
+        {
+            let idb = IndexedDbStore::open(&idb_path).expect("reopen idb");
+            assert_eq!(
+                idb.list_indexes(origin, db_name, "users")
+                    .expect("list indexes reopened")
+                    .len(),
+                4
+            );
+            assert_eq!(
+                idb.get_index_entries(origin, db_name, "users", "by_email")
+                    .expect("by_email reopened")
+                    .len(),
+                4
+            );
+
+            // delete_index removes index meta & entries while preserving records and sibling indexes.
+            assert!(idb
+                .delete_index(origin, db_name, "users", "by_compound")
+                .expect("delete by_compound"));
+            assert!(!idb
+                .delete_index(origin, db_name, "users", "by_compound")
+                .expect("delete missing by_compound"));
+            assert_eq!(
+                idb.get_index(origin, db_name, "users", "by_compound")
+                    .expect("deleted index gone"),
+                None
+            );
+
+            // Single delete removes record and its index entries, releasing its unique email.
+            idb.delete(origin, db_name, "users", "1").expect("delete 1");
+            assert!(!idb
+                .get_index_entries(origin, db_name, "users", "by_email")
+                .expect("by_email after delete 1")
+                .iter()
+                .any(|e| e.primary_key_json == "1"));
+            idb.put_with_indexes(
+                origin,
+                db_name,
+                "users",
+                Some("12"),
+                r#"{"id":12,"email":"alice@example.com"}"#,
+                true,
+                |_, v, _| {
+                    Ok((
+                        v.to_string(),
+                        vec![(
+                            "by_email".to_string(),
+                            vec!["\"alice@example.com\"".to_string()],
+                        )],
+                    ))
+                },
+            )
+            .expect("reclaim released unique email");
+
+            // delete_keys atomically deletes multiple records and their index entries.
+            idb.delete_keys(origin, db_name, "users", &[])
+                .expect("delete_keys empty");
+            idb.delete_keys(
+                origin,
+                db_name,
+                "users",
+                &["10".to_string(), "11".to_string()],
+            )
+            .expect("delete_keys 10 and 11");
+            assert_eq!(idb.count(origin, db_name, "users").expect("count after batch"), 2);
+            assert_eq!(
+                idb.get_index_entries(origin, db_name, "users", "by_email")
+                    .expect("by_email after batch")
+                    .len(),
+                2
+            );
+
+            // clear removes all records & index entries while keeping index definitions intact.
+            idb.clear(origin, db_name, "users").expect("clear users");
+            assert_eq!(idb.count(origin, db_name, "users").expect("count 0"), 0);
+            assert!(idb
+                .get_index_entries(origin, db_name, "users", "by_email")
+                .expect("by_email empty after clear")
+                .is_empty());
+            assert_eq!(
+                idb.list_indexes(origin, db_name, "users")
+                    .expect("indexes kept after clear")
+                    .len(),
+                3
+            );
+
+            // Store still auto-increments monotonically and populates indexes after clear.
+            let k13 = idb
+                .put_with_indexes(
+                    origin,
+                    db_name,
+                    "users",
+                    None,
+                    r#"{"email":"postclear@example.com"}"#,
+                    true,
+                    |rk, _, _| {
+                        Ok((
+                            format!(r#"{{"id":{rk},"email":"postclear@example.com"}}"#),
+                            vec![(
+                                "by_email".to_string(),
+                                vec!["\"postclear@example.com\"".to_string()],
+                            )],
+                        ))
+                    },
+                )
+                .expect("put after clear");
+            assert_eq!(k13, "13");
+            assert_eq!(
+                idb.get_index_entries(origin, db_name, "users", "by_email")
+                    .expect("by_email after clear put")
+                    .len(),
+                1
+            );
+
+            // delete_store cascades records, indexes, and index entries for that store only.
+            idb.create_index(
+                origin,
+                db_name,
+                "composite",
+                "by_tenant",
+                "\"tenant\"",
+                false,
+                false,
+                &[],
+            )
+            .expect("create composite index");
+            idb.delete_store(origin, db_name, "users")
+                .expect("delete users store");
+            assert!(idb
+                .list_indexes(origin, db_name, "users")
+                .expect("users indexes removed")
+                .is_empty());
+            assert!(idb
+                .get_index_entries(origin, db_name, "users", "by_email")
+                .expect("users entries removed")
+                .is_empty());
+            assert_eq!(
+                idb.list_indexes(origin, db_name, "composite")
+                    .expect("sibling store index preserved")
+                    .len(),
+                1
+            );
+
+            // delete_db cascades all stores, records, indexes, and entries for (origin, db_name) only.
+            idb.delete_db(origin, db_name).expect("delete_db");
+            assert!(idb
+                .list_indexes(origin, db_name, "composite")
+                .expect("composite indexes removed by delete_db")
+                .is_empty());
+            assert_eq!(
+                idb.get_index_entries(other_origin, db_name, "users", "by_email")
+                    .expect("other origin entries preserved")
+                    .len(),
+                1
+            );
         }
     }
 }

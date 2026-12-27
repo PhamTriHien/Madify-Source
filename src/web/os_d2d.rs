@@ -814,6 +814,10 @@ pub fn rasterize_svg(xml: &str, width: u32, height: u32) -> Option<(u32, u32, Ve
     let h = height.clamp(1, MAX_RASTER_DIM);
     let normalized = normalize_svg_viewport(xml, w, h);
     let stream = unsafe { SHCreateMemStream(Some(normalized.as_bytes()))? };
+    let viewport = D2D1SizeF {
+        width: w as f32,
+        height: h as f32,
+    };
     let pixels = with_d2d_gpu(w, h, |dc| unsafe {
         let _ = stream.Seek(0, STREAM_SEEK_SET, None);
         let vtbl = com_vtable(dc);
@@ -822,17 +826,24 @@ pub fn rasterize_svg(xml: &str, width: u32, height: u32) -> Option<(u32, u32, Ve
         let draw_svg: D2DDrawSvgDocumentFn =
             std::mem::transmute(*vtbl.add(SLOT_D2D_DC5_DRAW_SVG_DOCUMENT));
         let mut svg_ptr: *mut c_void = ptr::null_mut();
-        let hr = create_svg(
-            dc,
-            stream.as_raw(),
-            D2D1SizeF {
-                width: w as f32,
-                height: h as f32,
-            },
-            &mut svg_ptr,
-        );
-        if hr < 0 {
-            return false;
+        let hr = create_svg(dc, stream.as_raw(), viewport, &mut svg_ptr);
+        if hr < 0 || svg_ptr.is_null() {
+            if hr == D2DERR_RECREATE_TARGET {
+                return false;
+            }
+            let sanitized = crate::web::gpu::sanitize_svg_for_d2d(&normalized);
+            if sanitized == normalized {
+                return false;
+            }
+            let Some(retry_stream) = SHCreateMemStream(Some(sanitized.as_bytes())) else {
+                return false;
+            };
+            let _ = retry_stream.Seek(0, STREAM_SEEK_SET, None);
+            svg_ptr = ptr::null_mut();
+            let hr2 = create_svg(dc, retry_stream.as_raw(), viewport, &mut svg_ptr);
+            if hr2 < 0 || svg_ptr.is_null() {
+                return false;
+            }
         }
         let Some(svg) = ComPtr::from_raw(svg_ptr) else {
             return false;
@@ -1020,7 +1031,9 @@ mod tests {
         sh_rec.box_shadow(12.0, 12.0, 24.0, 24.0, 4.0, 0.0, 0.0, 6.0, 0.0, 0xb400_0000, false);
         let (sw, sh, spx) = gpu::render_display_list_to_pbgra(&sh_rec.finish(), None).expect("gpu shadow");
         let center_a = spx[((sh as usize / 2) * sw as usize + sw as usize / 2) * 4 + 3];
-        assert!(center_a > 100, "expected shadow alpha > 100, got {center_a}");
+        assert_eq!(center_a, 0, "outset box-shadow must exclude border-box interior");
+        let exterior_a = spx[((sh as usize / 2) * sw as usize + 37) * 4 + 3];
+        assert!(exterior_a > 20, "expected exterior shadow alpha > 20, got {exterior_a}");
     }
 
     #[test]
@@ -1032,5 +1045,22 @@ mod tests {
         let norm = normalize_svg_viewport(svg, 16, 16);
         assert!(norm.contains("width=\"16\" height=\"16\""));
         let _ = rasterize_svg(svg, 16, 16);
+    }
+
+    #[test]
+    fn phase9_rasterize_svg_retries_with_d2d_allowlist_sanitizer() {
+        let svg = concat!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" style="pointer-events: none; display: inherit; width: 100%; height: 100%;">"##,
+            r##"<style>.a { fill: var(--accent); }</style>"##,
+            r##"<filter id="f"><feGaussianBlur stdDeviation="2"/></filter>"##,
+            r##"<rect width="24" height="24" style="fill: #22c55e; pointer-events: none; opacity: 1"/>"##,
+            r##"</svg>"##,
+        );
+        let (w, h, px) = rasterize_svg(svg, 24, 24).expect("rasterize_svg with sanitizer retry");
+        assert_eq!((w, h), (24, 24));
+        assert!(
+            px.iter().any(|&p| ((p >> 8) & 0xFF) > 150),
+            "expected green pixels after allowlist sanitization retry"
+        );
     }
 }

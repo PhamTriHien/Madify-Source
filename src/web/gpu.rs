@@ -1,5 +1,6 @@
 //! Hardware-accelerated Direct3D 11 / Direct2D 1.3 / DirectWrite / DirectComposition renderer.
 
+use crate::web::css::FilterOp;
 use crate::web::display_list::{DisplayCmd, DisplayList, TextAlign, TextFontSpec};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -12,19 +13,34 @@ use std::sync::Arc;
 use windows::core::{w, IUnknown, Interface, BOOL, HRESULT, HSTRING};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
-    D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
+    D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_LINEAR, D2D1_ALPHA_MODE_IGNORE,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_SOFT, D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT,
+    D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, ID2D1SimplifiedGeometrySink,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1DeviceContext5,
-    ID2D1Factory1, ID2D1Geometry, ID2D1Image, ID2D1Layer, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    CLSID_D2D12DAffineTransform, CLSID_D2D1ColorMatrix, CLSID_D2D1Composite,
+    CLSID_D2D1GaussianBlur, CLSID_D2D1Shadow, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Brush,
+    ID2D1Device, ID2D1DeviceContext, ID2D1DeviceContext5, ID2D1Effect, ID2D1Factory1,
+    ID2D1Geometry, ID2D1Image, ID2D1Layer, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle, D2D1_2DAFFINETRANSFORM_PROP_BORDER_MODE,
+    D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE, D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_MAP_OPTIONS_READ, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_COLORMATRIX_PROP_ALPHA_MODE,
+    D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
+    D2D1_COMBINE_MODE_EXCLUDE, D2D1_COMPOSITE_PROP_MODE, D2D1_DEFAULT_FLATTENING_TOLERANCE,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
+    D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_MAP_OPTIONS_READ, D2D1_PROPERTY_TYPE_BOOL,
+    D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_MATRIX_3X2,
+    D2D1_PROPERTY_TYPE_MATRIX_5X4, D2D1_PROPERTY_TYPE_VECTOR4,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SHADOW_OPTIMIZATION_BALANCED,
+    D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR,
+    D2D1_SHADOW_PROP_OPTIMIZATION,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
@@ -47,10 +63,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGIOutput, IDXGISurface, IDXGISwapChain1,
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIAdapter, IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGIOutput, IDXGISurface,
+    IDXGISwapChain1, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
 use windows::Win32::System::Com::STREAM_SEEK_SET;
@@ -66,6 +82,10 @@ const MAX_TEXT_FORMATS: usize = 256;
 const MAX_SVG_DIM: u32 = 2048;
 const MAX_OFFSCREEN_DIM: u32 = 8192;
 const MAX_SUBLIST_DEPTH: u32 = 32;
+const MAX_FILTER_DIM: u32 = 2048;
+const MAX_FILTER_POOL_ENTRIES: usize = 12;
+const MAX_FILTER_POOL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_FILTER_DEPTH: usize = 8;
 const IDENTITY_MAT: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 static GPU_GEN: AtomicU64 = AtomicU64::new(1);
@@ -142,6 +162,251 @@ fn is_device_lost(hr: HRESULT) -> bool {
     hr == D2DERR_RECREATE_TARGET
         || hr == DXGI_ERROR_DEVICE_REMOVED
         || hr == DXGI_ERROR_DEVICE_RESET
+}
+
+/// Complementary error function (Abramowitz & Stegun 7.1.26, max error < 1.5e-7).
+fn erfc_f64(x: f64) -> f64 {
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.327_591_1 * ax);
+    let poly = t
+        * (0.254_829_592
+            + t * (-0.284_496_736
+                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+    let res = poly * (-ax * ax).exp();
+    if x >= 0.0 {
+        res
+    } else {
+        2.0 - res
+    }
+}
+
+/// W3C CSS Backgrounds & Borders §7.1.2 1D Gaussian edge falloff (`sigma = blur / 2`).
+fn gaussian_shadow_falloff(dist: f32, blur: f32) -> f32 {
+    if !blur.is_finite() || blur <= 0.0 {
+        return if dist <= 0.0 { 1.0 } else { 0.0 };
+    }
+    let sigma = (blur as f64) * 0.5;
+    let z = (dist as f64) / (sigma * std::f64::consts::SQRT_2);
+    (0.5 * erfc_f64(z)).clamp(0.0, 1.0) as f32
+}
+
+/// Direct2D 5×4 row-vector color matrix (`[R G B A 1] * M = [R' G' B' A']`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ColorMatrix5x4([f32; 20]);
+
+impl ColorMatrix5x4 {
+    const IDENTITY: Self = Self([
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+        0.0, 0.0, 0.0, 0.0,
+    ]);
+
+    /// Transposes W3C SVG/CSS 4×5 output-channel rows into Direct2D's 5×4 row-vector layout.
+    #[inline]
+    const fn from_svg_rows(r: [f32; 5], g: [f32; 5], b: [f32; 5], a: [f32; 5]) -> Self {
+        Self([
+            r[0], g[0], b[0], a[0],
+            r[1], g[1], b[1], a[1],
+            r[2], g[2], b[2], a[2],
+            r[3], g[3], b[3], a[3],
+            r[4], g[4], b[4], a[4],
+        ])
+    }
+
+    fn is_identity(&self) -> bool {
+        self.0
+            .iter()
+            .zip(Self::IDENTITY.0.iter())
+            .all(|(a, b)| (a - b).abs() < 1e-5)
+    }
+
+    fn then(&self, next: &Self) -> Self {
+        let a = &self.0;
+        let b = &next.0;
+        let mut out = [0.0f32; 20];
+        for r in 0..4 {
+            for c in 0..4 {
+                out[r * 4 + c] = a[r * 4] * b[c]
+                    + a[r * 4 + 1] * b[4 + c]
+                    + a[r * 4 + 2] * b[8 + c]
+                    + a[r * 4 + 3] * b[12 + c];
+            }
+        }
+        for c in 0..4 {
+            out[16 + c] = a[16] * b[c]
+                + a[17] * b[4 + c]
+                + a[18] * b[8 + c]
+                + a[19] * b[12 + c]
+                + b[16 + c];
+        }
+        Self(out)
+    }
+
+    /// W3C Filter Effects Level 1 §10 color matrix for supported color filter operations.
+    fn from_filter_op(op: &FilterOp) -> Option<Self> {
+        match *op {
+            FilterOp::Brightness(amount) => {
+                let v = if amount.is_finite() { amount.max(0.0) } else { 1.0 };
+                Some(Self::from_svg_rows(
+                    [v, 0.0, 0.0, 0.0, 0.0],
+                    [0.0, v, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, v, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0, 0.0],
+                ))
+            }
+            FilterOp::Contrast(amount) => {
+                let v = if amount.is_finite() { amount.max(0.0) } else { 1.0 };
+                let t = 0.5 * (1.0 - v);
+                Some(Self::from_svg_rows(
+                    [v, 0.0, 0.0, 0.0, t],
+                    [0.0, v, 0.0, 0.0, t],
+                    [0.0, 0.0, v, 0.0, t],
+                    [0.0, 0.0, 0.0, 1.0, 0.0],
+                ))
+            }
+            FilterOp::Grayscale(amount) => {
+                let s = 1.0 - if amount.is_finite() { amount.clamp(0.0, 1.0) } else { 0.0 };
+                Some(Self::from_svg_rows(
+                    [0.2126 + 0.7874 * s, 0.7152 - 0.7152 * s, 0.0722 - 0.0722 * s, 0.0, 0.0],
+                    [0.2126 - 0.2126 * s, 0.7152 + 0.2848 * s, 0.0722 - 0.0722 * s, 0.0, 0.0],
+                    [0.2126 - 0.2126 * s, 0.7152 - 0.7152 * s, 0.0722 + 0.9278 * s, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0, 0.0],
+                ))
+            }
+            FilterOp::Invert(amount) => {
+                let v = if amount.is_finite() { amount.clamp(0.0, 1.0) } else { 0.0 };
+                let k = 1.0 - 2.0 * v;
+                Some(Self::from_svg_rows(
+                    [k, 0.0, 0.0, 0.0, v],
+                    [0.0, k, 0.0, 0.0, v],
+                    [0.0, 0.0, k, 0.0, v],
+                    [0.0, 0.0, 0.0, 1.0, 0.0],
+                ))
+            }
+            FilterOp::Opacity(amount) => {
+                let v = if amount.is_finite() { amount.clamp(0.0, 1.0) } else { 1.0 };
+                Some(Self::from_svg_rows(
+                    [1.0, 0.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, v, 0.0],
+                ))
+            }
+            FilterOp::Saturate(amount) => {
+                let s = if amount.is_finite() { amount.max(0.0) } else { 1.0 };
+                Some(Self::from_svg_rows(
+                    [0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0.0, 0.0],
+                    [0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0.0, 0.0],
+                    [0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0, 0.0],
+                ))
+            }
+            FilterOp::Sepia(amount) => {
+                let s = 1.0 - if amount.is_finite() { amount.clamp(0.0, 1.0) } else { 0.0 };
+                Some(Self::from_svg_rows(
+                    [0.393 + 0.607 * s, 0.769 - 0.769 * s, 0.189 - 0.189 * s, 0.0, 0.0],
+                    [0.349 - 0.349 * s, 0.686 + 0.314 * s, 0.168 - 0.168 * s, 0.0, 0.0],
+                    [0.272 - 0.272 * s, 0.534 - 0.534 * s, 0.131 + 0.869 * s, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0, 0.0],
+                ))
+            }
+            FilterOp::HueRotate(rad) => {
+                let rad = if rad.is_finite() { rad } else { 0.0 };
+                let c = rad.cos();
+                let s = rad.sin();
+                Some(Self::from_svg_rows(
+                    [
+                        0.213 + 0.787 * c - 0.213 * s,
+                        0.715 - 0.715 * c - 0.715 * s,
+                        0.072 - 0.072 * c + 0.928 * s,
+                        0.0,
+                        0.0,
+                    ],
+                    [
+                        0.213 - 0.213 * c + 0.143 * s,
+                        0.715 + 0.285 * c + 0.140 * s,
+                        0.072 - 0.072 * c - 0.283 * s,
+                        0.0,
+                        0.0,
+                    ],
+                    [
+                        0.213 - 0.213 * c - 0.787 * s,
+                        0.715 - 0.715 * c + 0.715 * s,
+                        0.072 + 0.928 * c + 0.072 * s,
+                        0.0,
+                        0.0,
+                    ],
+                    [0.0, 0.0, 0.0, 1.0, 0.0],
+                ))
+            }
+            FilterOp::Blur(_) | FilterOp::DropShadow { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn apply(&self, rgba: [f32; 4]) -> [f32; 4] {
+        let m = &self.0;
+        let mut out = [0.0f32; 4];
+        for c in 0..4 {
+            out[c] = (rgba[0] * m[c]
+                + rgba[1] * m[4 + c]
+                + rgba[2] * m[8 + c]
+                + rgba[3] * m[12 + c]
+                + m[16 + c])
+                .clamp(0.0, 1.0);
+        }
+        out
+    }
+}
+
+#[inline]
+unsafe fn set_effect_f32(effect: &ID2D1Effect, prop: i32, val: f32) -> windows::core::Result<()> {
+    effect.SetValue(prop as u32, D2D1_PROPERTY_TYPE_FLOAT, &val.to_ne_bytes())
+}
+
+#[inline]
+unsafe fn set_effect_enum(effect: &ID2D1Effect, prop: i32, val: i32) -> windows::core::Result<()> {
+    effect.SetValue(prop as u32, D2D1_PROPERTY_TYPE_ENUM, &val.to_ne_bytes())
+}
+
+#[inline]
+unsafe fn set_effect_bool(effect: &ID2D1Effect, prop: i32, val: bool) -> windows::core::Result<()> {
+    let b: u32 = u32::from(val);
+    effect.SetValue(prop as u32, D2D1_PROPERTY_TYPE_BOOL, &b.to_ne_bytes())
+}
+
+#[inline]
+unsafe fn set_effect_vec4(
+    effect: &ID2D1Effect,
+    prop: i32,
+    v: [f32; 4],
+) -> windows::core::Result<()> {
+    let bytes = std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of::<[f32; 4]>());
+    effect.SetValue(prop as u32, D2D1_PROPERTY_TYPE_VECTOR4, bytes)
+}
+
+#[inline]
+unsafe fn set_effect_mat3x2(
+    effect: &ID2D1Effect,
+    prop: i32,
+    m: [f32; 6],
+) -> windows::core::Result<()> {
+    let bytes =
+        std::slice::from_raw_parts(m.as_ptr().cast::<u8>(), std::mem::size_of::<[f32; 6]>());
+    effect.SetValue(prop as u32, D2D1_PROPERTY_TYPE_MATRIX_3X2, bytes)
+}
+
+#[inline]
+unsafe fn set_effect_mat5x4(
+    effect: &ID2D1Effect,
+    prop: i32,
+    m: &ColorMatrix5x4,
+) -> windows::core::Result<()> {
+    let bytes =
+        std::slice::from_raw_parts(m.0.as_ptr().cast::<u8>(), std::mem::size_of::<[f32; 20]>());
+    effect.SetValue(prop as u32, D2D1_PROPERTY_TYPE_MATRIX_5X4, bytes)
 }
 
 #[inline]
@@ -342,16 +607,48 @@ fn normalize_svg_xml(xml: &str, target_w: u32, target_h: u32) -> String {
     out
 }
 
-fn is_unsupported_svg_css_decl(decl: &str) -> bool {
-    let trimmed = decl.trim();
-    if trimmed.is_empty() || trimmed.starts_with("--") {
-        return true;
+fn is_allowed_svg_style_decl(decl: &str) -> bool {
+    let Some((raw_prop, raw_val)) = decl.split_once(':') else {
+        return false;
+    };
+    let prop = raw_prop.trim();
+    let val = raw_val.trim();
+    if prop.is_empty() || val.is_empty() || prop.starts_with("--") {
+        return false;
     }
-    let low = trimmed.to_ascii_lowercase();
-    low.contains("var(")
-        || low.contains("rgba(")
-        || low.contains("calc(")
-        || low.contains("color-mix(")
+    let val_low = val.to_ascii_lowercase();
+    if val_low.contains("var(")
+        || val_low.contains("rgba(")
+        || val_low.contains("hsla(")
+        || val_low.contains("calc(")
+        || val_low.contains("color-mix(")
+        || val_low.contains("env(")
+        || val_low.contains("!important")
+    {
+        return false;
+    }
+    let prop_low = prop.to_ascii_lowercase();
+    match prop_low.as_str() {
+        "fill"
+        | "fill-opacity"
+        | "fill-rule"
+        | "stroke"
+        | "stroke-opacity"
+        | "stroke-width"
+        | "stroke-linecap"
+        | "stroke-linejoin"
+        | "stroke-miterlimit"
+        | "stroke-dasharray"
+        | "stroke-dashoffset"
+        | "opacity"
+        | "visibility"
+        | "clip-rule"
+        | "stop-color"
+        | "stop-opacity"
+        | "color" => true,
+        "display" => matches!(val_low.as_str(), "none" | "inline"),
+        _ => false,
+    }
 }
 
 fn sanitize_inline_style_attr(val: &str) -> Option<String> {
@@ -362,13 +659,30 @@ fn sanitize_inline_style_attr(val: &str) -> Option<String> {
         if trimmed.is_empty() {
             continue;
         }
-        if is_unsupported_svg_css_decl(trimmed) {
-            removed_any = true;
-        } else {
+        if is_allowed_svg_style_decl(trimmed) {
             kept.push(trimmed);
+        } else {
+            removed_any = true;
         }
     }
     removed_any.then(|| kept.join(";"))
+}
+
+fn unsupported_svg_block_tag(after_lt: &[u8]) -> Option<&'static [u8]> {
+    const BLOCK_TAGS: [&[u8]; 4] = [b"style", b"script", b"foreignobject", b"filter"];
+    for &name in &BLOCK_TAGS {
+        let n = name.len();
+        if after_lt.len() > n
+            && after_lt[..n].eq_ignore_ascii_case(name)
+            && matches!(
+                after_lt[n],
+                b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>'
+            )
+        {
+            return Some(name);
+        }
+    }
+    None
 }
 
 fn sanitize_svg_open_tag(tag: &str) -> String {
@@ -466,7 +780,7 @@ fn sanitize_svg_open_tag(tag: &str) -> String {
     out
 }
 
-fn sanitize_svg_for_d2d(xml: &str) -> String {
+pub(crate) fn sanitize_svg_for_d2d(xml: &str) -> String {
     let bytes = xml.as_bytes();
     let mut out = String::with_capacity(xml.len());
     let mut i = 0;
@@ -566,31 +880,66 @@ fn sanitize_svg_for_d2d(xml: &str) -> String {
             continue;
         }
 
-        let is_style_tag = bytes.len() >= i + 6
-            && bytes[i + 1..i + 6].eq_ignore_ascii_case(b"style")
-            && matches!(
-                bytes.get(i + 6).copied(),
-                Some(b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>')
-            );
-        if is_style_tag {
+        if let Some(block_name) = unsupported_svg_block_tag(&bytes[i + 1..]) {
             if tag.ends_with("/>") {
                 i = j;
                 continue;
             }
+            let n = block_name.len();
             let mut k = j;
+            let mut depth = 1usize;
             let mut found_end = None;
-            while k + 7 < bytes.len() {
-                if bytes[k] == b'<'
+            while k < bytes.len() {
+                if bytes[k] != b'<' {
+                    k += 1;
+                    continue;
+                }
+                if k + 2 + n < bytes.len()
                     && bytes[k + 1] == b'/'
-                    && bytes[k + 2..k + 7].eq_ignore_ascii_case(b"style")
+                    && bytes[k + 2..k + 2 + n].eq_ignore_ascii_case(block_name)
                 {
-                    let mut m = k + 7;
+                    let mut m = k + 2 + n;
                     while m < bytes.len() && bytes[m].is_ascii_whitespace() {
                         m += 1;
                     }
                     if m < bytes.len() && bytes[m] == b'>' {
-                        found_end = Some(m + 1);
-                        break;
+                        depth -= 1;
+                        k = m + 1;
+                        if depth == 0 {
+                            found_end = Some(k);
+                            break;
+                        }
+                        continue;
+                    }
+                } else if k + 1 + n < bytes.len()
+                    && bytes[k + 1..k + 1 + n].eq_ignore_ascii_case(block_name)
+                    && matches!(
+                        bytes[k + 1 + n],
+                        b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>'
+                    )
+                {
+                    let mut m = k + 1 + n;
+                    let mut q: Option<u8> = None;
+                    while m < bytes.len() {
+                        let ch = bytes[m];
+                        if let Some(qc) = q {
+                            if ch == qc {
+                                q = None;
+                            }
+                        } else if ch == b'"' || ch == b'\'' {
+                            q = Some(ch);
+                        } else if ch == b'>' {
+                            break;
+                        }
+                        m += 1;
+                    }
+                    if m < bytes.len() {
+                        let self_closing = m > k && bytes[m - 1] == b'/';
+                        if !self_closing {
+                            depth += 1;
+                        }
+                        k = m + 1;
+                        continue;
                     }
                 }
                 k += 1;
@@ -700,6 +1049,25 @@ enum ScopeKind {
     OpacityLayer,
 }
 
+enum FilterFrame {
+    Active {
+        parent_dc: ID2D1DeviceContext,
+        parent_brush: ID2D1SolidColorBrush,
+        parent_scopes: Vec<ScopeKind>,
+        parent_transforms: Vec<[f32; 6]>,
+        parent_mat: [f32; 6],
+        offscreen_bmp: ID2D1Bitmap1,
+        bmp_w: u32,
+        bmp_h: u32,
+        fx: f32,
+        fy: f32,
+        sx: f32,
+        sy: f32,
+        filters: Vec<FilterOp>,
+    },
+    Passthrough,
+}
+
 struct SharedGpuContext {
     generation: u64,
     // Ordered child-before-parent so COM resources release cleanly on Drop.
@@ -707,18 +1075,19 @@ struct SharedGpuContext {
     pbgra_bitmaps: BoundedGpuMap<u64, ID2D1Bitmap1>,
     svg_bitmaps: BoundedGpuMap<(u64, u32, u32), ID2D1Bitmap1>,
     frame_svgs: HashMap<(u64, u32, u32), ID2D1Bitmap1>,
+    frame_filter_bitmaps: Vec<(u32, u32, ID2D1Bitmap1)>,
+    filter_bitmap_pool: Vec<(u32, u32, ID2D1Bitmap1)>,
+    filter_dc_pool: Vec<(ID2D1DeviceContext, ID2D1SolidColorBrush)>,
     text_formats: HashMap<FormatKey, IDWriteTextFormat>,
     solid_brush: ID2D1SolidColorBrush,
     dc5: Option<ID2D1DeviceContext5>,
     dc: ID2D1DeviceContext,
-    #[allow(dead_code)]
     d2d_device: ID2D1Device,
     d2d_factory: ID2D1Factory1,
     dcomp: Option<IDCompositionDevice>,
     #[allow(dead_code)]
     mf_dxgi_manager: Option<IMFDXGIDeviceManager>,
     dxgi_factory: IDXGIFactory2,
-    #[allow(dead_code)]
     dxgi_device: IDXGIDevice,
     d3d_device: ID3D11Device,
     webfont_collection: Option<IDWriteFontCollection1>,
@@ -744,6 +1113,13 @@ impl Drop for SharedGpuContext {
         self.pbgra_bitmaps.clear();
         self.frame_svgs.clear();
         self.svg_bitmaps.clear();
+        self.frame_filter_bitmaps.clear();
+        self.filter_bitmap_pool.clear();
+        for (dc, _) in self.filter_dc_pool.drain(..) {
+            unsafe {
+                dc.SetTarget(None::<&ID2D1Image>);
+            }
+        }
         unsafe {
             self.dc.SetTarget(None::<&ID2D1Image>);
         }
@@ -842,6 +1218,9 @@ impl SharedGpuContext {
             pbgra_bitmaps: BoundedGpuMap::new(PBGRA_CACHE_MAX_ENTRIES, PBGRA_CACHE_MAX_BYTES),
             svg_bitmaps: BoundedGpuMap::new(SVG_CACHE_MAX_ENTRIES, SVG_CACHE_MAX_BYTES),
             frame_svgs: HashMap::new(),
+            frame_filter_bitmaps: Vec::new(),
+            filter_bitmap_pool: Vec::new(),
+            filter_dc_pool: Vec::new(),
             text_formats: HashMap::new(),
             solid_brush,
             dc5,
@@ -1240,6 +1619,449 @@ impl SharedGpuContext {
         out
     }
 
+    fn push_excluded_border_box_layer(
+        &self,
+        outer: D2D_RECT_F,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+    ) -> bool {
+        let Ok(outer_geom) = (unsafe { self.d2d_factory.CreateRectangleGeometry(&outer) }) else {
+            return false;
+        };
+        let inner_geom: ID2D1Geometry = if radius > 0.0 {
+            let r = radius.min(w * 0.5).min(h * 0.5);
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect_f(x, y, w, h),
+                radiusX: r,
+                radiusY: r,
+            };
+            let Ok(g) = (unsafe { self.d2d_factory.CreateRoundedRectangleGeometry(&rr) }) else {
+                return false;
+            };
+            g.into()
+        } else {
+            let r = rect_f(x, y, w, h);
+            let Ok(g) = (unsafe { self.d2d_factory.CreateRectangleGeometry(&r) }) else {
+                return false;
+            };
+            g.into()
+        };
+        let Ok(path) = (unsafe { self.d2d_factory.CreatePathGeometry() }) else {
+            return false;
+        };
+        let Ok(sink) = (unsafe { path.Open() }) else {
+            return false;
+        };
+        let outer_g: &ID2D1Geometry = &outer_geom;
+        let simp: &ID2D1SimplifiedGeometrySink = &sink;
+        let combined = unsafe {
+            outer_g.CombineWithGeometry(
+                &inner_geom,
+                D2D1_COMBINE_MODE_EXCLUDE,
+                None,
+                D2D1_DEFAULT_FLATTENING_TOLERANCE,
+                simp,
+            )
+        };
+        let closed = unsafe { sink.Close() };
+        if combined.is_err() || closed.is_err() {
+            return false;
+        }
+        let mask: ID2D1Geometry = path.into();
+        let mut lp = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: outer,
+            geometricMask: ManuallyDrop::new(Some(mask)),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: mat3x2!(IDENTITY_MAT),
+            opacity: 1.0,
+            opacityBrush: ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        unsafe {
+            self.dc.PushLayer(&lp, None::<&ID2D1Layer>);
+            ManuallyDrop::drop(&mut lp.geometricMask);
+        }
+        true
+    }
+
+    fn acquire_filter_bitmap(&mut self, min_w: u32, min_h: u32) -> Option<(u32, u32, ID2D1Bitmap1)> {
+        let bucket_w = ((min_w.saturating_add(63)) & !63).clamp(64, MAX_FILTER_DIM);
+        let bucket_h = ((min_h.saturating_add(63)) & !63).clamp(64, MAX_FILTER_DIM);
+        if let Some(idx) = self.filter_bitmap_pool.iter().position(|&(pw, ph, _)| {
+            pw >= min_w && ph >= min_h && pw <= bucket_w.saturating_mul(2) && ph <= bucket_h.saturating_mul(2)
+        }) {
+            return Some(self.filter_bitmap_pool.swap_remove(idx));
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            colorContext: ManuallyDrop::new(None),
+        };
+        let bmp = unsafe {
+            self.dc
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: bucket_w,
+                        height: bucket_h,
+                    },
+                    None,
+                    0,
+                    &props,
+                )
+                .ok()?
+        };
+        Some((bucket_w, bucket_h, bmp))
+    }
+
+    fn recycle_frame_filter_bitmaps(&mut self) {
+        let mut total_bytes: usize = self
+            .filter_bitmap_pool
+            .iter()
+            .map(|&(w, h, _)| (w as usize).saturating_mul(h as usize).saturating_mul(4))
+            .sum();
+        for entry in self.frame_filter_bitmaps.drain(..) {
+            let bytes = (entry.0 as usize)
+                .saturating_mul(entry.1 as usize)
+                .saturating_mul(4);
+            if self.filter_bitmap_pool.len() < MAX_FILTER_POOL_ENTRIES
+                && total_bytes.saturating_add(bytes) <= MAX_FILTER_POOL_BYTES
+            {
+                total_bytes = total_bytes.saturating_add(bytes);
+                self.filter_bitmap_pool.push(entry);
+            }
+        }
+    }
+
+    fn acquire_filter_dc(&mut self) -> Option<(ID2D1DeviceContext, ID2D1SolidColorBrush)> {
+        if let Some(pair) = self.filter_dc_pool.pop() {
+            return Some(pair);
+        }
+        let dc = unsafe {
+            self.d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .ok()?
+        };
+        unsafe { dc.SetDpi(96.0, 96.0) };
+        let init_color = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let brush = unsafe { dc.CreateSolidColorBrush(&init_color, None).ok()? };
+        Some((dc, brush))
+    }
+
+    fn flush_color_matrix_effect(
+        dc: &ID2D1DeviceContext,
+        pending: &mut Option<ColorMatrix5x4>,
+        current_img: &mut ID2D1Image,
+        effects: &mut Vec<ID2D1Effect>,
+    ) {
+        let Some(mat) = pending.take() else {
+            return;
+        };
+        if mat.is_identity() {
+            return;
+        }
+        let Ok(fx) = (unsafe { dc.CreateEffect(&CLSID_D2D1ColorMatrix) }) else {
+            return;
+        };
+        unsafe {
+            fx.SetInput(0, &*current_img, true);
+            let ok = set_effect_mat5x4(&fx, D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0, &mat).is_ok()
+                && set_effect_enum(
+                    &fx,
+                    D2D1_COLORMATRIX_PROP_ALPHA_MODE.0,
+                    D2D1_COLORMATRIX_ALPHA_MODE_STRAIGHT.0,
+                )
+                .is_ok()
+                && set_effect_bool(&fx, D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT.0, true).is_ok();
+            if ok {
+                if let Ok(out) = fx.GetOutput() {
+                    *current_img = out;
+                    effects.push(fx);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_filtered_bitmap(
+        &self,
+        offscreen_bmp: &ID2D1Bitmap1,
+        fx: f32,
+        fy: f32,
+        sx: f32,
+        sy: f32,
+        filters: &[FilterOp],
+        cur_mat: [f32; 6],
+    ) {
+        let Ok(mut current_img) = offscreen_bmp.cast::<ID2D1Image>() else {
+            return;
+        };
+        let mut effects: Vec<ID2D1Effect> = Vec::new();
+        let mut pending_mat: Option<ColorMatrix5x4> = None;
+        let sigma_scale = (sx + sy) * 0.5;
+
+        for op in filters {
+            if let Some(m) = ColorMatrix5x4::from_filter_op(op) {
+                pending_mat = Some(match pending_mat {
+                    Some(prev) => prev.then(&m),
+                    None => m,
+                });
+                continue;
+            }
+            Self::flush_color_matrix_effect(
+                &self.dc,
+                &mut pending_mat,
+                &mut current_img,
+                &mut effects,
+            );
+            match *op {
+                FilterOp::Blur(radius) => {
+                    let sigma = (radius.max(0.0) * sigma_scale).clamp(0.0, 250.0);
+                    if sigma <= 0.001 {
+                        continue;
+                    }
+                    let Ok(blur_fx) = (unsafe { self.dc.CreateEffect(&CLSID_D2D1GaussianBlur) })
+                    else {
+                        continue;
+                    };
+                    unsafe {
+                        blur_fx.SetInput(0, &current_img, true);
+                        let ok = set_effect_f32(
+                            &blur_fx,
+                            D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0,
+                            sigma,
+                        )
+                        .is_ok()
+                            && set_effect_enum(
+                                &blur_fx,
+                                D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0,
+                                D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0,
+                            )
+                            .is_ok()
+                            && set_effect_enum(
+                                &blur_fx,
+                                D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0,
+                                D2D1_BORDER_MODE_SOFT.0,
+                            )
+                            .is_ok();
+                        if ok {
+                            if let Ok(out) = blur_fx.GetOutput() {
+                                current_img = out;
+                                effects.push(blur_fx);
+                            }
+                        }
+                    }
+                }
+                FilterOp::DropShadow {
+                    dx,
+                    dy,
+                    blur,
+                    color,
+                } => {
+                    if color.a == 0 {
+                        continue;
+                    }
+                    let Ok(shadow_fx) = (unsafe { self.dc.CreateEffect(&CLSID_D2D1Shadow) }) else {
+                        continue;
+                    };
+                    let Ok(offset_fx) =
+                        (unsafe { self.dc.CreateEffect(&CLSID_D2D12DAffineTransform) })
+                    else {
+                        continue;
+                    };
+                    let Ok(comp_fx) = (unsafe { self.dc.CreateEffect(&CLSID_D2D1Composite) }) else {
+                        continue;
+                    };
+                    let sigma = (blur.max(0.0) * 0.5 * sigma_scale).clamp(0.0, 250.0);
+                    let col_v = [
+                        color.r as f32 / 255.0,
+                        color.g as f32 / 255.0,
+                        color.b as f32 / 255.0,
+                        color.a as f32 / 255.0,
+                    ];
+                    unsafe {
+                        shadow_fx.SetInput(0, &current_img, true);
+                        let shadow_ok = set_effect_f32(
+                            &shadow_fx,
+                            D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION.0,
+                            sigma,
+                        )
+                        .is_ok()
+                            && set_effect_vec4(&shadow_fx, D2D1_SHADOW_PROP_COLOR.0, col_v).is_ok()
+                            && set_effect_enum(
+                                &shadow_fx,
+                                D2D1_SHADOW_PROP_OPTIMIZATION.0,
+                                D2D1_SHADOW_OPTIMIZATION_BALANCED.0,
+                            )
+                            .is_ok();
+                        if !shadow_ok {
+                            continue;
+                        }
+                        let Ok(shadow_out) = shadow_fx.GetOutput() else {
+                            continue;
+                        };
+                        offset_fx.SetInput(0, &shadow_out, true);
+                        let offset_ok = set_effect_mat3x2(
+                            &offset_fx,
+                            D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0,
+                            [1.0, 0.0, 0.0, 1.0, dx * sx, dy * sy],
+                        )
+                        .is_ok()
+                            && set_effect_enum(
+                                &offset_fx,
+                                D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE.0,
+                                D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_LINEAR.0,
+                            )
+                            .is_ok()
+                            && set_effect_enum(
+                                &offset_fx,
+                                D2D1_2DAFFINETRANSFORM_PROP_BORDER_MODE.0,
+                                D2D1_BORDER_MODE_SOFT.0,
+                            )
+                            .is_ok();
+                        if !offset_ok {
+                            continue;
+                        }
+                        let Ok(offset_out) = offset_fx.GetOutput() else {
+                            continue;
+                        };
+                        if comp_fx.SetInputCount(2).is_err() {
+                            continue;
+                        }
+                        comp_fx.SetInput(0, &offset_out, true);
+                        comp_fx.SetInput(1, &current_img, true);
+                        let comp_ok = set_effect_enum(
+                            &comp_fx,
+                            D2D1_COMPOSITE_PROP_MODE.0,
+                            D2D1_COMPOSITE_MODE_SOURCE_OVER.0,
+                        )
+                        .is_ok();
+                        if !comp_ok {
+                            continue;
+                        }
+                        if let Ok(comp_out) = comp_fx.GetOutput() {
+                            current_img = comp_out;
+                            effects.push(shadow_fx);
+                            effects.push(offset_fx);
+                            effects.push(comp_fx);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Self::flush_color_matrix_effect(
+            &self.dc,
+            &mut pending_mat,
+            &mut current_img,
+            &mut effects,
+        );
+
+        if (sx - 1.0).abs() < 1e-5 && (sy - 1.0).abs() < 1e-5 {
+            let offset = vec2!(fx, fy);
+            unsafe {
+                self.dc.DrawImage(
+                    &current_img,
+                    Some(&offset),
+                    None,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                );
+            }
+        } else {
+            let draw_mat = mul_affine([1.0 / sx, 0.0, 0.0, 1.0 / sy, fx, fy], cur_mat);
+            let m = mat3x2!(draw_mat);
+            let restore = mat3x2!(cur_mat);
+            let zero = vec2!(0.0, 0.0);
+            unsafe {
+                self.dc.SetTransform(&m);
+                self.dc.DrawImage(
+                    &current_img,
+                    Some(&zero),
+                    None,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                );
+                self.dc.SetTransform(&restore);
+            }
+        }
+        drop(effects);
+    }
+
+    fn finish_filter_frame(
+        &mut self,
+        frame: FilterFrame,
+        scope_stack: &mut Vec<ScopeKind>,
+        transform_stack: &mut Vec<[f32; 6]>,
+        cur_mat: &mut [f32; 6],
+        composite: bool,
+    ) {
+        let FilterFrame::Active {
+            parent_dc,
+            parent_brush,
+            parent_scopes,
+            parent_transforms,
+            parent_mat,
+            offscreen_bmp,
+            bmp_w,
+            bmp_h,
+            fx,
+            fy,
+            sx,
+            sy,
+            filters,
+        } = frame
+        else {
+            return;
+        };
+
+        while let Some(scope) = scope_stack.pop() {
+            unsafe {
+                match scope {
+                    ScopeKind::ClipRect | ScopeKind::ClipRoundAxis => {
+                        self.dc.PopAxisAlignedClip();
+                    }
+                    ScopeKind::ClipRoundLayer | ScopeKind::OpacityLayer => {
+                        self.dc.PopLayer();
+                    }
+                }
+            }
+        }
+        let end_ok = unsafe {
+            self.dc.PopAxisAlignedClip();
+            let res = self.dc.EndDraw(None, None);
+            self.dc.SetTarget(None::<&ID2D1Image>);
+            res.is_ok()
+        };
+
+        let off_dc = std::mem::replace(&mut self.dc, parent_dc);
+        let off_brush = std::mem::replace(&mut self.solid_brush, parent_brush);
+        *scope_stack = parent_scopes;
+        *transform_stack = parent_transforms;
+        *cur_mat = parent_mat;
+
+        if self.filter_dc_pool.len() < MAX_FILTER_DEPTH {
+            self.filter_dc_pool.push((off_dc, off_brush));
+        }
+        if composite && end_ok {
+            self.draw_filtered_bitmap(&offscreen_bmp, fx, fy, sx, sy, &filters, *cur_mat);
+        }
+        self.frame_filter_bitmaps.push((bmp_w, bmp_h, offscreen_bmp));
+    }
+
     fn draw_box_shadow(
         &self,
         x: f32,
@@ -1262,74 +2084,141 @@ impl SharedGpuContext {
         let r_ch = ((color >> 16) & 0xFF) as f32 / 255.0;
         let g_ch = ((color >> 8) & 0xFF) as f32 / 255.0;
         let b_ch = (color & 0xFF) as f32 / 255.0;
-        let steps: usize = if blur <= 0.5 {
-            1
-        } else {
-            (blur * 1.5).round().clamp(6.0, 24.0) as usize
-        };
+        let min_step_delta = 0.6 / 255.0;
 
         if inset {
+            let border_rect = rect_f(x, y, w, h);
+            let Ok(border_geom) = (unsafe { self.d2d_factory.CreateRectangleGeometry(&border_rect) })
+            else {
+                return;
+            };
+            let border_g: &ID2D1Geometry = &border_geom;
             let pushed_layer = if radius > 0.0 {
                 self.push_rounded_clip_layer(x, y, w, h, radius)
             } else {
                 false
             };
             if !pushed_layer {
-                let clip = rect_f(x, y, w, h);
                 unsafe {
                     self.dc
-                        .PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        .PushAxisAlignedClip(&border_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 }
             }
-            let max_depth = (blur * 1.5 + spread.max(0.0)).max(1.0).min(w.min(h) * 0.5);
-            let mut acc = 0.0f32;
-            for i in 0..steps {
-                let d = (i + 1) as f32 / steps as f32;
-                let tgt = if steps == 1 {
-                    target_alpha
+
+            let cut_x = x + offset_x + spread;
+            let cut_y = y + offset_y + spread;
+            let cut_w = (w - spread * 2.0).max(0.0);
+            let cut_h = (h - spread * 2.0).max(0.0);
+            let cut_r = if radius > 0.0 {
+                (radius - spread).max(0.0)
+            } else {
+                0.0
+            };
+
+            let fill_outside_hole = |dist: f32, step_a: f32| {
+                let hole_l = cut_x + dist;
+                let hole_t = cut_y + dist;
+                let hole_w = (cut_w - dist * 2.0).max(0.0);
+                let hole_h = (cut_h - dist * 2.0).max(0.0);
+                let hole_r = if cut_r > 0.0 {
+                    (cut_r - dist).max(0.0).min(hole_w * 0.5).min(hole_h * 0.5)
                 } else {
-                    target_alpha * d * d * (3.0 - 2.0 * d)
+                    0.0
                 };
-                if tgt <= acc || acc >= 0.999 {
-                    continue;
+                if hole_w <= 0.0 || hole_h <= 0.0 {
+                    let c = D2D1_COLOR_F {
+                        r: r_ch,
+                        g: g_ch,
+                        b: b_ch,
+                        a: step_a,
+                    };
+                    unsafe {
+                        self.solid_brush.SetColor(&c);
+                        self.dc.FillRectangle(&border_rect, &self.solid_brush);
+                    }
+                    return;
                 }
-                let step_a = ((tgt - acc) / (1.0 - acc)).clamp(0.0, 1.0);
-                acc = tgt;
-                let stroke = if steps == 1 {
-                    spread.max(1.0).min(w.min(h) * 0.5)
+                if hole_r <= 0.0
+                    && hole_l <= x
+                    && hole_t <= y
+                    && hole_l + hole_w >= x + w
+                    && hole_t + hole_h >= y + h
+                {
+                    return;
+                }
+                let hole_geom: ID2D1Geometry = if hole_r > 0.0 {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: rect_f(hole_l, hole_t, hole_w, hole_h),
+                        radiusX: hole_r,
+                        radiusY: hole_r,
+                    };
+                    let Ok(g) = (unsafe { self.d2d_factory.CreateRoundedRectangleGeometry(&rr) })
+                    else {
+                        return;
+                    };
+                    g.into()
                 } else {
-                    spread.max(0.0) + max_depth * (1.0 - (i as f32 / steps as f32))
+                    let hr = rect_f(hole_l, hole_t, hole_w, hole_h);
+                    let Ok(g) = (unsafe { self.d2d_factory.CreateRectangleGeometry(&hr) }) else {
+                        return;
+                    };
+                    g.into()
                 };
-                let inset_half = stroke * 0.5;
-                let rr_rad = (radius - inset_half).max(0.0);
-                let left = x + offset_x + inset_half;
-                let top = y + offset_y + inset_half;
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left,
-                        top,
-                        right: (x + offset_x + w - inset_half).max(left),
-                        bottom: (y + offset_y + h - inset_half).max(top),
-                    },
-                    radiusX: rr_rad,
-                    radiusY: rr_rad,
+                let Ok(path) = (unsafe { self.d2d_factory.CreatePathGeometry() }) else {
+                    return;
                 };
-                let c = D2D1_COLOR_F {
-                    r: r_ch,
-                    g: g_ch,
-                    b: b_ch,
-                    a: step_a,
+                let Ok(sink) = (unsafe { path.Open() }) else {
+                    return;
                 };
-                unsafe {
-                    self.solid_brush.SetColor(&c);
-                    self.dc.DrawRoundedRectangle(
-                        &rr,
-                        &self.solid_brush,
-                        stroke,
-                        None::<&ID2D1StrokeStyle>,
-                    );
+                let simp: &ID2D1SimplifiedGeometrySink = &sink;
+                let combined = unsafe {
+                    border_g.CombineWithGeometry(
+                        &hole_geom,
+                        D2D1_COMBINE_MODE_EXCLUDE,
+                        None,
+                        D2D1_DEFAULT_FLATTENING_TOLERANCE,
+                        simp,
+                    )
+                };
+                let closed = unsafe { sink.Close() };
+                if combined.is_ok() && closed.is_ok() {
+                    let c = D2D1_COLOR_F {
+                        r: r_ch,
+                        g: g_ch,
+                        b: b_ch,
+                        a: step_a,
+                    };
+                    unsafe {
+                        self.solid_brush.SetColor(&c);
+                        self.dc
+                            .FillGeometry(&path, &self.solid_brush, None::<&ID2D1Brush>);
+                    }
+                }
+            };
+
+            if blur <= 0.5 {
+                fill_outside_hole(0.0, target_alpha);
+            } else {
+                let d_max = (blur * 1.5).ceil();
+                let d_min = -d_max;
+                let steps = ((blur * 2.5).round() as usize).clamp(12, 32);
+                let mut acc = 0.0f32;
+                for i in 0..steps {
+                    let t = i as f32 / (steps - 1) as f32;
+                    let dist = d_max - (d_max - d_min) * t;
+                    let tgt = target_alpha * gaussian_shadow_falloff(dist, blur);
+                    if tgt <= acc || acc >= 0.999 {
+                        continue;
+                    }
+                    if (tgt - acc) < min_step_delta && i + 1 < steps {
+                        continue;
+                    }
+                    let step_a = ((tgt - acc) / (1.0 - acc)).clamp(0.0, 1.0);
+                    acc = tgt;
+                    fill_outside_hole(dist, step_a);
                 }
             }
+
             unsafe {
                 if pushed_layer {
                     self.dc.PopLayer();
@@ -1347,41 +2236,38 @@ impl SharedGpuContext {
         }
         let left0 = x + offset_x - spread;
         let top0 = y + offset_y - spread;
-        let pad = (blur * 1.5).ceil();
-        let mut acc = 0.0f32;
-        for i in 0..steps {
-            let d = (i + 1) as f32 / steps as f32;
-            let tgt = if steps == 1 {
-                target_alpha
+        let d_max = if blur <= 0.5 { 0.0 } else { (blur * 1.5).ceil() };
+        let outer = D2D_RECT_F {
+            left: (left0 - d_max).min(x) - 1.0,
+            top: (top0 - d_max).min(y) - 1.0,
+            right: (left0 + base_w + d_max).max(x + w) + 1.0,
+            bottom: (top0 + base_h + d_max).max(y + h) + 1.0,
+        };
+        let excluded = self.push_excluded_border_box_layer(outer, x, y, w, h, radius);
+        let base_r = if radius > 0.0 {
+            if spread >= 0.0 {
+                radius + spread
             } else {
-                target_alpha * d * d * (3.0 - 2.0 * d)
-            };
-            if tgt <= acc || acc >= 0.999 {
-                continue;
+                let ratio = (radius / (-spread)).min(1.0);
+                (radius + spread * (1.0 - (1.0 - ratio).powi(3))).max(0.0)
             }
-            let step_a = ((tgt - acc) / (1.0 - acc)).clamp(0.0, 1.0);
-            acc = tgt;
-            let expand = if steps == 1 {
-                0.0
-            } else {
-                pad * (1.0 - (i as f32 / steps as f32))
-            };
+        } else {
+            0.0
+        };
+
+        let fill_shadow_band = |expand: f32, step_a: f32| {
             let ew = base_w + expand * 2.0;
             let eh = base_h + expand * 2.0;
-            let rx = (radius + spread + expand)
-                .max(0.0)
-                .min(ew * 0.5)
-                .min(eh * 0.5);
-            let rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: left0 - expand,
-                    top: top0 - expand,
-                    right: left0 + base_w + expand,
-                    bottom: top0 + base_h + expand,
-                },
-                radiusX: rx,
-                radiusY: rx,
-            };
+            if ew <= 0.0 || eh <= 0.0 {
+                return;
+            }
+            let rx = if base_r > 0.0 {
+                (base_r + expand).max(0.0)
+            } else {
+                expand.max(0.0)
+            }
+            .min(ew * 0.5)
+            .min(eh * 0.5);
             let c = D2D1_COLOR_F {
                 r: r_ch,
                 g: g_ch,
@@ -1390,7 +2276,55 @@ impl SharedGpuContext {
             };
             unsafe {
                 self.solid_brush.SetColor(&c);
-                self.dc.FillRoundedRectangle(&rr, &self.solid_brush);
+                if rx > 0.0 {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: left0 - expand,
+                            top: top0 - expand,
+                            right: left0 + base_w + expand,
+                            bottom: top0 + base_h + expand,
+                        },
+                        radiusX: rx,
+                        radiusY: rx,
+                    };
+                    self.dc.FillRoundedRectangle(&rr, &self.solid_brush);
+                } else {
+                    let r = D2D_RECT_F {
+                        left: left0 - expand,
+                        top: top0 - expand,
+                        right: left0 + base_w + expand,
+                        bottom: top0 + base_h + expand,
+                    };
+                    self.dc.FillRectangle(&r, &self.solid_brush);
+                }
+            }
+        };
+
+        if blur <= 0.5 {
+            fill_shadow_band(0.0, target_alpha);
+        } else {
+            let d_min = -d_max.min(base_w.min(base_h) * 0.5);
+            let steps = ((blur * 2.5).round() as usize).clamp(12, 36);
+            let mut acc = 0.0f32;
+            for i in 0..steps {
+                let t = i as f32 / (steps - 1) as f32;
+                let dist = d_max - (d_max - d_min) * t;
+                let tgt = target_alpha * gaussian_shadow_falloff(dist, blur);
+                if tgt <= acc || acc >= 0.999 {
+                    continue;
+                }
+                if (tgt - acc) < min_step_delta && i + 1 < steps {
+                    continue;
+                }
+                let step_a = ((tgt - acc) / (1.0 - acc)).clamp(0.0, 1.0);
+                acc = tgt;
+                fill_shadow_band(dist, step_a);
+            }
+        }
+
+        if excluded {
+            unsafe {
+                self.dc.PopLayer();
             }
         }
     }
@@ -1401,6 +2335,7 @@ impl SharedGpuContext {
         }
         let mut scope_stack: Vec<ScopeKind> = Vec::new();
         let mut transform_stack: Vec<[f32; 6]> = Vec::new();
+        let mut filter_stack: Vec<FilterFrame> = Vec::new();
         let mut cur_mat = base_mat;
 
         for cmd in cmds {
@@ -1956,6 +2891,95 @@ impl SharedGpuContext {
                         unsafe { self.dc.PopLayer() };
                     }
                 }
+                DisplayCmd::PushFilter {
+                    x,
+                    y,
+                    w,
+                    h,
+                    filters,
+                } => {
+                    if filters.is_empty()
+                        || !x.is_finite()
+                        || !y.is_finite()
+                        || !w.is_finite()
+                        || !h.is_finite()
+                        || *w <= 0.0
+                        || *h <= 0.0
+                        || filter_stack.len() >= MAX_FILTER_DEPTH
+                    {
+                        filter_stack.push(FilterFrame::Passthrough);
+                        continue;
+                    }
+                    let fw = *w;
+                    let fh = *h;
+                    let bw = (fw.ceil() as u32).clamp(1, MAX_FILTER_DIM);
+                    let bh = (fh.ceil() as u32).clamp(1, MAX_FILTER_DIM);
+                    let (sx, sy) = if fw <= MAX_FILTER_DIM as f32 && fh <= MAX_FILTER_DIM as f32 {
+                        (1.0, 1.0)
+                    } else {
+                        (bw as f32 / fw, bh as f32 / fh)
+                    };
+                    let Some((bmp_w, bmp_h, off_bmp)) = self.acquire_filter_bitmap(bw, bh) else {
+                        filter_stack.push(FilterFrame::Passthrough);
+                        continue;
+                    };
+                    let Some((off_dc, off_brush)) = self.acquire_filter_dc() else {
+                        self.frame_filter_bitmaps.push((bmp_w, bmp_h, off_bmp));
+                        filter_stack.push(FilterFrame::Passthrough);
+                        continue;
+                    };
+                    let off_base_mat = [sx, 0.0, 0.0, sy, -(*x) * sx, -(*y) * sy];
+                    unsafe {
+                        off_dc.SetDpi(96.0, 96.0);
+                        off_dc.SetTarget(&off_bmp);
+                        off_dc.BeginDraw();
+                        let id_mat = mat3x2!(IDENTITY_MAT);
+                        off_dc.SetTransform(&id_mat);
+                        let transparent = D2D1_COLOR_F {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.0,
+                        };
+                        off_dc.Clear(Some(&transparent));
+                        let clip = rect_f(0.0, 0.0, bw as f32, bh as f32);
+                        off_dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        let m = mat3x2!(off_base_mat);
+                        off_dc.SetTransform(&m);
+                    }
+                    let parent_dc = std::mem::replace(&mut self.dc, off_dc);
+                    let parent_brush = std::mem::replace(&mut self.solid_brush, off_brush);
+                    let parent_scopes = std::mem::take(&mut scope_stack);
+                    let parent_transforms = std::mem::take(&mut transform_stack);
+                    let parent_mat = cur_mat;
+                    cur_mat = off_base_mat;
+                    filter_stack.push(FilterFrame::Active {
+                        parent_dc,
+                        parent_brush,
+                        parent_scopes,
+                        parent_transforms,
+                        parent_mat,
+                        offscreen_bmp: off_bmp,
+                        bmp_w,
+                        bmp_h,
+                        fx: *x,
+                        fy: *y,
+                        sx,
+                        sy,
+                        filters: filters.clone(),
+                    });
+                }
+                DisplayCmd::PopFilter => {
+                    if let Some(frame) = filter_stack.pop() {
+                        self.finish_filter_frame(
+                            frame,
+                            &mut scope_stack,
+                            &mut transform_stack,
+                            &mut cur_mat,
+                            true,
+                        );
+                    }
+                }
                 DisplayCmd::SubList {
                     x,
                     y,
@@ -2007,6 +3031,16 @@ impl SharedGpuContext {
             }
         }
 
+        while let Some(frame) = filter_stack.pop() {
+            self.finish_filter_frame(
+                frame,
+                &mut scope_stack,
+                &mut transform_stack,
+                &mut cur_mat,
+                false,
+            );
+        }
+
         while let Some(scope) = scope_stack.pop() {
             unsafe {
                 match scope {
@@ -2044,6 +3078,37 @@ pub fn shutdown_gpu_tls() {
     let _ = GPU_CTX.try_with(|slot| {
         if let Ok(mut guard) = slot.try_borrow_mut() {
             *guard = None;
+        }
+    });
+}
+
+#[allow(dead_code)]
+pub fn trim_gpu_caches(clear_bitmaps: bool) {
+    let _ = GPU_CTX.try_with(|slot| {
+        let Ok(mut guard) = slot.try_borrow_mut() else {
+            return;
+        };
+        let Some(ctx) = guard.as_mut() else {
+            return;
+        };
+        ctx.frame_svgs.clear();
+        ctx.frame_filter_bitmaps.clear();
+        if clear_bitmaps {
+            ctx.image_bitmaps.clear();
+            ctx.pbgra_bitmaps.clear();
+            ctx.svg_bitmaps.clear();
+            ctx.text_formats.clear();
+            ctx.filter_bitmap_pool.clear();
+            for (dc, _) in ctx.filter_dc_pool.drain(..) {
+                unsafe {
+                    dc.SetTarget(None::<&ID2D1Image>);
+                }
+            }
+        }
+        if let Ok(dxgi3) = ctx.dxgi_device.cast::<IDXGIDevice3>() {
+            unsafe {
+                dxgi3.Trim();
+            }
         }
     });
 }
@@ -2363,6 +3428,7 @@ impl GpuSurface {
                 let end_res = unsafe { ctx.dc.EndDraw(None, None) };
                 unsafe { ctx.dc.SetTarget(None::<&ID2D1Image>) };
                 ctx.frame_svgs.clear();
+                ctx.recycle_frame_filter_bitmaps();
 
                 if let Err(e) = end_res {
                     return if is_device_lost(e.code()) {
@@ -2497,6 +3563,7 @@ pub fn render_display_list_to_pbgra(
             let end_res = unsafe { ctx.dc.EndDraw(None, None) };
             unsafe { ctx.dc.SetTarget(None::<&ID2D1Image>) };
             ctx.frame_svgs.clear();
+            ctx.recycle_frame_filter_bitmaps();
 
             if let Err(e) = end_res {
                 return if is_device_lost(e.code()) {
@@ -2880,9 +3947,11 @@ mod tests {
         let (_, _, er, _) = px_bgra(&pixels, w, 68, 47);
         assert!(cr > 210 && cr > er + 80, "radial grad center={cr}, edge={er}");
 
-        // Outset box shadow darkened white backing
-        let (_, _, sr, _) = px_bgra(&pixels, w, 156, 20);
-        assert!(sr < 200, "box shadow pixel should darken white backing, got r={sr}");
+        // Outset box shadow darkened white backing outside border-box while excluding interior
+        let (_, _, sr, _) = px_bgra(&pixels, w, 162, 20);
+        assert!(sr < 200, "box shadow pixel outside border-box should darken white backing, got r={sr}");
+        let (_, _, in_r, _) = px_bgra(&pixels, w, 150, 16);
+        assert!(in_r >= 250, "outset box shadow must not darken element border-box interior, got r={in_r}");
 
         // DrawImage cyan & DrawPbgra magenta
         let (b, g, r, a) = px_bgra(&pixels, w, 144, 48);
@@ -3078,5 +4147,311 @@ mod tests {
                 .map_or(true, |ctx| ctx.frame_svgs.is_empty())
         });
         assert!(frame_svgs_empty, "frame_svgs must be cleared after EndDraw");
+    }
+
+    #[test]
+    fn phase9_gaussian_box_shadow_erfc_falloff_and_border_box_exclusion() {
+        let blur = 12.0f32;
+        let sigma = blur * 0.5;
+        assert!((gaussian_shadow_falloff(0.0, blur) - 0.5).abs() < 1e-5);
+        assert!((gaussian_shadow_falloff(sigma, blur) - 0.158_655).abs() < 1e-4);
+        assert!((gaussian_shadow_falloff(2.0 * sigma, blur) - 0.022_750).abs() < 1e-4);
+        assert!((gaussian_shadow_falloff(-sigma, blur) - 0.841_345).abs() < 1e-4);
+        assert!((gaussian_shadow_falloff(-2.0 * sigma, blur) - 0.977_250).abs() < 1e-4);
+        assert_eq!(gaussian_shadow_falloff(0.0, 0.0), 1.0);
+        assert_eq!(gaussian_shadow_falloff(1.0, 0.0), 0.0);
+
+        // Outset shadow with blur=12 (sigma=6) over white background.
+        let list = DisplayList {
+            width: 160,
+            height: 120,
+            clear_color: 0xFFFF_FFFF,
+            cmds: vec![
+                DisplayCmd::BoxShadow {
+                    x: 30.0,
+                    y: 30.0,
+                    w: 40.0,
+                    h: 40.0,
+                    radius: 0.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    blur: 12.0,
+                    spread: 0.0,
+                    color: 0xFF00_0000,
+                    inset: false,
+                },
+                // Inset shadow on second box at x=104..136, y=30..62 (outside box 1 blur extent).
+                DisplayCmd::BoxShadow {
+                    x: 104.0,
+                    y: 30.0,
+                    w: 32.0,
+                    h: 32.0,
+                    radius: 4.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    blur: 8.0,
+                    spread: 0.0,
+                    color: 0xC000_0000,
+                    inset: true,
+                },
+            ],
+        };
+        let (w, h, px) = render_display_list_to_pbgra(&list, None).expect("shadow render");
+        assert_eq!((w, h), (160, 120));
+
+        // Element border-box interior (30..70, 30..70) must remain un-darkened white.
+        let (_, _, interior_r, _) = px_bgra(&px, w, 50, 50);
+        assert!(interior_r >= 250, "interior must stay white, got r={interior_r}");
+
+        // Sample outward from right edge x=70 at y=50: edge, +1sigma(6px), +2sigma(12px).
+        let (_, _, edge_r, _) = px_bgra(&px, w, 70, 50);
+        let (_, _, s1_r, _) = px_bgra(&px, w, 76, 50);
+        let (_, _, s2_r, _) = px_bgra(&px, w, 82, 50);
+        assert!(
+            edge_r < s1_r && s1_r < s2_r,
+            "Gaussian falloff must lighten monotonically: edge={edge_r}, 1s={s1_r}, 2s={s2_r}"
+        );
+        // At +1sigma (alpha ~ 0.159), white*(1-0.159) ~ 214; old smoothstep over-darkened to ~66.
+        assert!(
+            (195..=235).contains(&s1_r),
+            "1-sigma pixel should match W3C Gaussian (~214), got {s1_r}"
+        );
+        // At +2sigma (alpha ~ 0.023), white*(1-0.023) ~ 249.
+        assert!(
+            s2_r >= 240,
+            "2-sigma pixel should match W3C Gaussian (~249), got {s2_r}"
+        );
+
+        // Inset shadow: near edge x=105, y=46 should be darker than center x=120, y=46.
+        let (_, _, in_edge_r, _) = px_bgra(&px, w, 105, 46);
+        let (_, _, in_mid_r, _) = px_bgra(&px, w, 120, 46);
+        assert!(
+            in_edge_r + 30 < in_mid_r,
+            "inset shadow edge ({in_edge_r}) must be darker than center ({in_mid_r})"
+        );
+    }
+
+    #[test]
+    fn phase9_css_filter_color_matrix_math_and_gpu_pipeline() {
+        use crate::web::css::Color;
+
+        let approx = |a: [f32; 4], b: [f32; 4], eps: f32| {
+            a.iter()
+                .zip(b.iter())
+                .all(|(x, y)| (x - y).abs() <= eps)
+        };
+
+        assert!(ColorMatrix5x4::IDENTITY.is_identity());
+        assert!(approx(
+            ColorMatrix5x4::IDENTITY.apply([0.2, 0.4, 0.6, 0.8]),
+            [0.2, 0.4, 0.6, 0.8],
+            1e-5
+        ));
+
+        let bright = ColorMatrix5x4::from_filter_op(&FilterOp::Brightness(0.5)).unwrap();
+        assert!(approx(bright.apply([0.8, 0.4, 0.2, 1.0]), [0.4, 0.2, 0.1, 1.0], 1e-5));
+
+        let contrast0 = ColorMatrix5x4::from_filter_op(&FilterOp::Contrast(0.0)).unwrap();
+        assert!(approx(contrast0.apply([0.9, 0.1, 0.3, 1.0]), [0.5, 0.5, 0.5, 1.0], 1e-5));
+
+        let gray = ColorMatrix5x4::from_filter_op(&FilterOp::Grayscale(1.0)).unwrap();
+        assert!(approx(
+            gray.apply([1.0, 0.0, 0.0, 1.0]),
+            [0.2126, 0.2126, 0.2126, 1.0],
+            1e-4
+        ));
+
+        let inv = ColorMatrix5x4::from_filter_op(&FilterOp::Invert(1.0)).unwrap();
+        assert!(approx(inv.apply([1.0, 0.25, 0.0, 0.7]), [0.0, 0.75, 1.0, 0.7], 1e-5));
+
+        let sepia = ColorMatrix5x4::from_filter_op(&FilterOp::Sepia(1.0)).unwrap();
+        assert!(approx(
+            sepia.apply([1.0, 0.0, 0.0, 1.0]),
+            [0.393, 0.349, 0.272, 1.0],
+            1e-4
+        ));
+
+        let hue0 = ColorMatrix5x4::from_filter_op(&FilterOp::HueRotate(0.0)).unwrap();
+        assert!(hue0.is_identity());
+        let hue360 =
+            ColorMatrix5x4::from_filter_op(&FilterOp::HueRotate(std::f32::consts::TAU)).unwrap();
+        assert!(hue360.is_identity());
+        let hue90 = ColorMatrix5x4::from_filter_op(&FilterOp::HueRotate(
+            std::f32::consts::FRAC_PI_2,
+        ))
+        .unwrap();
+        // Neutral gray must be preserved under any hue rotation.
+        assert!(approx(hue90.apply([0.5, 0.5, 0.5, 1.0]), [0.5, 0.5, 0.5, 1.0], 1e-4));
+
+        // Consecutive matrix multiplication preserves exact order.
+        let inv_then_half = inv.then(&bright);
+        assert!(approx(
+            inv_then_half.apply([0.0, 1.0, 0.5, 1.0]),
+            [0.5, 0.0, 0.25, 1.0],
+            1e-5
+        ));
+        let half_then_inv = bright.then(&inv);
+        assert!(approx(
+            half_then_inv.apply([0.0, 1.0, 0.5, 1.0]),
+            [1.0, 0.5, 0.75, 1.0],
+            1e-5
+        ));
+
+        // GPU end-to-end PushFilter/PopFilter test: invert, grayscale, blur, drop-shadow.
+        let list = DisplayList {
+            width: 192,
+            height: 64,
+            clear_color: 0xFF00_0000,
+            cmds: vec![
+                // 1) Invert(1.0) on red square -> cyan
+                DisplayCmd::PushFilter {
+                    x: 4.0,
+                    y: 8.0,
+                    w: 32.0,
+                    h: 32.0,
+                    filters: vec![FilterOp::Invert(1.0)],
+                },
+                DisplayCmd::FillRect {
+                    x: 4.0,
+                    y: 8.0,
+                    w: 32.0,
+                    h: 32.0,
+                    color: 0xFFFF_0000,
+                },
+                DisplayCmd::PopFilter,
+                // 2) Grayscale(1.0) on pure green -> neutral gray (~182)
+                DisplayCmd::PushFilter {
+                    x: 44.0,
+                    y: 8.0,
+                    w: 32.0,
+                    h: 32.0,
+                    filters: vec![FilterOp::Grayscale(1.0)],
+                },
+                DisplayCmd::FillRect {
+                    x: 44.0,
+                    y: 8.0,
+                    w: 32.0,
+                    h: 32.0,
+                    color: 0xFF00_FF00,
+                },
+                DisplayCmd::PopFilter,
+                // 3) Blur(4.0) on white square -> bleeds gray outside edge
+                DisplayCmd::PushFilter {
+                    x: 80.0,
+                    y: 0.0,
+                    w: 48.0,
+                    h: 48.0,
+                    filters: vec![FilterOp::Blur(4.0)],
+                },
+                DisplayCmd::FillRect {
+                    x: 92.0,
+                    y: 12.0,
+                    w: 24.0,
+                    h: 24.0,
+                    color: 0xFFFF_FFFF,
+                },
+                DisplayCmd::PopFilter,
+                // 4) DropShadow(8, 8, 2, blue) on red square
+                DisplayCmd::PushFilter {
+                    x: 132.0,
+                    y: 4.0,
+                    w: 56.0,
+                    h: 56.0,
+                    filters: vec![FilterOp::DropShadow {
+                        dx: 8.0,
+                        dy: 8.0,
+                        blur: 2.0,
+                        color: Color {
+                            r: 0,
+                            g: 0,
+                            b: 255,
+                            a: 255,
+                        },
+                    }],
+                },
+                DisplayCmd::FillRect {
+                    x: 140.0,
+                    y: 12.0,
+                    w: 24.0,
+                    h: 24.0,
+                    color: 0xFFFF_0000,
+                },
+                DisplayCmd::PopFilter,
+            ],
+        };
+        let (w, h, px) = render_display_list_to_pbgra(&list, None).expect("filter pipeline render");
+        assert_eq!((w, h), (192, 64));
+
+        // 1) Red inverted -> cyan
+        let (b1, g1, r1, _) = px_bgra(&px, w, 20, 24);
+        assert!(r1 <= 10 && g1 >= 245 && b1 >= 245, "inverted red->cyan: ({r1},{g1},{b1})");
+
+        // 2) Green grayscaled -> neutral gray
+        let (b2, g2, r2, _) = px_bgra(&px, w, 60, 24);
+        assert!(
+            (r2 as i32 - g2 as i32).abs() <= 4
+                && (g2 as i32 - b2 as i32).abs() <= 4
+                && (165..=200).contains(&r2),
+            "grayscale green: ({r2},{g2},{b2})"
+        );
+
+        // 3) Blur bled outward past x=116
+        let (_, _, bleed_r, _) = px_bgra(&px, w, 118, 24);
+        assert!(bleed_r > 20 && bleed_r < 230, "blur bleed pixel expected mid-gray, got {bleed_r}");
+
+        // 4) DropShadow: red foreground intact at (152, 24), blue shadow offset at (168, 38)
+        let (b4f, g4f, r4f, _) = px_bgra(&px, w, 152, 24);
+        assert!(r4f >= 240 && g4f <= 15 && b4f <= 15, "drop-shadow fg red: ({r4f},{g4f},{b4f})");
+        let (b4s, g4s, r4s, _) = px_bgra(&px, w, 168, 38);
+        assert!(b4s >= 120 && r4s <= 20 && g4s <= 20, "drop-shadow blue offset: ({r4s},{g4s},{b4s})");
+
+        // GPU cache trim releases pooled filter targets cleanly.
+        trim_gpu_caches(false);
+        trim_gpu_caches(true);
+        let pools_empty = GPU_CTX.with(|slot| {
+            slot.borrow().as_ref().map_or(true, |ctx| {
+                ctx.filter_bitmap_pool.is_empty()
+                    && ctx.filter_dc_pool.is_empty()
+                    && ctx.frame_filter_bitmaps.is_empty()
+            })
+        });
+        assert!(pools_empty, "trim_gpu_caches(true) must clear filter pools");
+    }
+
+    #[test]
+    fn phase9_svg_allowlist_sanitizer_strips_non_d2d_props_and_blocks() {
+        let raw = concat!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" style="pointer-events: none; display: inherit; width: 100%; height: 100%;">"##,
+            r##"<script>alert(1)</script>"##,
+            r##"<foreignObject width="10" height="10"><div>hi</div></foreignObject>"##,
+            r##"<filter id="blur"><feGaussianBlur stdDeviation="2"/></filter>"##,
+            r##"<style>.x { fill: red; }</style>"##,
+            r##"<path style="fill: #123456; opacity: 0.75; pointer-events: auto; display: block; width: 100%; --tw-x: 1" d="M0 0h24v24H0z"/>"##,
+            r##"<rect style="display: none; stroke: #000000; display: inline" width="10" height="10"/>"##,
+            r##"</svg>"##,
+        );
+        let cleaned = sanitize_svg_for_d2d(raw);
+        assert!(!cleaned.contains("pointer-events"), "pointer-events must be stripped: {cleaned}");
+        assert!(!cleaned.contains("display: inherit"), "display: inherit must be stripped: {cleaned}");
+        assert!(!cleaned.contains("display: block"), "display: block must be stripped: {cleaned}");
+        assert!(!cleaned.contains("width: 100%"), "CSS width must be stripped: {cleaned}");
+        assert!(!cleaned.contains("height: 100%"), "CSS height must be stripped: {cleaned}");
+        assert!(!cleaned.contains("--tw-x"), "CSS custom prop must be stripped: {cleaned}");
+        assert!(!cleaned.contains("<script"), "script block must be stripped: {cleaned}");
+        assert!(!cleaned.contains("<foreignObject"), "foreignObject block must be stripped: {cleaned}");
+        assert!(!cleaned.contains("<filter"), "filter block must be stripped: {cleaned}");
+        assert!(!cleaned.contains("<style"), "style block must be stripped: {cleaned}");
+        assert!(
+            cleaned.contains(r##"style="fill: #123456;opacity: 0.75""##),
+            "allowed fill and opacity must be preserved: {cleaned}"
+        );
+        assert!(
+            cleaned.contains(r##"style="display: none; stroke: #000000; display: inline""##),
+            "display: none/inline and stroke must be preserved: {cleaned}"
+        );
+        assert!(
+            !cleaned.contains(r#"viewBox="0 0 24 24" style="#),
+            "empty style attribute on root svg must be removed: {cleaned}"
+        );
     }
 }

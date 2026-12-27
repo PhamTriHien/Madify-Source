@@ -2102,7 +2102,7 @@ mod tests {
             &self,
             text: &str,
             font_px: f32,
-            _b: bool,
+            _w: u16,
             _i: bool,
             _m: bool,
             _f: &[String],

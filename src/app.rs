@@ -20,7 +20,9 @@ use crate::engine::{DlOp, ViewHandle};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Memory::{SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -410,12 +412,24 @@ struct Tab {
     media: Vec<crate::media::MediaItem>,
     media_yt: String,
     pending_script_open: bool,
+    hidden_at: Option<Instant>,
+    surface_released: bool,
 }
 
 impl Tab {
     /// `awake`: situs yang tidak boleh ditidurkan.
     fn can_sleep(&self, awake: &[String]) -> bool {
         !store::on_site(awake, &self.url) && !self.shown && !self.pinned && !self.audio && !self.pip && !self.loading && self.downloads == 0 && self.view.as_ref().is_some_and(|v| !v.suspended)
+    }
+    fn can_discard_under_pressure(&self, awake: &[String]) -> bool {
+        !store::on_site(awake, &self.url)
+            && !self.shown
+            && !self.pinned
+            && !self.audio
+            && !self.pip
+            && !self.loading
+            && self.downloads == 0
+            && self.view.as_ref().is_some_and(|v| v.suspended)
     }
     fn address(&self) -> &str {
         match self.page.info() {
@@ -609,6 +623,8 @@ pub struct App {
     media_rx: std::sync::mpsc::Receiver<(u64, Option<String>, Vec<crate::media::MediaItem>)>,
     perm_prompt_active: bool,
     pending_perm_prompts: VecDeque<PendingPermPrompt>,
+    last_gpu_trim: Option<Instant>,
+    last_ws_trim: Option<Instant>,
 }
 
 pub fn post(ev: Ev) {
@@ -866,6 +882,8 @@ impl App {
             media_rx,
             perm_prompt_active: false,
             pending_perm_prompts: VecDeque::new(),
+            last_gpu_trim: None,
+            last_ws_trim: None,
         };
         if app.ensure_mark_ids() && had_marks_file {
             app.save_marks();
@@ -884,8 +902,48 @@ impl App {
         app
     }
 
-    pub fn start(&mut self, url: Option<String>) {
-        let sess = if self.private || !self.set.restore { None } else { load::<Session>(&self.dir, "sesi.json") };
+    const SURFACE_RELEASE_IDLE: Duration = Duration::from_secs(5);
+    const GPU_TRIM_OVER_INTERVAL: Duration = Duration::from_secs(15);
+    const WS_TRIM_COOLDOWN: Duration = Duration::from_secs(4);
+
+    fn trim_gpu_caches(&mut self, force: bool) {
+        if force || self.last_gpu_trim.is_none_or(|t| t.elapsed() >= Self::GPU_TRIM_OVER_INTERVAL) {
+            crate::web::gpu::trim_gpu_caches(true);
+            self.last_gpu_trim = Some(Instant::now());
+        }
+    }
+
+    fn trim_process_working_set(&mut self) {
+        if self.last_ws_trim.is_none_or(|t| t.elapsed() >= Self::WS_TRIM_COOLDOWN) {
+            unsafe {
+                let _ = SetProcessWorkingSetSizeEx(
+                    GetCurrentProcess(),
+                    usize::MAX,
+                    usize::MAX,
+                    SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+                );
+            }
+            self.last_ws_trim = Some(Instant::now());
+        }
+    }
+
+    fn find_tab_by_url(&self, resolved: &str) -> Option<usize> {
+        let target = if resolved.to_ascii_lowercase().starts_with("madify://") {
+            Page::from_url(resolved).info().map_or(resolved, |p| p.1)
+        } else {
+            resolved
+        };
+        self.tabs.iter().position(|t| {
+            t.burn.is_none() && t.page.info().map_or(t.url.as_str(), |p| p.1) == target
+        })
+    }
+
+    pub fn start(&mut self, url: Option<String>, no_restore: bool) {
+        let sess = if self.private || no_restore || !self.set.restore {
+            None
+        } else {
+            load::<Session>(&self.dir, "sesi.json")
+        };
         if let Some(s) = sess {
             for t in &s.tabs {
                 let i = self.add_tab(&t.url, &t.title);
@@ -901,7 +959,10 @@ impl App {
         });
         let has_cli_url = cli_url.is_some();
         if let Some(u) = cli_url {
-            let idx = self.add_tab(&store::resolve(&u, self.set.engine), "");
+            let resolved = store::resolve(&u, self.set.engine);
+            let idx = self
+                .find_tab_by_url(&resolved)
+                .unwrap_or_else(|| self.add_tab(&resolved, ""));
             self.active = idx;
         }
         if self.tabs.is_empty() {
@@ -1096,6 +1157,8 @@ impl App {
             media: Vec::new(),
             media_yt: String::new(),
             pending_script_open: false,
+            hidden_at: None,
+            surface_released: false,
         });
         self.tabs.len() - 1
     }
@@ -1181,6 +1244,8 @@ impl App {
             t.downloads = 0;
             t.creating = false;
             t.shown = false;
+            t.hidden_at = None;
+            t.surface_released = false;
             t.loading = false;
             t.audio = false;
             t.media.clear();
@@ -1984,7 +2049,11 @@ impl App {
                 if !trimmed.is_empty() {
                     self.intro = None;
                     let u = store::resolve(trimmed, self.set.engine);
-                    self.open_new(&u);
+                    if let Some(i) = self.find_tab_by_url(&u) {
+                        self.activate(i);
+                    } else {
+                        self.open_new(&u);
+                    }
                 }
             }
             Ev::Size(min) => {
@@ -1997,6 +2066,8 @@ impl App {
                 if min {
                     self.sync();
                     self.sleep_all_now();
+                    self.trim_gpu_caches(true);
+                    self.trim_process_working_set();
                 } else {
                     self.ext_msg(); // pemasangan yang selesai selagi jendela diperkecil
                 }
@@ -2467,9 +2538,12 @@ impl App {
                 for t in self.tabs.iter_mut().filter(|t| t.can_sleep(&self.set.awake)) {
                     if let Some(v) = &mut t.view {
                         v.suspend();
+                        t.surface_released = true;
                         n += 1;
                     }
                 }
+                self.trim_gpu_caches(true);
+                self.trim_process_working_set();
                 self.doused = Some((self.mem_total(), if n == 0 { Some(0) } else { None }, Instant::now()));
             }
             Ev::Section(i) => {
@@ -2586,6 +2660,8 @@ impl App {
                 let url = t.url.clone();
                 t.creating = false;
                 t.shown = false;
+                t.hidden_at = Some(Instant::now());
+                t.surface_released = false;
                 t.view = Some(v);
                 // Ekstensi disiapkan sebelum halaman pertama dimuat.
                 if normal && (!self.ext_synced || self.has_stale()) {
@@ -3516,6 +3592,7 @@ impl App {
         for t in self.tabs.iter_mut().filter(|t| t.can_sleep(&self.set.awake)) {
             if let Some(v) = &mut t.view {
                 v.suspend();
+                t.surface_released = true;
             }
         }
     }
@@ -3526,10 +3603,12 @@ impl App {
         self.save_all();
         self.maybe_sync();
         let mut changed = self.burn_out();
-        if !self.minimized {
+        if !self.minimized || self.set.mem_limit > 0 {
             let before = self.mem_total();
             self.mem = engine::memory_report(self.env.as_ref());
-            changed |= before != self.mem_total();
+            if !self.minimized {
+                changed |= before != self.mem_total();
+            }
         }
         // Lava berubah hanya bila bergeser jelas, supaya wallpaper tidak dilukis bolak-balik.
         let level = self.heat() * 4.0;
@@ -3562,7 +3641,27 @@ impl App {
                 t.tidied = Some(Instant::now());
             }
         }
+        let lru_suspended = if over {
+            self.tabs
+                .iter()
+                .enumerate()
+                .filter(|&(i, t)| i != self.active && t.can_discard_under_pressure(&self.set.awake))
+                .min_by_key(|(_, t)| t.seen)
+                .map(|(i, _)| i)
+        } else {
+            None
+        };
+        let mut discarded = false;
         for (i, t) in self.tabs.iter_mut().enumerate() {
+            if i != self.active && !t.shown && !t.surface_released {
+                let hidden_idle = t.hidden_at.map_or_else(|| t.seen.elapsed(), |h| h.elapsed());
+                if hidden_idle >= Self::SURFACE_RELEASE_IDLE {
+                    if let Some(v) = t.view.as_ref() {
+                        v.release_surface();
+                        t.surface_released = true;
+                    }
+                }
+            }
             if t.shown || t.pinned || t.audio || t.pip || t.downloads > 0 || t.loading || store::on_site(&self.set.awake, &t.url) {
                 t.seen = Instant::now();
                 continue;
@@ -3571,14 +3670,38 @@ impl App {
             let Some(v) = &mut t.view else { continue };
             if !v.suspended && idle >= sleep {
                 v.suspend();
+                t.surface_released = true;
                 changed = true;
             }
             if self.set.discard_min > 0 && idle >= drop_after && i != self.active {
                 t.view = None;
                 t.back = false;
                 t.fwd = false;
+                t.hidden_at = None;
+                t.surface_released = false;
+                discarded = true;
                 changed = true;
             }
+        }
+        if over && !discarded {
+            if let Some(idx) = lru_suspended {
+                let t = &mut self.tabs[idx];
+                if t.view.as_ref().is_some_and(|v| v.suspended) {
+                    t.view = None;
+                    t.back = false;
+                    t.fwd = false;
+                    t.hidden_at = None;
+                    t.surface_released = false;
+                    discarded = true;
+                    changed = true;
+                }
+            }
+        }
+        if discarded {
+            self.trim_gpu_caches(true);
+            self.trim_process_working_set();
+        } else if over {
+            self.trim_gpu_caches(false);
         }
         if self.intro.is_none() && self.tabs[self.active].page != Page::Home || self.minimized {
             self.wall = None; // bitmap wallpaper hanya disimpan selama home page dipakai
@@ -3718,6 +3841,14 @@ impl App {
                 v.show(on);
                 t.shown = on;
                 t.seen = Instant::now();
+                if on {
+                    t.hidden_at = None;
+                    t.surface_released = false;
+                } else {
+                    t.hidden_at = Some(Instant::now());
+                }
+            } else if !on && t.hidden_at.is_none() {
+                t.hidden_at = Some(Instant::now());
             }
         }
         let o = self.omni_rect(r.right);

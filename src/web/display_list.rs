@@ -1,6 +1,7 @@
 //! Thread-safe (`Send + Sync`) intermediate display list decoupled from Win32/GDI/D2D handles.
 
 use crate::gfx::PbgraImage;
+use crate::web::css::FilterOp;
 use std::fmt;
 use std::sync::Arc;
 
@@ -148,6 +149,14 @@ pub enum DisplayCmd {
         alpha: f32,
     },
     PopOpacity,
+    PushFilter {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        filters: Vec<FilterOp>,
+    },
+    PopFilter,
     SubList {
         x: f32,
         y: f32,
@@ -309,6 +318,15 @@ impl fmt::Debug for DisplayCmd {
                 .field("alpha", alpha)
                 .finish(),
             Self::PopOpacity => f.write_str("PopOpacity"),
+            Self::PushFilter { x, y, w, h, filters } => f
+                .debug_struct("PushFilter")
+                .field("x", x)
+                .field("y", y)
+                .field("w", w)
+                .field("h", h)
+                .field("filters", filters)
+                .finish(),
+            Self::PopFilter => f.write_str("PopFilter"),
             Self::SubList { x, y, w, h, radius, scale_x, scale_y, list } => f
                 .debug_struct("SubList")
                 .field("x", x)
@@ -405,6 +423,37 @@ fn sanitize_stops(stops: Vec<(f32, u32)>) -> Option<Vec<(f32, u32)>> {
         None
     } else {
         Some(clean)
+    }
+}
+
+fn sanitize_filter_op(op: FilterOp) -> FilterOp {
+    match op {
+        FilterOp::Blur(r) => FilterOp::Blur(clamp_non_neg(r)),
+        FilterOp::Brightness(v) => {
+            FilterOp::Brightness(if v.is_finite() { v.max(0.0) } else { 1.0 })
+        }
+        FilterOp::Contrast(v) => FilterOp::Contrast(if v.is_finite() { v.max(0.0) } else { 1.0 }),
+        FilterOp::Grayscale(v) => {
+            FilterOp::Grayscale(if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
+        }
+        FilterOp::Invert(v) => {
+            FilterOp::Invert(if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
+        }
+        FilterOp::Opacity(v) => FilterOp::Opacity(clamp_alpha(v)),
+        FilterOp::Saturate(v) => FilterOp::Saturate(if v.is_finite() { v.max(0.0) } else { 1.0 }),
+        FilterOp::Sepia(v) => FilterOp::Sepia(if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }),
+        FilterOp::HueRotate(deg) => FilterOp::HueRotate(finite_or_zero(deg)),
+        FilterOp::DropShadow {
+            dx,
+            dy,
+            blur,
+            color,
+        } => FilterOp::DropShadow {
+            dx: finite_or_zero(dx),
+            dy: finite_or_zero(dy),
+            blur: clamp_non_neg(blur),
+            color,
+        },
     }
 }
 
@@ -719,6 +768,21 @@ impl DisplayRecorder {
 
     pub fn pop_opacity(&mut self) {
         self.list.cmds.push(DisplayCmd::PopOpacity);
+    }
+
+    pub fn push_filter(&mut self, x: f32, y: f32, w: f32, h: f32, filters: Vec<FilterOp>) {
+        let clean = filters.into_iter().map(sanitize_filter_op).collect();
+        self.list.cmds.push(DisplayCmd::PushFilter {
+            x: finite_or_zero(x),
+            y: finite_or_zero(y),
+            w: clamp_non_neg(w),
+            h: clamp_non_neg(h),
+            filters: clean,
+        });
+    }
+
+    pub fn pop_filter(&mut self) {
+        self.list.cmds.push(DisplayCmd::PopFilter);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1134,5 +1198,59 @@ mod tests {
         .expect("worker thread panicked");
 
         assert!(debug_str.contains("SubList"));
+    }
+
+    #[test]
+    fn phase9_records_balanced_push_pop_filter_and_sanitizes_ops() {
+        use crate::web::css::Color;
+
+        let mut rec = DisplayRecorder::new(400, 300, 0xFFFF_FFFF);
+        rec.push_filter(
+            f32::NAN,
+            10.0,
+            -5.0,
+            120.0,
+            vec![
+                FilterOp::Blur(-3.0),
+                FilterOp::Brightness(f32::NAN),
+                FilterOp::Grayscale(2.5),
+                FilterOp::Opacity(f32::NAN),
+                FilterOp::DropShadow {
+                    dx: f32::INFINITY,
+                    dy: 4.0,
+                    blur: -2.0,
+                    color: Color::BLACK,
+                },
+            ],
+        );
+        rec.fill_rect(10.0, 10.0, 80.0, 40.0, 0xFF33_6699);
+        rec.pop_filter();
+
+        let dl = rec.finish();
+        assert_eq!(dl.cmds.len(), 3);
+        match &dl.cmds[0] {
+            DisplayCmd::PushFilter { x, y, w, h, filters } => {
+                assert_eq!((*x, *y, *w, *h), (0.0, 10.0, 0.0, 120.0));
+                assert_eq!(filters.len(), 5);
+                assert_eq!(filters[0], FilterOp::Blur(0.0));
+                assert_eq!(filters[1], FilterOp::Brightness(1.0));
+                assert_eq!(filters[2], FilterOp::Grayscale(1.0));
+                assert_eq!(filters[3], FilterOp::Opacity(1.0));
+                assert_eq!(
+                    filters[4],
+                    FilterOp::DropShadow {
+                        dx: 0.0,
+                        dy: 4.0,
+                        blur: 0.0,
+                        color: Color::BLACK,
+                    }
+                );
+            }
+            other => panic!("expected PushFilter, got {other:?}"),
+        }
+        assert!(matches!(dl.cmds[2], DisplayCmd::PopFilter));
+        let dbg = format!("{:?}", dl.cmds[0]);
+        assert!(dbg.contains("PushFilter"));
+        assert_eq!(format!("{:?}", dl.cmds[2]), "PopFilter");
     }
 }

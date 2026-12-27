@@ -8,6 +8,7 @@ use super::value::{AtomId, GcRef, ShapeId, StringInterner, Value};
 use std::collections::{HashMap, HashSet};
 
 const INITIAL_GC_THRESHOLD: usize = 1024;
+const INITIAL_GC_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PROTO_HOPS: usize = 64;
 const DICT_COMPACT_MIN_LEN: usize = 64;
 
@@ -362,6 +363,8 @@ pub struct GcHeap {
     proto_objects: HashSet<GcRef>,
     live_objects: usize,
     next_gc_threshold: usize,
+    string_bytes: usize,
+    next_gc_bytes: usize,
     total_allocated: u64,
     total_collected: u64,
     collections: u64,
@@ -384,6 +387,8 @@ impl GcHeap {
             proto_objects: HashSet::new(),
             live_objects: 0,
             next_gc_threshold: INITIAL_GC_THRESHOLD,
+            string_bytes: 0,
+            next_gc_bytes: INITIAL_GC_BYTES,
             total_allocated: 0,
             total_collected: 0,
             collections: 0,
@@ -391,12 +396,18 @@ impl GcHeap {
     }
 
     pub fn alloc(&mut self, kind: GcKind) -> GcRef {
-        if let GcKind::Object(ref obj) = kind {
-            if let Some(proto) = obj.proto {
-                if proto != GcRef::INVALID {
-                    self.proto_objects.insert(proto);
+        match &kind {
+            GcKind::String(s) => {
+                self.string_bytes = self.string_bytes.saturating_add(s.len());
+            }
+            GcKind::Object(obj) => {
+                if let Some(proto) = obj.proto {
+                    if proto != GcRef::INVALID {
+                        self.proto_objects.insert(proto);
+                    }
                 }
             }
+            _ => {}
         }
         let cell = GcCell {
             kind,
@@ -541,9 +552,28 @@ impl GcHeap {
         }
     }
 
+    pub fn remove_roots_set(&mut self, dead: &HashSet<GcRef>) {
+        if !dead.is_empty() {
+            self.roots.retain(|r| !dead.contains(r));
+        }
+    }
+
+    #[inline]
+    pub fn string_bytes(&self) -> usize {
+        self.string_bytes
+    }
+
+    pub fn live_host_bridge_indices(&self, out: &mut HashSet<u32>) {
+        for cell in self.slots.iter().flatten() {
+            if let GcKind::HostBridge(idx) = &cell.kind {
+                out.insert(*idx);
+            }
+        }
+    }
+
     #[inline]
     pub fn should_collect(&self) -> bool {
-        self.live_objects >= self.next_gc_threshold
+        self.live_objects >= self.next_gc_threshold || self.string_bytes >= self.next_gc_bytes
     }
 
     pub fn collect(&mut self, extra_roots: &[Value]) -> usize {
@@ -707,11 +737,15 @@ impl GcHeap {
         }
 
         let mut collected = 0usize;
+        let mut surviving_string_bytes = 0usize;
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             if let Some(cell) = slot.as_mut() {
                 if cell.marked {
                     cell.marked = false;
                     cell.age = cell.age.saturating_add(1);
+                    if let GcKind::String(s) = &cell.kind {
+                        surviving_string_bytes = surviving_string_bytes.saturating_add(s.len());
+                    }
                 } else {
                     *slot = None;
                     self.free_list.push(idx as u32);
@@ -721,9 +755,11 @@ impl GcHeap {
         }
 
         self.live_objects = self.live_objects.saturating_sub(collected);
+        self.string_bytes = surviving_string_bytes;
         self.total_collected += collected as u64;
         self.collections += 1;
         self.next_gc_threshold = self.live_objects.saturating_mul(2).max(INITIAL_GC_THRESHOLD);
+        self.next_gc_bytes = self.string_bytes.saturating_mul(2).max(INITIAL_GC_BYTES);
         collected
     }
 
@@ -1454,5 +1490,65 @@ mod tests {
             Some(GcKind::Set(s)) => assert_eq!(s.len(), 4_999),
             other => panic!("expected Set, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn phase9_gc_byte_pressure_reclaims_transient_strings_and_reports_live_host_bridges() {
+        let mut heap = GcHeap::new();
+        assert_eq!(heap.string_bytes(), 0);
+        assert!(!heap.should_collect());
+
+        let live_payload = "L".repeat(512 * 1024);
+        let live_str = heap.alloc_string(&live_payload);
+        heap.add_root(live_str);
+
+        let dead_bridge_a = heap.alloc(GcKind::HostBridge(10));
+        let dead_bridge_b = heap.alloc(GcKind::HostBridge(20));
+        let live_bridge_direct = heap.alloc(GcKind::HostBridge(30));
+        let live_bridge_indirect = heap.alloc(GcKind::HostBridge(40));
+        let holder = heap.alloc_object(None);
+        let prop = heap.interner.intern("bridge");
+        heap.set_prop_with_meta(holder, prop, Value::from_gc(live_bridge_indirect));
+        heap.add_root(live_bridge_direct);
+        heap.add_root(holder);
+
+        let transient_chunk = "T".repeat(1024 * 1024);
+        const TRANSIENT_COUNT: usize = 24;
+        for _ in 0..TRANSIENT_COUNT {
+            let _ = heap.alloc_string(&transient_chunk);
+        }
+
+        assert!(heap.stats().live_objects < INITIAL_GC_THRESHOLD);
+        let expected_total_bytes = live_payload.len() + TRANSIENT_COUNT * transient_chunk.len();
+        assert_eq!(heap.string_bytes(), expected_total_bytes);
+        assert!(heap.should_collect());
+
+        let collected = heap.collect(&[]);
+        assert_eq!(collected, TRANSIENT_COUNT + 2);
+        assert_eq!(heap.string_bytes(), live_payload.len());
+        assert!(!heap.should_collect());
+        assert!(!heap.is_live(dead_bridge_a));
+        assert!(!heap.is_live(dead_bridge_b));
+        assert!(heap.is_live(live_str));
+        assert!(heap.is_live(live_bridge_direct));
+        assert!(heap.is_live(live_bridge_indirect));
+
+        let mut live_bridges = HashSet::new();
+        heap.live_host_bridge_indices(&mut live_bridges);
+        assert_eq!(live_bridges.len(), 2);
+        assert!(live_bridges.contains(&30));
+        assert!(live_bridges.contains(&40));
+        assert!(!live_bridges.contains(&10));
+        assert!(!live_bridges.contains(&20));
+
+        heap.remove_root(live_str);
+        heap.remove_root(live_bridge_direct);
+        heap.remove_root(holder);
+        let collected_rest = heap.collect(&[]);
+        assert_eq!(collected_rest, 4);
+        assert_eq!(heap.string_bytes(), 0);
+        live_bridges.clear();
+        heap.live_host_bridge_indices(&mut live_bridges);
+        assert!(live_bridges.is_empty());
     }
 }

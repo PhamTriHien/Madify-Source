@@ -46,11 +46,14 @@ const COPY_ID: usize = 0x4d414459;
 
 fn main() {
     let mut private = false;
+    let mut no_restore = false;
     let mut url = None;
     let mut profile: Option<String> = None;
     for a in std::env::args().skip(1) {
         if a == "--private" {
             private = true;
+        } else if a == "--no-restore" {
+            no_restore = true;
         } else if let Some(p) = a.strip_prefix("--profile=") {
             if !p.is_empty() {
                 profile = Some(p.to_string());
@@ -77,7 +80,7 @@ fn main() {
                 return;
             }
         }
-        if let Err(e) = run(dir, private, url, &tag) {
+        if let Err(e) = run(dir, private, no_restore, url, &tag) {
             fatal(&format!("Madify gagal dibuka.\n\n{e}"));
         }
     }
@@ -157,7 +160,7 @@ pub fn menu_mode(dark: bool) {
     }
 }
 
-unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -> windows::core::Result<()> {
+unsafe fn run(dir: PathBuf, private: bool, no_restore: bool, url: Option<String>, tag: &HSTRING) -> windows::core::Result<()> {
     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     gfx::startup();
     let inst: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -200,7 +203,7 @@ unsafe fn run(dir: PathBuf, private: bool, url: Option<String>, tag: &HSTRING) -
     let app = App::new(hwnd, edit, popup, menu, dir, private, GetDpiForWindow(hwnd));
     APP.set(Some(app));
     // Tab harus ada lebih dulu: ShowWindow langsung memicu WM_SIZE.
-    APP.with_borrow_mut(|a| a.as_mut().unwrap().start(url));
+    APP.with_borrow_mut(|a| a.as_mut().unwrap().start(url, no_restore));
     let big = APP.with_borrow_mut(|a| a.as_mut().unwrap().saved_place()).is_some_and(|p| {
         let r = RECT { left: p.0, top: p.1, right: p.2, bottom: p.3 };
         // Monitornya bisa saja sudah dicabut: bilah atas harus tetap terjangkau.

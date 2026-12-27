@@ -1,12 +1,13 @@
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{s, w};
 use windows::Win32::Foundation::{
     E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM,
@@ -22,20 +23,22 @@ use windows::Win32::Media::MediaFoundation::{
     IMFMediaEngineClassFactoryEx, IMFMediaEngineEx, IMFMediaEngineExtension,
     IMFMediaEngineExtension_Impl, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl,
     IMFMediaSourceExtension, IMFMediaSourceExtensionNotify, IMFMediaSourceExtensionNotify_Impl,
-    IMFMediaTimeRange, IMFSourceBuffer, IMFSourceBufferNotify, IMFSourceBufferNotify_Impl,
-    MFCreateAsyncResult, MFCreateAttributes, MFInvokeCallback, MFStartup,
-    MFBYTESTREAM_DOES_NOT_USE_NETWORK, MFBYTESTREAM_IS_READABLE, MFBYTESTREAM_IS_SEEKABLE,
-    MFBYTESTREAM_SEEK_ORIGIN, MFSTARTUP_LITE, MF_E_SHUTDOWN, MF_E_UNSUPPORTED_BYTESTREAM_TYPE,
-    MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_CANPLAY, MF_MEDIA_ENGINE_CANPLAY_NOT_SUPPORTED,
-    MF_MEDIA_ENGINE_CANPLAY_PROBABLY, MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_EVENT,
-    MF_MEDIA_ENGINE_EVENT_CANPLAY, MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR,
+    IMFMediaTimeRange, IMFSourceBuffer, IMFSourceBufferAppendMode, IMFSourceBufferNotify,
+    IMFSourceBufferNotify_Impl, MFCreateAsyncResult, MFCreateAttributes, MFInvokeCallback,
+    MFStartup, MFBYTESTREAM_DOES_NOT_USE_NETWORK, MFBYTESTREAM_IS_READABLE,
+    MFBYTESTREAM_IS_SEEKABLE, MFBYTESTREAM_SEEK_ORIGIN, MFSTARTUP_LITE, MF_E_SHUTDOWN,
+    MF_E_UNSUPPORTED_BYTESTREAM_TYPE, MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_CANPLAY,
+    MF_MEDIA_ENGINE_CANPLAY_NOT_SUPPORTED, MF_MEDIA_ENGINE_CANPLAY_PROBABLY,
+    MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_EVENT, MF_MEDIA_ENGINE_EVENT_CANPLAY,
+    MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR,
     MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
     MF_MEDIA_ENGINE_EVENT_PAUSE, MF_MEDIA_ENGINE_EVENT_PLAY, MF_MEDIA_ENGINE_EVENT_PLAYING,
     MF_MEDIA_ENGINE_EVENT_SEEKED, MF_MEDIA_ENGINE_EVENT_TIMEUPDATE, MF_MEDIA_ENGINE_EXTENSION,
-    MF_MEDIA_ENGINE_PLAYBACK_HWND, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_MSE_CALLBACK,
-    MF_MSE_ERROR_NOERROR, MF_MSE_OPUS_SUPPORT, MF_MSE_OPUS_SUPPORT_ON, MF_MSE_READY_CLOSED,
-    MF_MSE_READY_ENDED, MF_MSE_READY_OPEN, MF_MSE_VP9_SUPPORT, MF_MSE_VP9_SUPPORT_ON,
-    MF_OBJECT_MEDIASOURCE, MF_OBJECT_TYPE, MF_VERSION,
+    MF_MEDIA_ENGINE_PLAYBACK_HWND, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
+    MF_MSE_APPEND_MODE_SEGMENTS, MF_MSE_APPEND_MODE_SEQUENCE, MF_MSE_CALLBACK,
+    MF_MSE_ERROR_DECODE, MF_MSE_ERROR_NETWORK, MF_MSE_ERROR_NOERROR, MF_MSE_OPUS_SUPPORT,
+    MF_MSE_OPUS_SUPPORT_ON, MF_MSE_READY_CLOSED, MF_MSE_READY_ENDED, MF_MSE_READY_OPEN,
+    MF_MSE_VP9_SUPPORT, MF_MSE_VP9_SUPPORT_ON, MF_OBJECT_MEDIASOURCE, MF_OBJECT_TYPE, MF_VERSION,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -54,7 +57,6 @@ const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_00000000004
 const IID_IMFPMEDIAPLAYER_CALLBACK: GUID = GUID::from_u128(0x766c8ffb_5fdb_4fea_a28d_b912996f51bd);
 const MFP_POSITIONTYPE_100NS: GUID = GUID::from_u128(0);
 const ATTR_MEM_BYTES_READ: GUID = GUID::from_u128(0x9a4d2c71_84b5_4f6e_b1d2_3c4e5f6a7b8c);
-#[allow(dead_code)]
 const MSE_SOURCE_URL: &str = "http://madify.invalid/mse";
 
 const S_OK: i32 = 0;
@@ -220,6 +222,7 @@ struct MediaSharedState {
     mediaitem_set: AtomicBool,
     first_frame_ready: AtomicBool,
     time_update_seq: AtomicU64,
+    last_time_update_seq: AtomicU64,
 }
 
 impl MediaSharedState {
@@ -232,159 +235,197 @@ impl MediaSharedState {
             mediaitem_set: AtomicBool::new(false),
             first_frame_ready: AtomicBool::new(false),
             time_update_seq: AtomicU64::new(0),
+            last_time_update_seq: AtomicU64::new(0),
         }
     }
 }
 
-#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub enum MseEvent {
+    SourceOpen,
+    SourceEnded,
+    SourceClose,
+    UpdateStart { sb_id: u64 },
+    Update { sb_id: u64, buffered: Vec<(f64, f64)>, duration: f64 },
+    UpdateEnd { sb_id: u64, buffered: Vec<(f64, f64)>, duration: f64 },
+    Abort { sb_id: u64 },
+    Error { sb_id: u64, hr: i32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MseAppendMode {
+    Segments,
+    Sequence,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MseEndError {
+    None,
+    Network,
+    Decode,
+}
+
 pub struct MseBufferState {
     ready_state: AtomicU32,
-    updating: AtomicBool,
+    active_updates: AtomicU32,
     ended: AtomicBool,
-    aborted: AtomicBool,
     last_error: AtomicI32,
     update_count: AtomicU64,
-    signal_lock: Mutex<()>,
-    signal_cv: Condvar,
+    events: Arc<Mutex<VecDeque<MseEvent>>>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-#[allow(dead_code)]
 impl MseBufferState {
     pub fn new() -> Self {
+        Self::with_wake(None)
+    }
+
+    fn with_wake(wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         Self {
             ready_state: AtomicU32::new(MF_MSE_READY_CLOSED.0 as u32),
-            updating: AtomicBool::new(false),
+            active_updates: AtomicU32::new(0),
             ended: AtomicBool::new(false),
-            aborted: AtomicBool::new(false),
             last_error: AtomicI32::new(0),
             update_count: AtomicU64::new(0),
-            signal_lock: Mutex::new(()),
-            signal_cv: Condvar::new(),
+            events: Arc::new(Mutex::new(VecDeque::new())),
+            wake,
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_open(&self) -> bool {
         self.ready_state.load(Ordering::Acquire) == MF_MSE_READY_OPEN.0 as u32
     }
 
+    #[allow(dead_code)]
     pub fn is_ended(&self) -> bool {
         self.ended.load(Ordering::Acquire)
             || self.ready_state.load(Ordering::Acquire) == MF_MSE_READY_ENDED.0 as u32
     }
 
+    #[allow(dead_code)]
     pub fn is_updating(&self) -> bool {
-        self.updating.load(Ordering::Acquire)
+        self.active_updates.load(Ordering::Acquire) > 0
     }
 
+    #[allow(dead_code)]
     pub fn last_error(&self) -> i32 {
         self.last_error.load(Ordering::Acquire)
     }
 
+    #[allow(dead_code)]
     pub fn update_count(&self) -> u64 {
         self.update_count.load(Ordering::Acquire)
     }
 
-    fn signal_all(&self) {
-        let _guard = self.signal_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.signal_cv.notify_all();
+    fn push_event(&self, event: MseEvent) {
+        {
+            let mut q = self.events.lock().unwrap_or_else(|e| e.into_inner());
+            q.push_back(event);
+        }
+        if let Some(wake) = self.wake.as_ref() {
+            wake();
+        }
+    }
+
+    fn take_events(&self) -> Vec<MseEvent> {
+        let mut q = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        q.drain(..).collect()
+    }
+
+    fn backfill_removed_buffer(&self, target_sb_id: u64, buffered: &[(f64, f64)], duration: f64) {
+        let mut q = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        for ev in q.iter_mut() {
+            match ev {
+                MseEvent::Update {
+                    sb_id,
+                    buffered: ev_buf,
+                    duration: ev_dur,
+                }
+                | MseEvent::UpdateEnd {
+                    sb_id,
+                    buffered: ev_buf,
+                    duration: ev_dur,
+                } if *sb_id == target_sb_id => {
+                    if ev_buf.is_empty() && !buffered.is_empty() {
+                        *ev_buf = buffered.to_vec();
+                    }
+                    if ev_dur.is_nan() {
+                        *ev_dur = duration;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn notify_open(&self) {
         self.ready_state
             .store(MF_MSE_READY_OPEN.0 as u32, Ordering::Release);
         self.ended.store(false, Ordering::Release);
-        self.signal_all();
+        self.push_event(MseEvent::SourceOpen);
     }
 
     fn notify_ended(&self) {
         self.ready_state
             .store(MF_MSE_READY_ENDED.0 as u32, Ordering::Release);
-        self.ended.store(true, Ordering::Release);
-        self.signal_all();
+        if !self.ended.swap(true, Ordering::AcqRel) {
+            self.push_event(MseEvent::SourceEnded);
+        }
     }
 
     fn notify_close(&self) {
         self.ready_state
             .store(MF_MSE_READY_CLOSED.0 as u32, Ordering::Release);
-        self.updating.store(false, Ordering::Release);
-        self.signal_all();
+        self.ended.store(false, Ordering::Release);
+        self.active_updates.store(0, Ordering::Release);
+        self.push_event(MseEvent::SourceClose);
     }
 
-    fn notify_update_start(&self) {
-        self.updating.store(true, Ordering::Release);
-        self.aborted.store(false, Ordering::Release);
+    fn notify_update_start(&self, sb_id: u64, sb_updating: &AtomicBool) {
+        if !sb_updating.swap(true, Ordering::AcqRel) {
+            self.active_updates.fetch_add(1, Ordering::AcqRel);
+        }
+        self.push_event(MseEvent::UpdateStart { sb_id });
     }
 
-    fn notify_update(&self) {
+    fn notify_update(&self, sb_id: u64) {
         self.update_count.fetch_add(1, Ordering::Relaxed);
+        self.push_event(MseEvent::Update {
+            sb_id,
+            buffered: Vec::new(),
+            duration: f64::NAN,
+        });
     }
 
-    fn notify_update_end(&self) {
-        self.updating.store(false, Ordering::Release);
-        self.signal_all();
+    fn notify_update_end(&self, sb_id: u64, sb_updating: &AtomicBool) {
+        if sb_updating.swap(false, Ordering::AcqRel) {
+            self.active_updates.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.push_event(MseEvent::UpdateEnd {
+            sb_id,
+            buffered: Vec::new(),
+            duration: f64::NAN,
+        });
     }
 
-    fn notify_abort(&self) {
-        self.aborted.store(true, Ordering::Release);
-        self.updating.store(false, Ordering::Release);
-        self.signal_all();
+    fn notify_abort(&self, sb_id: u64, sb_updating: &AtomicBool) {
+        if sb_updating.swap(false, Ordering::AcqRel) {
+            self.active_updates.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.push_event(MseEvent::Abort { sb_id });
     }
 
-    fn notify_error(&self, hr: i32) {
+    fn notify_error(&self, sb_id: u64, hr: i32, sb_updating: &AtomicBool) {
+        if sb_updating.swap(false, Ordering::AcqRel) {
+            self.active_updates.fetch_sub(1, Ordering::AcqRel);
+        }
         let code = if hr != 0 { hr } else { E_FAIL.0 };
         self.last_error.store(code, Ordering::Release);
-        self.updating.store(false, Ordering::Release);
-        self.signal_all();
-    }
-
-    fn wait_for_open(&self, timeout: Duration) -> bool {
-        if self.is_open() {
-            return true;
-        }
-        let deadline = Instant::now() + timeout;
-        let mut guard = self.signal_lock.lock().unwrap_or_else(|e| e.into_inner());
-        while !self.is_open() {
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let (next_guard, res) = self
-                .signal_cv
-                .wait_timeout(guard, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|e| e.into_inner());
-            guard = next_guard;
-            if res.timed_out() {
-                return self.is_open();
-            }
-        }
-        true
-    }
-
-    fn wait_not_updating(&self, timeout: Duration) -> bool {
-        if !self.is_updating() {
-            return true;
-        }
-        let deadline = Instant::now() + timeout;
-        let mut guard = self.signal_lock.lock().unwrap_or_else(|e| e.into_inner());
-        while self.is_updating() {
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let (next_guard, res) = self
-                .signal_cv
-                .wait_timeout(guard, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|e| e.into_inner());
-            guard = next_guard;
-            if res.timed_out() {
-                return !self.is_updating();
-            }
-        }
-        true
+        self.push_event(MseEvent::Error { sb_id, hr: code });
     }
 }
 
-#[allow(dead_code)]
 struct SendUnknown(IUnknown);
 
 // IMFMediaSourceExtension is created on an MTA/agile Media Foundation factory and
@@ -392,7 +433,6 @@ struct SendUnknown(IUnknown);
 unsafe impl Send for SendUnknown {}
 unsafe impl Sync for SendUnknown {}
 
-#[allow(dead_code)]
 mod com_impl {
     use super::*;
 
@@ -439,7 +479,7 @@ mod com_impl {
                     self.state.last_error.store(code, Ordering::Release);
                 }
                 MF_MEDIA_ENGINE_EVENT_TIMEUPDATE => {
-                    self.state.time_update_seq.fetch_add(1, Ordering::Relaxed);
+                    self.state.time_update_seq.fetch_add(1, Ordering::Release);
                 }
                 MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY => {
                     self.state.first_frame_ready.store(true, Ordering::Release);
@@ -473,14 +513,17 @@ mod com_impl {
             )
         }
 
+        #[cfg(test)]
         pub fn len(&self) -> usize {
             self.data.len()
         }
 
+        #[cfg(test)]
         pub fn is_empty(&self) -> bool {
             self.data.is_empty()
         }
 
+        #[cfg(test)]
         pub fn content_type(&self) -> Option<&str> {
             self.content_type.as_deref()
         }
@@ -657,35 +700,36 @@ mod com_impl {
 
     #[windows_core::implement(IMFSourceBufferNotify)]
     pub(super) struct SourceBufferNotify {
+        pub(super) sb_id: u64,
         pub(super) state: Arc<MseBufferState>,
+        pub(super) sb_updating: Arc<AtomicBool>,
     }
 
     impl IMFSourceBufferNotify_Impl for SourceBufferNotify_Impl {
         fn OnUpdateStart(&self) {
-            self.state.notify_update_start();
+            self.state.notify_update_start(self.sb_id, &self.sb_updating);
         }
 
         fn OnAbort(&self) {
-            self.state.notify_abort();
+            self.state.notify_abort(self.sb_id, &self.sb_updating);
         }
 
         fn OnError(&self, hr: HRESULT) {
-            self.state.notify_error(hr.0);
+            self.state.notify_error(self.sb_id, hr.0, &self.sb_updating);
         }
 
         fn OnUpdate(&self) {
-            self.state.notify_update();
+            self.state.notify_update(self.sb_id);
         }
 
         fn OnUpdateEnd(&self) {
-            self.state.notify_update_end();
+            self.state.notify_update_end(self.sb_id, &self.sb_updating);
         }
     }
 
     #[windows_core::implement(IMFMediaEngineExtension)]
     pub(super) struct MseMediaEngineExtension {
         pub(super) mse_slot: Arc<Mutex<Option<SendUnknown>>>,
-        pub(super) supported_mime: String,
     }
 
     impl IMFMediaEngineExtension_Impl for MseMediaEngineExtension_Impl {
@@ -695,7 +739,7 @@ mod com_impl {
             mimetype: &BSTR,
         ) -> windows_core::Result<MF_MEDIA_ENGINE_CANPLAY> {
             let mime = mimetype.to_string();
-            if !mime.is_empty() && mime.eq_ignore_ascii_case(&self.supported_mime) {
+            if !mime.is_empty() && is_type_supported_mse(&mime) {
                 Ok(MF_MEDIA_ENGINE_CANPLAY_PROBABLY)
             } else {
                 Ok(MF_MEDIA_ENGINE_CANPLAY_NOT_SUPPORTED)
@@ -1045,110 +1089,803 @@ impl MfEngineBackend {
     }
 }
 
-#[allow(dead_code)]
+struct MseSourceBufferSlot {
+    mime_type: String,
+    sb: Option<IMFSourceBuffer>,
+    notify: IMFSourceBufferNotify,
+    updating: Arc<AtomicBool>,
+    removing: bool,
+}
+
+enum PendingMseOp {
+    AddSourceBuffer { sb_id: u64 },
+    RemoveSourceBuffer { sb_id: u64 },
+    AppendBuffer { sb_id: u64, bytes: Vec<u8> },
+    RemoveRange { sb_id: u64, start: f64, end: f64 },
+    Abort { sb_id: u64 },
+    SetMode { sb_id: u64, mode: MseAppendMode },
+    SetTimestampOffset { sb_id: u64, offset: f64 },
+    SetAppendWindow { sb_id: u64, start: f64, end: f64 },
+    SetDuration { duration: f64 },
+    EndOfStream { err: MseEndError },
+}
+
+impl PendingMseOp {
+    fn sb_id(&self) -> Option<u64> {
+        match *self {
+            Self::AddSourceBuffer { sb_id }
+            | Self::RemoveSourceBuffer { sb_id }
+            | Self::AppendBuffer { sb_id, .. }
+            | Self::RemoveRange { sb_id, .. }
+            | Self::Abort { sb_id }
+            | Self::SetMode { sb_id, .. }
+            | Self::SetTimestampOffset { sb_id, .. }
+            | Self::SetAppendWindow { sb_id, .. } => Some(sb_id),
+            Self::SetDuration { .. } | Self::EndOfStream { .. } => None,
+        }
+    }
+}
+
 struct MseSession {
     mse: IMFMediaSourceExtension,
-    source_buffer: RefCell<Option<IMFSourceBuffer>>,
-    sb_notify: IMFSourceBufferNotify,
+    buffers: RefCell<HashMap<u64, MseSourceBufferSlot>>,
+    pending_ops: RefCell<VecDeque<PendingMseOp>>,
     _mse_notify: IMFMediaSourceExtensionNotify,
     ext_slot: Arc<Mutex<Option<SendUnknown>>>,
-    mime_type: String,
     state: Arc<MseBufferState>,
 }
 
-#[allow(dead_code)]
 impl MseSession {
-    fn ensure_source_buffer(&self) -> Result<(), String> {
-        if self.source_buffer.borrow().is_some() {
-            return Ok(());
-        }
-        let open = self.state.wait_for_open(Duration::from_millis(1000))
-            || unsafe { self.mse.GetReadyState() } == MF_MSE_READY_OPEN;
-        if !open {
-            return Err("MSE source did not reach OPEN ready state".to_string());
-        }
-        let mime = BSTR::from(self.mime_type.as_str());
-        let sb = unsafe { self.mse.AddSourceBuffer(&mime, &self.sb_notify) }
-            .map_err(|e| format!("IMFMediaSourceExtension::AddSourceBuffer failed: {e}"))?;
-        *self.source_buffer.borrow_mut() = Some(sb);
-        Ok(())
+    fn is_open(&self) -> bool {
+        unsafe { self.mse.GetReadyState() == MF_MSE_READY_OPEN }
     }
 
-    fn append_buffer(&self, bytes: &[u8]) -> Result<(), String> {
-        if bytes.is_empty() {
-            return Ok(());
+    fn current_duration(&self) -> f64 {
+        let d = unsafe { self.mse.GetDuration() };
+        if d.is_nan() {
+            f64::NAN
+        } else if d.is_infinite() {
+            if d.is_sign_positive() {
+                f64::INFINITY
+            } else {
+                f64::NAN
+            }
+        } else if d < 0.0 {
+            0.0
+        } else {
+            d
         }
-        self.ensure_source_buffer()?;
-        let sb = self
-            .source_buffer
+    }
+
+    fn has_pending_for(&self, sb_id: u64) -> bool {
+        self.pending_ops
             .borrow()
-            .clone()
-            .ok_or_else(|| "MSE SourceBuffer unavailable".to_string())?;
-        if unsafe { sb.GetUpdating() }.as_bool() {
-            let _ = self.state.wait_not_updating(Duration::from_secs(2));
-        }
-        if unsafe { sb.GetUpdating() }.as_bool() {
-            return Err("MSE SourceBuffer is still updating".to_string());
-        }
-        unsafe { sb.Append(bytes) }
-            .map_err(|e| format!("IMFSourceBuffer::Append failed: {e}"))?;
-        Ok(())
+            .iter()
+            .any(|op| op.sb_id().is_none() || op.sb_id() == Some(sb_id))
     }
 
-    fn end_of_stream(&self) -> Result<(), String> {
-        let sb = self.source_buffer.borrow().clone();
-        if let Some(sb) = sb {
-            if unsafe { sb.GetUpdating() }.as_bool() {
-                let _ = self.state.wait_not_updating(Duration::from_secs(2));
+    fn has_any_pending(&self) -> bool {
+        !self.pending_ops.borrow().is_empty()
+    }
+
+    fn sb_is_updating(&self, sb_id: u64) -> bool {
+        let (sb, updating_flag) = {
+            let buffers = self.buffers.borrow();
+            match buffers.get(&sb_id) {
+                Some(slot) => (slot.sb.clone(), Arc::clone(&slot.updating)),
+                None => return false,
+            }
+        };
+        updating_flag.load(Ordering::Acquire)
+            || sb.is_some_and(|b| unsafe { b.GetUpdating() }.as_bool())
+    }
+
+    fn any_buffer_updating(&self) -> bool {
+        let snapshot: Vec<(Option<IMFSourceBuffer>, Arc<AtomicBool>)> = self
+            .buffers
+            .borrow()
+            .values()
+            .map(|slot| (slot.sb.clone(), Arc::clone(&slot.updating)))
+            .collect();
+        snapshot.into_iter().any(|(sb, flag)| {
+            flag.load(Ordering::Acquire) || sb.is_some_and(|b| unsafe { b.GetUpdating() }.as_bool())
+        })
+    }
+
+    fn ensure_active_buffer(&self, sb_id: u64) -> Result<bool, String> {
+        let buffers = self.buffers.borrow();
+        let Some(slot) = buffers.get(&sb_id) else {
+            return Err(format!("unknown MSE SourceBuffer id: {sb_id}"));
+        };
+        if slot.removing {
+            return Err(format!("MSE SourceBuffer {sb_id} is being removed"));
+        }
+        Ok(slot.sb.is_some())
+    }
+
+    fn can_exec_sb_op(&self, op: &PendingMseOp) -> Result<bool, ()> {
+        let Some(sb_id) = op.sb_id() else {
+            return Ok(false);
+        };
+        let (exists, has_sb) = {
+            let buffers = self.buffers.borrow();
+            match buffers.get(&sb_id) {
+                Some(slot) => (true, slot.sb.is_some()),
+                None => (false, false),
+            }
+        };
+        if !exists {
+            return Err(());
+        }
+        if !self.is_open() {
+            return Ok(false);
+        }
+        match op {
+            PendingMseOp::AddSourceBuffer { .. } => Ok(true),
+            PendingMseOp::RemoveSourceBuffer { .. } => Ok(true),
+            PendingMseOp::Abort { .. } => Ok(has_sb),
+            PendingMseOp::AppendBuffer { .. }
+            | PendingMseOp::RemoveRange { .. }
+            | PendingMseOp::SetMode { .. }
+            | PendingMseOp::SetTimestampOffset { .. }
+            | PendingMseOp::SetAppendWindow { .. } => Ok(has_sb && !self.sb_is_updating(sb_id)),
+            PendingMseOp::SetDuration { .. } | PendingMseOp::EndOfStream { .. } => Ok(false),
+        }
+    }
+
+    fn exec_op(&self, op: PendingMseOp) -> Result<bool, (Option<u64>, i32, String)> {
+        match op {
+            PendingMseOp::AddSourceBuffer { sb_id } => {
+                let info = {
+                    let buffers = self.buffers.borrow();
+                    buffers.get(&sb_id).and_then(|slot| {
+                        if slot.sb.is_some() {
+                            None
+                        } else {
+                            Some((slot.mime_type.clone(), slot.notify.clone()))
+                        }
+                    })
+                };
+                let Some((mime_type, notify)) = info else {
+                    return Ok(false);
+                };
+                let mime_bstr = BSTR::from(mime_type.as_str());
+                let sb = unsafe { self.mse.AddSourceBuffer(&mime_bstr, &notify) }.map_err(|e| {
+                    self.buffers.borrow_mut().remove(&sb_id);
+                    (
+                        Some(sb_id),
+                        e.code().0,
+                        format!("IMFMediaSourceExtension::AddSourceBuffer failed: {e}"),
+                    )
+                })?;
+                if let Some(slot) = self.buffers.borrow_mut().get_mut(&sb_id) {
+                    slot.sb = Some(sb);
+                }
+                Ok(false)
+            }
+            PendingMseOp::RemoveSourceBuffer { sb_id } => {
+                let sb = self
+                    .buffers
+                    .borrow()
+                    .get(&sb_id)
+                    .and_then(|slot| slot.sb.clone());
+                if let Some(sb) = sb {
+                    let buffered = unsafe { sb.GetBuffered() }
+                        .ok()
+                        .map(|r| extract_time_ranges(&r))
+                        .unwrap_or_default();
+                    self.state
+                        .backfill_removed_buffer(sb_id, &buffered, self.current_duration());
+                    if unsafe { sb.GetUpdating() }.as_bool() {
+                        let _ = unsafe { sb.Abort() };
+                    }
+                    let res = unsafe { self.mse.RemoveSourceBuffer(&sb) };
+                    self.buffers.borrow_mut().remove(&sb_id);
+                    res.map_err(|e| {
+                        (
+                            Some(sb_id),
+                            e.code().0,
+                            format!("IMFMediaSourceExtension::RemoveSourceBuffer failed: {e}"),
+                        )
+                    })?;
+                } else {
+                    self.buffers.borrow_mut().remove(&sb_id);
+                }
+                Ok(false)
+            }
+            PendingMseOp::AppendBuffer { sb_id, bytes } => {
+                let sb = self
+                    .buffers
+                    .borrow()
+                    .get(&sb_id)
+                    .and_then(|slot| slot.sb.clone())
+                    .ok_or_else(|| {
+                        (
+                            Some(sb_id),
+                            E_FAIL.0,
+                            format!("MSE SourceBuffer {sb_id} unavailable"),
+                        )
+                    })?;
+                if bytes.is_empty() {
+                    let buffered = unsafe { sb.GetBuffered() }
+                        .ok()
+                        .map(|r| extract_time_ranges(&r))
+                        .unwrap_or_default();
+                    let duration = self.current_duration();
+                    self.state.push_event(MseEvent::UpdateStart { sb_id });
+                    self.state.push_event(MseEvent::Update {
+                        sb_id,
+                        buffered: buffered.clone(),
+                        duration,
+                    });
+                    self.state.push_event(MseEvent::UpdateEnd {
+                        sb_id,
+                        buffered,
+                        duration,
+                    });
+                    return Ok(false);
+                }
+                unsafe { sb.Append(&bytes) }.map_err(|e| {
+                    (
+                        Some(sb_id),
+                        e.code().0,
+                        format!("IMFSourceBuffer::Append failed: {e}"),
+                    )
+                })?;
+                Ok(true)
+            }
+            PendingMseOp::RemoveRange { sb_id, start, end } => {
+                let sb = self
+                    .buffers
+                    .borrow()
+                    .get(&sb_id)
+                    .and_then(|slot| slot.sb.clone())
+                    .ok_or_else(|| {
+                        (
+                            Some(sb_id),
+                            E_FAIL.0,
+                            format!("MSE SourceBuffer {sb_id} unavailable"),
+                        )
+                    })?;
+                unsafe { sb.Remove(start, end) }.map_err(|e| {
+                    (
+                        Some(sb_id),
+                        e.code().0,
+                        format!("IMFSourceBuffer::Remove failed: {e}"),
+                    )
+                })?;
+                Ok(true)
+            }
+            PendingMseOp::Abort { sb_id } => {
+                let sb = self
+                    .buffers
+                    .borrow()
+                    .get(&sb_id)
+                    .and_then(|slot| slot.sb.clone())
+                    .ok_or_else(|| {
+                        (
+                            Some(sb_id),
+                            E_FAIL.0,
+                            format!("MSE SourceBuffer {sb_id} unavailable"),
+                        )
+                    })?;
+                unsafe { sb.Abort() }.map_err(|e| {
+                    (
+                        Some(sb_id),
+                        e.code().0,
+                        format!("IMFSourceBuffer::Abort failed: {e}"),
+                    )
+                })?;
+                Ok(false)
+            }
+            PendingMseOp::SetMode { sb_id, mode } => {
+                let sb = self
+                    .buffers
+                    .borrow()
+                    .get(&sb_id)
+                    .and_then(|slot| slot.sb.clone())
+                    .ok_or_else(|| {
+                        (
+                            Some(sb_id),
+                            E_FAIL.0,
+                            format!("MSE SourceBuffer {sb_id} unavailable"),
+                        )
+                    })?;
+                let mode_if: IMFSourceBufferAppendMode = sb.cast().map_err(|e| {
+                    (
+                        Some(sb_id),
+                        e.code().0,
+                        format!("cast IMFSourceBuffer to IMFSourceBufferAppendMode failed: {e}"),
+                    )
+                })?;
+                let mf_mode = match mode {
+                    MseAppendMode::Segments => MF_MSE_APPEND_MODE_SEGMENTS,
+                    MseAppendMode::Sequence => MF_MSE_APPEND_MODE_SEQUENCE,
+                };
+                unsafe { mode_if.SetAppendMode(mf_mode) }.map_err(|e| {
+                    (
+                        Some(sb_id),
+                        e.code().0,
+                        format!("IMFSourceBufferAppendMode::SetAppendMode failed: {e}"),
+                    )
+                })?;
+                Ok(false)
+            }
+            PendingMseOp::SetTimestampOffset { sb_id, offset } => {
+                let sb = self
+                    .buffers
+                    .borrow()
+                    .get(&sb_id)
+                    .and_then(|slot| slot.sb.clone())
+                    .ok_or_else(|| {
+                        (
+                            Some(sb_id),
+                            E_FAIL.0,
+                            format!("MSE SourceBuffer {sb_id} unavailable"),
+                        )
+                    })?;
+                unsafe { sb.SetTimeStampOffset(offset) }.map_err(|e| {
+                    (
+                        Some(sb_id),
+                        e.code().0,
+                        format!("IMFSourceBuffer::SetTimeStampOffset failed: {e}"),
+                    )
+                })?;
+                Ok(false)
+            }
+            PendingMseOp::SetAppendWindow { sb_id, start, end } => {
+                let sb = self
+                    .buffers
+                    .borrow()
+                    .get(&sb_id)
+                    .and_then(|slot| slot.sb.clone())
+                    .ok_or_else(|| {
+                        (
+                            Some(sb_id),
+                            E_FAIL.0,
+                            format!("MSE SourceBuffer {sb_id} unavailable"),
+                        )
+                    })?;
+                let cur_end = unsafe { sb.GetAppendWindowEnd() };
+                if start >= cur_end {
+                    unsafe { sb.SetAppendWindowEnd(end) }.map_err(|e| {
+                        (
+                            Some(sb_id),
+                            e.code().0,
+                            format!("IMFSourceBuffer::SetAppendWindowEnd failed: {e}"),
+                        )
+                    })?;
+                    unsafe { sb.SetAppendWindowStart(start) }.map_err(|e| {
+                        (
+                            Some(sb_id),
+                            e.code().0,
+                            format!("IMFSourceBuffer::SetAppendWindowStart failed: {e}"),
+                        )
+                    })?;
+                } else {
+                    unsafe { sb.SetAppendWindowStart(start) }.map_err(|e| {
+                        (
+                            Some(sb_id),
+                            e.code().0,
+                            format!("IMFSourceBuffer::SetAppendWindowStart failed: {e}"),
+                        )
+                    })?;
+                    unsafe { sb.SetAppendWindowEnd(end) }.map_err(|e| {
+                        (
+                            Some(sb_id),
+                            e.code().0,
+                            format!("IMFSourceBuffer::SetAppendWindowEnd failed: {e}"),
+                        )
+                    })?;
+                }
+                Ok(false)
+            }
+            PendingMseOp::SetDuration { duration } => {
+                unsafe { self.mse.SetDuration(duration) }.map_err(|e| {
+                    (
+                        None,
+                        e.code().0,
+                        format!("IMFMediaSourceExtension::SetDuration failed: {e}"),
+                    )
+                })?;
+                Ok(false)
+            }
+            PendingMseOp::EndOfStream { err } => {
+                let mf_err = match err {
+                    MseEndError::None => MF_MSE_ERROR_NOERROR,
+                    MseEndError::Network => MF_MSE_ERROR_NETWORK,
+                    MseEndError::Decode => MF_MSE_ERROR_DECODE,
+                };
+                unsafe { self.mse.SetEndOfStream(mf_err) }.map_err(|e| {
+                    (
+                        None,
+                        e.code().0,
+                        format!("IMFMediaSourceExtension::SetEndOfStream failed: {e}"),
+                    )
+                })?;
+                if unsafe { self.mse.GetReadyState() } == MF_MSE_READY_ENDED {
+                    self.state.notify_ended();
+                }
+                Ok(false)
             }
         }
-        if !self.state.is_open() && unsafe { self.mse.GetReadyState() } != MF_MSE_READY_OPEN {
-            let _ = self.state.wait_for_open(Duration::from_millis(500));
-        }
-        unsafe { self.mse.SetEndOfStream(MF_MSE_ERROR_NOERROR) }
-            .map_err(|e| format!("IMFMediaSourceExtension::SetEndOfStream failed: {e}"))?;
-        self.state.notify_ended();
-        Ok(())
     }
 
-    fn buffered_end(&self) -> f64 {
-        if let Some(sb) = self.source_buffer.borrow().as_ref() {
-            if let Ok(range) = unsafe { sb.GetBuffered() } {
-                let end = time_range_end(&range);
-                if end > 0.0 {
-                    return end;
+    fn drain_pending_ops(&self) {
+        if !self.is_open() {
+            return;
+        }
+        let mut queue = std::mem::take(&mut *self.pending_ops.borrow_mut());
+        if queue.is_empty() {
+            return;
+        }
+        let mut remaining = VecDeque::with_capacity(queue.len());
+        let mut blocked_sbs: HashSet<u64> = HashSet::new();
+        let mut session_barrier = false;
+
+        while let Some(op) = queue.pop_front() {
+            match op.sb_id() {
+                None => {
+                    if session_barrier
+                        || !remaining.is_empty()
+                        || !blocked_sbs.is_empty()
+                        || self.any_buffer_updating()
+                        || !self.is_open()
+                    {
+                        session_barrier = true;
+                        remaining.push_back(op);
+                        continue;
+                    }
+                    if let Err((sb_id_opt, hr, _)) = self.exec_op(op) {
+                        let code = if hr != 0 { hr } else { E_FAIL.0 };
+                        self.state.last_error.store(code, Ordering::Release);
+                        self.state.push_event(MseEvent::Error {
+                            sb_id: sb_id_opt.unwrap_or(0),
+                            hr: code,
+                        });
+                    }
+                }
+                Some(sb_id) => {
+                    if session_barrier || blocked_sbs.contains(&sb_id) {
+                        blocked_sbs.insert(sb_id);
+                        remaining.push_back(op);
+                        continue;
+                    }
+                    match self.can_exec_sb_op(&op) {
+                        Err(()) => continue,
+                        Ok(false) => {
+                            blocked_sbs.insert(sb_id);
+                            remaining.push_back(op);
+                            continue;
+                        }
+                        Ok(true) => {}
+                    }
+                    match self.exec_op(op) {
+                        Ok(started_async) => {
+                            if started_async {
+                                blocked_sbs.insert(sb_id);
+                            }
+                        }
+                        Err((sb_id_opt, hr, _)) => {
+                            let code = if hr != 0 { hr } else { E_FAIL.0 };
+                            self.state.last_error.store(code, Ordering::Release);
+                            self.state.push_event(MseEvent::Error {
+                                sb_id: sb_id_opt.unwrap_or(sb_id),
+                                hr: code,
+                            });
+                        }
+                    }
                 }
             }
         }
-        0.0
+
+        let mut pending = self.pending_ops.borrow_mut();
+        if pending.is_empty() {
+            *pending = remaining;
+        } else {
+            for op in pending.drain(..) {
+                remaining.push_back(op);
+            }
+            *pending = remaining;
+        }
+    }
+
+    fn add_source_buffer(&self, sb_id: u64, mime_type: &str) -> Result<(), String> {
+        let trimmed = mime_type.trim();
+        if trimmed.is_empty() {
+            return Err("empty MSE MIME type".to_string());
+        }
+        let mime_bstr = BSTR::from(trimmed);
+        if !unsafe { self.mse.IsTypeSupported(&mime_bstr) }.as_bool() {
+            return Err(format!("unsupported MSE MIME type: {trimmed}"));
+        }
+        if self.buffers.borrow().contains_key(&sb_id) {
+            return Err(format!("duplicate MSE SourceBuffer id: {sb_id}"));
+        }
+        let sb_updating = Arc::new(AtomicBool::new(false));
+        let notify: IMFSourceBufferNotify = com_impl::SourceBufferNotify {
+            sb_id,
+            state: Arc::clone(&self.state),
+            sb_updating: Arc::clone(&sb_updating),
+        }
+        .into();
+        self.buffers.borrow_mut().insert(
+            sb_id,
+            MseSourceBufferSlot {
+                mime_type: trimmed.to_string(),
+                sb: None,
+                notify,
+                updating: sb_updating,
+                removing: false,
+            },
+        );
+        self.drain_pending_ops();
+        if self.is_open() && !self.has_pending_for(sb_id) {
+            self.exec_op(PendingMseOp::AddSourceBuffer { sb_id })
+                .map(|_| ())
+                .map_err(|(_, _, msg)| msg)
+        } else {
+            self.pending_ops
+                .borrow_mut()
+                .push_back(PendingMseOp::AddSourceBuffer { sb_id });
+            Ok(())
+        }
+    }
+
+    fn remove_source_buffer(&self, sb_id: u64) -> Result<(), String> {
+        self.drain_pending_ops();
+        let has_sb = {
+            let mut buffers = self.buffers.borrow_mut();
+            let Some(slot) = buffers.get_mut(&sb_id) else {
+                return Err(format!("unknown MSE SourceBuffer id: {sb_id}"));
+            };
+            if slot.removing {
+                return Err(format!("MSE SourceBuffer {sb_id} is already being removed"));
+            }
+            slot.removing = true;
+            slot.sb.is_some()
+        };
+        if !has_sb {
+            self.buffers.borrow_mut().remove(&sb_id);
+            self.pending_ops
+                .borrow_mut()
+                .retain(|op| op.sb_id() != Some(sb_id));
+            return Ok(());
+        }
+        if self.is_open() && !self.has_pending_for(sb_id) {
+            self.exec_op(PendingMseOp::RemoveSourceBuffer { sb_id })
+                .map(|_| ())
+                .map_err(|(_, _, msg)| msg)
+        } else {
+            self.pending_ops
+                .borrow_mut()
+                .push_back(PendingMseOp::RemoveSourceBuffer { sb_id });
+            Ok(())
+        }
+    }
+
+    fn append_buffer(&self, sb_id: u64, bytes: Vec<u8>) -> Result<(), String> {
+        self.drain_pending_ops();
+        let has_sb = self.ensure_active_buffer(sb_id)?;
+        let op = PendingMseOp::AppendBuffer { sb_id, bytes };
+        if self.is_open()
+            && has_sb
+            && !self.has_pending_for(sb_id)
+            && !self.sb_is_updating(sb_id)
+        {
+            self.exec_op(op).map(|_| ()).map_err(|(_, _, msg)| msg)
+        } else {
+            self.pending_ops.borrow_mut().push_back(op);
+            Ok(())
+        }
+    }
+
+    fn remove_range(&self, sb_id: u64, start: f64, end: f64) -> Result<(), String> {
+        if !start.is_finite() || start < 0.0 || end.is_nan() || end <= start {
+            return Err(format!("invalid MSE remove range: [{start}, {end})"));
+        }
+        self.drain_pending_ops();
+        let has_sb = self.ensure_active_buffer(sb_id)?;
+        let op = PendingMseOp::RemoveRange { sb_id, start, end };
+        if self.is_open()
+            && has_sb
+            && !self.has_pending_for(sb_id)
+            && !self.sb_is_updating(sb_id)
+        {
+            self.exec_op(op).map(|_| ()).map_err(|(_, _, msg)| msg)
+        } else {
+            self.pending_ops.borrow_mut().push_back(op);
+            Ok(())
+        }
+    }
+
+    fn abort(&self, sb_id: u64) -> Result<(), String> {
+        self.drain_pending_ops();
+        let has_sb = self.ensure_active_buffer(sb_id)?;
+        let op = PendingMseOp::Abort { sb_id };
+        if self.is_open() && has_sb && !self.has_pending_for(sb_id) {
+            self.exec_op(op).map(|_| ()).map_err(|(_, _, msg)| msg)
+        } else {
+            self.pending_ops.borrow_mut().push_back(op);
+            Ok(())
+        }
+    }
+
+    fn set_mode(&self, sb_id: u64, mode: MseAppendMode) -> Result<(), String> {
+        self.drain_pending_ops();
+        let has_sb = self.ensure_active_buffer(sb_id)?;
+        let op = PendingMseOp::SetMode { sb_id, mode };
+        if self.is_open()
+            && has_sb
+            && !self.has_pending_for(sb_id)
+            && !self.sb_is_updating(sb_id)
+        {
+            self.exec_op(op).map(|_| ()).map_err(|(_, _, msg)| msg)
+        } else {
+            self.pending_ops.borrow_mut().push_back(op);
+            Ok(())
+        }
+    }
+
+    fn set_timestamp_offset(&self, sb_id: u64, offset: f64) -> Result<(), String> {
+        if !offset.is_finite() {
+            return Err(format!("invalid MSE timestampOffset: {offset}"));
+        }
+        self.drain_pending_ops();
+        let has_sb = self.ensure_active_buffer(sb_id)?;
+        let op = PendingMseOp::SetTimestampOffset { sb_id, offset };
+        if self.is_open()
+            && has_sb
+            && !self.has_pending_for(sb_id)
+            && !self.sb_is_updating(sb_id)
+        {
+            self.exec_op(op).map(|_| ()).map_err(|(_, _, msg)| msg)
+        } else {
+            self.pending_ops.borrow_mut().push_back(op);
+            Ok(())
+        }
+    }
+
+    fn set_append_window(&self, sb_id: u64, start: f64, end: f64) -> Result<(), String> {
+        if !start.is_finite() || start < 0.0 || end.is_nan() || end <= start {
+            return Err(format!("invalid MSE append window: [{start}, {end})"));
+        }
+        self.drain_pending_ops();
+        let has_sb = self.ensure_active_buffer(sb_id)?;
+        let op = PendingMseOp::SetAppendWindow { sb_id, start, end };
+        if self.is_open()
+            && has_sb
+            && !self.has_pending_for(sb_id)
+            && !self.sb_is_updating(sb_id)
+        {
+            self.exec_op(op).map(|_| ()).map_err(|(_, _, msg)| msg)
+        } else {
+            self.pending_ops.borrow_mut().push_back(op);
+            Ok(())
+        }
+    }
+
+    fn set_duration(&self, duration: f64) -> Result<(), String> {
+        if duration.is_nan() || duration < 0.0 {
+            return Err(format!("invalid MSE duration: {duration}"));
+        }
+        self.drain_pending_ops();
+        let op = PendingMseOp::SetDuration { duration };
+        if self.is_open() && !self.has_any_pending() && !self.any_buffer_updating() {
+            self.exec_op(op).map(|_| ()).map_err(|(_, _, msg)| msg)
+        } else {
+            self.pending_ops.borrow_mut().push_back(op);
+            Ok(())
+        }
+    }
+
+    fn end_of_stream(&self, err: MseEndError) -> Result<(), String> {
+        self.drain_pending_ops();
+        let op = PendingMseOp::EndOfStream { err };
+        if self.is_open() && !self.has_any_pending() && !self.any_buffer_updating() {
+            self.exec_op(op).map(|_| ()).map_err(|(_, _, msg)| msg)
+        } else {
+            self.pending_ops.borrow_mut().push_back(op);
+            Ok(())
+        }
+    }
+
+    fn pump_and_take_events(&self) -> Vec<MseEvent> {
+        self.drain_pending_ops();
+        let mut events = self.state.take_events();
+        let duration = self.current_duration();
+        let sb_map: HashMap<u64, IMFSourceBuffer> = self
+            .buffers
+            .borrow()
+            .iter()
+            .filter_map(|(&id, slot)| slot.sb.clone().map(|sb| (id, sb)))
+            .collect();
+        for ev in &mut events {
+            match ev {
+                MseEvent::Update {
+                    sb_id,
+                    buffered,
+                    duration: ev_dur,
+                }
+                | MseEvent::UpdateEnd {
+                    sb_id,
+                    buffered,
+                    duration: ev_dur,
+                } => {
+                    if let Some(sb) = sb_map.get(sb_id) {
+                        if let Ok(range) = unsafe { sb.GetBuffered() } {
+                            *buffered = extract_time_ranges(&range);
+                        }
+                    }
+                    if ev_dur.is_nan() {
+                        *ev_dur = duration;
+                    }
+                }
+                _ => {}
+            }
+        }
+        events
+    }
+
+    #[allow(dead_code)]
+    fn buffered_end(&self) -> f64 {
+        let sbs: Vec<IMFSourceBuffer> = self
+            .buffers
+            .borrow()
+            .values()
+            .filter_map(|slot| slot.sb.clone())
+            .collect();
+        let mut max_end = 0.0f64;
+        for sb in sbs {
+            if let Ok(range) = unsafe { sb.GetBuffered() } {
+                let end = time_range_end(&range);
+                if end > max_end {
+                    max_end = end;
+                }
+            }
+        }
+        max_end
     }
 
     fn clear_extension_ref(&self) {
         *self.ext_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    fn abort_and_release_buffer(&self) {
-        if let Some(sb) = self.source_buffer.borrow_mut().take() {
-            if unsafe { sb.GetUpdating() }.as_bool() {
-                let _ = unsafe { sb.Abort() };
+    fn abort_and_release_buffers(&self) {
+        self.pending_ops.borrow_mut().clear();
+        let drained: Vec<MseSourceBufferSlot> =
+            self.buffers.borrow_mut().drain().map(|(_, s)| s).collect();
+        for slot in drained {
+            if let Some(sb) = slot.sb {
+                if unsafe { sb.GetUpdating() }.as_bool() {
+                    let _ = unsafe { sb.Abort() };
+                }
             }
         }
     }
 }
 
-#[allow(dead_code)]
-fn time_range_end(range: &IMFMediaTimeRange) -> f64 {
+fn extract_time_ranges(range: &IMFMediaTimeRange) -> Vec<(f64, f64)> {
     let count = unsafe { range.GetLength() };
-    if count == 0 {
-        return 0.0;
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        if let (Ok(start), Ok(end)) = (unsafe { range.GetStart(i) }, unsafe { range.GetEnd(i) }) {
+            if start.is_finite() && end.is_finite() && start >= 0.0 && end >= start {
+                out.push((start, end));
+            }
+        }
     }
-    match unsafe { range.GetEnd(count - 1) } {
-        Ok(end) if end.is_finite() && end >= 0.0 => end,
-        _ => 0.0,
-    }
+    out
 }
 
 #[allow(dead_code)]
+fn time_range_end(range: &IMFMediaTimeRange) -> f64 {
+    extract_time_ranges(range)
+        .last()
+        .map(|&(_, end)| end)
+        .unwrap_or(0.0)
+}
+
 fn create_mse_object(
     state: Arc<MseBufferState>,
 ) -> Result<(IMFMediaSourceExtension, IMFMediaSourceExtensionNotify), String> {
@@ -1177,7 +1914,6 @@ fn create_mse_object(
     Ok((mse, mse_notify))
 }
 
-#[allow(dead_code)]
 pub fn is_type_supported_mse(mime_type: &str) -> bool {
     let trimmed = mime_type.trim();
     if trimmed.is_empty() {
@@ -1612,23 +2348,14 @@ impl MediaPlayer {
         })
     }
 
-    #[allow(dead_code)]
-    pub fn open_mse(
+    pub fn open_mse_multi(
         parent: HWND,
-        mime_type: &str,
         has_video: bool,
         autoplay: bool,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, String> {
-        let trimmed = mime_type.trim();
-        if trimmed.is_empty() {
-            return Err("empty MSE MIME type".to_string());
-        }
-        let mse_state = Arc::new(MseBufferState::new());
+        let mse_state = Arc::new(MseBufferState::with_wake(wake));
         let (mse, mse_notify) = create_mse_object(Arc::clone(&mse_state))?;
-        let mime_bstr = BSTR::from(trimmed);
-        if !unsafe { mse.IsTypeSupported(&mime_bstr) }.as_bool() {
-            return Err(format!("unsupported MSE MIME type: {trimmed}"));
-        }
 
         let mse_unk: IUnknown = mse
             .cast()
@@ -1636,7 +2363,6 @@ impl MediaPlayer {
         let ext_slot = Arc::new(Mutex::new(Some(SendUnknown(mse_unk))));
         let extension: IMFMediaEngineExtension = com_impl::MseMediaEngineExtension {
             mse_slot: Arc::clone(&ext_slot),
-            supported_mime: trimmed.to_string(),
         }
         .into();
 
@@ -1668,26 +2394,12 @@ impl MediaPlayer {
         }
         let _ = unsafe { mf.engine.Load() };
 
-        let sb_notify: IMFSourceBufferNotify = com_impl::SourceBufferNotify {
-            state: Arc::clone(&mse_state),
-        }
-        .into();
-
-        let initial_sb = if mse_state.wait_for_open(Duration::from_millis(250))
-            || unsafe { mse.GetReadyState() } == MF_MSE_READY_OPEN
-        {
-            unsafe { mse.AddSourceBuffer(&mime_bstr, &sb_notify) }.ok()
-        } else {
-            None
-        };
-
         let session = MseSession {
             mse,
-            source_buffer: RefCell::new(initial_sb),
-            sb_notify,
+            buffers: RefCell::new(HashMap::new()),
+            pending_ops: RefCell::new(VecDeque::new()),
             _mse_notify: mse_notify,
             ext_slot,
-            mime_type: trimmed.to_string(),
             state: mse_state,
         };
 
@@ -1707,6 +2419,24 @@ impl MediaPlayer {
     }
 
     #[allow(dead_code)]
+    pub fn open_mse(
+        parent: HWND,
+        mime_type: &str,
+        has_video: bool,
+        autoplay: bool,
+    ) -> Result<Self, String> {
+        let trimmed = mime_type.trim();
+        if trimmed.is_empty() {
+            return Err("empty MSE MIME type".to_string());
+        }
+        if !is_type_supported_mse(trimmed) {
+            return Err(format!("unsupported MSE MIME type: {trimmed}"));
+        }
+        let player = Self::open_mse_multi(parent, has_video, autoplay, None)?;
+        player.mse_add_source_buffer(1, trimmed)?;
+        Ok(player)
+    }
+
     pub fn attach_dcomp_surface(&mut self, surface: &crate::web::gpu::GpuSurface) -> bool {
         let Some(mf) = self.mf_engine.as_ref() else {
             return false;
@@ -1718,20 +2448,133 @@ impl MediaPlayer {
         surface.attach_child_visual(visual)
     }
 
-    #[allow(dead_code)]
-    pub fn mse_append_buffer(&self, bytes: &[u8]) -> Result<(), String> {
+    pub fn mse_add_source_buffer(&self, sb_id: u64, mime_type: &str) -> Result<(), String> {
         let Some(mse) = self.mse.as_ref() else {
             return Err("MediaPlayer was not opened in MSE mode".to_string());
         };
-        mse.append_buffer(bytes)
+        mse.add_source_buffer(sb_id, mime_type)
     }
 
-    #[allow(dead_code)]
-    pub fn mse_end_of_stream(&self) -> Result<(), String> {
+    pub fn mse_remove_source_buffer(&self, sb_id: u64) -> Result<(), String> {
         let Some(mse) = self.mse.as_ref() else {
             return Err("MediaPlayer was not opened in MSE mode".to_string());
         };
-        mse.end_of_stream()
+        mse.remove_source_buffer(sb_id)
+    }
+
+    pub fn mse_append_buffer(&self, sb_id: u64, bytes: Vec<u8>) -> Result<(), String> {
+        let Some(mse) = self.mse.as_ref() else {
+            return Err("MediaPlayer was not opened in MSE mode".to_string());
+        };
+        mse.append_buffer(sb_id, bytes)
+    }
+
+    pub fn mse_remove_range(&self, sb_id: u64, start: f64, end: f64) -> Result<(), String> {
+        let Some(mse) = self.mse.as_ref() else {
+            return Err("MediaPlayer was not opened in MSE mode".to_string());
+        };
+        mse.remove_range(sb_id, start, end)
+    }
+
+    pub fn mse_abort(&self, sb_id: u64) -> Result<(), String> {
+        let Some(mse) = self.mse.as_ref() else {
+            return Err("MediaPlayer was not opened in MSE mode".to_string());
+        };
+        mse.abort(sb_id)
+    }
+
+    pub fn mse_set_mode(&self, sb_id: u64, mode: MseAppendMode) -> Result<(), String> {
+        let Some(mse) = self.mse.as_ref() else {
+            return Err("MediaPlayer was not opened in MSE mode".to_string());
+        };
+        mse.set_mode(sb_id, mode)
+    }
+
+    pub fn mse_set_timestamp_offset(&self, sb_id: u64, offset: f64) -> Result<(), String> {
+        let Some(mse) = self.mse.as_ref() else {
+            return Err("MediaPlayer was not opened in MSE mode".to_string());
+        };
+        mse.set_timestamp_offset(sb_id, offset)
+    }
+
+    pub fn mse_set_append_window(&self, sb_id: u64, start: f64, end: f64) -> Result<(), String> {
+        let Some(mse) = self.mse.as_ref() else {
+            return Err("MediaPlayer was not opened in MSE mode".to_string());
+        };
+        mse.set_append_window(sb_id, start, end)
+    }
+
+    pub fn mse_set_duration(&self, duration: f64) -> Result<(), String> {
+        let Some(mse) = self.mse.as_ref() else {
+            return Err("MediaPlayer was not opened in MSE mode".to_string());
+        };
+        mse.set_duration(duration)
+    }
+
+    pub fn mse_end_of_stream(&self, err: MseEndError) -> Result<(), String> {
+        let Some(mse) = self.mse.as_ref() else {
+            return Err("MediaPlayer was not opened in MSE mode".to_string());
+        };
+        mse.end_of_stream(err)
+    }
+
+    pub fn mse_pump_and_take_events(&self) -> Vec<MseEvent> {
+        match self.mse.as_ref() {
+            Some(mse) => mse.pump_and_take_events(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn ready_state(&self) -> u16 {
+        if let Some(mf) = self.mf_engine.as_ref() {
+            return unsafe { mf.engine.GetReadyState() };
+        }
+        if self.has_error() {
+            0
+        } else if self.shared.mediaitem_set.load(Ordering::Acquire) || self.is_playing() {
+            4
+        } else {
+            0
+        }
+    }
+
+    pub fn network_state(&self) -> u16 {
+        if let Some(mf) = self.mf_engine.as_ref() {
+            return unsafe { mf.engine.GetNetworkState() };
+        }
+        if self.player.is_some() { 1 } else { 0 }
+    }
+
+    pub fn buffered_ranges(&self) -> Vec<(f64, f64)> {
+        if let Some(mf) = self.mf_engine.as_ref() {
+            return unsafe { mf.engine.GetBuffered() }
+                .ok()
+                .map(|r| extract_time_ranges(&r))
+                .unwrap_or_default();
+        }
+        let d = self.duration_secs();
+        if d > 0.0 { vec![(0.0, d)] } else { Vec::new() }
+    }
+
+    pub fn seekable_ranges(&self) -> Vec<(f64, f64)> {
+        if let Some(mf) = self.mf_engine.as_ref() {
+            return unsafe { mf.engine.GetSeekable() }
+                .ok()
+                .map(|r| extract_time_ranges(&r))
+                .unwrap_or_default();
+        }
+        let d = self.duration_secs();
+        if d > 0.0 { vec![(0.0, d)] } else { Vec::new() }
+    }
+
+    pub fn take_first_frame_ready(&self) -> bool {
+        self.shared.first_frame_ready.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn take_time_update(&self) -> bool {
+        let cur = self.shared.time_update_seq.load(Ordering::Acquire);
+        let prev = self.shared.last_time_update_seq.swap(cur, Ordering::AcqRel);
+        cur != prev
     }
 
     #[allow(dead_code)]
@@ -2155,7 +2998,7 @@ impl MediaPlayer {
         let mse_session = self.mse.take();
         if let Some(mse) = mse_session.as_ref() {
             mse.clear_extension_ref();
-            mse.abort_and_release_buffer();
+            mse.abort_and_release_buffers();
         }
         if let Some(mut mf) = self.mf_engine.take() {
             mf.shutdown();
@@ -2530,5 +3373,123 @@ mod tests {
         assert_eq!(player.mse_buffered_end(), 0.0);
         player.shutdown();
         drop(player);
+    }
+
+    #[test]
+    fn phase9_mse_multi_buffer_nonblocking_and_time_ranges() {
+        use std::time::{Duration, Instant};
+
+        assert!(is_type_supported_mse("video/mp4; codecs=\"avc1.42E01E\""));
+        assert!(is_type_supported_mse("audio/mp4; codecs=\"mp4a.40.2\""));
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let t0 = Instant::now();
+        let mut player = MediaPlayer::open_mse_multi(
+            HWND::default(),
+            true,
+            false,
+            Some(Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::Release);
+            })),
+        )
+        .expect("MediaPlayer::open_mse_multi failed");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "open_mse_multi must return immediately without blocking"
+        );
+
+        assert!(player
+            .mse_add_source_buffer(1, "video/mp4; codecs=\"avc1.42E01E\"")
+            .is_ok());
+        assert!(player
+            .mse_add_source_buffer(2, "audio/mp4; codecs=\"mp4a.40.2\"")
+            .is_ok());
+        assert!(player
+            .mse_add_source_buffer(1, "video/mp4; codecs=\"avc1.42E01E\"")
+            .is_err());
+        assert!(player
+            .mse_add_source_buffer(3, "application/x-invalid-media")
+            .is_err());
+
+        assert!(player.mse_set_mode(1, MseAppendMode::Segments).is_ok());
+        assert!(player.mse_set_mode(2, MseAppendMode::Sequence).is_ok());
+        assert!(player.mse_set_timestamp_offset(1, 0.5).is_ok());
+        assert!(player.mse_set_timestamp_offset(2, 1.0).is_ok());
+        assert!(player.mse_set_timestamp_offset(1, f64::NAN).is_err());
+        assert!(player.mse_set_append_window(1, 0.0, 60.0).is_ok());
+        assert!(player.mse_set_append_window(1, 10.0, 120.0).is_ok());
+        assert!(player.mse_set_append_window(1, 0.0, 5.0).is_ok());
+        assert!(player.mse_set_append_window(1, 10.0, 5.0).is_err());
+        assert!(player.mse_set_duration(120.0).is_ok());
+        assert!(player.mse_set_duration(-1.0).is_err());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_open = false;
+        while Instant::now() < deadline {
+            for ev in player.mse_pump_and_take_events() {
+                if matches!(ev, MseEvent::SourceOpen) {
+                    saw_open = true;
+                }
+            }
+            if saw_open {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_open, "expected MseEvent::SourceOpen");
+        assert!(
+            wakes.load(Ordering::Acquire) > 0,
+            "expected MSE wake callback to fire"
+        );
+
+        assert!(player.mse_abort(1).is_ok());
+        assert!(player.mse_remove_range(1, 0.0, 1.0).is_ok());
+        assert!(player.mse_remove_range(1, 5.0, 2.0).is_err());
+        assert!(player.mse_remove_source_buffer(2).is_ok());
+        assert!(player.mse_append_buffer(2, vec![1, 2, 3]).is_err());
+        assert!(player.mse_end_of_stream(MseEndError::None).is_ok());
+
+        let eos_deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_ended = false;
+        while Instant::now() < eos_deadline {
+            for ev in player.mse_pump_and_take_events() {
+                if matches!(ev, MseEvent::SourceEnded) {
+                    saw_ended = true;
+                }
+            }
+            if saw_ended {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_ended, "expected MseEvent::SourceEnded after end_of_stream");
+
+        assert!(player.ready_state() <= 4);
+        assert!(player.network_state() <= 3);
+        assert!(player.buffered_ranges().is_empty());
+        let seekable = player.seekable_ranges();
+        assert!(
+            seekable.is_empty()
+                || seekable
+                    .iter()
+                    .all(|&(s, e)| s >= 0.0 && e <= 120.1 && s <= e),
+            "unexpected seekable ranges after finite duration=120s: {seekable:?}"
+        );
+
+        assert!(!player.take_first_frame_ready());
+        player
+            .shared
+            .first_frame_ready
+            .store(true, Ordering::Release);
+        assert!(player.take_first_frame_ready());
+        assert!(!player.take_first_frame_ready());
+
+        assert!(!player.take_time_update());
+        player.shared.time_update_seq.fetch_add(1, Ordering::Release);
+        assert!(player.take_time_update());
+        assert!(!player.take_time_update());
+
+        player.shutdown();
     }
 }

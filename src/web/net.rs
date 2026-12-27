@@ -11,7 +11,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{s, w, HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::{
@@ -41,9 +41,7 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-#[allow(dead_code)]
 const STREAM_CHUNK_BYTES: usize = 32 * 1024;
-#[allow(dead_code)]
 const MAX_STREAM_DECODE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 10;
 const WS_BUF_BYTES: usize = 16 * 1024;
@@ -66,6 +64,145 @@ impl Drop for HttpHandle {
                 let _ = WinHttpCloseHandle(self.0);
             }
         }
+    }
+}
+
+#[derive(Default)]
+struct StreamCancelInner {
+    cancelled: AtomicBool,
+    // Holds the active WinHTTP request handle jointly with CancellableHttpHandle;
+    // whichever side removes Some(h) under this lock is the sole caller of WinHttpCloseHandle.
+    active_handle: Mutex<Option<usize>>,
+    cv: Condvar,
+}
+
+#[derive(Clone, Default)]
+pub struct StreamCancel {
+    inner: Arc<StreamCancelInner>,
+}
+
+impl StreamCancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        let to_close = {
+            let mut guard = self
+                .inner
+                .active_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.inner.cancelled.store(true, Ordering::Release);
+            guard.take()
+        };
+        self.inner.cv.notify_all();
+        if let Some(h) = to_close {
+            unsafe {
+                let _ = WinHttpCloseHandle(h as *mut core::ffi::c_void);
+            }
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    fn attach_handle(&self, h: *mut core::ffi::c_void) -> bool {
+        if h.is_null() {
+            return false;
+        }
+        let mut guard = self
+            .inner
+            .active_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.inner.cancelled.load(Ordering::Acquire) {
+            drop(guard);
+            unsafe {
+                let _ = WinHttpCloseHandle(h);
+            }
+            return false;
+        }
+        let prev = guard.replace(h as usize);
+        drop(guard);
+        if let Some(old) = prev {
+            unsafe {
+                let _ = WinHttpCloseHandle(old as *mut core::ffi::c_void);
+            }
+        }
+        true
+    }
+
+    fn clear_handle(&self, h: *mut core::ffi::c_void) -> bool {
+        let mut guard = self
+            .inner
+            .active_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *guard == Some(h as usize) {
+            *guard = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn wait_interruptible(&self, dur: Duration) -> bool {
+        let mut guard = self
+            .inner
+            .active_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.inner.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        if dur.is_zero() {
+            return true;
+        }
+        let deadline = Instant::now() + dur;
+        while !self.inner.cancelled.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            let (next, _) = self
+                .inner
+                .cv
+                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+        false
+    }
+}
+
+struct CancellableHttpHandle {
+    raw: *mut core::ffi::c_void,
+    cancel: Option<StreamCancel>,
+}
+
+impl CancellableHttpHandle {
+    fn as_raw(&self) -> *mut core::ffi::c_void {
+        self.raw
+    }
+}
+
+impl Drop for CancellableHttpHandle {
+    fn drop(&mut self) {
+        if self.raw.is_null() {
+            return;
+        }
+        let should_close = match self.cancel.as_ref() {
+            Some(c) => c.clear_handle(self.raw),
+            None => true,
+        };
+        if should_close {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.raw);
+            }
+        }
+        self.raw = std::ptr::null_mut();
     }
 }
 
@@ -206,14 +343,16 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct HttpResponseHead {
     pub status: u16,
     pub status_text: String,
     pub final_url: String,
     pub headers: Vec<(String, String)>,
+    pub content_type: String,
     pub content_length: Option<u64>,
+    pub redirected: bool,
+    pub is_opaque: bool,
 }
 
 #[link(name = "kernel32")]
@@ -2961,17 +3100,37 @@ fn serialize_origin_header(origin: &str) -> String {
     "null".to_string()
 }
 
-fn apply_cors_response_policy(
+fn filter_cors_exposed_headers(resp: &mut HttpResponse, expose_headers: Vec<String>) {
+    let expose_set: HashSet<String> = expose_headers
+        .into_iter()
+        .map(|h| h.to_ascii_lowercase())
+        .collect();
+    resp.headers.retain(|(k, _)| {
+        let lower = k.trim().to_ascii_lowercase();
+        if lower == "set-cookie" || lower == "set-cookie2" {
+            return false;
+        }
+        security::is_cors_safelisted_response_header(&lower) || expose_set.contains(&lower)
+    });
+    resp.content_type = header_value(&resp.headers, "content-type").unwrap_or_default();
+    resp.content_disposition =
+        header_value(&resp.headers, "content-disposition").unwrap_or_default();
+    resp.content_length = header_value(&resp.headers, "content-length")
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    resp.content_range = header_value(&resp.headers, "content-range").unwrap_or_default();
+}
+
+fn apply_cors_response_policy_ex(
     resp: &mut HttpResponse,
     mode: RequestMode,
     cors_origin: Option<&str>,
     include_creds: bool,
-) -> Result<(), NetErr> {
+) -> Result<bool, NetErr> {
     if mode == RequestMode::Navigate {
-        return Ok(());
+        return Ok(false);
     }
     let Some(origin) = cors_origin else {
-        return Ok(());
+        return Ok(false);
     };
     let target_url = resp.final_url.as_str();
     let check = security::validate_cors_response(
@@ -2993,29 +3152,21 @@ fn apply_cors_response_policy(
         resp.content_length = None;
         resp.content_range.clear();
         resp.body.clear();
-        return Ok(());
+        return Ok(true);
     }
     if mode == RequestMode::Cors && !security::is_same_origin(origin, target_url) {
-        let expose_set: HashSet<String> = check
-            .expose_headers
-            .into_iter()
-            .map(|h| h.to_ascii_lowercase())
-            .collect();
-        resp.headers.retain(|(k, _)| {
-            let lower = k.trim().to_ascii_lowercase();
-            if lower == "set-cookie" || lower == "set-cookie2" {
-                return false;
-            }
-            security::is_cors_safelisted_response_header(&lower) || expose_set.contains(&lower)
-        });
-        resp.content_type = header_value(&resp.headers, "content-type").unwrap_or_default();
-        resp.content_disposition =
-            header_value(&resp.headers, "content-disposition").unwrap_or_default();
-        resp.content_length = header_value(&resp.headers, "content-length")
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        resp.content_range = header_value(&resp.headers, "content-range").unwrap_or_default();
+        filter_cors_exposed_headers(resp, check.expose_headers);
     }
-    Ok(())
+    Ok(false)
+}
+
+fn apply_cors_response_policy(
+    resp: &mut HttpResponse,
+    mode: RequestMode,
+    cors_origin: Option<&str>,
+    include_creds: bool,
+) -> Result<(), NetErr> {
+    apply_cors_response_policy_ex(resp, mode, cors_origin, include_creds).map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4105,6 +4256,77 @@ pub fn fetch_stream<F>(
     initiator: Option<&str>,
     resource_type: &str,
     on_head: impl FnOnce(&HttpResponseHead) -> bool,
+    on_chunk: F,
+) -> Result<(), NetErr>
+where
+    F: FnMut(&[u8]) -> bool,
+{
+    let cancel = StreamCancel::new();
+    fetch_stream_with_mode(
+        req,
+        RequestMode::Navigate,
+        jar,
+        ext,
+        adblock,
+        initiator,
+        resource_type,
+        &cancel,
+        None,
+        &|| {},
+        on_head,
+        on_chunk,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_stream_with_mode<F>(
+    req: &HttpRequest,
+    mode: RequestMode,
+    jar: &CookieJar,
+    ext: Option<&ExtRuntime>,
+    adblock: bool,
+    initiator: Option<&str>,
+    resource_type: &str,
+    cancel: &StreamCancel,
+    recv_timeout_ms: Option<i32>,
+    on_blocked: &dyn Fn(),
+    on_head: impl FnOnce(&HttpResponseHead) -> bool,
+    on_chunk: F,
+) -> Result<(), NetErr>
+where
+    F: FnMut(&[u8]) -> bool,
+{
+    fetch_stream_inner(
+        req,
+        mode,
+        jar,
+        ext,
+        adblock,
+        initiator,
+        resource_type,
+        cancel,
+        recv_timeout_ms,
+        false,
+        on_blocked,
+        on_head,
+        on_chunk,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_stream_inner<F>(
+    req: &HttpRequest,
+    mode: RequestMode,
+    jar: &CookieJar,
+    ext: Option<&ExtRuntime>,
+    adblock: bool,
+    initiator: Option<&str>,
+    resource_type: &str,
+    cancel: &StreamCancel,
+    recv_timeout_ms: Option<i32>,
+    skip_preflight: bool,
+    on_blocked: &dyn Fn(),
+    on_head: impl FnOnce(&HttpResponseHead) -> bool,
     mut on_chunk: F,
 ) -> Result<(), NetErr>
 where
@@ -4117,10 +4339,17 @@ where
     let mut redirected = false;
     let mut on_head = Some(on_head);
     let init_parsed = initiator.and_then(ParsedUrl::parse);
+    let mut effective_cors_origin: Option<String> = initiator
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let req_id = next_web_request_id();
     let tab_id = req.tab_id;
 
     for _ in 0..=MAX_REDIRECTS {
+        if cancel.is_cancelled() {
+            return Err(NetErr { code: ERR_BLOCKED });
+        }
         let parsed = ParsedUrl::parse(&cur_url).ok_or(NetErr { code: ERR_CONNECT })?;
 
         match parsed.scheme.as_str() {
@@ -4132,7 +4361,10 @@ where
                         status_text: "OK".into(),
                         final_url: cur_url,
                         headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+                        content_type: "text/html; charset=utf-8".into(),
                         content_length: Some(0),
+                        redirected,
+                        is_opaque: false,
                     };
                     if let Some(cb) = on_head.take() {
                         let _ = cb(&head);
@@ -4147,8 +4379,11 @@ where
                     status: 200,
                     status_text: "OK".into(),
                     final_url: cur_url,
-                    headers: vec![("content-type".into(), mime)],
+                    headers: vec![("content-type".into(), mime.clone())],
+                    content_type: mime,
                     content_length: Some(bytes.len() as u64),
+                    redirected,
+                    is_opaque: false,
                 };
                 if let Some(cb) = on_head.take() {
                     if !cb(&head) {
@@ -4156,13 +4391,44 @@ where
                     }
                 }
                 for chunk in bytes.chunks(STREAM_CHUNK_BYTES) {
+                    if cancel.is_cancelled() {
+                        return Err(NetErr { code: ERR_BLOCKED });
+                    }
                     if !chunk.is_empty() && !on_chunk(chunk) {
                         break;
                     }
                 }
+                if cancel.is_cancelled() {
+                    return Err(NetErr { code: ERR_BLOCKED });
+                }
                 return Ok(());
             }
             "file" => {
+                if mode != RequestMode::Navigate {
+                    if let Some(orig) = effective_cors_origin.as_deref() {
+                        if !security::is_same_origin(orig, &cur_url) {
+                            if matches!(mode, RequestMode::SameOrigin | RequestMode::Cors) {
+                                return Err(NetErr { code: ERR_BLOCKED });
+                            }
+                            if mode == RequestMode::NoCors {
+                                let head = HttpResponseHead {
+                                    status: 0,
+                                    status_text: String::new(),
+                                    final_url: cur_url,
+                                    headers: Vec::new(),
+                                    content_type: String::new(),
+                                    content_length: None,
+                                    redirected,
+                                    is_opaque: true,
+                                };
+                                if let Some(cb) = on_head.take() {
+                                    let _ = cb(&head);
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
                 let path = parsed.to_file_path().ok_or(NetErr { code: ERR_CONNECT })?;
                 let mut file = std::fs::File::open(&path).map_err(|_| NetErr { code: 404 })?;
                 let len = file.metadata().ok().map(|m| m.len());
@@ -4171,8 +4437,11 @@ where
                     status: 200,
                     status_text: "OK".into(),
                     final_url: cur_url,
-                    headers: vec![("content-type".into(), ct)],
+                    headers: vec![("content-type".into(), ct.clone())],
+                    content_type: ct,
                     content_length: len,
+                    redirected,
+                    is_opaque: false,
                 };
                 if let Some(cb) = on_head.take() {
                     if !cb(&head) {
@@ -4181,6 +4450,9 @@ where
                 }
                 let mut buf = [0u8; STREAM_CHUNK_BYTES];
                 loop {
+                    if cancel.is_cancelled() {
+                        return Err(NetErr { code: ERR_BLOCKED });
+                    }
                     let n = file.read(&mut buf).map_err(|_| NetErr { code: ERR_CONNECT })?;
                     if n == 0 {
                         break;
@@ -4188,6 +4460,9 @@ where
                     if !on_chunk(&buf[..n]) {
                         break;
                     }
+                }
+                if cancel.is_cancelled() {
+                    return Err(NetErr { code: ERR_BLOCKED });
                 }
                 return Ok(());
             }
@@ -4214,7 +4489,10 @@ where
                     status_text: "OK".into(),
                     final_url: cur_url,
                     headers: vec![("content-type".into(), mime.to_string())],
+                    content_type: mime.to_string(),
                     content_length: Some(bytes.len() as u64),
+                    redirected,
+                    is_opaque: false,
                 };
                 if let Some(cb) = on_head.take() {
                     if !cb(&head) {
@@ -4222,14 +4500,38 @@ where
                     }
                 }
                 for chunk in bytes.chunks(STREAM_CHUNK_BYTES) {
+                    if cancel.is_cancelled() {
+                        return Err(NetErr { code: ERR_BLOCKED });
+                    }
                     if !chunk.is_empty() && !on_chunk(chunk) {
                         break;
                     }
+                }
+                if cancel.is_cancelled() {
+                    return Err(NetErr { code: ERR_BLOCKED });
                 }
                 return Ok(());
             }
             "http" | "https" => {}
             _ => return Err(NetErr { code: ERR_CONNECT }),
+        }
+
+        let cross_origin = mode != RequestMode::Navigate
+            && effective_cors_origin
+                .as_deref()
+                .is_some_and(|orig| !security::is_same_origin(orig, &cur_url));
+        if mode == RequestMode::SameOrigin && cross_origin {
+            emit_web_request(ext, "onErrorOccurred", tab_id, || {
+                json!({
+                    "requestId": req_id,
+                    "url": cur_url,
+                    "method": method,
+                    "type": resource_type,
+                    "timeStamp": now_epoch_ms(),
+                    "error": net_err_name(ERR_BLOCKED),
+                })
+            });
+            return Err(NetErr { code: ERR_BLOCKED });
         }
 
         if let Some(action) = call_web_request_blocking(ext, "onBeforeRequest", tab_id, || {
@@ -4251,6 +4553,7 @@ where
             obj
         }) {
             if action.get("cancel").and_then(Value::as_bool) == Some(true) {
+                on_blocked();
                 emit_web_request(ext, "onErrorOccurred", tab_id, || {
                     json!({
                         "requestId": req_id,
@@ -4309,6 +4612,7 @@ where
             let decision = ext_rt.evaluate_dnr_ext(&cur_url, initiator, resource_type, tab_id, &method);
             match decision.verdict {
                 DnrVerdict::Block => {
+                    on_blocked();
                     emit_web_request(ext, "onErrorOccurred", tab_id, || {
                         json!({
                             "requestId": req_id,
@@ -4344,6 +4648,7 @@ where
                 DnrVerdict::Allow => {}
                 DnrVerdict::None => {
                     if adblock && resource_type != "main_frame" && is_blocked(&cur_url) {
+                        on_blocked();
                         emit_web_request(ext, "onErrorOccurred", tab_id, || {
                             json!({
                                 "requestId": req_id,
@@ -4364,14 +4669,65 @@ where
             }
             resp_header_ops = decision.resp_headers;
         } else if adblock && resource_type != "main_frame" && is_blocked(&cur_url) {
+            on_blocked();
             return Err(NetErr { code: ERR_BLOCKED });
         }
 
         let send_creds = match req.credentials {
             CredentialsMode::Include => true,
             CredentialsMode::Omit => false,
-            CredentialsMode::SameOrigin => init_parsed.as_ref().is_none_or(|ip| is_same_origin(ip, &parsed)),
+            CredentialsMode::SameOrigin => {
+                let same_init = init_parsed.as_ref().is_none_or(|ip| is_same_origin(ip, &parsed));
+                let same_cors = effective_cors_origin
+                    .as_deref()
+                    .is_none_or(|orig| security::is_same_origin(orig, &cur_url));
+                same_init && same_cors
+            }
         };
+
+        if let Some(origin) = effective_cors_origin.as_deref() {
+            if !skip_preflight
+                && security::needs_cors_preflight(mode, &method, &cur_headers, origin, &cur_url)
+            {
+                let unsafe_headers = security::cors_unsafe_request_header_names(&cur_headers);
+                if !cors_preflight_cache().lookup(
+                    origin,
+                    &cur_url,
+                    send_creds,
+                    &method,
+                    &unsafe_headers,
+                ) {
+                    if cancel.is_cancelled() {
+                        return Err(NetErr { code: ERR_BLOCKED });
+                    }
+                    run_cors_preflight(
+                        &parsed,
+                        origin,
+                        &method,
+                        &unsafe_headers,
+                        send_creds,
+                        jar,
+                        ext,
+                        tab_id,
+                        &req_id,
+                        &cur_url,
+                        initiator,
+                        resource_type,
+                    )?;
+                }
+            }
+            if mode == RequestMode::Cors
+                && cross_origin
+                && should_inject_default("origin", &req_headers, &removed_req)
+            {
+                req_headers.push(("Origin".into(), serialize_origin_header(origin)));
+            }
+        }
+        if mode != RequestMode::Navigate
+            && should_inject_default("sec-fetch-mode", &req_headers, &removed_req)
+        {
+            req_headers.push(("Sec-Fetch-Mode".into(), mode.as_sec_fetch_mode().into()));
+        }
 
         let build_sent_hdrs = |hdrs: &[(String, String)], rem: &HashSet<String>| {
             build_sent_request_headers(
@@ -4402,6 +4758,7 @@ where
             details
         }) {
             if action.get("cancel").and_then(Value::as_bool) == Some(true) {
+                on_blocked();
                 emit_web_request(ext, "onErrorOccurred", tab_id, || {
                     json!({
                         "requestId": req_id,
@@ -4441,6 +4798,10 @@ where
             })
         });
 
+        if cancel.is_cancelled() {
+            return Err(NetErr { code: ERR_BLOCKED });
+        }
+
         let connect_ip = match doh_fallback_target(&parsed, jar) {
             Ok(ip) => ip,
             Err(e) => {
@@ -4469,6 +4830,8 @@ where
                 send_creds,
                 connect_ip.as_deref(),
                 None,
+                recv_timeout_ms,
+                Some(cancel),
                 initiator,
                 resource_type,
             )
@@ -4496,7 +4859,7 @@ where
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("location"))
                 .map(|(_, v)| v.clone())
-                .or_else(|| unsafe { query_header(opened.req.0, WINHTTP_QUERY_LOCATION) })
+                .or_else(|| unsafe { query_header(opened.req.as_raw(), WINHTTP_QUERY_LOCATION) })
         } else {
             None
         };
@@ -4529,6 +4892,7 @@ where
             ingest_cookies,
         ) {
             HeadersReceivedOutcome::Cancel => {
+                on_blocked();
                 emit_web_request(ext, "onErrorOccurred", tab_id, || {
                     json!({
                         "requestId": req_id,
@@ -4599,12 +4963,36 @@ where
             });
             match req.redirect {
                 RedirectMode::Manual => {
+                    let is_opaque = match apply_cors_response_policy_ex(
+                        &mut meta_resp,
+                        mode,
+                        effective_cors_origin.as_deref(),
+                        send_creds,
+                    ) {
+                        Ok(opaque) => opaque,
+                        Err(e) => {
+                            emit_web_request(ext, "onErrorOccurred", tab_id, || {
+                                json!({
+                                    "requestId": req_id,
+                                    "url": meta_resp.final_url,
+                                    "method": method,
+                                    "type": resource_type,
+                                    "timeStamp": now_epoch_ms(),
+                                    "error": net_err_name(e.code),
+                                })
+                            });
+                            return Err(e);
+                        }
+                    };
                     let head = HttpResponseHead {
                         status: meta_resp.status,
                         status_text: meta_resp.status_text,
                         final_url: meta_resp.final_url.clone(),
                         headers: meta_resp.headers.clone(),
+                        content_type: meta_resp.content_type.clone(),
                         content_length: meta_resp.content_length,
+                        redirected,
+                        is_opaque,
                     };
                     if let Some(cb) = on_head.take() {
                         let _ = cb(&head);
@@ -4637,6 +5025,30 @@ where
                     return Err(NetErr { code: ERR_CONNECT });
                 }
                 RedirectMode::Follow => {
+                    if mode == RequestMode::Cors && cross_origin {
+                        if let Some(orig) = effective_cors_origin.as_deref() {
+                            let redir_cors = security::validate_cors_response(
+                                mode,
+                                orig,
+                                &cur_url,
+                                &meta_resp.headers,
+                                send_creds,
+                            );
+                            if !redir_cors.allowed {
+                                emit_web_request(ext, "onErrorOccurred", tab_id, || {
+                                    json!({
+                                        "requestId": req_id,
+                                        "url": cur_url,
+                                        "method": method,
+                                        "type": resource_type,
+                                        "timeStamp": now_epoch_ms(),
+                                        "error": net_err_name(ERR_BLOCKED),
+                                    })
+                                });
+                                return Err(NetErr { code: ERR_BLOCKED });
+                            }
+                        }
+                    }
                     let Some(mut next) = parsed.resolve(&loc) else {
                         emit_web_request(ext, "onErrorOccurred", tab_id, || {
                             json!({
@@ -4650,6 +5062,10 @@ where
                         });
                         return Err(NetErr { code: ERR_CONNECT });
                     };
+                    if mode == RequestMode::Cors && cross_origin && !is_same_origin(&parsed, &next)
+                    {
+                        effective_cors_origin = Some("null".to_string());
+                    }
                     let orig_method = method.clone();
                     apply_http_redirect_transition(
                         meta_resp.status,
@@ -4678,6 +5094,83 @@ where
             }
         }
 
+        let mut cors_expose_headers: Option<Vec<String>> = None;
+        if mode != RequestMode::Navigate {
+            if let Some(origin) = effective_cors_origin.as_deref() {
+                let check = security::validate_cors_response(
+                    mode,
+                    origin,
+                    &meta_resp.final_url,
+                    &meta_resp.headers,
+                    send_creds,
+                );
+                if !check.allowed {
+                    emit_web_request(ext, "onErrorOccurred", tab_id, || {
+                        json!({
+                            "requestId": req_id,
+                            "url": meta_resp.final_url,
+                            "method": method,
+                            "type": resource_type,
+                            "timeStamp": now_epoch_ms(),
+                            "error": net_err_name(ERR_BLOCKED),
+                        })
+                    });
+                    return Err(NetErr { code: ERR_BLOCKED });
+                }
+                if check.opaque {
+                    meta_resp.status = 0;
+                    meta_resp.status_text.clear();
+                    meta_resp.headers.clear();
+                    meta_resp.content_type.clear();
+                    meta_resp.content_disposition.clear();
+                    meta_resp.content_length = None;
+                    meta_resp.content_range.clear();
+                    emit_web_request(ext, "onHeadersReceived", tab_id, || {
+                        json!({
+                            "requestId": req_id,
+                            "url": meta_resp.final_url,
+                            "method": method,
+                            "type": resource_type,
+                            "timeStamp": now_epoch_ms(),
+                            "statusCode": 0,
+                            "responseHeaders": [],
+                        })
+                    });
+                    let head = HttpResponseHead {
+                        status: 0,
+                        status_text: String::new(),
+                        final_url: meta_resp.final_url.clone(),
+                        headers: Vec::new(),
+                        content_type: String::new(),
+                        content_length: None,
+                        redirected,
+                        is_opaque: true,
+                    };
+                    if let Some(cb) = on_head.take() {
+                        let _ = cb(&head);
+                    }
+                    emit_web_request(ext, "onCompleted", tab_id, || {
+                        json!({
+                            "requestId": req_id,
+                            "url": meta_resp.final_url,
+                            "method": method,
+                            "type": resource_type,
+                            "timeStamp": now_epoch_ms(),
+                            "statusCode": 0,
+                            "responseHeaders": [],
+                            "fromCache": false,
+                        })
+                    });
+                    return Ok(());
+                }
+                if mode == RequestMode::Cors
+                    && !security::is_same_origin(origin, &meta_resp.final_url)
+                {
+                    cors_expose_headers = Some(check.expose_headers);
+                }
+            }
+        }
+
         let has_in_process_ce = !method.eq_ignore_ascii_case("HEAD")
             && meta_resp.status != 204
             && meta_resp.status != 304
@@ -4691,9 +5184,16 @@ where
             let mut raw_body = Vec::new();
             let mut buf = [0u8; STREAM_CHUNK_BYTES];
             loop {
+                if cancel.is_cancelled() {
+                    return Err(NetErr { code: ERR_BLOCKED });
+                }
                 let mut avail = 0u32;
-                if unsafe { WinHttpQueryDataAvailable(opened.req.0, &mut avail) }.is_err() {
-                    let e = map_winhttp_err();
+                if unsafe { WinHttpQueryDataAvailable(opened.req.as_raw(), &mut avail) }.is_err() {
+                    let e = if cancel.is_cancelled() {
+                        NetErr { code: ERR_BLOCKED }
+                    } else {
+                        map_winhttp_err()
+                    };
                     emit_web_request(ext, "onErrorOccurred", tab_id, || {
                         json!({
                             "requestId": req_id,
@@ -4709,14 +5209,26 @@ where
                 if avail == 0 {
                     break;
                 }
+                if cancel.is_cancelled() {
+                    return Err(NetErr { code: ERR_BLOCKED });
+                }
                 let want = (avail as usize).min(buf.len()) as u32;
                 let mut read_n = 0u32;
                 if unsafe {
-                    WinHttpReadData(opened.req.0, buf.as_mut_ptr() as *mut _, want, &mut read_n)
+                    WinHttpReadData(
+                        opened.req.as_raw(),
+                        buf.as_mut_ptr() as *mut _,
+                        want,
+                        &mut read_n,
+                    )
                 }
                 .is_err()
                 {
-                    let e = map_winhttp_err();
+                    let e = if cancel.is_cancelled() {
+                        NetErr { code: ERR_BLOCKED }
+                    } else {
+                        map_winhttp_err()
+                    };
                     emit_web_request(ext, "onErrorOccurred", tab_id, || {
                         json!({
                             "requestId": req_id,
@@ -4756,6 +5268,9 @@ where
                 });
                 return Err(e);
             }
+            if let Some(expose) = cors_expose_headers {
+                filter_cors_exposed_headers(&mut meta_resp, expose);
+            }
             emit_web_request(ext, "onHeadersReceived", tab_id, || {
                 json!({
                     "requestId": req_id,
@@ -4772,15 +5287,24 @@ where
                 status_text: meta_resp.status_text,
                 final_url: meta_resp.final_url.clone(),
                 headers: meta_resp.headers.clone(),
+                content_type: meta_resp.content_type.clone(),
                 content_length: meta_resp.content_length,
+                redirected,
+                is_opaque: false,
             };
             let keep = on_head.take().is_none_or(|cb| cb(&head));
             if keep {
                 for chunk in raw_body.chunks(STREAM_CHUNK_BYTES) {
+                    if cancel.is_cancelled() {
+                        return Err(NetErr { code: ERR_BLOCKED });
+                    }
                     if !chunk.is_empty() && !on_chunk(chunk) {
                         break;
                     }
                 }
+            }
+            if cancel.is_cancelled() {
+                return Err(NetErr { code: ERR_BLOCKED });
             }
             emit_web_request(ext, "onCompleted", tab_id, || {
                 json!({
@@ -4797,6 +5321,9 @@ where
             return Ok(());
         }
 
+        if let Some(expose) = cors_expose_headers {
+            filter_cors_exposed_headers(&mut meta_resp, expose);
+        }
         emit_web_request(ext, "onHeadersReceived", tab_id, || {
             json!({
                 "requestId": req_id,
@@ -4813,7 +5340,10 @@ where
             status_text: meta_resp.status_text,
             final_url: meta_resp.final_url.clone(),
             headers: meta_resp.headers.clone(),
+            content_type: meta_resp.content_type.clone(),
             content_length: meta_resp.content_length,
+            redirected,
+            is_opaque: false,
         };
         let keep = on_head.take().is_none_or(|cb| cb(&head));
         if keep
@@ -4823,9 +5353,16 @@ where
         {
             let mut buf = [0u8; STREAM_CHUNK_BYTES];
             loop {
+                if cancel.is_cancelled() {
+                    return Err(NetErr { code: ERR_BLOCKED });
+                }
                 let mut avail = 0u32;
-                if unsafe { WinHttpQueryDataAvailable(opened.req.0, &mut avail) }.is_err() {
-                    let e = map_winhttp_err();
+                if unsafe { WinHttpQueryDataAvailable(opened.req.as_raw(), &mut avail) }.is_err() {
+                    let e = if cancel.is_cancelled() {
+                        NetErr { code: ERR_BLOCKED }
+                    } else {
+                        map_winhttp_err()
+                    };
                     emit_web_request(ext, "onErrorOccurred", tab_id, || {
                         json!({
                             "requestId": req_id,
@@ -4841,14 +5378,26 @@ where
                 if avail == 0 {
                     break;
                 }
+                if cancel.is_cancelled() {
+                    return Err(NetErr { code: ERR_BLOCKED });
+                }
                 let want = (avail as usize).min(buf.len()) as u32;
                 let mut read_n = 0u32;
                 if unsafe {
-                    WinHttpReadData(opened.req.0, buf.as_mut_ptr() as *mut _, want, &mut read_n)
+                    WinHttpReadData(
+                        opened.req.as_raw(),
+                        buf.as_mut_ptr() as *mut _,
+                        want,
+                        &mut read_n,
+                    )
                 }
                 .is_err()
                 {
-                    let e = map_winhttp_err();
+                    let e = if cancel.is_cancelled() {
+                        NetErr { code: ERR_BLOCKED }
+                    } else {
+                        map_winhttp_err()
+                    };
                     emit_web_request(ext, "onErrorOccurred", tab_id, || {
                         json!({
                             "requestId": req_id,
@@ -4864,10 +5413,16 @@ where
                 if read_n == 0 {
                     break;
                 }
+                if cancel.is_cancelled() {
+                    return Err(NetErr { code: ERR_BLOCKED });
+                }
                 if !on_chunk(&buf[..read_n as usize]) {
                     break;
                 }
             }
+        }
+        if cancel.is_cancelled() {
+            return Err(NetErr { code: ERR_BLOCKED });
         }
         emit_web_request(ext, "onCompleted", tab_id, || {
             json!({
@@ -4897,8 +5452,421 @@ where
     Err(NetErr { code: ERR_CONNECT })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SseEvent {
+    Open,
+    Message {
+        event_type: String,
+        data: String,
+        last_event_id: String,
+        origin: String,
+    },
+    Reconnecting,
+    Closed,
+}
+
+const SSE_DEFAULT_RETRY_MS: u64 = 3000;
+
+pub struct SseParser {
+    origin: String,
+    bom_checked: bool,
+    bom_buf: Vec<u8>,
+    utf8_buf: Vec<u8>,
+    line_buf: String,
+    pending_cr: bool,
+    data_buf: String,
+    event_type: String,
+    last_event_id_buf: String,
+    last_event_id: String,
+    retry_ms: u64,
+}
+
+impl SseParser {
+    pub fn new(origin: String) -> Self {
+        Self {
+            origin,
+            bom_checked: false,
+            bom_buf: Vec::new(),
+            utf8_buf: Vec::new(),
+            line_buf: String::new(),
+            pending_cr: false,
+            data_buf: String::new(),
+            event_type: String::new(),
+            last_event_id_buf: String::new(),
+            last_event_id: String::new(),
+            retry_ms: SSE_DEFAULT_RETRY_MS,
+        }
+    }
+
+    fn with_state(origin: String, last_event_id: String, retry_ms: u64) -> Self {
+        let mut parser = Self::new(origin);
+        parser.last_event_id_buf.clone_from(&last_event_id);
+        parser.last_event_id = last_event_id;
+        parser.retry_ms = retry_ms;
+        parser
+    }
+
+    pub fn last_event_id(&self) -> &str {
+        &self.last_event_id
+    }
+
+    pub fn retry_ms(&self) -> u64 {
+        self.retry_ms
+    }
+
+    pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<SseEvent>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut carry: Vec<u8> = Vec::new();
+        let slice: &[u8] = if !self.bom_checked {
+            const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+            let mut i = 0;
+            let mut matched_all = false;
+            while !self.bom_checked && i < bytes.len() {
+                let idx = self.bom_buf.len();
+                if bytes[i] == UTF8_BOM[idx] {
+                    self.bom_buf.push(bytes[i]);
+                    i += 1;
+                    if self.bom_buf.len() == 3 {
+                        self.bom_buf.clear();
+                        self.bom_checked = true;
+                        matched_all = true;
+                    }
+                } else {
+                    self.bom_checked = true;
+                    if !self.bom_buf.is_empty() {
+                        carry = std::mem::take(&mut self.bom_buf);
+                        carry.extend_from_slice(&bytes[i..]);
+                    }
+                    break;
+                }
+            }
+            if !self.bom_checked {
+                return;
+            }
+            if !carry.is_empty() {
+                &carry
+            } else if matched_all {
+                &bytes[i..]
+            } else {
+                bytes
+            }
+        } else {
+            bytes
+        };
+
+        if slice.is_empty() {
+            return;
+        }
+        let mut decoded = String::new();
+        self.decode_utf8_incremental(slice, &mut decoded);
+        self.feed_chars(&decoded, out);
+    }
+
+    pub fn finish(&mut self, _out: &mut Vec<SseEvent>) {
+        // Per WHATWG HTML §9.2.6, any incomplete event without a terminating blank line
+        // at EOF is discarded, and any uncommitted last_event_id_buf is rolled back.
+        self.bom_checked = true;
+        self.bom_buf.clear();
+        self.utf8_buf.clear();
+        self.line_buf.clear();
+        self.pending_cr = false;
+        self.data_buf.clear();
+        self.event_type.clear();
+        self.last_event_id_buf.clone_from(&self.last_event_id);
+    }
+
+    fn decode_utf8_incremental(&mut self, incoming: &[u8], decoded: &mut String) {
+        self.utf8_buf.extend_from_slice(incoming);
+        let mut pos = 0;
+        while pos < self.utf8_buf.len() {
+            match std::str::from_utf8(&self.utf8_buf[pos..]) {
+                Ok(valid) => {
+                    decoded.push_str(valid);
+                    pos = self.utf8_buf.len();
+                    break;
+                }
+                Err(err) => {
+                    let valid_len = err.valid_up_to();
+                    if valid_len > 0 {
+                        if let Ok(valid) =
+                            std::str::from_utf8(&self.utf8_buf[pos..pos + valid_len])
+                        {
+                            decoded.push_str(valid);
+                        }
+                        pos += valid_len;
+                    }
+                    match err.error_len() {
+                        Some(bad_len) => {
+                            decoded.push('\u{FFFD}');
+                            pos += bad_len;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        if pos > 0 {
+            self.utf8_buf.drain(..pos);
+        }
+    }
+
+    fn feed_chars(&mut self, text: &str, out: &mut Vec<SseEvent>) {
+        for ch in text.chars() {
+            if self.pending_cr {
+                self.pending_cr = false;
+                if ch == '\n' {
+                    continue;
+                }
+            }
+            match ch {
+                '\r' => {
+                    let line = std::mem::take(&mut self.line_buf);
+                    self.process_line(&line, out);
+                    self.pending_cr = true;
+                }
+                '\n' => {
+                    let line = std::mem::take(&mut self.line_buf);
+                    self.process_line(&line, out);
+                }
+                _ => self.line_buf.push(ch),
+            }
+        }
+    }
+
+    fn process_line(&mut self, line: &str, out: &mut Vec<SseEvent>) {
+        if line.is_empty() {
+            self.dispatch(out);
+            return;
+        }
+        if line.starts_with(':') {
+            return;
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((f, raw_val)) => (f, raw_val.strip_prefix(' ').unwrap_or(raw_val)),
+            None => (line, ""),
+        };
+        match field {
+            "event" => {
+                self.event_type.clear();
+                self.event_type.push_str(value);
+            }
+            "data" => {
+                self.data_buf.push_str(value);
+                self.data_buf.push('\n');
+            }
+            "id" => {
+                if !value.contains('\0') {
+                    self.last_event_id_buf.clear();
+                    self.last_event_id_buf.push_str(value);
+                }
+            }
+            "retry" => {
+                if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(ms) = value.parse::<u64>() {
+                        self.retry_ms = ms;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn dispatch(&mut self, out: &mut Vec<SseEvent>) {
+        self.last_event_id.clone_from(&self.last_event_id_buf);
+        if self.data_buf.is_empty() {
+            self.event_type.clear();
+            return;
+        }
+        if self.data_buf.ends_with('\n') {
+            self.data_buf.pop();
+        }
+        let event_type = if self.event_type.is_empty() {
+            "message".to_string()
+        } else {
+            std::mem::take(&mut self.event_type)
+        };
+        let data = std::mem::take(&mut self.data_buf);
+        out.push(SseEvent::Message {
+            event_type,
+            data,
+            last_event_id: self.last_event_id.clone(),
+            origin: self.origin.clone(),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_sse(
+    url: String,
+    with_credentials: bool,
+    jar: Arc<CookieJar>,
+    ext: Option<Arc<ExtRuntime>>,
+    adblock: bool,
+    initiator: Option<String>,
+    tab_id: Option<u64>,
+    caller_ext_id: Option<String>,
+    on_event: Box<dyn Fn(SseEvent) + Send>,
+) -> StreamCancel {
+    let cancel = StreamCancel::new();
+    let cancel_worker = cancel.clone();
+    let _ = std::thread::Builder::new()
+        .name("madify-sse".to_string())
+        .spawn(move || {
+            let valid_scheme = ParsedUrl::parse(&url).is_some_and(|p| {
+                matches!(
+                    p.scheme.as_str(),
+                    "http" | "https" | "data" | "file" | "chrome-extension"
+                )
+            });
+            if !valid_scheme {
+                if !cancel_worker.is_cancelled() {
+                    on_event(SseEvent::Closed);
+                }
+                return;
+            }
+
+            let mut last_event_id = String::new();
+            let mut retry_ms = SSE_DEFAULT_RETRY_MS;
+
+            loop {
+                if cancel_worker.is_cancelled() {
+                    break;
+                }
+                let mut headers = vec![
+                    ("Accept".to_string(), "text/event-stream".to_string()),
+                    ("Cache-Control".to_string(), "no-cache".to_string()),
+                    ("Accept-Encoding".to_string(), "gzip, deflate".to_string()),
+                ];
+                if !last_event_id.is_empty() {
+                    headers.push(("Last-Event-ID".to_string(), sanitize_hdr_val(&last_event_id)));
+                }
+                let req = HttpRequest {
+                    method: "GET".to_string(),
+                    url: url.clone(),
+                    body: None,
+                    headers,
+                    redirect: RedirectMode::Follow,
+                    credentials: if with_credentials {
+                        CredentialsMode::Include
+                    } else {
+                        CredentialsMode::SameOrigin
+                    },
+                    tab_id,
+                    cache_mode: CacheMode::Bypass,
+                    caller_ext_id: caller_ext_id.clone(),
+                    stop_if_attachment: false,
+                };
+
+                let fatal_close = std::cell::Cell::new(false);
+                let opened = std::cell::Cell::new(false);
+                let parser: std::cell::RefCell<Option<SseParser>> = std::cell::RefCell::new(None);
+                let saved_last_id = last_event_id.clone();
+                let saved_retry_ms = retry_ms;
+
+                let res = fetch_stream_inner(
+                    &req,
+                    RequestMode::Cors,
+                    &jar,
+                    ext.as_deref(),
+                    adblock,
+                    initiator.as_deref(),
+                    "other",
+                    &cancel_worker,
+                    Some(0),
+                    true,
+                    &|| {},
+                    |head| {
+                        if cancel_worker.is_cancelled() {
+                            return false;
+                        }
+                        let mime_essence = head
+                            .content_type
+                            .split(';')
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        if head.is_opaque
+                            || head.status != 200
+                            || !mime_essence.eq_ignore_ascii_case("text/event-stream")
+                        {
+                            fatal_close.set(true);
+                            return false;
+                        }
+                        let origin = ParsedUrl::parse(&head.final_url)
+                            .map(|p| p.origin())
+                            .unwrap_or_else(|| "null".to_string());
+                        *parser.borrow_mut() = Some(SseParser::with_state(
+                            origin,
+                            saved_last_id,
+                            saved_retry_ms,
+                        ));
+                        opened.set(true);
+                        on_event(SseEvent::Open);
+                        true
+                    },
+                    |chunk| {
+                        if cancel_worker.is_cancelled() {
+                            return false;
+                        }
+                        let mut batch = Vec::new();
+                        if let Some(p) = parser.borrow_mut().as_mut() {
+                            p.feed(chunk, &mut batch);
+                        }
+                        for ev in batch {
+                            if cancel_worker.is_cancelled() {
+                                return false;
+                            }
+                            on_event(ev);
+                        }
+                        !cancel_worker.is_cancelled()
+                    },
+                );
+
+                if let Some(mut p) = parser.into_inner() {
+                    let mut tail = Vec::new();
+                    p.finish(&mut tail);
+                    for ev in tail {
+                        if cancel_worker.is_cancelled() {
+                            break;
+                        }
+                        on_event(ev);
+                    }
+                    last_event_id = p.last_event_id().to_string();
+                    retry_ms = p.retry_ms();
+                }
+
+                if cancel_worker.is_cancelled() {
+                    break;
+                }
+                if fatal_close.get() {
+                    on_event(SseEvent::Closed);
+                    break;
+                }
+                match res {
+                    Err(NetErr { code: ERR_BLOCKED }) => {
+                        on_event(SseEvent::Closed);
+                        break;
+                    }
+                    Ok(()) if !opened.get() => {
+                        on_event(SseEvent::Closed);
+                        break;
+                    }
+                    Ok(()) | Err(_) => {
+                        on_event(SseEvent::Reconnecting);
+                        if !cancel_worker.wait_interruptible(Duration::from_millis(retry_ms)) {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    cancel
+}
+
 struct OpenedWinHttpResponse {
-    req: HttpHandle,
+    req: CancellableHttpHandle,
     _conn: HttpHandle,
     status: u16,
     status_text: String,
@@ -4920,9 +5888,14 @@ unsafe fn winhttp_open_and_send(
     send_creds: bool,
     connect_host_override: Option<&str>,
     timeout_ms: Option<i32>,
+    recv_timeout_ms: Option<i32>,
+    cancel: Option<&StreamCancel>,
     initiator: Option<&str>,
     resource_type: &str,
 ) -> Result<OpenedWinHttpResponse, NetErr> {
+    if cancel.is_some_and(StreamCancel::is_cancelled) {
+        return Err(NetErr { code: ERR_BLOCKED });
+    }
     let session = shared_session()?;
     let target_host = connect_host_override.unwrap_or(url.host.as_str());
     let conn = WinHttpConnect(session, &HSTRING::from(target_host), url.effective_port(), 0);
@@ -4943,10 +5916,23 @@ unsafe fn winhttp_open_and_send(
     if req.is_null() {
         return Err(map_winhttp_err());
     }
-    let req_handle = HttpHandle(req);
+    let req_handle = if let Some(c) = cancel {
+        if !c.attach_handle(req) {
+            return Err(NetErr { code: ERR_BLOCKED });
+        }
+        CancellableHttpHandle {
+            raw: req,
+            cancel: Some(c.clone()),
+        }
+    } else {
+        CancellableHttpHandle {
+            raw: req,
+            cancel: None,
+        }
+    };
 
     let t_ms = timeout_ms.unwrap_or(15_000);
-    let recv_ms = timeout_ms.unwrap_or(30_000);
+    let recv_ms = recv_timeout_ms.unwrap_or_else(|| timeout_ms.unwrap_or(30_000));
     let _ = WinHttpSetTimeouts(req, t_ms, t_ms, t_ms, recv_ms);
     let redir_never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_le_bytes();
     let _ = WinHttpSetOption(Some(req as _), WINHTTP_OPTION_REDIRECT_POLICY, Some(&redir_never));
@@ -5021,11 +6007,20 @@ unsafe fn winhttp_open_and_send(
         );
     }
 
+    if cancel.is_some_and(StreamCancel::is_cancelled) {
+        return Err(NetErr { code: ERR_BLOCKED });
+    }
     let (ptr, len) = body.map_or((None, 0u32), |b| (Some(b.as_ptr() as *const _), b.len() as u32));
     let sent = WinHttpSendRequest(req, None, ptr, len, len, 0)
         .and_then(|_| WinHttpReceiveResponse(req, std::ptr::null_mut()));
     if sent.is_err() {
+        if cancel.is_some_and(StreamCancel::is_cancelled) {
+            return Err(NetErr { code: ERR_BLOCKED });
+        }
         return Err(map_winhttp_err());
+    }
+    if cancel.is_some_and(StreamCancel::is_cancelled) {
+        return Err(NetErr { code: ERR_BLOCKED });
     }
 
     let status = query_header(req, WINHTTP_QUERY_STATUS_CODE)
@@ -5104,6 +6099,8 @@ fn winhttp_once(
             send_creds,
             connect_host_override,
             timeout_ms,
+            None,
+            None,
             initiator,
             resource_type,
         )?;
@@ -5121,7 +6118,7 @@ fn winhttp_once(
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("location"))
                 .map(|(_, v)| v.clone())
-                .or_else(|| query_header(opened.req.0, WINHTTP_QUERY_LOCATION));
+                .or_else(|| query_header(opened.req.as_raw(), WINHTTP_QUERY_LOCATION));
             return Ok((
                 HttpResponse {
                     final_url: url.raw.clone(),
@@ -5193,7 +6190,7 @@ fn winhttp_once(
         let mut buf = [0u8; 32 * 1024];
         loop {
             let mut avail = 0u32;
-            if WinHttpQueryDataAvailable(opened.req.0, &mut avail).is_err() {
+            if WinHttpQueryDataAvailable(opened.req.as_raw(), &mut avail).is_err() {
                 return Err(map_winhttp_err());
             }
             if avail == 0 {
@@ -5201,7 +6198,14 @@ fn winhttp_once(
             }
             let want = (avail as usize).min(buf.len()) as u32;
             let mut read_n = 0u32;
-            if WinHttpReadData(opened.req.0, buf.as_mut_ptr() as *mut _, want, &mut read_n).is_err() {
+            if WinHttpReadData(
+                opened.req.as_raw(),
+                buf.as_mut_ptr() as *mut _,
+                want,
+                &mut read_n,
+            )
+            .is_err()
+            {
                 return Err(map_winhttp_err());
             }
             if read_n == 0 {
@@ -8887,5 +9891,468 @@ mod tests {
         let _ = TcpStream::connect(addr_b);
         let _ = server_a.join();
         let _ = server_b.join();
+    }
+
+    #[test]
+    fn phase9_sse_parser_bom_utf8_split_crlf_retry_last_id_and_stream_cancel() {
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. SseParser edge cases (split BOM, double BOM, non-BOM 0xEF, split UTF-8, split CRLF,
+        //    comments, single space stripping, event/id/retry/null-id, EOF discard)
+        let origin = "https://stream.example".to_string();
+        let mut p = SseParser::new(origin.clone());
+        assert_eq!(p.retry_ms(), 3000);
+        assert_eq!(p.last_event_id(), "");
+
+        let mut evs = Vec::new();
+        p.feed(&[0xEF], &mut evs);
+        p.feed(&[0xBB], &mut evs);
+        p.feed(&[0xBF], &mut evs);
+        p.feed(b": keepalive comment\r\n", &mut evs);
+        p.feed(b"retry: 120\r\n", &mut evs);
+        p.feed(b"retry: -5\nretry: 50ms\nretry: \n", &mut evs);
+        assert_eq!(p.retry_ms(), 120);
+        p.feed(b"id: ev-1\n", &mut evs);
+        p.feed(b"data:  two\r", &mut evs);
+        p.feed(b"\ndata:\ttab\r", &mut evs);
+        p.feed(b"data\r\r", &mut evs);
+        assert_eq!(
+            evs,
+            vec![SseEvent::Message {
+                event_type: "message".into(),
+                data: " two\n\ttab\n".into(),
+                last_event_id: "ev-1".into(),
+                origin: origin.clone(),
+            }]
+        );
+        assert_eq!(p.last_event_id(), "ev-1");
+
+        // Split multi-byte UTF-8 byte-by-byte + custom event + NUL in id ignored
+        evs.clear();
+        let utf8_event = "event: custom\nid: bad\0id\ndata: 🚀 tiếng Việt\n\n";
+        for b in utf8_event.as_bytes() {
+            p.feed(&[*b], &mut evs);
+        }
+        assert_eq!(
+            evs,
+            vec![SseEvent::Message {
+                event_type: "custom".into(),
+                data: "🚀 tiếng Việt".into(),
+                last_event_id: "ev-1".into(),
+                origin: origin.clone(),
+            }]
+        );
+
+        // Next event resets event_type to "message"; bare `id:\n\n` resets last_event_id without emitting
+        evs.clear();
+        p.feed(b"data: back-to-default\n\n", &mut evs);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(
+            evs[0],
+            SseEvent::Message {
+                event_type: "message".into(),
+                data: "back-to-default".into(),
+                last_event_id: "ev-1".into(),
+                origin: origin.clone(),
+            }
+        );
+        evs.clear();
+        p.feed(b"id:\n\n", &mut evs);
+        assert!(evs.is_empty());
+        assert_eq!(p.last_event_id(), "");
+
+        // Incomplete trailing event discarded at EOF (including uncommitted id)
+        p.feed(b"id: uncommitted\ndata: partial", &mut evs);
+        p.finish(&mut evs);
+        assert!(evs.is_empty());
+        assert_eq!(p.last_event_id(), "");
+
+        // Only a single leading BOM is stripped
+        let mut p_double_bom = SseParser::new(origin.clone());
+        let mut evs2 = Vec::new();
+        p_double_bom.feed(b"\xEF\xBB\xBF\xEF\xBB\xBFdata: ignored\ndata: kept\n\n", &mut evs2);
+        assert_eq!(
+            evs2,
+            vec![SseEvent::Message {
+                event_type: "message".into(),
+                data: "kept".into(),
+                last_event_id: String::new(),
+                origin: origin.clone(),
+            }]
+        );
+
+        // Non-BOM starting with 0xEF is preserved
+        let mut p_non_bom = SseParser::new(origin);
+        let mut evs3 = Vec::new();
+        p_non_bom.feed(&[0xEF], &mut evs3);
+        p_non_bom.feed(&[0xBC, 0x81], &mut evs3);
+        p_non_bom.feed(b"\ndata: after\n\n", &mut evs3);
+        assert_eq!(evs3.len(), 1);
+
+        // 2. Real loopback server for CORS fetch_stream_with_mode, StreamCancel, and spawn_sse
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://127.0.0.1:{}", addr.port());
+        let stop = Arc::new(AtomicBool::new(false));
+        let sse_hits = Arc::new(AtomicUsize::new(0));
+        let sse_headers_ok = Arc::new(AtomicBool::new(true));
+        let seen_last_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let stop_srv = Arc::clone(&stop);
+        let sse_hits_srv = Arc::clone(&sse_hits);
+        let sse_headers_ok_srv = Arc::clone(&sse_headers_ok);
+        let seen_last_id_srv = Arc::clone(&seen_last_id);
+        let server = std::thread::spawn(move || {
+            let mut conns = Vec::new();
+            for incoming in listener.incoming() {
+                if stop_srv.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = incoming else { break };
+                let stop_c = Arc::clone(&stop_srv);
+                let hits_c = Arc::clone(&sse_hits_srv);
+                let hdrs_ok_c = Arc::clone(&sse_headers_ok_srv);
+                let last_id_c = Arc::clone(&seen_last_id_srv);
+                conns.push(std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    loop {
+                        match stream.read(&mut tmp) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&tmp[..n]);
+                                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if req_buf.is_empty() {
+                        return;
+                    }
+                    let req_text = String::from_utf8_lossy(&req_buf);
+                    let mut lines = req_text.split("\r\n");
+                    let first = lines.next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let mut hdrs: Vec<(String, String)> = Vec::new();
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            hdrs.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+                        }
+                    }
+                    let find_hdr = |name: &str| -> Option<String> {
+                        hdrs.iter()
+                            .find(|(k, _)| k == name)
+                            .map(|(_, v)| v.clone())
+                    };
+
+                    match path.as_str() {
+                        "/cors-deny" => {
+                            let body = b"secret";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(body);
+                            let _ = stream.shutdown(Shutdown::Both);
+                        }
+                        "/cors-allow" => {
+                            let body = b"cors-stream-ok";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Stream-Id\r\nX-Stream-Id: s42\r\nX-Secret: hidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(body);
+                            let _ = stream.shutdown(Shutdown::Both);
+                        }
+                        "/hold-stream" => {
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes());
+                            let payload = b"chunk-one";
+                            let chunk = format!("{:x}\r\n", payload.len());
+                            let _ = stream.write_all(chunk.as_bytes());
+                            let _ = stream.write_all(payload);
+                            let _ = stream.write_all(b"\r\n");
+                            let _ = stream.flush();
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            while !stop_c.load(Ordering::SeqCst) && Instant::now() < deadline {
+                                std::thread::sleep(Duration::from_millis(15));
+                            }
+                            let _ = stream.shutdown(Shutdown::Both);
+                        }
+                        "/sse" => {
+                            let accept_ok = find_hdr("accept")
+                                .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
+                            let cc_ok = find_hdr("cache-control")
+                                .is_some_and(|v| v.to_ascii_lowercase().contains("no-cache"));
+                            let ae_ok = find_hdr("accept-encoding").is_none_or(|v| {
+                                let lower = v.to_ascii_lowercase();
+                                !lower.contains("zstd") && !lower.contains("br")
+                            });
+                            if !(accept_ok && cc_ok && ae_ok) {
+                                hdrs_ok_c.store(false, Ordering::SeqCst);
+                            }
+                            let hit = hits_c.fetch_add(1, Ordering::SeqCst);
+                            if hit == 0 {
+                                let body = b"retry: 60\nid: e1\ndata: alpha\n\n";
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/event-stream; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                                let _ = stream.write_all(body);
+                                let _ = stream.flush();
+                                let _ = stream.shutdown(Shutdown::Both);
+                            } else {
+                                if let Some(lid) = find_hdr("last-event-id") {
+                                    *last_id_c.lock().unwrap() = Some(lid);
+                                }
+                                let resp = "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                                let _ = stream.write_all(resp.as_bytes());
+                                let payload = b"event: ping\ndata: beta\n\n";
+                                let chunk = format!("{:x}\r\n", payload.len());
+                                let _ = stream.write_all(chunk.as_bytes());
+                                let _ = stream.write_all(payload);
+                                let _ = stream.write_all(b"\r\n");
+                                let _ = stream.flush();
+                                let deadline = Instant::now() + Duration::from_secs(5);
+                                while !stop_c.load(Ordering::SeqCst) && Instant::now() < deadline {
+                                    std::thread::sleep(Duration::from_millis(15));
+                                }
+                                let _ = stream.shutdown(Shutdown::Both);
+                            }
+                        }
+                        "/sse-204" => {
+                            let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.shutdown(Shutdown::Both);
+                        }
+                        "/sse-bad-mime" => {
+                            let resp = "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.shutdown(Shutdown::Both);
+                        }
+                        "/sse-cors-deny" => {
+                            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: nope\n\n";
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.shutdown(Shutdown::Both);
+                        }
+                        _ => {
+                            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            let _ = stream.shutdown(Shutdown::Both);
+                        }
+                    }
+                }));
+            }
+            for c in conns {
+                let _ = c.join();
+            }
+        });
+
+        let jar = CookieJar::new(None);
+
+        // 2a. CORS deny in fetch_stream_with_mode blocks before on_head
+        let mut head_seen = false;
+        let deny_res = fetch_stream_with_mode(
+            &HttpRequest::get(&format!("{base_url}/cors-deny")),
+            RequestMode::Cors,
+            &jar,
+            None,
+            false,
+            Some("https://app.example/page"),
+            "fetch",
+            &StreamCancel::new(),
+            None,
+            &|| {},
+            |_| {
+                head_seen = true;
+                true
+            },
+            |_| true,
+        );
+        assert_eq!(deny_res.unwrap_err().code, ERR_BLOCKED);
+        assert!(!head_seen);
+
+        // 2b. NoCors cross-origin yields opaque head (status 0, empty headers, is_opaque=true) and 0 chunks
+        let mut opaque_head: Option<HttpResponseHead> = None;
+        let mut opaque_chunks = 0usize;
+        fetch_stream_with_mode(
+            &HttpRequest::get(&format!("{base_url}/cors-deny")),
+            RequestMode::NoCors,
+            &jar,
+            None,
+            false,
+            Some("https://app.example/page"),
+            "fetch",
+            &StreamCancel::new(),
+            None,
+            &|| {},
+            |h| {
+                opaque_head = Some(h.clone());
+                true
+            },
+            |_| {
+                opaque_chunks += 1;
+                true
+            },
+        )
+        .unwrap();
+        let oh = opaque_head.expect("expected opaque head");
+        assert_eq!(oh.status, 0);
+        assert!(oh.headers.is_empty());
+        assert!(oh.is_opaque);
+        assert_eq!(opaque_chunks, 0);
+
+        // 2c. Cors allow filters unexposed headers and streams body
+        let mut cors_head: Option<HttpResponseHead> = None;
+        let mut cors_body = Vec::new();
+        let mut cors_req = HttpRequest::get(&format!("{base_url}/cors-allow"));
+        cors_req.credentials = CredentialsMode::SameOrigin;
+        fetch_stream_with_mode(
+            &cors_req,
+            RequestMode::Cors,
+            &jar,
+            None,
+            false,
+            Some("https://app.example/page"),
+            "fetch",
+            &StreamCancel::new(),
+            None,
+            &|| {},
+            |h| {
+                cors_head = Some(h.clone());
+                true
+            },
+            |c| {
+                cors_body.extend_from_slice(c);
+                true
+            },
+        )
+        .unwrap();
+        let ch = cors_head.expect("expected cors head");
+        assert_eq!(ch.status, 200);
+        assert!(!ch.is_opaque);
+        assert!(ch.headers.iter().any(|(k, v)| k == "x-stream-id" && v == "s42"));
+        assert!(!ch.headers.iter().any(|(k, _)| k == "x-secret"));
+        assert_eq!(cors_body, b"cors-stream-ok");
+
+        // 2d. Mid-stream StreamCancel::cancel() interrupts infinite-timeout WinHTTP read
+        let hold_cancel = StreamCancel::new();
+        let hold_cancel_worker = hold_cancel.clone();
+        let jar_hold = Arc::clone(&jar);
+        let hold_url = format!("{base_url}/hold-stream");
+        let (chunk_tx, chunk_rx) = mpsc::channel();
+        let hold_thread = std::thread::spawn(move || {
+            fetch_stream_with_mode(
+                &HttpRequest::get(&hold_url),
+                RequestMode::Navigate,
+                &jar_hold,
+                None,
+                false,
+                None,
+                "other",
+                &hold_cancel_worker,
+                Some(0),
+                &|| {},
+                |h| h.status == 200,
+                |chunk| {
+                    let _ = chunk_tx.send(chunk.to_vec());
+                    true
+                },
+            )
+        });
+        let first_chunk = chunk_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("did not receive first streaming chunk");
+        assert_eq!(first_chunk, b"chunk-one");
+        let t_cancel = Instant::now();
+        hold_cancel.cancel();
+        let hold_res = hold_thread.join().expect("hold_thread panicked");
+        assert!(hold_res.is_err());
+        assert!(hold_cancel.is_cancelled());
+        assert!(
+            t_cancel.elapsed() < Duration::from_secs(3),
+            "StreamCancel did not interrupt WinHTTP read promptly"
+        );
+
+        // 3. spawn_sse: live stream, retry + Last-Event-ID reconnect, cancel, and fatal close cases
+        let (sse_tx, sse_rx) = mpsc::channel();
+        let sse_cancel = spawn_sse(
+            format!("{base_url}/sse"),
+            false,
+            Arc::clone(&jar),
+            None,
+            false,
+            Some("https://app.example/page".to_string()),
+            None,
+            None,
+            Box::new(move |ev| {
+                let _ = sse_tx.send(ev);
+            }),
+        );
+        let mut received = Vec::new();
+        let sse_deadline = Instant::now() + Duration::from_secs(5);
+        while received.len() < 5 && Instant::now() < sse_deadline {
+            let rem = sse_deadline.saturating_duration_since(Instant::now());
+            match sse_rx.recv_timeout(rem) {
+                Ok(ev) => received.push(ev),
+                Err(_) => break,
+            }
+        }
+        sse_cancel.cancel();
+        assert!(sse_cancel.is_cancelled());
+        assert!(sse_headers_ok.load(Ordering::SeqCst), "SSE request headers invalid");
+        assert_eq!(
+            received,
+            vec![
+                SseEvent::Open,
+                SseEvent::Message {
+                    event_type: "message".into(),
+                    data: "alpha".into(),
+                    last_event_id: "e1".into(),
+                    origin: base_url.clone(),
+                },
+                SseEvent::Reconnecting,
+                SseEvent::Open,
+                SseEvent::Message {
+                    event_type: "ping".into(),
+                    data: "beta".into(),
+                    last_event_id: "e1".into(),
+                    origin: base_url.clone(),
+                },
+            ]
+        );
+        assert_eq!(seen_last_id.lock().unwrap().as_deref(), Some("e1"));
+
+        for fatal_path in ["/sse-204", "/sse-bad-mime", "/sse-cors-deny"] {
+            let (tx, rx) = mpsc::channel();
+            let c = spawn_sse(
+                format!("{base_url}{fatal_path}"),
+                false,
+                Arc::clone(&jar),
+                None,
+                false,
+                Some("https://app.example/page".to_string()),
+                None,
+                None,
+                Box::new(move |ev| {
+                    let _ = tx.send(ev);
+                }),
+            );
+            let ev = rx
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap_or_else(|_| panic!("expected Closed for {fatal_path}"));
+            assert_eq!(ev, SseEvent::Closed, "expected Closed for {fatal_path}");
+            c.cancel();
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(addr);
+        let _ = server.join();
     }
 }

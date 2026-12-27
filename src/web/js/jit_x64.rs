@@ -175,6 +175,9 @@ fn resolve_target(ip: usize, off: i32, code_len: usize) -> Option<usize> {
 }
 
 fn analyze_chunk(chunk: &BytecodeChunk) -> Option<ChunkAnalysis> {
+    if chunk.rest_slot.is_some() {
+        return None;
+    }
     let code_len = chunk.code.len();
     if code_len == 0 || code_len > MAX_JIT_OPS {
         return None;
@@ -1719,7 +1722,7 @@ mod tests {
     use super::super::bytecode::ChunkPool;
     use super::super::compiler;
     use super::super::gc::GcHeap;
-    use super::super::vm::{Vm, VmError, VmHost};
+    use super::super::vm::{Vm, VmCore, VmError, VmHost};
     use super::super::{lex_spanned_with_deadline, JsEngine, Parser};
     use super::*;
 
@@ -1740,15 +1743,25 @@ mod tests {
     }
 
     impl VmHost for BenchHost {
-        fn get_global(&mut self, heap: &mut GcHeap, name: AtomId) -> Result<Value, VmError> {
+        fn get_global(
+            &mut self,
+            core: &mut Option<Box<VmCore>>,
+            _env_id: u32,
+            name: AtomId,
+        ) -> Result<Value, VmError> {
             self.globals.get(&name).copied().ok_or_else(|| {
-                VmError::ReferenceError(format!("{} is not defined", heap.interner.get(name)))
+                let msg = core
+                    .as_deref()
+                    .map(|c| format!("{} is not defined", c.heap.interner.get(name)))
+                    .unwrap_or_else(|| "Reference is not defined".into());
+                VmError::ReferenceError(msg)
             })
         }
 
         fn set_global(
             &mut self,
-            _heap: &mut GcHeap,
+            _core: &mut Option<Box<VmCore>>,
+            _env_id: u32,
             name: AtomId,
             val: Value,
         ) -> Result<(), VmError> {
@@ -1758,7 +1771,7 @@ mod tests {
 
         fn call_host(
             &mut self,
-            _heap: &mut GcHeap,
+            _core: &mut Option<Box<VmCore>>,
             _callee: Value,
             _this_val: Value,
             _args: &[Value],
@@ -1768,7 +1781,7 @@ mod tests {
 
         fn get_host_prop(
             &mut self,
-            _heap: &mut GcHeap,
+            _core: &mut Option<Box<VmCore>>,
             _obj: Value,
             _key: AtomId,
         ) -> Result<Value, VmError> {
@@ -1777,7 +1790,7 @@ mod tests {
 
         fn set_host_prop(
             &mut self,
-            _heap: &mut GcHeap,
+            _core: &mut Option<Box<VmCore>>,
             _obj: Value,
             _key: AtomId,
             _val: Value,
@@ -2303,9 +2316,9 @@ mod tests {
 
         let (compiled, execs, deopts) = eng
             .ctx
-            .vm_runtime
+            .vm_core
             .as_ref()
-            .expect("vm_runtime initialized")
+            .expect("vm_core initialized")
             .vm
             .jit_stats();
         assert!(compiled >= 1, "expected >= 1 JIT compiled chunk, got {compiled}");

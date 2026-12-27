@@ -12,15 +12,15 @@ use crate::web::css::{self, ComputedStyle};
 use crate::web::dom::{CanvasBuffer, Document, DomMutation, FormFieldValue, NodeId, NodeKind, StyleInval};
 use crate::web::ext_runtime::{ExtRuntime, HostCmd};
 use crate::web::html;
-use crate::web::net::{self, CookieJar, CredentialsMode, HttpRequest, HttpResponse, NetErr, RedirectMode, WsEvent};
+use crate::web::net::{self, CookieJar, CredentialsMode, HttpRequest, HttpResponse, HttpResponseHead, NetErr, RedirectMode, SseEvent, WsEvent};
 use crate::web::os_audio::{
     AudioContextState, AudioGraph, AudioNodeId, AudioNodeKind, AudioParam, BiquadFilterType,
     OscillatorType, WebAudioEngine,
 };
-use crate::web::os_media::is_type_supported_mse;
+use crate::web::os_media::{is_type_supported_mse, MseAppendMode, MseEndError, MseEvent};
 use crate::web::regex::{JsRegex, RegexFlags};
 use crate::web::security::{CspPolicySet, RequestMode};
-use crate::web::sqlite_store::{CacheStorageDb, CacheStorageEntry, IndexedDbStore, OriginKvDb};
+use crate::web::sqlite_store::{CacheStorageDb, CacheStorageEntry, IdbIndexMeta, IndexedDbStore, OriginKvDb};
 use crate::web::url::{b64_decode, b64_encode, encode_uri_component, parse_query, percent_decode, ParsedUrl};
 use crate::web::webgl::{gl, WebGlContext};
 use serde_json::{json, Value};
@@ -255,6 +255,7 @@ fn to_u8_clamped(n: f64) -> u8 {
 #[derive(Default)]
 pub struct JsArray {
     pub elems: Vec<JsVal>,
+    pub holes: Option<Box<Vec<u64>>>,
     pub props: Option<Box<HashMap<String, JsVal>>>,
     pub sym_props: Option<Box<HashMap<u64, JsVal>>>,
     pub frozen: bool,
@@ -264,10 +265,129 @@ impl JsArray {
     pub fn from_vec(elems: Vec<JsVal>) -> Rc<RefCell<Self>> {
         Rc::new(RefCell::new(Self {
             elems,
+            holes: None,
             props: None,
             sym_props: None,
             frozen: false,
         }))
+    }
+    pub fn with_holes(len: usize) -> Rc<RefCell<Self>> {
+        let mut arr = Self {
+            elems: vec![JsVal::Undef; len],
+            holes: None,
+            props: None,
+            sym_props: None,
+            frozen: false,
+        };
+        if len > 0 {
+            arr.mark_hole_range(0, len);
+        }
+        Rc::new(RefCell::new(arr))
+    }
+    #[inline]
+    pub fn is_hole(&self, idx: usize) -> bool {
+        let Some(bits) = self.holes.as_deref() else { return false; };
+        let word = idx >> 6;
+        bits.get(word).is_some_and(|&w| (w & (1u64 << (idx & 63))) != 0)
+    }
+    #[inline]
+    pub fn mark_hole(&mut self, idx: usize) {
+        let word = idx >> 6;
+        let bits = self.holes.get_or_insert_with(|| Box::new(Vec::new()));
+        if bits.len() <= word {
+            bits.resize(word + 1, 0);
+        }
+        bits[word] |= 1u64 << (idx & 63);
+    }
+    #[inline]
+    pub fn clear_hole(&mut self, idx: usize) {
+        let Some(bits) = self.holes.as_deref_mut() else { return; };
+        let word = idx >> 6;
+        if let Some(w) = bits.get_mut(word) {
+            *w &= !(1u64 << (idx & 63));
+        }
+    }
+    pub fn mark_hole_range(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let first_word = start >> 6;
+        let last_word = (end - 1) >> 6;
+        let bits = self.holes.get_or_insert_with(|| Box::new(Vec::new()));
+        if bits.len() <= last_word {
+            bits.resize(last_word + 1, 0);
+        }
+        let start_bit = start & 63;
+        let end_bit = end & 63;
+        if first_word == last_word {
+            let hi_mask = if end_bit == 0 { u64::MAX } else { (1u64 << end_bit) - 1 };
+            let lo_mask = u64::MAX << start_bit;
+            bits[first_word] |= lo_mask & hi_mask;
+        } else {
+            bits[first_word] |= u64::MAX << start_bit;
+            for w in &mut bits[(first_word + 1)..last_word] {
+                *w = u64::MAX;
+            }
+            let hi_mask = if end_bit == 0 { u64::MAX } else { (1u64 << end_bit) - 1 };
+            bits[last_word] |= hi_mask;
+        }
+    }
+    pub fn clear_hole_range(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let Some(bits) = self.holes.as_deref_mut() else { return; };
+        let first_word = start >> 6;
+        if first_word >= bits.len() {
+            return;
+        }
+        let last_word = ((end - 1) >> 6).min(bits.len() - 1);
+        let start_bit = start & 63;
+        let end_bit = end & 63;
+        let clamped_end_is_full = ((end - 1) >> 6) >= bits.len() || end_bit == 0;
+        if first_word == last_word {
+            let hi_mask = if clamped_end_is_full { u64::MAX } else { (1u64 << end_bit) - 1 };
+            let lo_mask = u64::MAX << start_bit;
+            bits[first_word] &= !(lo_mask & hi_mask);
+        } else {
+            bits[first_word] &= !(u64::MAX << start_bit);
+            for w in &mut bits[(first_word + 1)..last_word] {
+                *w = 0;
+            }
+            let hi_mask = if clamped_end_is_full { u64::MAX } else { (1u64 << end_bit) - 1 };
+            bits[last_word] &= !hi_mask;
+        }
+    }
+    pub fn truncate_holes(&mut self, new_len: usize) {
+        let Some(bits) = self.holes.as_deref_mut() else { return; };
+        if new_len == 0 {
+            self.holes = None;
+            return;
+        }
+        let keep_words = (new_len + 63) >> 6;
+        if bits.len() > keep_words {
+            bits.truncate(keep_words);
+        }
+        let rem = new_len & 63;
+        if rem != 0 && bits.len() == keep_words {
+            bits[keep_words - 1] &= (1u64 << rem) - 1;
+        }
+        if bits.iter().all(|&w| w == 0) {
+            self.holes = None;
+        }
+    }
+    #[inline]
+    pub fn has_any_holes(&self) -> bool {
+        self.holes.as_deref().is_some_and(|bits| bits.iter().any(|&w| w != 0))
+    }
+    pub fn copy_holes_from(&mut self, src_holes: &[u64], src_start: usize, count: usize, dst_start: usize) {
+        for i in 0..count {
+            let si = src_start + i;
+            let sw = si >> 6;
+            if src_holes.get(sw).is_some_and(|&w| (w & (1u64 << (si & 63))) != 0) {
+                self.mark_hole(dst_start + i);
+            }
+        }
     }
     pub fn get_prop(&self, k: &str) -> Option<&JsVal> {
         self.props.as_ref().and_then(|m| m.get(k))
@@ -343,7 +463,7 @@ fn same_value_zero_hash(v: &JsVal) -> u64 {
         }
         JsVal::BigInt(bi) => {
             4u8.hash(&mut h);
-            bi.hash(&mut h);
+            bigint_to_i128(*bi).hash(&mut h);
         }
         JsVal::Str(s) => {
             5u8.hash(&mut h);
@@ -358,7 +478,7 @@ fn same_value_zero_hash(v: &JsVal) -> u64 {
             (Rc::as_ptr(rc) as usize).hash(&mut h);
         }
         JsVal::Obj(rc) => {
-            if let Some((doc, nid)) = &rc.borrow().extra_doc {
+            if let Some((doc, nid)) = rc.borrow().rare().and_then(|r| r.extra_doc.as_ref()) {
                 17u8.hash(&mut h);
                 (Rc::as_ptr(doc) as usize).hash(&mut h);
                 nid.0.hash(&mut h);
@@ -706,6 +826,7 @@ fn push_val_if_nested(items: &mut Vec<DropItem>, v: JsVal) {
         JsVal::Func(rc) if Rc::strong_count(rc) == 1 => items.push(DropItem::Val(v)),
         JsVal::Class(rc) if Rc::strong_count(rc) == 1 => items.push(DropItem::Val(v)),
         JsVal::Promise(PromiseHandle(rc)) if Rc::strong_count(rc) == 1 => items.push(DropItem::Val(v)),
+        JsVal::RegExp(rc) if Rc::strong_count(rc) == 1 => items.push(DropItem::Val(v)),
         JsVal::Map(rc) if Rc::strong_count(rc) == 1 => items.push(DropItem::Val(v)),
         JsVal::Set(rc) if Rc::strong_count(rc) == 1 => items.push(DropItem::Val(v)),
         _ => drop(v),
@@ -774,49 +895,65 @@ fn drain_js_object(obj: &mut JsObject, items: &mut Vec<DropItem>) {
     for (_, v) in obj.props.drain() {
         push_val_if_nested(items, v);
     }
-    for (_, v) in obj.sym_props.drain() {
-        push_val_if_nested(items, v);
-    }
-    for (_, f) in obj.getters.drain() {
-        push_func_if_unique(items, f);
-    }
-    for (_, f) in obj.setters.drain() {
-        push_func_if_unique(items, f);
-    }
-    if let Some(mut m) = obj.private_slots.take() {
-        for (_, v) in m.drain() {
+    if let Some(mut r) = obj.rare.take() {
+        for (_, v) in r.sym_props.drain() {
             push_val_if_nested(items, v);
         }
-    }
-    if let Some(wm) = obj.weak_map.take() {
-        if let Ok(cell) = Rc::try_unwrap(wm) {
-            for (_, v) in cell.into_inner() {
+        for (_, f) in r.getters.drain() {
+            push_func_if_unique(items, f);
+        }
+        for (_, f) in r.setters.drain() {
+            push_func_if_unique(items, f);
+        }
+        if let Some(mut m) = r.private_slots.take() {
+            for (_, v) in m.drain() {
                 push_val_if_nested(items, v);
             }
         }
-    }
-    if let Some(v) = obj.resp_body_stream.take() {
-        push_val_if_nested(items, v);
-    }
-    if let Some(mut m) = obj.ev_listeners.take() {
-        for (_, list) in m.drain() {
-            for l in list {
-                push_val_if_nested(items, l.cb);
+        if let Some(wm) = r.weak_map.take() {
+            if let Ok(cell) = Rc::try_unwrap(wm) {
+                for (_, v) in cell.into_inner() {
+                    push_val_if_nested(items, v);
+                }
             }
         }
-    }
-    if let Some(rs) = obj.readable_stream.take() {
-        if Rc::strong_count(&rs) == 1 {
-            items.push(DropItem::ReadableStream(rs));
+        if let Some(v) = r.resp_body_stream.take() {
+            push_val_if_nested(items, v);
         }
-    }
-    if let Some(ws) = obj.writable_stream.take() {
-        if Rc::strong_count(&ws) == 1 {
-            items.push(DropItem::WritableStream(ws));
+        if let Some(fs) = r.fetch_stream.take() {
+            if Rc::strong_count(&fs) == 1 {
+                if let Ok(mut g) = fs.try_borrow_mut() {
+                    for st in g.consumers.drain(..) {
+                        if Rc::strong_count(&st) == 1 {
+                            items.push(DropItem::ReadableStream(st));
+                        }
+                    }
+                    for w in g.waiters.drain(..) {
+                        push_promise_if_unique(items, w.promise);
+                    }
+                }
+            }
         }
-    }
-    if let Some(arr) = obj.backing_arr.take() {
-        push_val_if_nested(items, JsVal::Arr(arr));
+        if let Some(mut m) = r.ev_listeners.take() {
+            for (_, list) in m.drain() {
+                for l in list {
+                    push_val_if_nested(items, l.cb);
+                }
+            }
+        }
+        if let Some(rs) = r.readable_stream.take() {
+            if Rc::strong_count(&rs) == 1 {
+                items.push(DropItem::ReadableStream(rs));
+            }
+        }
+        if let Some(ws) = r.writable_stream.take() {
+            if Rc::strong_count(&ws) == 1 {
+                items.push(DropItem::WritableStream(ws));
+            }
+        }
+        if let Some(arr) = r.backing_arr.take() {
+            push_val_if_nested(items, JsVal::Arr(arr));
+        }
     }
     if let Some(p) = obj.proto.take() {
         push_obj_if_unique(items, p);
@@ -830,8 +967,10 @@ fn drain_scope(sc: &mut Scope, items: &mut Vec<DropItem>) {
     if let Some(p) = sc.parent.take() {
         push_scope_if_unique(items, p);
     }
-    if let Some(w) = sc.with_obj.take() {
-        push_val_if_nested(items, w);
+    if let Some(mut r) = sc.rare.take() {
+        if let Some(w) = r.with_obj.take() {
+            push_val_if_nested(items, w);
+        }
     }
 }
 
@@ -920,6 +1059,9 @@ impl Drop for JsArray {
 
 impl Drop for JsObject {
     fn drop(&mut self) {
+        if self.props.is_empty() && self.proto.is_none() && self.rare.is_none() {
+            return;
+        }
         let mut items = Vec::new();
         drain_js_object(self, &mut items);
         enqueue_drop_items(items);
@@ -938,6 +1080,16 @@ impl Drop for JsProxy {
             }
         }
         enqueue_drop_items(items);
+    }
+}
+
+impl Drop for JsRegExp {
+    fn drop(&mut self) {
+        if let Some(exp) = self.expando.take() {
+            let mut items = Vec::new();
+            push_obj_if_unique(&mut items, exp);
+            enqueue_drop_items(items);
+        }
     }
 }
 
@@ -1061,7 +1213,7 @@ impl Drop for JsClass {
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        if self.vars.is_empty() && self.parent.is_none() && self.with_obj.is_none() {
+        if self.vars.is_empty() && self.parent.is_none() && self.rare.is_none() {
             return;
         }
         let mut items = Vec::new();
@@ -1210,11 +1362,30 @@ pub struct Intrinsics {
     pub uint8_array_proto: Rc<RefCell<JsObject>>,
     pub data_view_proto: Rc<RefCell<JsObject>>,
     pub blob_proto: Rc<RefCell<JsObject>>,
+    pub file_proto: Rc<RefCell<JsObject>>,
+    pub custom_element_registry_proto: Rc<RefCell<JsObject>>,
+    pub node_list_proto: Rc<RefCell<JsObject>>,
+    pub html_collection_proto: Rc<RefCell<JsObject>>,
+    pub dom_token_list_proto: Rc<RefCell<JsObject>>,
+    pub css_style_declaration_proto: Rc<RefCell<JsObject>>,
+    pub canvas_2d_proto: Rc<RefCell<JsObject>>,
+    pub webgl_proto: Rc<RefCell<JsObject>>,
+    pub webgl2_proto: Rc<RefCell<JsObject>>,
     pub readable_stream_proto: Rc<RefCell<JsObject>>,
     pub writable_stream_proto: Rc<RefCell<JsObject>>,
     pub transform_stream_proto: Rc<RefCell<JsObject>>,
     pub response_proto: Rc<RefCell<JsObject>>,
     pub request_proto: Rc<RefCell<JsObject>>,
+    pub idb_key_range_proto: Rc<RefCell<JsObject>>,
+    pub idb_factory_proto: Rc<RefCell<JsObject>>,
+    pub idb_database_proto: Rc<RefCell<JsObject>>,
+    pub idb_transaction_proto: Rc<RefCell<JsObject>>,
+    pub idb_request_proto: Rc<RefCell<JsObject>>,
+    pub idb_open_db_request_proto: Rc<RefCell<JsObject>>,
+    pub idb_object_store_proto: Rc<RefCell<JsObject>>,
+    pub idb_index_proto: Rc<RefCell<JsObject>>,
+    pub idb_cursor_proto: Rc<RefCell<JsObject>>,
+    pub idb_cursor_with_value_proto: Rc<RefCell<JsObject>>,
     pub event_proto: Rc<RefCell<JsObject>>,
     pub mouse_event_proto: Rc<RefCell<JsObject>>,
     pub keyboard_event_proto: Rc<RefCell<JsObject>>,
@@ -1227,7 +1398,13 @@ pub struct Intrinsics {
     pub promise_rejection_event_proto: Rc<RefCell<JsObject>>,
     pub error_event_proto: Rc<RefCell<JsObject>>,
     pub event_target_proto: Rc<RefCell<JsObject>>,
+    pub window_proto: Rc<RefCell<JsObject>>,
     pub node_proto: Rc<RefCell<JsObject>>,
+    pub character_data_proto: Rc<RefCell<JsObject>>,
+    pub text_proto: Rc<RefCell<JsObject>>,
+    pub comment_proto: Rc<RefCell<JsObject>>,
+    pub cdata_section_proto: Rc<RefCell<JsObject>>,
+    pub processing_instruction_proto: Rc<RefCell<JsObject>>,
     pub element_proto: Rc<RefCell<JsObject>>,
     pub html_element_proto: Rc<RefCell<JsObject>>,
     pub svg_element_proto: Rc<RefCell<JsObject>>,
@@ -1253,7 +1430,13 @@ impl Intrinsics {
         let promise_rejection_event_proto = JsObject::with_proto(event_proto.clone());
         let error_event_proto = JsObject::with_proto(event_proto.clone());
         let event_target_proto = JsObject::with_proto(object_proto.clone());
+        let window_proto = JsObject::with_proto(event_target_proto.clone());
         let node_proto = JsObject::with_proto(event_target_proto.clone());
+        let character_data_proto = JsObject::with_proto(node_proto.clone());
+        let text_proto = JsObject::with_proto(character_data_proto.clone());
+        let comment_proto = JsObject::with_proto(character_data_proto.clone());
+        let cdata_section_proto = JsObject::with_proto(text_proto.clone());
+        let processing_instruction_proto = JsObject::with_proto(character_data_proto.clone());
         let element_proto = JsObject::with_proto(node_proto.clone());
         let html_element_proto = JsObject::with_proto(element_proto.clone());
         let svg_element_proto = JsObject::with_proto(element_proto.clone());
@@ -1265,6 +1448,7 @@ impl Intrinsics {
         for tag in [
             "form", "input", "meta", "a", "button", "template", "slot", "li", "iframe",
             "div", "span", "img", "canvas", "script", "style", "textarea", "select",
+            "option", "link", "p", "head", "body", "html",
         ] {
             dom_tag_protos.insert(tag, JsObject::with_proto(html_element_proto.clone()));
         }
@@ -1273,6 +1457,12 @@ impl Intrinsics {
         }
         let typed_array_proto = JsObject::with_proto(object_proto.clone());
         let uint8_array_proto = JsObject::with_proto(typed_array_proto.clone());
+        let blob_proto = JsObject::with_proto(object_proto.clone());
+        let file_proto = JsObject::with_proto(blob_proto.clone());
+        let idb_request_proto = JsObject::with_proto(event_target_proto.clone());
+        let idb_open_db_request_proto = JsObject::with_proto(idb_request_proto.clone());
+        let idb_cursor_proto = JsObject::with_proto(object_proto.clone());
+        let idb_cursor_with_value_proto = JsObject::with_proto(idb_cursor_proto.clone());
         Self {
             array_proto: JsObject::with_proto(object_proto.clone()),
             function_proto: JsObject::with_proto(object_proto.clone()),
@@ -1293,12 +1483,31 @@ impl Intrinsics {
             typed_array_proto,
             uint8_array_proto,
             data_view_proto: JsObject::with_proto(object_proto.clone()),
-            blob_proto: JsObject::with_proto(object_proto.clone()),
+            blob_proto,
+            file_proto,
+            custom_element_registry_proto: JsObject::with_proto(object_proto.clone()),
+            node_list_proto: JsObject::with_proto(object_proto.clone()),
+            html_collection_proto: JsObject::with_proto(object_proto.clone()),
+            dom_token_list_proto: JsObject::with_proto(object_proto.clone()),
+            css_style_declaration_proto: JsObject::with_proto(object_proto.clone()),
+            canvas_2d_proto: JsObject::with_proto(object_proto.clone()),
+            webgl_proto: JsObject::with_proto(object_proto.clone()),
+            webgl2_proto: JsObject::with_proto(object_proto.clone()),
             readable_stream_proto: JsObject::with_proto(object_proto.clone()),
             writable_stream_proto: JsObject::with_proto(object_proto.clone()),
             transform_stream_proto: JsObject::with_proto(object_proto.clone()),
             response_proto: JsObject::with_proto(object_proto.clone()),
             request_proto: JsObject::with_proto(object_proto.clone()),
+            idb_key_range_proto: JsObject::with_proto(object_proto.clone()),
+            idb_factory_proto: JsObject::with_proto(object_proto.clone()),
+            idb_database_proto: JsObject::with_proto(event_target_proto.clone()),
+            idb_transaction_proto: JsObject::with_proto(event_target_proto.clone()),
+            idb_request_proto,
+            idb_open_db_request_proto,
+            idb_object_store_proto: JsObject::with_proto(object_proto.clone()),
+            idb_index_proto: JsObject::with_proto(object_proto.clone()),
+            idb_cursor_proto,
+            idb_cursor_with_value_proto,
             event_proto,
             mouse_event_proto,
             keyboard_event_proto,
@@ -1312,7 +1521,13 @@ impl Intrinsics {
             error_event_proto,
             object_proto,
             event_target_proto,
+            window_proto,
             node_proto,
+            character_data_proto,
+            text_proto,
+            comment_proto,
+            cdata_section_proto,
+            processing_instruction_proto,
             element_proto,
             html_element_proto,
             svg_element_proto,
@@ -1328,11 +1543,11 @@ impl Intrinsics {
 fn set_non_enum(obj: &Rc<RefCell<JsObject>>, key: &str, val: JsVal) {
     let mut g = obj.borrow_mut();
     g.props.insert(key.to_string(), val);
-    g.non_enum.insert(key.to_string());
+    g.mark_non_enum(key.to_string());
 }
 
 fn set_non_enum_sym(obj: &Rc<RefCell<JsObject>>, sym: u64, val: JsVal) {
-    obj.borrow_mut().sym_props.insert(sym, val);
+    obj.borrow_mut().set_sym(sym, val);
 }
 
 fn set_proto_checked(obj: &Rc<RefCell<JsObject>>, new_proto: Option<Rc<RefCell<JsObject>>>) -> Result<(), JsErr> {
@@ -1378,15 +1593,26 @@ fn next_prng_u64(state: &mut u64) -> u64 {
     x
 }
 
+#[inline]
+fn bigint_from_i128(v: i128) -> [u64; 2] {
+    let u = v as u128;
+    [u as u64, (u >> 64) as u64]
+}
+
+#[inline]
+fn bigint_to_i128(b: [u64; 2]) -> i128 {
+    ((b[0] as u128) | ((b[1] as u128) << 64)) as i128
+}
+
 #[derive(Clone)]
 pub enum JsVal {
     Undef,
     Null,
     Bool(bool),
     Num(f64),
-    BigInt(i128),
+    BigInt([u64; 2]),
     Str(String),
-    Symbol(u64, Option<String>),
+    Symbol(u64, Option<Rc<str>>),
     Arr(Rc<RefCell<JsArray>>),
     Obj(Rc<RefCell<JsObject>>),
     Func(Rc<JsFunc>),
@@ -1568,23 +1794,22 @@ fn serialize_url_sp(pairs: &[(String, String)]) -> String {
 }
 
 #[derive(Default)]
-pub struct JsObject {
-    pub props: HashMap<String, JsVal>,
-    pub sym_props: HashMap<u64, JsVal>,
-    pub non_enum: HashSet<String>,
-    pub proto: Option<Rc<RefCell<JsObject>>>,
-    pub getters: HashMap<String, Rc<JsFunc>>,
-    pub setters: HashMap<String, Rc<JsFunc>>,
-    pub headers_store: Option<Rc<RefCell<Vec<(String, String)>>>>,
-    pub buffer: Option<Rc<RefCell<Vec<u8>>>>,
-    pub byte_view: Option<(usize, usize)>,
-    pub typed_kind: Option<TypedArrayKind>,
-    pub data_view: bool,
-    pub private_slots: Option<HashMap<(u64, String), JsVal>>,
+struct ObjectRareData {
+    sym_props: HashMap<u64, JsVal>,
+    non_enum: HashSet<String>,
+    getters: HashMap<String, Rc<JsFunc>>,
+    setters: HashMap<String, Rc<JsFunc>>,
+    headers_store: Option<Rc<RefCell<Vec<(String, String)>>>>,
+    buffer: Option<Rc<RefCell<Vec<u8>>>>,
+    byte_view: Option<(usize, usize)>,
+    typed_kind: Option<TypedArrayKind>,
+    data_view: bool,
+    private_slots: Option<HashMap<(u64, String), JsVal>>,
     weak_map: Option<Rc<RefCell<Vec<(WeakKey, JsVal)>>>>,
     weak_set: Option<Rc<RefCell<Vec<WeakKey>>>>,
     resp_data: Option<Rc<HttpResponse>>,
     resp_body_stream: Option<JsVal>,
+    fetch_stream: Option<Rc<RefCell<ActiveFetchStream>>>,
     form_data_store: Option<Rc<RefCell<Vec<(String, FormEntry)>>>>,
     extra_doc: Option<(Rc<RefCell<Document>>, NodeId)>,
     ev_listeners: Option<HashMap<String, Vec<EventListener>>>,
@@ -1602,6 +1827,14 @@ pub struct JsObject {
     audio_node: Option<(Arc<Mutex<AudioGraph>>, AudioNodeId)>,
     audio_buffer: Option<Rc<AudioBufferData>>,
     media_source: Option<Rc<RefCell<MediaSourceState>>>,
+    idb_key_range: Option<IdbKeyRangeData>,
+}
+
+#[derive(Default)]
+pub struct JsObject {
+    pub props: HashMap<String, JsVal>,
+    pub proto: Option<Rc<RefCell<JsObject>>>,
+    rare: Option<Box<ObjectRareData>>,
     pub frozen: bool,
 }
 
@@ -1613,6 +1846,86 @@ impl JsObject {
         let mut obj = Self::default();
         obj.proto = Some(proto);
         Rc::new(RefCell::new(obj))
+    }
+    #[inline]
+    fn rare(&self) -> Option<&ObjectRareData> {
+        self.rare.as_deref()
+    }
+    #[inline]
+    fn rare_mut(&mut self) -> &mut ObjectRareData {
+        self.rare.get_or_insert_with(|| Box::new(ObjectRareData::default()))
+    }
+    #[inline]
+    fn get_getter(&self, key: &str) -> Option<&Rc<JsFunc>> {
+        self.rare.as_deref().and_then(|r| r.getters.get(key))
+    }
+    #[inline]
+    fn has_getter(&self, key: &str) -> bool {
+        self.rare.as_deref().is_some_and(|r| r.getters.contains_key(key))
+    }
+    #[inline]
+    fn set_getter(&mut self, key: String, f: Rc<JsFunc>) {
+        self.rare_mut().getters.insert(key, f);
+    }
+    #[inline]
+    fn remove_getter(&mut self, key: &str) {
+        if let Some(r) = self.rare.as_deref_mut() {
+            r.getters.remove(key);
+        }
+    }
+    #[inline]
+    fn get_setter(&self, key: &str) -> Option<&Rc<JsFunc>> {
+        self.rare.as_deref().and_then(|r| r.setters.get(key))
+    }
+    #[inline]
+    fn has_setter(&self, key: &str) -> bool {
+        self.rare.as_deref().is_some_and(|r| r.setters.contains_key(key))
+    }
+    #[inline]
+    fn set_setter(&mut self, key: String, f: Rc<JsFunc>) {
+        self.rare_mut().setters.insert(key, f);
+    }
+    #[inline]
+    fn remove_setter(&mut self, key: &str) {
+        if let Some(r) = self.rare.as_deref_mut() {
+            r.setters.remove(key);
+        }
+    }
+    #[inline]
+    fn has_accessor(&self, key: &str) -> bool {
+        self.rare.as_deref().is_some_and(|r| r.getters.contains_key(key) || r.setters.contains_key(key))
+    }
+    #[inline]
+    fn is_non_enum(&self, key: &str) -> bool {
+        self.rare.as_deref().is_some_and(|r| r.non_enum.contains(key))
+    }
+    #[inline]
+    fn mark_non_enum(&mut self, key: String) {
+        self.rare_mut().non_enum.insert(key);
+    }
+    #[inline]
+    fn unmark_non_enum(&mut self, key: &str) {
+        if let Some(r) = self.rare.as_deref_mut() {
+            r.non_enum.remove(key);
+        }
+    }
+    #[inline]
+    fn get_sym(&self, sym: u64) -> Option<&JsVal> {
+        self.rare.as_deref().and_then(|r| r.sym_props.get(&sym))
+    }
+    #[inline]
+    fn has_sym(&self, sym: u64) -> bool {
+        self.rare.as_deref().is_some_and(|r| r.sym_props.contains_key(&sym))
+    }
+    #[inline]
+    fn set_sym(&mut self, sym: u64, val: JsVal) {
+        self.rare_mut().sym_props.insert(sym, val);
+    }
+    #[inline]
+    fn remove_sym(&mut self, sym: u64) {
+        if let Some(r) = self.rare.as_deref_mut() {
+            r.sym_props.remove(&sym);
+        }
     }
 }
 
@@ -1634,6 +1947,7 @@ pub struct JsClass {
 pub struct JsRegExp {
     pub inner: JsRegex,
     pub last_index: usize,
+    pub expando: Option<Rc<RefCell<JsObject>>>,
 }
 
 #[derive(Clone)]
@@ -1829,7 +2143,7 @@ impl JsVal {
             Self::Undef | Self::Null => false,
             Self::Bool(b) => *b,
             Self::Num(n) => *n != 0.0 && !n.is_nan(),
-            Self::BigInt(n) => *n != 0,
+            Self::BigInt(n) => bigint_to_i128(*n) != 0,
             Self::Str(s) => !s.is_empty(),
             _ => true,
         }
@@ -1840,7 +2154,7 @@ impl JsVal {
             Self::Null => 0.0,
             Self::Bool(b) => if *b { 1.0 } else { 0.0 },
             Self::Num(n) => *n,
-            Self::BigInt(n) => *n as f64,
+            Self::BigInt(n) => bigint_to_i128(*n) as f64,
             Self::Str(s) => {
                 let t = s.trim();
                 if t.is_empty() { 0.0 }
@@ -1909,7 +2223,7 @@ impl JsVal {
                 }
             }
             Self::BigInt(n) => {
-                let s = format!("{n}");
+                let s = format!("{}", bigint_to_i128(*n));
                 push_bounded(out, rem_bytes, &s);
             }
             Self::Str(s) => push_bounded(out, rem_bytes, s),
@@ -1951,15 +2265,17 @@ impl JsVal {
                     push_bounded(out, rem_bytes, tv);
                     return;
                 }
-                if let Some(ref us) = g.url_state {
-                    let s = us.borrow().href();
-                    push_bounded(out, rem_bytes, &s);
-                    return;
-                }
-                if let Some(ref sp) = g.url_sp_store {
-                    let s = serialize_url_sp(&sp.borrow());
-                    push_bounded(out, rem_bytes, &s);
-                    return;
+                if let Some(r) = g.rare() {
+                    if let Some(ref us) = r.url_state {
+                        let s = us.borrow().href();
+                        push_bounded(out, rem_bytes, &s);
+                        return;
+                    }
+                    if let Some(ref sp) = r.url_sp_store {
+                        let s = serialize_url_sp(&sp.borrow());
+                        push_bounded(out, rem_bytes, &s);
+                        return;
+                    }
                 }
                 push_bounded(out, rem_bytes, "[object Object]");
             }
@@ -2023,14 +2339,14 @@ impl JsVal {
                     serde_json::Number::from_f64(*n).map(Value::Number).unwrap_or(Value::Null)
                 }
             }
-            Self::BigInt(n) => Value::String(n.to_string()),
+            Self::BigInt(n) => Value::String(bigint_to_i128(*n).to_string()),
             Self::Str(s) => Value::String(s.clone()),
             Self::Arr(a) => Value::Array(a.borrow().elems.iter().map(|v| v.to_json_depth(depth + 1)).collect()),
             Self::Obj(o) => {
                 let mut m = serde_json::Map::new();
                 let g = o.borrow();
                 for (k, v) in &g.props {
-                    if !matches!(v, Self::Func(_) | Self::Undef | Self::Symbol(_, _)) && !k.starts_with("__madify_") && !g.non_enum.contains(k) {
+                    if !matches!(v, Self::Func(_) | Self::Undef | Self::Symbol(_, _)) && !k.starts_with("__madify_") && !g.is_non_enum(k) {
                         m.insert(k.clone(), v.to_json_depth(depth + 1));
                     }
                 }
@@ -2079,7 +2395,10 @@ fn strict_eq(a: &JsVal, b: &JsVal) -> bool {
         (JsVal::Symbol(x, _), JsVal::Symbol(y, _)) => x == y,
         (JsVal::Node(x), JsVal::Node(y)) => x == y,
         (JsVal::Arr(x), JsVal::Arr(y)) => Rc::ptr_eq(x, y),
-        (JsVal::Obj(x), JsVal::Obj(y)) => Rc::ptr_eq(x, y) || match (&x.borrow().extra_doc, &y.borrow().extra_doc) {
+        (JsVal::Obj(x), JsVal::Obj(y)) => Rc::ptr_eq(x, y) || match (
+            x.borrow().rare().and_then(|r| r.extra_doc.as_ref()),
+            y.borrow().rare().and_then(|r| r.extra_doc.as_ref()),
+        ) {
             (Some((d1, i1)), Some((d2, i2))) => Rc::ptr_eq(d1, d2) && i1 == i2,
             _ => false,
         },
@@ -2109,8 +2428,8 @@ fn loose_eq(a: &JsVal, b: &JsVal) -> bool {
     if std::mem::discriminant(a) == std::mem::discriminant(b) { return strict_eq(a, b); }
     match (a, b) {
         (JsVal::Num(_), JsVal::Str(_)) | (JsVal::Str(_), JsVal::Num(_)) => a.to_num() == b.to_num(),
-        (JsVal::BigInt(x), JsVal::Num(y)) | (JsVal::Num(y), JsVal::BigInt(x)) => bigint_eq_num(*x, *y),
-        (JsVal::BigInt(x), JsVal::Str(s)) | (JsVal::Str(s), JsVal::BigInt(x)) => parse_bigint_str(s).is_ok_and(|y| y == *x),
+        (JsVal::BigInt(x), JsVal::Num(y)) | (JsVal::Num(y), JsVal::BigInt(x)) => bigint_eq_num(bigint_to_i128(*x), *y),
+        (JsVal::BigInt(x), JsVal::Str(s)) | (JsVal::Str(s), JsVal::BigInt(x)) => parse_bigint_str(s).is_ok_and(|y| y == bigint_to_i128(*x)),
         (JsVal::Bool(_), _) => loose_eq(&JsVal::Num(a.to_num()), b),
         (_, JsVal::Bool(_)) => loose_eq(a, &JsVal::Num(b.to_num())),
         _ => false,
@@ -2144,10 +2463,10 @@ fn make_error_obj(kind: &str, msg: &str) -> JsVal {
         g.props.insert("message".into(), JsVal::Str(msg.into()));
         g.props.insert("stack".into(), JsVal::Str(stack));
         g.props.insert("toString".into(), nf(|_, this, _| error_to_string(this)));
-        g.non_enum.insert("toString".into());
-        g.non_enum.insert("name".into());
-        g.non_enum.insert("message".into());
-        g.non_enum.insert("stack".into());
+        g.mark_non_enum("toString".into());
+        g.mark_non_enum("name".into());
+        g.mark_non_enum("message".into());
+        g.mark_non_enum("stack".into());
     }
     JsVal::Obj(o)
 }
@@ -2161,38 +2480,85 @@ fn make_error_obj_with_proto(proto: Rc<RefCell<JsObject>>, kind: &str, msg: &str
         g.props.insert("name".into(), JsVal::Str(kind.into()));
         g.props.insert("message".into(), JsVal::Str(msg.into()));
         g.props.insert("stack".into(), JsVal::Str(stack));
-        g.non_enum.insert("name".into());
-        g.non_enum.insert("message".into());
-        g.non_enum.insert("stack".into());
+        g.mark_non_enum("name".into());
+        g.mark_non_enum("message".into());
+        g.mark_non_enum("stack".into());
     }
     JsVal::Obj(o)
+}
+
+#[derive(Clone, Default)]
+struct ScopeRareData {
+    consts: HashSet<String>,
+    lexical_vars: HashSet<String>,
+    class_id: Option<u64>,
+    with_obj: Option<JsVal>,
 }
 
 #[derive(Clone)]
 pub struct Scope {
     vars: HashMap<String, JsVal>,
-    consts: HashMap<String, ()>,
-    pub lexical_vars: HashSet<String>,
     parent: Option<EnvRef>,
+    rare: Option<Box<ScopeRareData>>,
     is_fn_scope: bool,
-    class_id: Option<u64>,
-    with_obj: Option<JsVal>,
 }
 pub type EnvRef = Rc<RefCell<Scope>>;
 
 impl Scope {
     pub fn new(parent: Option<EnvRef>) -> EnvRef {
         let is_fn_scope = parent.is_none();
-        Rc::new(RefCell::new(Self { vars: HashMap::new(), consts: HashMap::new(), lexical_vars: HashSet::new(), parent, is_fn_scope, class_id: None, with_obj: None }))
+        Rc::new(RefCell::new(Self { vars: HashMap::new(), parent, rare: None, is_fn_scope }))
     }
     fn new_fn(parent: EnvRef) -> EnvRef {
-        Rc::new(RefCell::new(Self { vars: HashMap::new(), consts: HashMap::new(), lexical_vars: HashSet::new(), parent: Some(parent), is_fn_scope: true, class_id: None, with_obj: None }))
+        Rc::new(RefCell::new(Self { vars: HashMap::new(), parent: Some(parent), rare: None, is_fn_scope: true }))
     }
     fn new_with(parent: EnvRef, obj: JsVal) -> EnvRef {
-        Rc::new(RefCell::new(Self { vars: HashMap::new(), consts: HashMap::new(), lexical_vars: HashSet::new(), parent: Some(parent), is_fn_scope: false, class_id: None, with_obj: Some(obj) }))
+        let mut s = Self { vars: HashMap::new(), parent: Some(parent), rare: None, is_fn_scope: false };
+        s.set_with_obj(obj);
+        Rc::new(RefCell::new(s))
+    }
+    #[inline]
+    fn rare_mut(&mut self) -> &mut ScopeRareData {
+        self.rare.get_or_insert_with(|| Box::new(ScopeRareData::default()))
+    }
+    #[inline]
+    fn is_const(&self, name: &str) -> bool {
+        self.rare.as_deref().is_some_and(|r| r.consts.contains(name))
+    }
+    #[inline]
+    fn is_lexical(&self, name: &str) -> bool {
+        self.rare.as_deref().is_some_and(|r| r.lexical_vars.contains(name))
+    }
+    #[inline]
+    fn with_obj(&self) -> Option<&JsVal> {
+        self.rare.as_deref().and_then(|r| r.with_obj.as_ref())
+    }
+    #[inline]
+    fn class_id(&self) -> Option<u64> {
+        self.rare.as_deref().and_then(|r| r.class_id)
+    }
+    #[inline]
+    fn mark_const(&mut self, name: String) {
+        self.rare_mut().consts.insert(name);
+    }
+    #[inline]
+    fn mark_lexical(&mut self, name: String) {
+        self.rare_mut().lexical_vars.insert(name);
+    }
+    #[inline]
+    fn set_with_obj(&mut self, obj: JsVal) {
+        self.rare_mut().with_obj = Some(obj);
+    }
+    #[inline]
+    fn set_class_id(&mut self, id: u64) {
+        self.rare_mut().class_id = Some(id);
+    }
+    #[inline]
+    fn clear_rare(&mut self) {
+        self.rare = None;
     }
     fn enclosing_class_id(&self) -> Option<u64> {
-        if let Some(id) = self.class_id { return Some(id); }
+        if let Some(id) = self.class_id() { return Some(id); }
         self.parent.as_ref().and_then(|p| p.borrow().enclosing_class_id())
     }
     fn get(&self, name: &str) -> Option<JsVal> {
@@ -2204,11 +2570,15 @@ impl Scope {
     }
     fn define(&mut self, name: String, val: JsVal, is_const: bool) {
         self.vars.insert(name.clone(), val);
-        if is_const { self.consts.insert(name, ()); } else { self.consts.remove(&name); }
+        if is_const {
+            self.mark_const(name);
+        } else if let Some(r) = self.rare.as_deref_mut() {
+            r.consts.remove(&name);
+        }
     }
     fn set(&mut self, name: &str, val: JsVal) -> Result<(), JsErr> {
         if self.vars.contains_key(name) {
-            if self.consts.contains_key(name) { return Err(JsErr::Throw(make_error_obj("TypeError", "Assignment to constant variable"))); }
+            if self.is_const(name) { return Err(JsErr::Throw(make_error_obj("TypeError", "Assignment to constant variable"))); }
             self.vars.insert(name.to_string(), val);
             return Ok(());
         }
@@ -2236,6 +2606,45 @@ pub struct PendingFetch {
     pub redirect: RedirectMode,
     pub credentials: CredentialsMode,
     pub mode: RequestMode,
+    pub streaming: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum OutSseCmd {
+    Connect { sse_id: u64, url: String, with_credentials: bool },
+    Close { sse_id: u64 },
+}
+
+enum FetchBodyConsumer {
+    Text,
+    Json,
+    ArrayBuffer,
+    Blob(String),
+    Bytes,
+    CachePut {
+        origin: String,
+        cache_name: String,
+        req_url: String,
+        status: u16,
+        status_text: String,
+        headers_json: String,
+    },
+}
+
+struct FetchBodyWaiter {
+    promise: PromiseHandle,
+    kind: FetchBodyConsumer,
+}
+
+struct ActiveFetchStream {
+    fetch_id: u64,
+    head: HttpResponseHead,
+    chunks: Vec<Vec<u8>>,
+    ended: bool,
+    errored: Option<String>,
+    cancelled: bool,
+    consumers: Vec<Rc<RefCell<ReadableStreamState>>>,
+    waiters: Vec<FetchBodyWaiter>,
 }
 
 #[derive(Clone, Debug)]
@@ -2559,6 +2968,10 @@ pub struct MediaStateSnapshot {
     pub playback_rate: f32,
     pub video_width: u32,
     pub video_height: u32,
+    pub ready_state: u16,
+    pub network_state: u16,
+    pub buffered: Vec<(f64, f64)>,
+    pub seekable: Vec<(f64, f64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -2573,6 +2986,17 @@ pub enum OutMediaCmd {
     ExitFullscreen,
     RequestPip(NodeId),
     Reload(NodeId, String),
+    MseOpen { node: NodeId, ms_id: u64, has_video: bool, autoplay: bool },
+    MseAddSourceBuffer { node: NodeId, sb_id: u64, mime_type: String },
+    MseRemoveSourceBuffer { node: NodeId, sb_id: u64 },
+    MseAppendBuffer { node: NodeId, sb_id: u64, bytes: Vec<u8> },
+    MseRemoveRange { node: NodeId, sb_id: u64, start: f64, end: f64 },
+    MseAbort { node: NodeId, sb_id: u64 },
+    MseSetMode { node: NodeId, sb_id: u64, mode: MseAppendMode },
+    MseSetTimestampOffset { node: NodeId, sb_id: u64, offset: f64 },
+    MseSetAppendWindow { node: NodeId, sb_id: u64, start: f64, end: f64 },
+    MseSetDuration { node: NodeId, duration: f64 },
+    MseEndOfStream { node: NodeId, err: MseEndError },
 }
 
 #[derive(Clone, Debug)]
@@ -2653,66 +3077,428 @@ enum Microtask {
     ResumeAsync { task: AsyncTask, val: JsVal, rejected: bool },
 }
 
-const VM_CF_LOAD_GLOBAL: u16 = 1 << 0;
-const VM_CF_HOST_SOURCE: u16 = 1 << 1;
-const VM_CF_HOST_CALL: u16 = 1 << 2;
-const VM_CF_TYPEOF: u16 = 1 << 3;
-const VM_CF_TYPEOF_GLOBAL: u16 = 1 << 4;
-const VM_CF_DELETE: u16 = 1 << 5;
-const VM_CF_IN: u16 = 1 << 6;
-const VM_CF_ELEM_OP: u16 = 1 << 7;
-const VM_CF_PERMANENT_BAILOUT: u16 = 1 << 8;
+const VM_BRIDGE_SWEEP_THRESHOLD: usize = 4096;
 
 struct VmBridge {
-    host_vals: Vec<JsVal>,
+    host_vals: Vec<Option<JsVal>>,
+    free_host_slots: Vec<u32>,
+    bridge_allocs_since_sweep: usize,
+    next_bridge_sweep: usize,
     bridge_cache: HashMap<(u8, usize), (u32, value::GcRef)>,
     closure_wrappers: HashMap<value::GcRef, Weak<JsFunc>>,
     closure_backmap: HashMap<usize, (Weak<JsFunc>, value::GcRef)>,
+    closure_own: HashMap<value::GcRef, Rc<RefCell<JsObject>>>,
     rooted_closures: HashSet<value::GcRef>,
     symbol_descs: HashMap<u32, Option<String>>,
+    env_table: Vec<Option<EnvRef>>,
+    free_env_slots: Vec<u32>,
+    env_ids: HashMap<usize, u32>,
 }
 
 impl VmBridge {
     fn new() -> Self {
         Self {
             host_vals: Vec::new(),
+            free_host_slots: Vec::new(),
+            bridge_allocs_since_sweep: 0,
+            next_bridge_sweep: VM_BRIDGE_SWEEP_THRESHOLD,
             bridge_cache: HashMap::new(),
             closure_wrappers: HashMap::new(),
             closure_backmap: HashMap::new(),
+            closure_own: HashMap::new(),
             rooted_closures: HashSet::new(),
             symbol_descs: HashMap::new(),
+            env_table: vec![None],
+            free_env_slots: Vec::new(),
+            env_ids: HashMap::new(),
         }
     }
 
-    fn is_wrapped_closure(&self, val: &JsVal) -> bool {
-        let JsVal::Func(rc) = val else {
+    fn clear(&mut self) {
+        self.host_vals.clear();
+        self.free_host_slots.clear();
+        self.bridge_allocs_since_sweep = 0;
+        self.next_bridge_sweep = VM_BRIDGE_SWEEP_THRESHOLD;
+        self.bridge_cache.clear();
+        self.closure_wrappers.clear();
+        self.closure_backmap.clear();
+        self.closure_own.clear();
+        self.rooted_closures.clear();
+        self.symbol_descs.clear();
+        self.env_table.clear();
+        self.env_table.push(None);
+        self.free_env_slots.clear();
+        self.env_ids.clear();
+    }
+
+    #[inline]
+    fn should_sweep(&self) -> bool {
+        self.bridge_allocs_since_sweep >= self.next_bridge_sweep
+    }
+
+    fn push_host_val(&mut self, val: JsVal) -> u32 {
+        self.bridge_allocs_since_sweep = self.bridge_allocs_since_sweep.saturating_add(1);
+        while let Some(idx) = self.free_host_slots.pop() {
+            let slot = idx as usize;
+            if slot < self.host_vals.len() && self.host_vals[slot].is_none() {
+                self.host_vals[slot] = Some(val);
+                return idx;
+            }
+        }
+        let idx = self.host_vals.len() as u32;
+        self.host_vals.push(Some(val));
+        idx
+    }
+
+    #[inline]
+    fn get_host_val(&self, idx: u32) -> Option<&JsVal> {
+        self.host_vals.get(idx as usize).and_then(Option::as_ref)
+    }
+
+    fn register_env(&mut self, env: &EnvRef) -> u32 {
+        let ptr = Rc::as_ptr(env) as usize;
+        if let Some(&id) = self.env_ids.get(&ptr) {
+            if self
+                .env_table
+                .get(id as usize)
+                .and_then(|e| e.as_ref())
+                .is_some_and(|e| Rc::ptr_eq(e, env))
+            {
+                return id;
+            }
+        }
+        if self.env_table.is_empty() {
+            self.env_table.push(None);
+        }
+        self.bridge_allocs_since_sweep = self.bridge_allocs_since_sweep.saturating_add(1);
+        while let Some(id) = self.free_env_slots.pop() {
+            let slot = id as usize;
+            if slot > 0 && slot < self.env_table.len() && self.env_table[slot].is_none() {
+                self.env_table[slot] = Some(env.clone());
+                self.env_ids.insert(ptr, id);
+                return id;
+            }
+        }
+        let id = self.env_table.len() as u32;
+        self.env_table.push(Some(env.clone()));
+        self.env_ids.insert(ptr, id);
+        id
+    }
+
+    fn get_env(&self, id: u32) -> Option<EnvRef> {
+        if id == 0 {
+            return None;
+        }
+        self.env_table.get(id as usize).and_then(|e| e.clone())
+    }
+
+    fn prune_envs(&mut self, live: &HashSet<u32>) {
+        for idx in 1..self.env_table.len() {
+            if !live.contains(&(idx as u32)) {
+                if let Some(env) = self.env_table[idx].take() {
+                    let ptr = Rc::as_ptr(&env) as usize;
+                    if self.env_ids.get(&ptr) == Some(&(idx as u32)) {
+                        self.env_ids.remove(&ptr);
+                    }
+                    self.free_env_slots.push(idx as u32);
+                }
+            }
+        }
+        while self.env_table.len() > 1 && self.env_table.last().is_some_and(Option::is_none) {
+            self.env_table.pop();
+        }
+        let new_len = self.env_table.len();
+        self.free_env_slots.retain(|&i| (i as usize) < new_len);
+    }
+
+    fn is_closure_host_dead(
+        &self,
+        r: value::GcRef,
+        native_func_own: &HashMap<usize, (Weak<JsFunc>, Rc<RefCell<JsObject>>)>,
+    ) -> bool {
+        let Some(weak) = self.closure_wrappers.get(&r) else {
+            return true;
+        };
+        let sc = weak.strong_count();
+        if sc == 0 {
+            return true;
+        }
+        if sc != 1 {
+            return false;
+        }
+        let ptr = weak.as_ptr() as usize;
+        let Some((own_weak, own_obj)) = native_func_own.get(&ptr) else {
             return false;
         };
-        let ptr = Rc::as_ptr(rc) as usize;
+        let expected_own_rc = if self
+            .closure_own
+            .get(&r)
+            .is_some_and(|co| Rc::ptr_eq(co, own_obj))
+        {
+            2
+        } else {
+            1
+        };
+        if !own_weak.ptr_eq(weak) || Rc::strong_count(own_obj) != expected_own_rc {
+            return false;
+        }
+        let own_guard = own_obj.borrow();
+        let Some(JsVal::Obj(proto_rc)) = own_guard.props.get("prototype") else {
+            return false;
+        };
+        if Rc::ptr_eq(own_obj, proto_rc) || Rc::strong_count(proto_rc) != 1 {
+            return false;
+        }
+        let proto_guard = proto_rc.borrow();
+        matches!(
+            proto_guard.props.get("constructor"),
+            Some(JsVal::Func(c_rc)) if Rc::as_ptr(c_rc) as usize == ptr
+        )
+    }
+
+    fn sweep_dead_bridges(
+        &mut self,
+        core: &mut vm::VmCore,
+        native_func_own: &mut HashMap<usize, (Weak<JsFunc>, Rc<RefCell<JsObject>>)>,
+        max_passes: usize,
+    ) {
+        if !core.vm.is_idle() {
+            return;
+        }
+        let mut live_hb = HashSet::new();
+        for _pass in 0..max_passes.max(1) {
+            // Phase 1: tentatively unroot Host-unreachable closures before VM GC.
+            let mut tentatively_unrooted: Vec<value::GcRef> = Vec::new();
+            let mut unrooted_set: HashSet<value::GcRef> = HashSet::new();
+            for &r in &self.rooted_closures {
+                if self.is_closure_host_dead(r, native_func_own) {
+                    tentatively_unrooted.push(r);
+                    unrooted_set.insert(r);
+                }
+            }
+            if !unrooted_set.is_empty() {
+                for &r in &tentatively_unrooted {
+                    self.rooted_closures.remove(&r);
+                }
+                core.heap.remove_roots_set(&unrooted_set);
+            }
+
+            // Phase 2: collect VM garbage; re-root VM-live closures or tear down dead cycles.
+            core.collect_gc_idle();
+            let mut freed_closures = 0usize;
+            for r in tentatively_unrooted {
+                if core.heap.is_live(r) {
+                    if self
+                        .closure_wrappers
+                        .get(&r)
+                        .is_some_and(|w| w.strong_count() > 0)
+                    {
+                        if self.rooted_closures.insert(r) {
+                            core.heap.add_root(r);
+                        }
+                    } else if !self.closure_own.contains_key(&r) {
+                        core.vm.unmark_closure_bridged(r);
+                        if let Some(weak) = self.closure_wrappers.remove(&r) {
+                            let ptr = weak.as_ptr() as usize;
+                            if self
+                                .closure_backmap
+                                .get(&ptr)
+                                .is_some_and(|(_, cr)| *cr == r)
+                            {
+                                self.closure_backmap.remove(&ptr);
+                            }
+                        }
+                    } else if let Some(weak) = self.closure_wrappers.remove(&r) {
+                        let ptr = weak.as_ptr() as usize;
+                        if self
+                            .closure_backmap
+                            .get(&ptr)
+                            .is_some_and(|(_, cr)| *cr == r)
+                        {
+                            self.closure_backmap.remove(&ptr);
+                        }
+                    }
+                } else {
+                    freed_closures += 1;
+                    core.vm.unmark_closure_bridged(r);
+                    let dead_own = self.closure_own.remove(&r);
+                    let mut dead_ptr: Option<usize> = None;
+                    if let Some(weak) = self.closure_wrappers.remove(&r) {
+                        let ptr = weak.as_ptr() as usize;
+                        dead_ptr = Some(ptr);
+                        if self
+                            .closure_backmap
+                            .get(&ptr)
+                            .is_some_and(|(_, cr)| *cr == r)
+                        {
+                            self.closure_backmap.remove(&ptr);
+                        }
+                        let should_remove_own = native_func_own
+                            .get(&ptr)
+                            .is_some_and(|(own_weak, _)| own_weak.ptr_eq(&weak));
+                        if should_remove_own {
+                            let _ = native_func_own.remove(&ptr);
+                        }
+                    }
+                    if let Some(own_obj) = dead_own {
+                        let proto_opt = match own_obj.borrow().props.get("prototype") {
+                            Some(JsVal::Obj(p)) => Some(p.clone()),
+                            _ => None,
+                        };
+                        if let Some(proto_rc) = proto_opt {
+                            if !Rc::ptr_eq(&own_obj, &proto_rc) {
+                                let is_self_ctor = dead_ptr.is_some_and(|ptr| {
+                                    matches!(
+                                        proto_rc.borrow().props.get("constructor"),
+                                        Some(JsVal::Func(c_rc)) if Rc::as_ptr(c_rc) as usize == ptr
+                                    )
+                                });
+                                if is_self_ctor {
+                                    let removed_ctor =
+                                        proto_rc.borrow_mut().props.remove("constructor");
+                                    drop(removed_ctor);
+                                }
+                            }
+                        }
+                        let removed_proto = own_obj.borrow_mut().props.remove("prototype");
+                        drop(removed_proto);
+                    }
+                }
+            }
+            let dead_own_refs: Vec<value::GcRef> = self
+                .closure_own
+                .keys()
+                .copied()
+                .filter(|&r| !core.heap.is_live(r))
+                .collect();
+            for r in dead_own_refs {
+                freed_closures += 1;
+                core.vm.unmark_closure_bridged(r);
+                if let Some(own_obj) = self.closure_own.remove(&r) {
+                    let removed_proto = own_obj.borrow_mut().props.remove("prototype");
+                    drop(removed_proto);
+                }
+            }
+
+            // Phase 3: reclaim orphaned host_vals slots not referenced by any live VM HostBridge.
+            live_hb.clear();
+            core.heap.live_host_bridge_indices(&mut live_hb);
+            let mut reclaimed_host = 0usize;
+            for idx in 0..self.host_vals.len() {
+                if self.host_vals[idx].is_some() && !live_hb.contains(&(idx as u32)) {
+                    if let Some(old) = self.host_vals[idx].take() {
+                        if let Some(key) = jsval_bridge_key(&old) {
+                            if self
+                                .bridge_cache
+                                .get(&key)
+                                .is_some_and(|&(cached_idx, _)| cached_idx == idx as u32)
+                            {
+                                self.bridge_cache.remove(&key);
+                            }
+                        }
+                    }
+                    self.free_host_slots.push(idx as u32);
+                    reclaimed_host += 1;
+                }
+            }
+            while self.host_vals.last().is_some_and(Option::is_none) {
+                self.host_vals.pop();
+            }
+            let new_len = self.host_vals.len();
+            self.free_host_slots.retain(|&i| (i as usize) < new_len);
+
+            if (freed_closures == 0 && reclaimed_host == 0)
+                || !self
+                    .rooted_closures
+                    .iter()
+                    .any(|&r| self.is_closure_host_dead(r, native_func_own))
+            {
+                break;
+            }
+        }
+
+        // Phase 4: prune dead env_table, stale bridge caches, and dead native_func_own entries.
+        let mut live_envs = HashSet::new();
+        core.vm.live_env_ids(&mut live_envs);
+        self.prune_envs(&live_envs);
+        let host_vals_ref = &self.host_vals;
+        self.bridge_cache.retain(|_, &mut (idx, _)| {
+            host_vals_ref
+                .get(idx as usize)
+                .is_some_and(Option::is_some)
+        });
         self.closure_backmap
-            .get(&ptr)
-            .is_some_and(|(w, _)| w.upgrade().is_some_and(|u| Rc::ptr_eq(&u, rc)))
+            .retain(|_, (w, r)| w.strong_count() > 0 && core.heap.is_live(*r));
+        native_func_own.retain(|_, (w, _)| w.strong_count() > 0);
+        self.bridge_allocs_since_sweep = 0;
+        self.next_bridge_sweep = (live_hb.len() + self.rooted_closures.len())
+            .saturating_mul(2)
+            .max(VM_BRIDGE_SWEEP_THRESHOLD);
+
+        if self.host_vals.capacity() > 4096 && self.host_vals.len() * 4 < self.host_vals.capacity()
+        {
+            self.host_vals.shrink_to_fit();
+        }
+        if self.free_host_slots.capacity() > 4096
+            && self.free_host_slots.len() * 4 < self.free_host_slots.capacity()
+        {
+            self.free_host_slots.shrink_to_fit();
+        }
+        if self.env_table.capacity() > 4096 && self.env_table.len() * 4 < self.env_table.capacity()
+        {
+            self.env_table.shrink_to_fit();
+        }
+    }
+
+    fn shrink_tables(&mut self) {
+        self.host_vals.shrink_to_fit();
+        self.free_host_slots.shrink_to_fit();
+        self.bridge_cache.shrink_to_fit();
+        self.closure_wrappers.shrink_to_fit();
+        self.closure_backmap.shrink_to_fit();
+        self.closure_own.shrink_to_fit();
+        self.rooted_closures.shrink_to_fit();
+        self.env_table.shrink_to_fit();
+        self.free_env_slots.shrink_to_fit();
+        self.env_ids.shrink_to_fit();
     }
 
     fn alloc_host_bridge(&mut self, heap: &mut gc::GcHeap, val: &JsVal) -> value::Value {
         if let Some(key) = jsval_bridge_key(val) {
             if let Some(&(idx, cached_ref)) = self.bridge_cache.get(&key) {
-                if matches!(heap.get(cached_ref), Some(gc::GcKind::HostBridge(i)) if *i == idx) {
-                    return value::Value::from_gc(cached_ref);
+                if self
+                    .get_host_val(idx)
+                    .is_some_and(|existing| jsval_bridge_key(existing) == Some(key))
+                {
+                    if matches!(heap.get(cached_ref), Some(gc::GcKind::HostBridge(i)) if *i == idx) {
+                        return value::Value::from_gc(cached_ref);
+                    }
+                    let r = heap.alloc(gc::GcKind::HostBridge(idx));
+                    self.bridge_cache.insert(key, (idx, r));
+                    return value::Value::from_gc(r);
                 }
-                let r = heap.alloc(gc::GcKind::HostBridge(idx));
-                self.bridge_cache.insert(key, (idx, r));
-                return value::Value::from_gc(r);
+                self.bridge_cache.remove(&key);
             }
-            let idx = self.host_vals.len() as u32;
-            self.host_vals.push(val.clone());
+            let idx = self.push_host_val(val.clone());
             let r = heap.alloc(gc::GcKind::HostBridge(idx));
             self.bridge_cache.insert(key, (idx, r));
             return value::Value::from_gc(r);
         }
-        let idx = self.host_vals.len() as u32;
-        self.host_vals.push(val.clone());
+        let idx = self.push_host_val(val.clone());
         value::Value::from_gc(heap.alloc(gc::GcKind::HostBridge(idx)))
+    }
+
+    fn promote_to_host_bridge(&mut self, heap: &mut gc::GcHeap, r: value::GcRef, js_val: &JsVal) {
+        let idx = self.push_host_val(js_val.clone());
+        if let Some(key) = jsval_bridge_key(js_val) {
+            self.bridge_cache.insert(key, (idx, r));
+        }
+        if heap.is_proto(r) {
+            heap.shapes.bump_epoch();
+        }
+        if let Some(slot) = heap.get_mut(r) {
+            *slot = gc::GcKind::HostBridge(idx);
+        }
     }
 
     fn to_vm(&mut self, heap: &mut gc::GcHeap, val: &JsVal) -> value::Value {
@@ -2737,7 +3523,9 @@ impl VmBridge {
             }
             JsVal::Symbol(id, desc) => {
                 if let Ok(id32) = u32::try_from(*id) {
-                    self.symbol_descs.entry(id32).or_insert_with(|| desc.clone());
+                    self.symbol_descs
+                        .entry(id32)
+                        .or_insert_with(|| desc.as_deref().map(String::from));
                     value::Value::from_symbol(id32)
                 } else {
                     self.alloc_host_bridge(heap, val)
@@ -2758,16 +3546,27 @@ impl VmBridge {
         }
     }
 
-    fn to_js(&mut self, heap: &mut gc::GcHeap, val: value::Value, ctx: &JsCtx) -> JsVal {
+    fn closure_func(&self, cl_ref: value::GcRef) -> Option<Rc<JsFunc>> {
+        self.closure_wrappers.get(&cl_ref).and_then(Weak::upgrade)
+    }
+
+    fn to_js(
+        &mut self,
+        core: &mut vm::VmCore,
+        val: value::Value,
+        protos: &Intrinsics,
+        native_func_own: &mut HashMap<usize, (Weak<JsFunc>, Rc<RefCell<JsObject>>)>,
+    ) -> JsVal {
         let mut seen = HashMap::new();
-        self.to_js_with_seen(heap, val, ctx, &mut seen)
+        self.to_js_with_seen(core, val, protos, native_func_own, &mut seen)
     }
 
     fn to_js_with_seen(
         &mut self,
-        heap: &mut gc::GcHeap,
+        core: &mut vm::VmCore,
         val: value::Value,
-        ctx: &JsCtx,
+        protos: &Intrinsics,
+        native_func_own: &mut HashMap<usize, (Weak<JsFunc>, Rc<RefCell<JsObject>>)>,
         seen: &mut HashMap<value::GcRef, JsVal>,
     ) -> JsVal {
         if val.is_undefined() || val.is_hole() {
@@ -2783,13 +3582,13 @@ impl VmBridge {
             return JsVal::Num(n);
         }
         if let Some(atom) = val.as_atom() {
-            return JsVal::Str(heap.interner.get(atom).to_owned());
+            return JsVal::Str(core.heap.interner.get(atom).to_owned());
         }
         if let Some(nid) = val.as_node() {
             return JsVal::Node(NodeId(nid as usize));
         }
         if let Some(sid) = val.as_symbol() {
-            let desc = self.symbol_descs.get(&sid).cloned().flatten();
+            let desc = self.symbol_descs.get(&sid).cloned().flatten().map(Rc::from);
             return JsVal::Symbol(sid as u64, desc);
         }
         let Some(r) = val.as_gc() else {
@@ -2812,23 +3611,23 @@ impl VmBridge {
             Set(Vec<value::Value>),
             Other,
         }
-        let snap = match heap.get(r) {
+        let snap = match core.heap.get(r) {
             Some(gc::GcKind::String(s)) => Snapshot::Str(s.to_string()),
             Some(gc::GcKind::HostBridge(idx)) => Snapshot::Host(*idx),
             Some(gc::GcKind::Object(obj)) => {
                 let mut props = Vec::new();
                 if let Some(ref dict) = obj.dict {
                     for (atom, v, attrs) in dict.iter_live() {
-                        props.push((heap.interner.get(atom).to_owned(), v, attrs));
+                        props.push((core.heap.interner.get(atom).to_owned(), v, attrs));
                     }
                 } else {
-                    for (atom, slot) in heap.shapes.keys_in_order(obj.shape) {
+                    for (atom, slot) in core.heap.shapes.keys_in_order(obj.shape) {
                         let v = obj
                             .slots
                             .get(slot.offset as usize)
                             .copied()
                             .unwrap_or(value::Value::UNDEFINED);
-                        props.push((heap.interner.get(atom).to_owned(), v, slot.attrs));
+                        props.push((core.heap.interner.get(atom).to_owned(), v, slot.attrs));
                     }
                 }
                 let mut elems = Vec::new();
@@ -2851,58 +3650,122 @@ impl VmBridge {
         };
         match snap {
             Snapshot::Str(s) => JsVal::Str(s),
-            Snapshot::Host(idx) => self.host_vals.get(idx as usize).cloned().unwrap_or(JsVal::Undef),
+            Snapshot::Host(idx) => self.get_host_val(idx).cloned().unwrap_or(JsVal::Undef),
             Snapshot::Obj { proto, props, elems } => {
-                let out = JsObject::with_proto(ctx.protos.object_proto.clone());
+                let out = JsObject::with_proto(protos.object_proto.clone());
                 let js_out = JsVal::Obj(out.clone());
                 seen.insert(r, js_out.clone());
                 if let Some(proto_ref) = proto {
                     if let JsVal::Obj(proto_obj) = self.to_js_with_seen(
-                        heap,
+                        core,
                         value::Value::from_gc(proto_ref),
-                        ctx,
+                        protos,
+                        native_func_own,
                         seen,
                     ) {
                         out.borrow_mut().proto = Some(proto_obj);
                     }
                 }
                 for (k, v, attrs) in props {
-                    let jv = self.to_js_with_seen(heap, v, ctx, seen);
+                    let jv = self.to_js_with_seen(core, v, protos, native_func_own, seen);
                     let mut og = out.borrow_mut();
                     if (attrs & shape::PROP_ENUMERABLE) == 0 {
-                        og.non_enum.insert(k.clone());
+                        og.mark_non_enum(k.clone());
                     }
                     og.props.insert(k, jv);
                 }
                 for (idx, el) in elems {
-                    let jv = self.to_js_with_seen(heap, el, ctx, seen);
+                    let jv = self.to_js_with_seen(core, el, protos, native_func_own, seen);
                     out.borrow_mut().props.insert(idx.to_string(), jv);
                 }
+                self.promote_to_host_bridge(&mut core.heap, r, &js_out);
                 js_out
             }
             Snapshot::Arr(elems) => {
                 let out = JsArray::from_vec(Vec::with_capacity(elems.len()));
                 let js_out = JsVal::Arr(out.clone());
                 seen.insert(r, js_out.clone());
-                for el in elems {
-                    let jv = if el.is_hole() {
-                        JsVal::Undef
+                for (i, el) in elems.into_iter().enumerate() {
+                    if el.is_hole() {
+                        let mut g = out.borrow_mut();
+                        g.elems.push(JsVal::Undef);
+                        g.mark_hole(i);
                     } else {
-                        self.to_js_with_seen(heap, el, ctx, seen)
-                    };
-                    out.borrow_mut().elems.push(jv);
+                        let jv = self.to_js_with_seen(core, el, protos, native_func_own, seen);
+                        out.borrow_mut().elems.push(jv);
+                    }
                 }
+                self.promote_to_host_bridge(&mut core.heap, r, &js_out);
                 js_out
             }
             Snapshot::Closure => {
                 if let Some(existing) = self.closure_wrappers.get(&r).and_then(Weak::upgrade) {
+                    if self.rooted_closures.insert(r) {
+                        core.heap.add_root(r);
+                    }
                     let js_fn = JsVal::Func(existing);
+                    if core.vm.closure_host_bridge(r).is_none() {
+                        core.vm.mark_closure_bridged(r, 0);
+                    }
+                    seen.insert(r, js_fn.clone());
+                    return js_fn;
+                }
+                if let Some(existing_own) = self.closure_own.get(&r).cloned() {
+                    if self.rooted_closures.insert(r) {
+                        core.heap.add_root(r);
+                    }
+                    let closure_ref = r;
+                    let func_rc: Rc<JsFunc> = Rc::new(JsFunc::Native(Rc::new(
+                        move |c, this_v, call_args| {
+                            run_vm_closure(c, closure_ref, this_v, call_args)
+                        },
+                    )));
+                    let weak = Rc::downgrade(&func_rc);
+                    let ptr = Rc::as_ptr(&func_rc) as usize;
+                    self.closure_wrappers.insert(r, weak.clone());
+                    self.closure_backmap.insert(ptr, (weak.clone(), r));
+                    native_func_own.insert(ptr, (weak, existing_own));
+                    let js_fn = JsVal::Func(func_rc);
+                    core.vm.mark_closure_bridged(r, 0);
                     seen.insert(r, js_fn.clone());
                     return js_fn;
                 }
                 if self.rooted_closures.insert(r) {
-                    heap.add_root(r);
+                    core.heap.add_root(r);
                 }
+                self.bridge_allocs_since_sweep = self.bridge_allocs_since_sweep.saturating_add(1);
+                let meta = vm::closure_meta(&core.heap, &core.pool, r);
+                let cl_props_ref = match core.heap.get(r) {
+                    Some(gc::GcKind::Closure(cl)) => cl.props,
+                    _ => None,
+                };
+                let (props_list, elems_list) = match cl_props_ref.and_then(|pr| core.heap.get(pr)) {
+                    Some(gc::GcKind::Object(obj)) => {
+                        let mut props = Vec::new();
+                        if let Some(ref dict) = obj.dict {
+                            for (atom, v, attrs) in dict.iter_live() {
+                                props.push((core.heap.interner.get(atom).to_owned(), v, attrs));
+                            }
+                        } else {
+                            for (atom, slot) in core.heap.shapes.keys_in_order(obj.shape) {
+                                let v = obj
+                                    .slots
+                                    .get(slot.offset as usize)
+                                    .copied()
+                                    .unwrap_or(value::Value::UNDEFINED);
+                                props.push((core.heap.interner.get(atom).to_owned(), v, slot.attrs));
+                            }
+                        }
+                        let mut elems = Vec::new();
+                        for (i, &el) in obj.elements.iter().enumerate() {
+                            if !el.is_hole() {
+                                elems.push((i, el));
+                            }
+                        }
+                        (props, elems)
+                    }
+                    _ => (Vec::new(), Vec::new()),
+                };
                 let closure_ref = r;
                 let func_rc: Rc<JsFunc> = Rc::new(JsFunc::Native(Rc::new(
                     move |c, this_v, call_args| run_vm_closure(c, closure_ref, this_v, call_args),
@@ -2911,8 +3774,61 @@ impl VmBridge {
                 self.closure_wrappers.insert(r, weak.clone());
                 self.closure_backmap
                     .insert(Rc::as_ptr(&func_rc) as usize, (weak, r));
-                let js_fn = JsVal::Func(func_rc);
+                let js_fn = JsVal::Func(func_rc.clone());
+                core.vm.mark_closure_bridged(r, 0);
                 seen.insert(r, js_fn.clone());
+
+                let own_obj =
+                    ensure_native_func_own(native_func_own, &func_rc, &protos.function_proto);
+                let (cl_name, cl_arity, cl_is_arrow) =
+                    meta.unwrap_or_else(|| (String::new(), 0, false));
+                {
+                    let mut og = own_obj.borrow_mut();
+                    og.props.insert("name".into(), JsVal::Str(cl_name));
+                    og.mark_non_enum("name".into());
+                    og.props.insert("length".into(), JsVal::Num(cl_arity as f64));
+                    og.mark_non_enum("length".into());
+                }
+                let mut has_prototype = false;
+                for (k, v, attrs) in props_list {
+                    let is_proto = k == "prototype";
+                    if is_proto {
+                        has_prototype = true;
+                    }
+                    let jv = self.to_js_with_seen(core, v, protos, native_func_own, seen);
+                    if is_proto {
+                        if let JsVal::Obj(ref po) = jv {
+                            let has_self_ctor = po
+                                .borrow()
+                                .props
+                                .get("constructor")
+                                .is_some_and(|cv| strict_eq(cv, &js_fn));
+                            if has_self_ctor {
+                                po.borrow_mut().mark_non_enum("constructor".into());
+                            }
+                        }
+                    }
+                    let mut og = own_obj.borrow_mut();
+                    if is_proto || (attrs & shape::PROP_ENUMERABLE) == 0 {
+                        og.mark_non_enum(k.clone());
+                    } else {
+                        og.unmark_non_enum(&k);
+                    }
+                    og.props.insert(k, jv);
+                }
+                for (idx_el, el) in elems_list {
+                    let jv = self.to_js_with_seen(core, el, protos, native_func_own, seen);
+                    own_obj.borrow_mut().props.insert(idx_el.to_string(), jv);
+                }
+                if let Some(gc::GcKind::Closure(cl_mut)) = core.heap.get_mut(r) {
+                    cl_mut.props = None;
+                }
+                if !cl_is_arrow && !has_prototype {
+                    let proto_obj = JsObject::with_proto(protos.object_proto.clone());
+                    set_non_enum(&proto_obj, "constructor", js_fn.clone());
+                    set_non_enum(&own_obj, "prototype", JsVal::Obj(proto_obj));
+                }
+                self.closure_own.insert(r, own_obj);
                 js_fn
             }
             Snapshot::Map(entries) => {
@@ -2920,10 +3836,11 @@ impl VmBridge {
                 let js_out = JsVal::Map(out.clone());
                 seen.insert(r, js_out.clone());
                 for (k, v) in entries {
-                    let jk = self.to_js_with_seen(heap, k, ctx, seen);
-                    let jv = self.to_js_with_seen(heap, v, ctx, seen);
+                    let jk = self.to_js_with_seen(core, k, protos, native_func_own, seen);
+                    let jv = self.to_js_with_seen(core, v, protos, native_func_own, seen);
                     out.borrow_mut().set(jk, jv);
                 }
+                self.promote_to_host_bridge(&mut core.heap, r, &js_out);
                 js_out
             }
             Snapshot::Set(items) => {
@@ -2931,9 +3848,10 @@ impl VmBridge {
                 let js_out = JsVal::Set(out.clone());
                 seen.insert(r, js_out.clone());
                 for item in items {
-                    let jv = self.to_js_with_seen(heap, item, ctx, seen);
+                    let jv = self.to_js_with_seen(core, item, protos, native_func_own, seen);
                     out.borrow_mut().add(jv);
                 }
+                self.promote_to_host_bridge(&mut core.heap, r, &js_out);
                 js_out
             }
             Snapshot::Other => JsVal::Undef,
@@ -2953,21 +3871,27 @@ impl VmBridge {
         }
     }
 
-    fn vm_err_to_jserr(&mut self, heap: &mut gc::GcHeap, err: vm::VmError, ctx: &JsCtx) -> JsErr {
+    fn vm_err_to_jserr(
+        &mut self,
+        core: &mut vm::VmCore,
+        err: vm::VmError,
+        protos: &Intrinsics,
+        native_func_own: &mut HashMap<usize, (Weak<JsFunc>, Rc<RefCell<JsObject>>)>,
+    ) -> JsErr {
         match err {
-            vm::VmError::Throw(v) => JsErr::Throw(self.to_js(heap, v, ctx)),
+            vm::VmError::Throw(v) => JsErr::Throw(self.to_js(core, v, protos, native_func_own)),
             vm::VmError::RangeError(m) => JsErr::Throw(make_error_obj_with_proto(
-                ctx.protos.error_proto.clone(),
+                protos.error_proto.clone(),
                 "RangeError",
                 &m,
             )),
             vm::VmError::TypeError(m) => JsErr::Throw(make_error_obj_with_proto(
-                ctx.protos.error_proto.clone(),
+                protos.error_proto.clone(),
                 "TypeError",
                 &m,
             )),
             vm::VmError::ReferenceError(m) => JsErr::Throw(make_error_obj_with_proto(
-                ctx.protos.error_proto.clone(),
+                protos.error_proto.clone(),
                 "ReferenceError",
                 &m,
             )),
@@ -2976,42 +3900,58 @@ impl VmBridge {
     }
 }
 
-struct VmRuntime {
-    heap: gc::GcHeap,
-    pool: bytecode::ChunkPool,
-    vm: vm::Vm,
-    bridge: VmBridge,
-    chunk_flags: HashMap<u32, u16>,
+#[cfg(debug_assertions)]
+const MAX_VM_REENTRY_DEPTH: u16 = 6;
+#[cfg(not(debug_assertions))]
+const MAX_VM_REENTRY_DEPTH: u16 = 256;
+
+struct VmCoreGuard<'a> {
+    ctx: &'a mut JsCtx,
+    core: Option<Box<vm::VmCore>>,
 }
 
-impl VmRuntime {
-    fn new() -> Self {
-        Self {
-            heap: gc::GcHeap::new(),
-            pool: bytecode::ChunkPool::new(),
-            vm: vm::Vm::new(),
-            bridge: VmBridge::new(),
-            chunk_flags: HashMap::new(),
+impl<'a> VmCoreGuard<'a> {
+    fn enter(ctx: &'a mut JsCtx) -> Option<Self> {
+        let core_box = ctx.vm_core.take()?;
+        ctx.vm_reentry_depth = ctx.vm_reentry_depth.saturating_add(1);
+        Some(Self {
+            ctx,
+            core: Some(core_box),
+        })
+    }
+}
+
+impl Drop for VmCoreGuard<'_> {
+    fn drop(&mut self) {
+        self.ctx.vm_reentry_depth = self.ctx.vm_reentry_depth.saturating_sub(1);
+        if let Some(c) = self.core.take() {
+            self.ctx.vm_core = Some(c);
         }
     }
 }
 
-struct VmRuntimeGuard<'a> {
+struct VmReentryGuard<'a, 'b> {
     ctx: &'a mut JsCtx,
-    rt: Option<Box<VmRuntime>>,
+    core_slot: &'b mut Option<Box<vm::VmCore>>,
 }
 
-impl Drop for VmRuntimeGuard<'_> {
+impl<'a, 'b> VmReentryGuard<'a, 'b> {
+    fn enter(ctx: &'a mut JsCtx, core_slot: &'b mut Option<Box<vm::VmCore>>) -> Self {
+        ctx.vm_core = core_slot.take();
+        Self { ctx, core_slot }
+    }
+}
+
+impl Drop for VmReentryGuard<'_, '_> {
     fn drop(&mut self) {
-        if let Some(rt) = self.rt.take() {
-            self.ctx.vm_runtime = Some(rt);
+        if let Some(c) = self.ctx.vm_core.take() {
+            *self.core_slot = Some(c);
         }
     }
 }
 
 struct JsCtxVmHost<'a> {
     ctx: &'a mut JsCtx,
-    bridge: &'a mut VmBridge,
 }
 
 fn jsval_bridge_key(val: &JsVal) -> Option<(u8, usize)> {
@@ -3029,398 +3969,1196 @@ fn jsval_bridge_key(val: &JsVal) -> Option<(u8, usize)> {
     }
 }
 
+fn env_has_with(env: &EnvRef) -> bool {
+    let mut cur = Some(env.clone());
+    while let Some(c) = cur {
+        let g = c.borrow();
+        if g.with_obj().is_some() {
+            return true;
+        }
+        cur = g.parent.clone();
+    }
+    false
+}
+
+fn scope_chain_has_non_root_binding(env: &EnvRef, name: &str) -> bool {
+    let mut cur = Some(env.clone());
+    while let Some(c) = cur {
+        let g = c.borrow();
+        if g.parent.is_none() {
+            break;
+        }
+        if g.vars.contains_key(name) || g.is_lexical(name) {
+            return true;
+        }
+        cur = g.parent.clone();
+    }
+    false
+}
+
 fn has_global_binding(ctx: &JsCtx, name: &str) -> bool {
     {
         let g = ctx.global.borrow();
-        if g.lexical_vars.contains(name) || g.vars.contains_key(name) {
+        if g.is_lexical(name) || g.vars.contains_key(name) {
             return true;
         }
     }
-    if let Some(ref win) = ctx.win_obj {
-        let wg = win.borrow();
-        if wg.props.contains_key(name)
-            || wg.getters.contains_key(name)
-            || wg.setters.contains_key(name)
-        {
-            return true;
+    if let Some(win) = ctx.win_obj.clone() {
+        let mut cur = Some(win);
+        let mut depth = 0u8;
+        while let Some(obj) = cur {
+            if depth >= 16 {
+                break;
+            }
+            depth += 1;
+            let next = {
+                let og = obj.borrow();
+                if og.props.contains_key(name)
+                    || og.has_accessor(name)
+                    || (name == "constructor"
+                        && og
+                            .rare()
+                            .is_some_and(|r| r.ctor_weak.is_some() || r.ctor_fn_weak.is_some()))
+                {
+                    return true;
+                }
+                og.proto.clone()
+            };
+            cur = next;
         }
     }
     false
 }
 
-fn is_vm_special_host_val(v: &JsVal) -> bool {
+fn is_primitive_val(v: &JsVal) -> bool {
     matches!(
         v,
-        JsVal::Func(_) | JsVal::Class(_) | JsVal::BigInt(_) | JsVal::Proxy(_)
-    )
-}
-
-fn is_vm_complex_host_val(v: &JsVal) -> bool {
-    matches!(
-        v,
-        JsVal::Arr(_)
-            | JsVal::Obj(_)
-            | JsVal::Func(_)
-            | JsVal::Class(_)
-            | JsVal::Promise(_)
-            | JsVal::RegExp(_)
-            | JsVal::Map(_)
-            | JsVal::Set(_)
-            | JsVal::Proxy(_)
+        JsVal::Undef
+            | JsVal::Null
+            | JsVal::Bool(_)
+            | JsVal::Num(_)
             | JsVal::BigInt(_)
+            | JsVal::Str(_)
+            | JsVal::Symbol(_, _)
     )
 }
 
-fn global_val_is_special(ctx: &JsCtx, name: &str) -> bool {
-    if let Some(v) = ctx.global.borrow().vars.get(name) {
-        return is_vm_special_host_val(v);
+fn to_primitive_ctx(ctx: &mut JsCtx, val: &JsVal, hint: &str) -> Result<JsVal, JsErr> {
+    if is_primitive_val(val) {
+        return Ok(val.clone());
     }
-    if let Some(ref win) = ctx.win_obj {
-        let wg = win.borrow();
-        if wg.getters.contains_key(name) {
-            return true;
+    let sym_key = JsVal::Symbol(SYM_TO_PRIMITIVE, Some("Symbol.toPrimitive".into()));
+    let exotic = get_prop_val(ctx, val, &sym_key)?;
+    if !matches!(exotic, JsVal::Undef | JsVal::Null) {
+        if !is_callable(&exotic) {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                ctx.protos.error_proto.clone(),
+                "TypeError",
+                "@@toPrimitive is not a function",
+            )));
         }
-        if let Some(v) = wg.props.get(name) {
-            return is_vm_special_host_val(v);
+        let prim = call_val(ctx, &exotic, val.clone(), vec![JsVal::Str(hint.into())])?;
+        if is_primitive_val(&prim) {
+            return Ok(prim);
         }
+        return Err(JsErr::Throw(make_error_obj_with_proto(
+            ctx.protos.error_proto.clone(),
+            "TypeError",
+            "Cannot convert object to primitive value",
+        )));
     }
-    false
-}
-
-fn compute_chunk_flags(pool: &bytecode::ChunkPool, root_id: u32) -> u16 {
-    let mut flags = 0u16;
-    let mut visited = Vec::new();
-    let mut stack = vec![root_id];
-    while let Some(cid) = stack.pop() {
-        if visited.contains(&cid) {
-            continue;
-        }
-        visited.push(cid);
-        let Some(chunk) = pool.get(cid) else {
-            return VM_CF_PERMANENT_BAILOUT;
-        };
-        let mut local_create_closure = false;
-        let mut local_load_global = false;
-        let mut local_plain_call = false;
-        let mut local_method_or_this_call = false;
-        for op in &chunk.code {
-            match *op {
-                bytecode::Op::CreateClosure(child_id) => {
-                    local_create_closure = true;
-                    if !visited.contains(&child_id) {
-                        stack.push(child_id);
-                    }
-                }
-                bytecode::Op::LoadGlobal(_) => {
-                    local_load_global = true;
-                    flags |= VM_CF_LOAD_GLOBAL | VM_CF_HOST_SOURCE;
-                }
-                bytecode::Op::GetPropIC(..) | bytecode::Op::GetPropOptIC(..) => {
-                    flags |= VM_CF_HOST_SOURCE;
-                }
-                bytecode::Op::GetElem => {
-                    flags |= VM_CF_HOST_SOURCE | VM_CF_ELEM_OP;
-                }
-                bytecode::Op::SetElem => {
-                    flags |= VM_CF_ELEM_OP;
-                }
-                bytecode::Op::Call(_) => {
-                    local_plain_call = true;
-                    flags |= VM_CF_HOST_SOURCE;
-                }
-                bytecode::Op::CallMethodIC(..) | bytecode::Op::CallWithThis(_) => {
-                    local_method_or_this_call = true;
-                    flags |= VM_CF_HOST_SOURCE | VM_CF_HOST_CALL;
-                }
-                bytecode::Op::TypeOf => flags |= VM_CF_TYPEOF,
-                bytecode::Op::TypeOfGlobal(_) => flags |= VM_CF_TYPEOF_GLOBAL,
-                bytecode::Op::DeleteProp(_) | bytecode::Op::DeleteElem => {
-                    flags |= VM_CF_DELETE;
-                }
-                bytecode::Op::In => flags |= VM_CF_IN,
-                _ => {}
-            }
-        }
-        if local_load_global && local_plain_call {
-            flags |= VM_CF_HOST_CALL;
-        }
-        if local_create_closure
-            && (local_method_or_this_call || (local_load_global && local_plain_call))
-        {
-            flags |= VM_CF_PERMANENT_BAILOUT;
-        }
-    }
-    flags
-}
-
-fn chunk_has_special_typeof_global(rt: &VmRuntime, ctx: &JsCtx, root_id: u32) -> bool {
-    let mut visited = Vec::new();
-    let mut stack = vec![root_id];
-    while let Some(cid) = stack.pop() {
-        if visited.contains(&cid) {
-            continue;
-        }
-        visited.push(cid);
-        if let Some(chunk) = rt.pool.get(cid) {
-            for op in &chunk.code {
-                match *op {
-                    bytecode::Op::CreateClosure(child_id) => {
-                        if !visited.contains(&child_id) {
-                            stack.push(child_id);
-                        }
-                    }
-                    bytecode::Op::TypeOfGlobal(atom_raw) => {
-                        let name = rt.heap.interner.get(value::AtomId(atom_raw));
-                        if global_val_is_special(ctx, name) {
-                            return true;
-                        }
-                    }
-                    _ => {}
-                }
+    let order = if hint == "string" {
+        ["toString", "valueOf"]
+    } else {
+        ["valueOf", "toString"]
+    };
+    for method_name in order {
+        let m = get_prop(ctx, val, method_name)?;
+        if is_callable(&m) {
+            let prim = call_val(ctx, &m, val.clone(), Vec::new())?;
+            if is_primitive_val(&prim) {
+                return Ok(prim);
             }
         }
     }
-    false
+    Err(JsErr::Throw(make_error_obj_with_proto(
+        ctx.protos.error_proto.clone(),
+        "TypeError",
+        "Cannot convert object to primitive value",
+    )))
 }
 
-fn call_needs_ast_fallback(
-    rt: &VmRuntime,
-    ctx: &JsCtx,
-    chunk_id: u32,
-    flags: u16,
-    this_val: &JsVal,
-    args: &[JsVal],
-) -> bool {
-    if matches!(this_val, JsVal::BigInt(_))
-        || args.iter().any(|a| matches!(a, JsVal::BigInt(_)))
-    {
-        return true;
+fn to_str_val_ctx(ctx: &mut JsCtx, val: &JsVal) -> Result<String, JsErr> {
+    if let JsVal::Str(s) = val {
+        return Ok(s.clone());
     }
-    const GUARDED_MASK: u16 = VM_CF_TYPEOF
-        | VM_CF_TYPEOF_GLOBAL
-        | VM_CF_DELETE
-        | VM_CF_IN
-        | VM_CF_ELEM_OP
-        | VM_CF_HOST_CALL;
-    if (flags & GUARDED_MASK) == 0 {
-        return false;
+    if matches!(val, JsVal::Symbol(_, _)) {
+        return Err(JsErr::Throw(make_error_obj_with_proto(
+            ctx.protos.error_proto.clone(),
+            "TypeError",
+            "Cannot convert a Symbol value to a string",
+        )));
     }
-    if (flags & VM_CF_TYPEOF) != 0 {
-        let has_special_arg =
-            is_vm_special_host_val(this_val) || args.iter().any(is_vm_special_host_val);
-        if has_special_arg || (flags & VM_CF_HOST_SOURCE) != 0 {
-            return true;
-        }
+    if is_primitive_val(val) {
+        return Ok(val.to_str_val());
     }
-    if (flags & VM_CF_TYPEOF_GLOBAL) != 0 && chunk_has_special_typeof_global(rt, ctx, chunk_id) {
-        return true;
+    let prim = to_primitive_ctx(ctx, val, "string")?;
+    if matches!(prim, JsVal::Symbol(_, _)) {
+        return Err(JsErr::Throw(make_error_obj_with_proto(
+            ctx.protos.error_proto.clone(),
+            "TypeError",
+            "Cannot convert a Symbol value to a string",
+        )));
     }
-    if (flags & (VM_CF_DELETE | VM_CF_IN)) != 0 {
-        let has_complex_arg =
-            is_vm_complex_host_val(this_val) || args.iter().any(is_vm_complex_host_val);
-        if has_complex_arg || (flags & VM_CF_LOAD_GLOBAL) != 0 {
-            return true;
-        }
-    }
-    if (flags & VM_CF_ELEM_OP) != 0
-        && (matches!(this_val, JsVal::Symbol(_, _))
-            || args.iter().any(|a| matches!(a, JsVal::Symbol(_, _))))
-    {
-        return true;
-    }
-    if (flags & VM_CF_HOST_CALL) != 0
-        && (rt.bridge.is_wrapped_closure(this_val)
-            || args.iter().any(|a| rt.bridge.is_wrapped_closure(a)))
-    {
-        return true;
-    }
-    false
+    Ok(prim.to_str_val())
 }
 
-fn sync_mutated_vm_arrays(
-    bridge: &mut VmBridge,
-    heap: &mut gc::GcHeap,
-    tracked: &[(value::GcRef, Rc<RefCell<JsArray>>, Vec<JsVal>)],
-    seen: &HashMap<value::GcRef, JsVal>,
-) {
-    for (arr_ref, arr_rc, orig_elems) in tracked {
-        let changed = {
-            let cur = &arr_rc.borrow().elems;
-            cur.len() != orig_elems.len()
-                || cur
+fn to_num_ctx(ctx: &mut JsCtx, val: &JsVal) -> Result<f64, JsErr> {
+    if let JsVal::Num(n) = val {
+        return Ok(*n);
+    }
+    if matches!(val, JsVal::Symbol(_, _)) {
+        return Err(JsErr::Throw(make_error_obj_with_proto(
+            ctx.protos.error_proto.clone(),
+            "TypeError",
+            "Cannot convert a Symbol value to a number",
+        )));
+    }
+    if matches!(val, JsVal::BigInt(_)) {
+        return Err(JsErr::Throw(make_error_obj_with_proto(
+            ctx.protos.error_proto.clone(),
+            "TypeError",
+            "Cannot convert a BigInt value to a number",
+        )));
+    }
+    if is_primitive_val(val) {
+        return Ok(val.to_num());
+    }
+    let prim = to_primitive_ctx(ctx, val, "number")?;
+    if matches!(prim, JsVal::Symbol(_, _)) {
+        return Err(JsErr::Throw(make_error_obj_with_proto(
+            ctx.protos.error_proto.clone(),
+            "TypeError",
+            "Cannot convert a Symbol value to a number",
+        )));
+    }
+    if matches!(prim, JsVal::BigInt(_)) {
+        return Err(JsErr::Throw(make_error_obj_with_proto(
+            ctx.protos.error_proto.clone(),
+            "TypeError",
+            "Cannot convert a BigInt value to a number",
+        )));
+    }
+    Ok(prim.to_num())
+}
+
+fn copy_own_enum_props_to_obj(
+    ctx: &mut JsCtx,
+    dst: &JsVal,
+    src: &JsVal,
+    excluded_strs: Option<&HashSet<String>>,
+    excluded_syms: Option<&HashSet<u64>>,
+) -> Result<(), JsErr> {
+    match src {
+        JsVal::Proxy(p) => {
+            let keys = proxy_own_keys(ctx, p)?;
+            for k in keys {
+                if let JsVal::Symbol(sid, _) = k {
+                    if excluded_syms.is_some_and(|ex| ex.contains(&sid)) {
+                        continue;
+                    }
+                    let v = get_prop_val(ctx, src, &k)?;
+                    set_prop_val(ctx, dst, &k, v)?;
+                } else {
+                    let ks = k.to_str_val();
+                    if excluded_strs.is_some_and(|ex| ex.contains(&ks)) {
+                        continue;
+                    }
+                    let v = get_prop(ctx, src, &ks)?;
+                    set_prop(ctx, dst, &ks, v)?;
+                }
+            }
+            Ok(())
+        }
+        JsVal::Obj(s) => {
+            let keys = own_enum_keys(s);
+            let syms: Vec<(u64, JsVal)> = s
+                .borrow()
+                .rare()
+                .map(|r| r.sym_props.iter().map(|(&sid, v)| (sid, v.clone())).collect())
+                .unwrap_or_default();
+            for k in keys {
+                if excluded_strs.is_some_and(|ex| ex.contains(&k)) {
+                    continue;
+                }
+                let v = get_obj_prop(ctx, s, &k, src.clone())?;
+                set_prop(ctx, dst, &k, v)?;
+            }
+            for (sid, v) in syms {
+                if excluded_syms.is_some_and(|ex| ex.contains(&sid)) {
+                    continue;
+                }
+                set_prop_val(ctx, dst, &JsVal::Symbol(sid, None), v)?;
+            }
+            Ok(())
+        }
+        JsVal::Func(f) => {
+            if let Some(s) = func_own_obj_existing(ctx, f) {
+                let keys = own_enum_keys(&s);
+                let syms: Vec<(u64, JsVal)> = s
+                    .borrow()
+                    .rare()
+                    .map(|r| r.sym_props.iter().map(|(&sid, v)| (sid, v.clone())).collect())
+                    .unwrap_or_default();
+                for k in keys {
+                    if excluded_strs.is_some_and(|ex| ex.contains(&k)) {
+                        continue;
+                    }
+                    let v = get_obj_prop(ctx, &s, &k, src.clone())?;
+                    set_prop(ctx, dst, &k, v)?;
+                }
+                for (sid, v) in syms {
+                    if excluded_syms.is_some_and(|ex| ex.contains(&sid)) {
+                        continue;
+                    }
+                    set_prop_val(ctx, dst, &JsVal::Symbol(sid, None), v)?;
+                }
+            }
+            Ok(())
+        }
+        JsVal::Class(cls) => {
+            let s = cls.statics.clone();
+            let keys = own_enum_keys(&s);
+            let syms: Vec<(u64, JsVal)> = s
+                .borrow()
+                .rare()
+                .map(|r| r.sym_props.iter().map(|(&sid, v)| (sid, v.clone())).collect())
+                .unwrap_or_default();
+            for k in keys {
+                if excluded_strs.is_some_and(|ex| ex.contains(&k)) {
+                    continue;
+                }
+                let v = get_obj_prop(ctx, &s, &k, src.clone())?;
+                set_prop(ctx, dst, &k, v)?;
+            }
+            for (sid, v) in syms {
+                if excluded_syms.is_some_and(|ex| ex.contains(&sid)) {
+                    continue;
+                }
+                set_prop_val(ctx, dst, &JsVal::Symbol(sid, None), v)?;
+            }
+            Ok(())
+        }
+        JsVal::Node(id) => {
+            if let Some(s) = node_own_obj_existing(ctx, *id) {
+                let keys = own_enum_keys(&s);
+                let syms: Vec<(u64, JsVal)> = s
+                    .borrow()
+                    .rare()
+                    .map(|r| r.sym_props.iter().map(|(&sid, v)| (sid, v.clone())).collect())
+                    .unwrap_or_default();
+                for k in keys {
+                    if excluded_strs.is_some_and(|ex| ex.contains(&k)) {
+                        continue;
+                    }
+                    let v = get_obj_prop(ctx, &s, &k, src.clone())?;
+                    set_prop(ctx, dst, &k, v)?;
+                }
+                for (sid, v) in syms {
+                    if excluded_syms.is_some_and(|ex| ex.contains(&sid)) {
+                        continue;
+                    }
+                    set_prop_val(ctx, dst, &JsVal::Symbol(sid, None), v)?;
+                }
+            }
+            Ok(())
+        }
+        JsVal::Arr(arr) => {
+            let (elems, extra, syms): (Vec<(usize, JsVal)>, Vec<(String, JsVal)>, Vec<(u64, JsVal)>) = {
+                let g = arr.borrow();
+                let el = g
+                    .elems
                     .iter()
-                    .zip(orig_elems.iter())
-                    .any(|(a, b)| !same_value_zero(a, b))
-        };
-        if !changed {
-            continue;
+                    .enumerate()
+                    .filter(|&(i, _)| !g.is_hole(i))
+                    .map(|(i, v)| (i, v.clone()))
+                    .collect();
+                let ex = g
+                    .props
+                    .as_ref()
+                    .map(|m| {
+                        m.iter()
+                            .filter(|(k, _)| !k.starts_with("__madify_"))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let sy = g
+                    .sym_props
+                    .as_ref()
+                    .map(|m| m.iter().map(|(&sid, v)| (sid, v.clone())).collect())
+                    .unwrap_or_default();
+                (el, ex, sy)
+            };
+            for (i, v) in elems {
+                let ks = i.to_string();
+                if excluded_strs.is_some_and(|ex| ex.contains(&ks)) {
+                    continue;
+                }
+                set_prop(ctx, dst, &ks, v)?;
+            }
+            for (k, v) in extra {
+                if excluded_strs.is_some_and(|ex| ex.contains(&k)) {
+                    continue;
+                }
+                set_prop(ctx, dst, &k, v)?;
+            }
+            for (sid, v) in syms {
+                if excluded_syms.is_some_and(|ex| ex.contains(&sid)) {
+                    continue;
+                }
+                set_prop_val(ctx, dst, &JsVal::Symbol(sid, None), v)?;
+            }
+            Ok(())
         }
-        let cur_elems = arr_rc.borrow().elems.clone();
-        let mut new_vals = Vec::with_capacity(cur_elems.len());
-        for el in &cur_elems {
-            let reused = jsval_bridge_key(el).and_then(|ek| {
-                seen.iter().find_map(|(&gc_ref, orig_js)| {
-                    if jsval_bridge_key(orig_js) == Some(ek) {
-                        Some(value::Value::from_gc(gc_ref))
-                    } else {
-                        None
+        JsVal::RegExp(r) => {
+            if let Some(s) = regexp_expando_existing(r) {
+                let keys = own_enum_keys(&s);
+                let syms: Vec<(u64, JsVal)> = s
+                    .borrow()
+                    .rare()
+                    .map(|rare| rare.sym_props.iter().map(|(&sid, v)| (sid, v.clone())).collect())
+                    .unwrap_or_default();
+                for k in keys {
+                    if excluded_strs.is_some_and(|ex| ex.contains(&k)) {
+                        continue;
                     }
-                })
-            });
-            new_vals.push(reused.unwrap_or_else(|| bridge.to_vm(heap, el)));
+                    let v = get_obj_prop(ctx, &s, &k, src.clone())?;
+                    set_prop(ctx, dst, &k, v)?;
+                }
+                for (sid, v) in syms {
+                    if excluded_syms.is_some_and(|ex| ex.contains(&sid)) {
+                        continue;
+                    }
+                    set_prop_val(ctx, dst, &JsVal::Symbol(sid, None), v)?;
+                }
+            }
+            Ok(())
         }
-        if let Some(gc::GcKind::Array(gc_elems)) = heap.get_mut(*arr_ref) {
-            *gc_elems = new_vals;
+        JsVal::Str(st) => {
+            for (i, ch) in st.chars().enumerate() {
+                let ks = i.to_string();
+                if excluded_strs.is_some_and(|ex| ex.contains(&ks)) {
+                    continue;
+                }
+                set_prop(ctx, dst, &ks, JsVal::Str(ch.to_string()))?;
+            }
+            Ok(())
         }
+        _ => Ok(()),
     }
 }
 
 impl vm::VmHost for JsCtxVmHost<'_> {
-    fn has_global(&self, heap: &gc::GcHeap, name: value::AtomId) -> bool {
+    fn closure_has_own_prop(
+        &self,
+        heap: &gc::GcHeap,
+        closure_ref: value::GcRef,
+        name: value::AtomId,
+    ) -> bool {
         if !name.is_valid() {
             return false;
         }
-        has_global_binding(self.ctx, heap.interner.get(name))
+        let own_obj = if let Some(o) = self.ctx.vm_bridge.closure_own.get(&closure_ref) {
+            o.clone()
+        } else if let Some(func_rc) = self.ctx.vm_bridge.closure_func(closure_ref) {
+            let Some(o) = func_own_obj_existing(self.ctx, &func_rc) else {
+                return false;
+            };
+            o
+        } else {
+            return false;
+        };
+        let name_str = heap.interner.get(name);
+        let g = own_obj.borrow();
+        g.props.contains_key(name_str) || g.has_accessor(name_str)
+    }
+
+    fn has_global(&self, heap: &gc::GcHeap, env_id: u32, name: value::AtomId) -> bool {
+        if !name.is_valid() {
+            return false;
+        }
+        let name_str = heap.interner.get(name);
+        if env_id != 0 {
+            if let Some(env) = self.ctx.vm_bridge.get_env(env_id) {
+                if scope_chain_has_non_root_binding(&env, name_str) {
+                    return true;
+                }
+            }
+        }
+        has_global_binding(self.ctx, name_str)
+    }
+
+    fn typeof_host(&self, heap: &gc::GcHeap, val: value::Value) -> &'static str {
+        if let Some(r) = val.as_gc() {
+            match heap.get(r) {
+                Some(gc::GcKind::HostBridge(idx)) => self
+                    .ctx
+                    .vm_bridge
+                    .get_host_val(*idx)
+                    .map_or("undefined", JsVal::type_of),
+                Some(gc::GcKind::Closure(_)) => "function",
+                Some(gc::GcKind::String(_)) => "string",
+                _ => "object",
+            }
+        } else {
+            "object"
+        }
     }
 
     fn get_global(
         &mut self,
-        heap: &mut gc::GcHeap,
+        core: &mut Option<Box<vm::VmCore>>,
+        env_id: u32,
         name: value::AtomId,
     ) -> Result<value::Value, vm::VmError> {
-        let name_str = heap.interner.get(name).to_owned();
-        let with_obj = self.ctx.global.borrow().with_obj.clone();
-        let exists = if let Some(ref wo) = with_obj {
-            with_has_binding(self.ctx, wo, &name_str)
-                .map_err(|e| self.bridge.jserr_to_vm_err(heap, e))?
-                || has_global_binding(self.ctx, &name_str)
+        let name_str = core
+            .as_deref()
+            .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?
+            .heap
+            .interner
+            .get(name)
+            .to_owned();
+        let start_env = if env_id != 0 {
+            self.ctx
+                .vm_bridge
+                .get_env(env_id)
+                .unwrap_or_else(|| self.ctx.global.clone())
         } else {
-            has_global_binding(self.ctx, &name_str)
+            self.ctx.global.clone()
         };
-        if !exists {
-            return Err(vm::VmError::ReferenceError(format!(
+        let has_local = env_id != 0 && scope_chain_has_non_root_binding(&start_env, &name_str);
+        let res = {
+            let rg = VmReentryGuard::enter(self.ctx, core);
+            let exists = if has_local {
+                Ok(true)
+            } else {
+                let with_obj = rg.ctx.global.borrow().with_obj().cloned();
+                if let Some(ref wo) = with_obj {
+                    with_has_binding(rg.ctx, wo, &name_str)
+                        .map(|b| b || has_global_binding(rg.ctx, &name_str))
+                } else {
+                    Ok(has_global_binding(rg.ctx, &name_str))
+                }
+            };
+            match exists {
+                Ok(false) => Ok(None),
+                Ok(true) => {
+                    read_ident_with_receiver(rg.ctx, &start_env, &name_str).map(|(v, _)| Some(v))
+                }
+                Err(e) => Err(e),
+            }
+        };
+        let c = core
+            .as_deref_mut()
+            .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+        match res {
+            Ok(Some(v)) => Ok(self.ctx.vm_bridge.to_vm(&mut c.heap, &v)),
+            Ok(None) => Err(vm::VmError::ReferenceError(format!(
                 "{name_str} is not defined"
-            )));
+            ))),
+            Err(e) => Err(self.ctx.vm_bridge.jserr_to_vm_err(&mut c.heap, e)),
         }
-        let global = self.ctx.global.clone();
-        let (val, _) = read_ident_with_receiver(self.ctx, &global, &name_str)
-            .map_err(|e| self.bridge.jserr_to_vm_err(heap, e))?;
-        Ok(self.bridge.to_vm(heap, &val))
     }
 
     fn set_global(
         &mut self,
-        heap: &mut gc::GcHeap,
+        core: &mut Option<Box<vm::VmCore>>,
+        env_id: u32,
         name: value::AtomId,
         val: value::Value,
     ) -> Result<(), vm::VmError> {
-        let name_str = heap.interner.get(name).to_owned();
-        let js_val = self.bridge.to_js(heap, val, self.ctx);
-        let global = self.ctx.global.clone();
-        write_ident(self.ctx, &global, &name_str, js_val)
-            .map_err(|e| self.bridge.jserr_to_vm_err(heap, e))
+        let (name_str, js_val) = {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            let ns = c.heap.interner.get(name).to_owned();
+            let jv = self
+                .ctx
+                .vm_bridge
+                .to_js(c, val, &self.ctx.protos, &mut self.ctx.native_func_own);
+            (ns, jv)
+        };
+        let start_env = if env_id != 0 {
+            self.ctx
+                .vm_bridge
+                .get_env(env_id)
+                .unwrap_or_else(|| self.ctx.global.clone())
+        } else {
+            self.ctx.global.clone()
+        };
+        let res = {
+            let rg = VmReentryGuard::enter(self.ctx, core);
+            write_ident(rg.ctx, &start_env, &name_str, js_val)
+        };
+        if let Err(e) = res {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            return Err(self.ctx.vm_bridge.jserr_to_vm_err(&mut c.heap, e));
+        }
+        Ok(())
     }
 
     fn call_host(
         &mut self,
-        heap: &mut gc::GcHeap,
+        core: &mut Option<Box<vm::VmCore>>,
         callee: value::Value,
         this_val: value::Value,
         args: &[value::Value],
     ) -> Result<value::Value, vm::VmError> {
-        let has_vm_array = this_val
-            .as_gc()
-            .is_some_and(|r| matches!(heap.get(r), Some(gc::GcKind::Array(_))))
-            || args.iter().any(|a| {
-                a.as_gc()
-                    .is_some_and(|r| matches!(heap.get(r), Some(gc::GcKind::Array(_))))
-            });
-        let callee_js = self.bridge.to_js(heap, callee, self.ctx);
-        if !has_vm_array {
-            let this_js = self.bridge.to_js(heap, this_val, self.ctx);
-            let mut args_js = Vec::with_capacity(args.len());
+        let (callee_js, this_js, args_js) = {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            let mut seen = HashMap::new();
+            let cj = self.ctx.vm_bridge.to_js_with_seen(
+                c,
+                callee,
+                &self.ctx.protos,
+                &mut self.ctx.native_func_own,
+                &mut seen,
+            );
+            let tj = self.ctx.vm_bridge.to_js_with_seen(
+                c,
+                this_val,
+                &self.ctx.protos,
+                &mut self.ctx.native_func_own,
+                &mut seen,
+            );
+            let mut aj = Vec::with_capacity(args.len());
             for &a in args {
-                args_js.push(self.bridge.to_js(heap, a, self.ctx));
+                aj.push(self.ctx.vm_bridge.to_js_with_seen(
+                    c,
+                    a,
+                    &self.ctx.protos,
+                    &mut self.ctx.native_func_own,
+                    &mut seen,
+                ));
             }
-            let res = call_val(self.ctx, &callee_js, this_js, args_js)
-                .map_err(|e| self.bridge.jserr_to_vm_err(heap, e))?;
-            return Ok(self.bridge.to_vm(heap, &res));
+            (cj, tj, aj)
+        };
+        let res = {
+            let rg = VmReentryGuard::enter(self.ctx, core);
+            call_val(rg.ctx, &callee_js, this_js, args_js)
+        };
+        let c = core
+            .as_deref_mut()
+            .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+        match res {
+            Ok(v) => Ok(self.ctx.vm_bridge.to_vm(&mut c.heap, &v)),
+            Err(e) => Err(self.ctx.vm_bridge.jserr_to_vm_err(&mut c.heap, e)),
         }
-
-        let mut seen = HashMap::new();
-        let this_js = self.bridge.to_js_with_seen(heap, this_val, self.ctx, &mut seen);
-        let mut args_js = Vec::with_capacity(args.len());
-        for &a in args {
-            args_js.push(self.bridge.to_js_with_seen(heap, a, self.ctx, &mut seen));
-        }
-        let mut tracked: Vec<(value::GcRef, Rc<RefCell<JsArray>>, Vec<JsVal>)> = Vec::new();
-        if let (Some(r), JsVal::Arr(arr_rc)) = (this_val.as_gc(), &this_js) {
-            if matches!(heap.get(r), Some(gc::GcKind::Array(_))) {
-                tracked.push((r, arr_rc.clone(), arr_rc.borrow().elems.clone()));
-            }
-        }
-        for (&arg_v, arg_js) in args.iter().zip(args_js.iter()) {
-            if let (Some(r), JsVal::Arr(arr_rc)) = (arg_v.as_gc(), arg_js) {
-                if matches!(heap.get(r), Some(gc::GcKind::Array(_)))
-                    && !tracked.iter().any(|(tr, _, _)| *tr == r)
-                {
-                    tracked.push((r, arr_rc.clone(), arr_rc.borrow().elems.clone()));
-                }
-            }
-        }
-        let res = call_val(self.ctx, &callee_js, this_js, args_js)
-            .map_err(|e| self.bridge.jserr_to_vm_err(heap, e))?;
-        sync_mutated_vm_arrays(self.bridge, heap, &tracked, &seen);
-        Ok(self.bridge.to_vm(heap, &res))
     }
 
     fn get_host_prop(
         &mut self,
-        heap: &mut gc::GcHeap,
+        core: &mut Option<Box<vm::VmCore>>,
         obj: value::Value,
         key: value::AtomId,
     ) -> Result<value::Value, vm::VmError> {
-        let key_str = heap.interner.get(key).to_owned();
-        if let Some(r) = obj.as_gc() {
-            if matches!(heap.get(r), Some(gc::GcKind::Object(o)) if o.proto.is_none())
-                && key_str != "__proto__"
-            {
-                let op = self.ctx.protos.object_proto.borrow();
-                if !op.props.contains_key(&key_str) && !op.getters.contains_key(&key_str) {
-                    return Ok(value::Value::UNDEFINED);
+        let (key_str, js_obj) = {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            let ks = c.heap.interner.get(key).to_owned();
+            if let Some(r) = obj.as_gc() {
+                if matches!(c.heap.get(r), Some(gc::GcKind::Object(o)) if o.proto.is_none())
+                    && ks != "__proto__"
+                {
+                    let op = self.ctx.protos.object_proto.borrow();
+                    if !op.props.contains_key(&ks) && !op.has_getter(&ks) {
+                        return Ok(value::Value::UNDEFINED);
+                    }
                 }
             }
+            let jo = self
+                .ctx
+                .vm_bridge
+                .to_js(c, obj, &self.ctx.protos, &mut self.ctx.native_func_own);
+            (ks, jo)
+        };
+        let res = {
+            let rg = VmReentryGuard::enter(self.ctx, core);
+            get_prop(rg.ctx, &js_obj, &key_str)
+        };
+        let c = core
+            .as_deref_mut()
+            .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+        match res {
+            Ok(v) => Ok(self.ctx.vm_bridge.to_vm(&mut c.heap, &v)),
+            Err(e) => Err(self.ctx.vm_bridge.jserr_to_vm_err(&mut c.heap, e)),
         }
-        let js_obj = self.bridge.to_js(heap, obj, self.ctx);
-        let val = get_prop(self.ctx, &js_obj, &key_str)
-            .map_err(|e| self.bridge.jserr_to_vm_err(heap, e))?;
-        Ok(self.bridge.to_vm(heap, &val))
     }
 
     fn set_host_prop(
         &mut self,
-        heap: &mut gc::GcHeap,
+        core: &mut Option<Box<vm::VmCore>>,
         obj: value::Value,
         key: value::AtomId,
         val: value::Value,
     ) -> Result<(), vm::VmError> {
-        let key_str = heap.interner.get(key).to_owned();
-        let js_obj = self.bridge.to_js(heap, obj, self.ctx);
-        let js_val = self.bridge.to_js(heap, val, self.ctx);
-        set_prop(self.ctx, &js_obj, &key_str, js_val)
-            .map_err(|e| self.bridge.jserr_to_vm_err(heap, e))
+        let (key_str, js_obj, js_val) = {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            let ks = c.heap.interner.get(key).to_owned();
+            let mut seen = HashMap::new();
+            let jo = self.ctx.vm_bridge.to_js_with_seen(
+                c,
+                obj,
+                &self.ctx.protos,
+                &mut self.ctx.native_func_own,
+                &mut seen,
+            );
+            let jv = self.ctx.vm_bridge.to_js_with_seen(
+                c,
+                val,
+                &self.ctx.protos,
+                &mut self.ctx.native_func_own,
+                &mut seen,
+            );
+            (ks, jo, jv)
+        };
+        let res = {
+            let rg = VmReentryGuard::enter(self.ctx, core);
+            set_prop(rg.ctx, &js_obj, &key_str, js_val)
+        };
+        if let Err(e) = res {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            return Err(self.ctx.vm_bridge.jserr_to_vm_err(&mut c.heap, e));
+        }
+        Ok(())
+    }
+
+    fn get_host_elem(
+        &mut self,
+        core: &mut Option<Box<vm::VmCore>>,
+        obj: value::Value,
+        key: value::Value,
+    ) -> Result<value::Value, vm::VmError> {
+        let (js_obj, js_key) = {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            let mut seen = HashMap::new();
+            let jo = self.ctx.vm_bridge.to_js_with_seen(
+                c,
+                obj,
+                &self.ctx.protos,
+                &mut self.ctx.native_func_own,
+                &mut seen,
+            );
+            let jk = self.ctx.vm_bridge.to_js_with_seen(
+                c,
+                key,
+                &self.ctx.protos,
+                &mut self.ctx.native_func_own,
+                &mut seen,
+            );
+            (jo, jk)
+        };
+        let res = {
+            let rg = VmReentryGuard::enter(self.ctx, core);
+            get_prop_val(rg.ctx, &js_obj, &js_key)
+        };
+        let c = core
+            .as_deref_mut()
+            .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+        match res {
+            Ok(v) => Ok(self.ctx.vm_bridge.to_vm(&mut c.heap, &v)),
+            Err(e) => Err(self.ctx.vm_bridge.jserr_to_vm_err(&mut c.heap, e)),
+        }
+    }
+
+    fn set_host_elem(
+        &mut self,
+        core: &mut Option<Box<vm::VmCore>>,
+        obj: value::Value,
+        key: value::Value,
+        val: value::Value,
+    ) -> Result<(), vm::VmError> {
+        let (js_obj, js_key, js_val) = {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            let mut seen = HashMap::new();
+            let jo = self.ctx.vm_bridge.to_js_with_seen(
+                c,
+                obj,
+                &self.ctx.protos,
+                &mut self.ctx.native_func_own,
+                &mut seen,
+            );
+            let jk = self.ctx.vm_bridge.to_js_with_seen(
+                c,
+                key,
+                &self.ctx.protos,
+                &mut self.ctx.native_func_own,
+                &mut seen,
+            );
+            let jv = self.ctx.vm_bridge.to_js_with_seen(
+                c,
+                val,
+                &self.ctx.protos,
+                &mut self.ctx.native_func_own,
+                &mut seen,
+            );
+            (jo, jk, jv)
+        };
+        let res = {
+            let rg = VmReentryGuard::enter(self.ctx, core);
+            set_prop_val(rg.ctx, &js_obj, &js_key, js_val)
+        };
+        if let Err(e) = res {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            return Err(self.ctx.vm_bridge.jserr_to_vm_err(&mut c.heap, e));
+        }
+        Ok(())
+    }
+
+    fn has_host_prop(
+        &mut self,
+        core: &mut Option<Box<vm::VmCore>>,
+        obj: value::Value,
+        key: value::Value,
+    ) -> Result<bool, vm::VmError> {
+        let (js_obj, js_key) = {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            let mut seen = HashMap::new();
+            let jo = self.ctx.vm_bridge.to_js_with_seen(
+                c,
+                obj,
+                &self.ctx.protos,
+                &mut self.ctx.native_func_own,
+                &mut seen,
+            );
+            let jk = self.ctx.vm_bridge.to_js_with_seen(
+                c,
+                key,
+                &self.ctx.protos,
+                &mut self.ctx.native_func_own,
+                &mut seen,
+            );
+            (jo, jk)
+        };
+        let res = {
+            let rg = VmReentryGuard::enter(self.ctx, core);
+            has_prop_val(rg.ctx, &js_obj, &js_key)
+        };
+        match res {
+            Ok(b) => Ok(b),
+            Err(e) => {
+                let c = core
+                    .as_deref_mut()
+                    .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+                Err(self.ctx.vm_bridge.jserr_to_vm_err(&mut c.heap, e))
+            }
+        }
+    }
+
+    fn delete_host_prop(
+        &mut self,
+        core: &mut Option<Box<vm::VmCore>>,
+        obj: value::Value,
+        key: value::Value,
+    ) -> Result<bool, vm::VmError> {
+        let (js_obj, js_key) = {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            let mut seen = HashMap::new();
+            let jo = self.ctx.vm_bridge.to_js_with_seen(
+                c,
+                obj,
+                &self.ctx.protos,
+                &mut self.ctx.native_func_own,
+                &mut seen,
+            );
+            let jk = self.ctx.vm_bridge.to_js_with_seen(
+                c,
+                key,
+                &self.ctx.protos,
+                &mut self.ctx.native_func_own,
+                &mut seen,
+            );
+            (jo, jk)
+        };
+        let res = {
+            let rg = VmReentryGuard::enter(self.ctx, core);
+            delete_prop_val(rg.ctx, &js_obj, &js_key)
+        };
+        match res {
+            Ok(b) => Ok(b),
+            Err(e) => {
+                let c = core
+                    .as_deref_mut()
+                    .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+                Err(self.ctx.vm_bridge.jserr_to_vm_err(&mut c.heap, e))
+            }
+        }
     }
 
     fn instance_of(
         &mut self,
-        heap: &mut gc::GcHeap,
+        core: &mut Option<Box<vm::VmCore>>,
         lhs: value::Value,
         rhs: value::Value,
     ) -> Result<bool, vm::VmError> {
-        let lhs_js = self.bridge.to_js(heap, lhs, self.ctx);
-        let rhs_js = self.bridge.to_js(heap, rhs, self.ctx);
-        check_instanceof(self.ctx, &lhs_js, &rhs_js)
-            .map_err(|e| self.bridge.jserr_to_vm_err(heap, e))
+        let (lhs_js, rhs_js) = {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            let mut seen = HashMap::new();
+            let lj = self.ctx.vm_bridge.to_js_with_seen(
+                c,
+                lhs,
+                &self.ctx.protos,
+                &mut self.ctx.native_func_own,
+                &mut seen,
+            );
+            let rj = self.ctx.vm_bridge.to_js_with_seen(
+                c,
+                rhs,
+                &self.ctx.protos,
+                &mut self.ctx.native_func_own,
+                &mut seen,
+            );
+            (lj, rj)
+        };
+        let res = {
+            let rg = VmReentryGuard::enter(self.ctx, core);
+            check_instanceof(rg.ctx, &lhs_js, &rhs_js)
+        };
+        match res {
+            Ok(b) => Ok(b),
+            Err(e) => {
+                let c = core
+                    .as_deref_mut()
+                    .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+                Err(self.ctx.vm_bridge.jserr_to_vm_err(&mut c.heap, e))
+            }
+        }
+    }
+
+    fn construct_host(
+        &mut self,
+        core: &mut Option<Box<vm::VmCore>>,
+        callee: value::Value,
+        args: &[value::Value],
+    ) -> Result<value::Value, vm::VmError> {
+        let (callee_js, args_js) = {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            let mut seen = HashMap::new();
+            let cj = self.ctx.vm_bridge.to_js_with_seen(
+                c,
+                callee,
+                &self.ctx.protos,
+                &mut self.ctx.native_func_own,
+                &mut seen,
+            );
+            let mut aj = Vec::with_capacity(args.len());
+            for &a in args {
+                aj.push(self.ctx.vm_bridge.to_js_with_seen(
+                    c,
+                    a,
+                    &self.ctx.protos,
+                    &mut self.ctx.native_func_own,
+                    &mut seen,
+                ));
+            }
+            (cj, aj)
+        };
+        let res = {
+            let rg = VmReentryGuard::enter(self.ctx, core);
+            construct_val(rg.ctx, &callee_js, args_js)
+        };
+        let c = core
+            .as_deref_mut()
+            .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+        match res {
+            Ok(v) => Ok(self.ctx.vm_bridge.to_vm(&mut c.heap, &v)),
+            Err(e) => Err(self.ctx.vm_bridge.jserr_to_vm_err(&mut c.heap, e)),
+        }
+    }
+
+    fn new_regexp(
+        &mut self,
+        core: &mut Option<Box<vm::VmCore>>,
+        pattern: &str,
+        flags: &str,
+    ) -> Result<value::Value, vm::VmError> {
+        let c = core
+            .as_deref_mut()
+            .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+        let rf = match RegexFlags::parse(flags) {
+            Ok(rf) => rf,
+            Err(e) => {
+                let err = JsErr::Throw(make_error_obj_with_proto(
+                    self.ctx.protos.error_proto.clone(),
+                    "SyntaxError",
+                    &e,
+                ));
+                return Err(self.ctx.vm_bridge.jserr_to_vm_err(&mut c.heap, err));
+            }
+        };
+        let re = match JsRegex::compile(pattern, rf) {
+            Ok(re) => re,
+            Err(e) => {
+                let err = JsErr::Throw(make_error_obj_with_proto(
+                    self.ctx.protos.error_proto.clone(),
+                    "SyntaxError",
+                    &e,
+                ));
+                return Err(self.ctx.vm_bridge.jserr_to_vm_err(&mut c.heap, err));
+            }
+        };
+        let rv = JsVal::RegExp(Rc::new(RefCell::new(JsRegExp {
+            inner: re,
+            last_index: 0,
+            expando: None,
+        })));
+        Ok(self.ctx.vm_bridge.to_vm(&mut c.heap, &rv))
+    }
+
+    fn iter_to_array(
+        &mut self,
+        core: &mut Option<Box<vm::VmCore>>,
+        val: value::Value,
+    ) -> Result<Vec<value::Value>, vm::VmError> {
+        let js_val = {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            self.ctx
+                .vm_bridge
+                .to_js(c, val, &self.ctx.protos, &mut self.ctx.native_func_own)
+        };
+        let res = {
+            let rg = VmReentryGuard::enter(self.ctx, core);
+            iter_to_vec_ctx(rg.ctx, &js_val)
+        };
+        let c = core
+            .as_deref_mut()
+            .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+        match res {
+            Ok(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in &items {
+                    out.push(self.ctx.vm_bridge.to_vm(&mut c.heap, item));
+                }
+                Ok(out)
+            }
+            Err(e) => Err(self.ctx.vm_bridge.jserr_to_vm_err(&mut c.heap, e)),
+        }
+    }
+
+    fn for_in_keys(
+        &mut self,
+        core: &mut Option<Box<vm::VmCore>>,
+        val: value::Value,
+    ) -> Result<Vec<value::Value>, vm::VmError> {
+        let js_val = {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            self.ctx
+                .vm_bridge
+                .to_js(c, val, &self.ctx.protos, &mut self.ctx.native_func_own)
+        };
+        let keys = {
+            let rg = VmReentryGuard::enter(self.ctx, core);
+            for_in_keys_ctx(rg.ctx, &js_val)
+        };
+        let c = core
+            .as_deref_mut()
+            .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+        let mut out = Vec::with_capacity(keys.len());
+        for k in &keys {
+            out.push(self.ctx.vm_bridge.to_vm(&mut c.heap, k));
+        }
+        Ok(out)
+    }
+
+    fn copy_data_props(
+        &mut self,
+        core: &mut Option<Box<vm::VmCore>>,
+        dst: value::Value,
+        src: value::Value,
+    ) -> Result<(), vm::VmError> {
+        let (dst_js, src_js) = {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            let mut seen = HashMap::new();
+            let dj = self.ctx.vm_bridge.to_js_with_seen(
+                c,
+                dst,
+                &self.ctx.protos,
+                &mut self.ctx.native_func_own,
+                &mut seen,
+            );
+            let sj = self.ctx.vm_bridge.to_js_with_seen(
+                c,
+                src,
+                &self.ctx.protos,
+                &mut self.ctx.native_func_own,
+                &mut seen,
+            );
+            (dj, sj)
+        };
+        let res = {
+            let rg = VmReentryGuard::enter(self.ctx, core);
+            copy_own_enum_props_to_obj(rg.ctx, &dst_js, &src_js, None, None)
+        };
+        if let Err(e) = res {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            return Err(self.ctx.vm_bridge.jserr_to_vm_err(&mut c.heap, e));
+        }
+        Ok(())
+    }
+
+    fn object_rest(
+        &mut self,
+        core: &mut Option<Box<vm::VmCore>>,
+        src: value::Value,
+        excluded: &[value::Value],
+    ) -> Result<value::Value, vm::VmError> {
+        let (src_js, excl_strs, excl_syms) = {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            let mut seen = HashMap::new();
+            let sj = self.ctx.vm_bridge.to_js_with_seen(
+                c,
+                src,
+                &self.ctx.protos,
+                &mut self.ctx.native_func_own,
+                &mut seen,
+            );
+            let mut strs = HashSet::with_capacity(excluded.len());
+            let mut syms = HashSet::new();
+            for &ex in excluded {
+                let ej = self.ctx.vm_bridge.to_js_with_seen(
+                    c,
+                    ex,
+                    &self.ctx.protos,
+                    &mut self.ctx.native_func_own,
+                    &mut seen,
+                );
+                if let JsVal::Symbol(sid, _) = ej {
+                    syms.insert(sid);
+                } else {
+                    strs.insert(ej.to_str_val());
+                }
+            }
+            (sj, strs, syms)
+        };
+        if matches!(src_js, JsVal::Null | JsVal::Undef) {
+            return Err(vm::VmError::TypeError(
+                "Cannot destructure undefined or null".into(),
+            ));
+        }
+        let res = {
+            let rg = VmReentryGuard::enter(self.ctx, core);
+            let out = JsVal::Obj(make_obj_ctx(rg.ctx));
+            copy_own_enum_props_to_obj(rg.ctx, &out, &src_js, Some(&excl_strs), Some(&excl_syms))
+                .map(|()| out)
+        };
+        let c = core
+            .as_deref_mut()
+            .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+        match res {
+            Ok(v) => Ok(self.ctx.vm_bridge.to_vm(&mut c.heap, &v)),
+            Err(e) => Err(self.ctx.vm_bridge.jserr_to_vm_err(&mut c.heap, e)),
+        }
+    }
+
+    fn to_primitive_string(
+        &mut self,
+        core: &mut Option<Box<vm::VmCore>>,
+        val: value::Value,
+    ) -> Result<String, vm::VmError> {
+        let js_val = {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            self.ctx
+                .vm_bridge
+                .to_js(c, val, &self.ctx.protos, &mut self.ctx.native_func_own)
+        };
+        let res = {
+            let rg = VmReentryGuard::enter(self.ctx, core);
+            to_str_val_ctx(rg.ctx, &js_val)
+        };
+        match res {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                let c = core
+                    .as_deref_mut()
+                    .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+                Err(self.ctx.vm_bridge.jserr_to_vm_err(&mut c.heap, e))
+            }
+        }
+    }
+
+    fn to_primitive_number(
+        &mut self,
+        core: &mut Option<Box<vm::VmCore>>,
+        val: value::Value,
+    ) -> Result<f64, vm::VmError> {
+        let js_val = {
+            let c = core
+                .as_deref_mut()
+                .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+            self.ctx
+                .vm_bridge
+                .to_js(c, val, &self.ctx.protos, &mut self.ctx.native_func_own)
+        };
+        let res = {
+            let rg = VmReentryGuard::enter(self.ctx, core);
+            to_num_ctx(rg.ctx, &js_val)
+        };
+        match res {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                let c = core
+                    .as_deref_mut()
+                    .ok_or_else(|| vm::VmError::Internal("Missing VM core".into()))?;
+                Err(self.ctx.vm_bridge.jserr_to_vm_err(&mut c.heap, e))
+            }
+        }
+    }
+
+    fn make_host_error(
+        &mut self,
+        core: &mut Option<Box<vm::VmCore>>,
+        name: &str,
+        msg: &str,
+    ) -> Option<value::Value> {
+        let c = core.as_deref_mut()?;
+        let err = make_error_obj_with_proto(self.ctx.protos.error_proto.clone(), name, msg);
+        Some(self.ctx.vm_bridge.to_vm(&mut c.heap, &err))
     }
 
     fn check_budget(&mut self, step_inc: usize) -> Result<(), vm::VmError> {
@@ -3451,88 +5189,85 @@ fn try_run_user_fn_in_vm(
     this_val: &JsVal,
     args: &[JsVal],
 ) -> Option<Result<JsVal, JsErr>> {
-    if bc_chunk.get() == Some(u32::MAX) {
+    if bc_chunk.get() == Some(u32::MAX) || ctx.vm_reentry_depth >= MAX_VM_REENTRY_DEPTH {
         return None;
     }
     if matches!(this_val, JsVal::BigInt(_)) || args.iter().any(|a| matches!(a, JsVal::BigInt(_))) {
         return None;
     }
-    let rt = ctx.vm_runtime.take()?;
-    let mut guard = VmRuntimeGuard { ctx, rt: Some(rt) };
-    let rt = guard.rt.as_deref_mut()?;
-    let ctx = &mut *guard.ctx;
+    let mut guard = VmCoreGuard::enter(ctx)?;
+    let VmCoreGuard { ctx, core } = &mut guard;
+    let ctx = &mut **ctx;
 
-    let (chunk_id, flags) = match bc_chunk.get() {
-        Some(u32::MAX) => return None,
-        Some(id) if rt.pool.get(id).is_some() => {
-            let flags = *rt
-                .chunk_flags
-                .entry(id)
-                .or_insert_with(|| compute_chunk_flags(&rt.pool, id));
-            (id, flags)
-        }
-        Some(_) => return None,
-        None => {
-            let saved_len = rt.pool.len();
-            match compiler::try_compile_function(
-                &mut rt.heap,
-                &mut rt.pool,
+    let chunk_id = {
+        let c = core.as_deref_mut()?;
+        match bc_chunk.get() {
+            Some(u32::MAX) => return None,
+            Some(id) if c.pool.get(id).is_some() => id,
+            Some(_) => return None,
+            None => match compiler::try_compile_function(
+                &mut c.heap,
+                &mut c.pool,
                 name,
                 params,
                 body,
                 is_arrow,
             ) {
                 Some(id) => {
-                    let flags = compute_chunk_flags(&rt.pool, id);
-                    if (flags & VM_CF_PERMANENT_BAILOUT) != 0 {
-                        rt.pool.truncate(saved_len);
-                        bc_chunk.set(Some(u32::MAX));
-                        return None;
-                    }
-                    rt.chunk_flags.insert(id, flags);
                     bc_chunk.set(Some(id));
-                    (id, flags)
+                    id
                 }
                 None => {
                     bc_chunk.set(Some(u32::MAX));
                     return None;
                 }
-            }
+            },
         }
     };
 
-    if call_needs_ast_fallback(rt, ctx, chunk_id, flags, this_val, args) {
-        return None;
-    }
-
+    let host_env = if env.borrow().parent.is_none() {
+        0
+    } else {
+        ctx.vm_bridge.register_env(env)
+    };
     let effective_this = if is_arrow {
         env.borrow().get("this").unwrap_or_else(|| this_val.clone())
     } else {
         this_val.clone()
     };
-    let VmRuntime {
-        heap,
-        pool,
-        vm,
-        bridge,
-        ..
-    } = rt;
-    let vm_this = bridge.to_vm(heap, &effective_this);
-    let mut vm_args = Vec::with_capacity(args.len());
-    for a in args {
-        vm_args.push(bridge.to_vm(heap, a));
-    }
+    let (vm_this, vm_args) = {
+        let c = core.as_deref_mut()?;
+        let vt = ctx.vm_bridge.to_vm(&mut c.heap, &effective_this);
+        let mut va = Vec::with_capacity(args.len());
+        for a in args {
+            va.push(ctx.vm_bridge.to_vm(&mut c.heap, a));
+        }
+        (vt, va)
+    };
     ctx.vm_compiled_calls = ctx.vm_compiled_calls.saturating_add(1);
-    let mut host = JsCtxVmHost {
-        ctx: &mut *ctx,
-        bridge: &mut *bridge,
-    };
-    let exec_res = vm.execute_chunk(heap, pool, &mut host, chunk_id, vm_this, &vm_args);
+    let mut host = JsCtxVmHost { ctx: &mut *ctx };
+    let exec_res = vm::VmCore::execute_chunk_with_env(
+        core,
+        &mut host,
+        chunk_id,
+        host_env,
+        vm_this,
+        &vm_args,
+    );
     drop(host);
+    let c = core.as_deref_mut()?;
     let res = match exec_res {
-        Ok(v) => Ok(bridge.to_js(heap, v, ctx)),
-        Err(e) => Err(bridge.vm_err_to_jserr(heap, e, ctx)),
+        Ok(v) => Ok(ctx
+            .vm_bridge
+            .to_js(c, v, &ctx.protos, &mut ctx.native_func_own)),
+        Err(e) => Err(ctx
+            .vm_bridge
+            .vm_err_to_jserr(c, e, &ctx.protos, &mut ctx.native_func_own)),
     };
+    if c.vm.is_idle() && ctx.vm_bridge.should_sweep() {
+        ctx.vm_bridge
+            .sweep_dead_bridges(c, &mut ctx.native_func_own, 2);
+    }
     Some(res)
 }
 
@@ -3542,40 +5277,50 @@ fn run_vm_closure(
     this_val: JsVal,
     args: Vec<JsVal>,
 ) -> Result<JsVal, JsErr> {
-    let Some(rt) = ctx.vm_runtime.take() else {
-        return Err(JsErr::Internal(
-            "VM closure cannot execute re-entrantly while VM is active".into(),
-        ));
-    };
-    let mut guard = VmRuntimeGuard { ctx, rt: Some(rt) };
-    let rt = guard
-        .rt
-        .as_deref_mut()
-        .ok_or_else(|| JsErr::Internal("VM runtime unavailable".into()))?;
-    let ctx = &mut *guard.ctx;
-    let VmRuntime {
-        heap,
-        pool,
-        vm,
-        bridge,
-        ..
-    } = rt;
-    let vm_this = bridge.to_vm(heap, &this_val);
-    let mut vm_args = Vec::with_capacity(args.len());
-    for a in &args {
-        vm_args.push(bridge.to_vm(heap, a));
+    if ctx.vm_reentry_depth >= MAX_VM_REENTRY_DEPTH {
+        return Err(JsErr::Throw(make_error_obj_with_proto(
+            ctx.protos.error_proto.clone(),
+            "RangeError",
+            "Maximum call stack size exceeded",
+        )));
     }
+    let Some(mut guard) = VmCoreGuard::enter(ctx) else {
+        return Err(JsErr::Internal("VM core unavailable".into()));
+    };
+    let VmCoreGuard { ctx, core } = &mut guard;
+    let ctx = &mut **ctx;
+    let (vm_this, vm_args) = {
+        let c = core
+            .as_deref_mut()
+            .ok_or_else(|| JsErr::Internal("VM core unavailable".into()))?;
+        let vt = ctx.vm_bridge.to_vm(&mut c.heap, &this_val);
+        let mut va = Vec::with_capacity(args.len());
+        for a in &args {
+            va.push(ctx.vm_bridge.to_vm(&mut c.heap, a));
+        }
+        (vt, va)
+    };
     ctx.vm_compiled_calls = ctx.vm_compiled_calls.saturating_add(1);
-    let mut host = JsCtxVmHost {
-        ctx: &mut *ctx,
-        bridge: &mut *bridge,
-    };
-    let exec_res = vm.call_closure(heap, pool, &mut host, closure_ref, vm_this, &vm_args);
+    let mut host = JsCtxVmHost { ctx: &mut *ctx };
+    let exec_res =
+        vm::VmCore::call_closure_reentrant(core, &mut host, closure_ref, vm_this, &vm_args);
     drop(host);
-    match exec_res {
-        Ok(v) => Ok(bridge.to_js(heap, v, ctx)),
-        Err(e) => Err(bridge.vm_err_to_jserr(heap, e, ctx)),
+    let c = core
+        .as_deref_mut()
+        .ok_or_else(|| JsErr::Internal("VM core unavailable".into()))?;
+    let res = match exec_res {
+        Ok(v) => Ok(ctx
+            .vm_bridge
+            .to_js(c, v, &ctx.protos, &mut ctx.native_func_own)),
+        Err(e) => Err(ctx
+            .vm_bridge
+            .vm_err_to_jserr(c, e, &ctx.protos, &mut ctx.native_func_own)),
+    };
+    if c.vm.is_idle() && ctx.vm_bridge.should_sweep() {
+        ctx.vm_bridge
+            .sweep_dead_bridges(c, &mut ctx.native_func_own, 2);
     }
+    res
 }
 
 pub struct JsCtx {
@@ -3622,13 +5367,21 @@ pub struct JsCtx {
     next_abort_id: u64,
     pub pending_fetches: Vec<PendingFetch>,
     pending_fetch_promises: HashMap<u64, PromiseHandle>,
+    active_fetch_streams: HashMap<u64, Rc<RefCell<ActiveFetchStream>>>,
+    pub out_fetch_cancels: Vec<u64>,
     pending_xhr: HashMap<u64, Rc<RefCell<JsObject>>>,
     next_fetch_id: u64,
     pub out_ws_cmds: Vec<OutWsCmd>,
     ws_sockets: HashMap<u64, Rc<RefCell<JsObject>>>,
     next_ws_id: u64,
+    pub out_sse_cmds: Vec<OutSseCmd>,
+    sse_sources: HashMap<u64, Rc<RefCell<JsObject>>>,
+    next_sse_id: u64,
     pub media_states: Rc<RefCell<HashMap<NodeId, MediaStateSnapshot>>>,
     pub out_media_cmds: Vec<OutMediaCmd>,
+    node_src_objects: HashMap<NodeId, JsVal>,
+    mse_nodes: HashMap<NodeId, Rc<RefCell<JsObject>>>,
+    next_mse_id: u64,
     pub out_ext_msgs: Vec<OutExtMsg>,
     pub pending_mod_imports: Vec<(String, Option<String>, PromiseHandle)>,
     microtasks: VecDeque<Microtask>,
@@ -3641,6 +5394,8 @@ pub struct JsCtx {
     steps: usize,
     depth: usize,
     start_instant: Instant,
+    time_origin_ms: f64,
+    perf_timing: Option<Rc<RefCell<JsObject>>>,
     rng_state: u64,
     pub deadline: Option<Instant>,
     pub exec_budget_ms: u64,
@@ -3673,16 +5428,19 @@ pub struct JsCtx {
     console_counts: HashMap<String, u64>,
     active_event_paths: Vec<(usize, Vec<NodeId>, NodeId)>,
     audio_contexts: Vec<Rc<RefCell<WebAudioEngine>>>,
-    vm_runtime: Option<Box<VmRuntime>>,
+    vm_core: Option<Box<vm::VmCore>>,
+    vm_bridge: VmBridge,
+    vm_reentry_depth: u16,
     pub vm_compiled_calls: u64,
 }
 
 impl JsCtx {
     fn clear_cycles(&mut self) {
-        self.global.borrow_mut().vars.clear();
-        self.global.borrow_mut().consts.clear();
-        self.global.borrow_mut().lexical_vars.clear();
-        self.global.borrow_mut().with_obj = None;
+        {
+            let mut g = self.global.borrow_mut();
+            g.vars.clear();
+            g.clear_rare();
+        }
         self.current_module_url = None;
         self.active_event_paths.clear();
         self.active_classes.clear();
@@ -3695,6 +5453,7 @@ impl JsCtx {
         self.ext_listeners.clear();
         self.ext_ports.clear();
         self.win_obj = None;
+        self.perf_timing = None;
         self.parent_proxy = None;
         self.wr_callbacks.clear();
         self.wr_event_cbs.clear();
@@ -3708,11 +5467,17 @@ impl JsCtx {
         self.abort_states.clear();
         self.pending_fetches.clear();
         self.pending_fetch_promises.clear();
+        self.active_fetch_streams.clear();
+        self.out_fetch_cancels.clear();
         self.pending_xhr.clear();
         self.pending_mod_imports.clear();
         self.timers.clear();
         self.microtasks.clear();
         self.ws_sockets.clear();
+        self.out_sse_cmds.clear();
+        self.sse_sources.clear();
+        self.node_src_objects.clear();
+        self.mse_nodes.clear();
         self.custom_elements.clear();
         self.custom_elem_waiters.clear();
         self.upgraded_custom_elems.clear();
@@ -3728,7 +5493,8 @@ impl JsCtx {
         self.history_stack.clear();
         self.eval_fn = None;
         self.csp = None;
-        self.vm_runtime = None;
+        self.vm_core = None;
+        self.vm_bridge.clear();
     }
     fn new_promise(&self) -> PromiseHandle {
         PromiseHandle(Rc::new(RefCell::new(PromiseInner { state: PromiseState::Pending(Vec::new()), handled: false })))
@@ -3972,13 +5738,21 @@ impl JsEngine {
             next_abort_id: 1,
             pending_fetches: Vec::new(),
             pending_fetch_promises: HashMap::new(),
+            active_fetch_streams: HashMap::new(),
+            out_fetch_cancels: Vec::new(),
             pending_xhr: HashMap::new(),
             next_fetch_id: 1,
             out_ws_cmds: Vec::new(),
             ws_sockets: HashMap::new(),
             next_ws_id: 1,
+            out_sse_cmds: Vec::new(),
+            sse_sources: HashMap::new(),
+            next_sse_id: 1,
             media_states: Rc::new(RefCell::new(HashMap::new())),
             out_media_cmds: Vec::new(),
+            node_src_objects: HashMap::new(),
+            mse_nodes: HashMap::new(),
+            next_mse_id: 1,
             out_ext_msgs: Vec::new(),
             pending_mod_imports: Vec::new(),
             microtasks: VecDeque::new(),
@@ -3991,6 +5765,11 @@ impl JsEngine {
             steps: 0,
             depth: 0,
             start_instant: Instant::now(),
+            time_origin_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0),
+            perf_timing: None,
             rng_state: seed_prng(),
             deadline: None,
             exec_budget_ms: 2500,
@@ -4023,7 +5802,9 @@ impl JsEngine {
             console_counts: HashMap::new(),
             active_event_paths: Vec::new(),
             audio_contexts: Vec::new(),
-            vm_runtime: Some(Box::new(VmRuntime::new())),
+            vm_core: Some(Box::new(vm::VmCore::new())),
+            vm_bridge: VmBridge::new(),
+            vm_reentry_depth: 0,
             vm_compiled_calls: 0,
         };
         install_builtins(&global, &mut ctx);
@@ -4066,6 +5847,83 @@ impl JsEngine {
     pub fn resolve_blob_url(&self, url: &str) -> Option<(Vec<u8>, String)> { resolve_blob_url_from_ctx(&self.ctx, url) }
     pub fn set_media_states(&mut self, m: Rc<RefCell<HashMap<NodeId, MediaStateSnapshot>>>) { self.ctx.media_states = m; }
     pub fn set_exec_budget_ms(&mut self, ms: u64) { self.ctx.exec_budget_ms = ms; }
+    pub fn take_fetch_cancels(&mut self) -> Vec<u64> { std::mem::take(&mut self.ctx.out_fetch_cancels) }
+    pub fn take_sse_cmds(&mut self) -> Vec<OutSseCmd> { std::mem::take(&mut self.ctx.out_sse_cmds) }
+
+    pub fn trim_memory(&mut self) {
+        let c = &mut self.ctx;
+        if let Some(core) = c.vm_core.as_deref_mut() {
+            core.vm.clear_jit_cache();
+            if core.vm.is_idle() {
+                c.vm_bridge
+                    .sweep_dead_bridges(core, &mut c.native_func_own, 4);
+                c.vm_bridge.shrink_tables();
+            }
+        }
+        c.logs.clear();
+        c.logs.shrink_to_fit();
+        c.perf_entries.clear();
+        c.perf_entries.shrink_to_fit();
+        if c.out_actions.is_empty() {
+            c.out_actions.shrink_to_fit();
+        }
+        if c.out_ws_cmds.is_empty() {
+            c.out_ws_cmds.shrink_to_fit();
+        }
+        if c.out_media_cmds.is_empty() {
+            c.out_media_cmds.shrink_to_fit();
+        }
+        if c.out_ext_msgs.is_empty() {
+            c.out_ext_msgs.shrink_to_fit();
+        }
+        if c.out_fetch_cancels.is_empty() {
+            c.out_fetch_cancels.shrink_to_fit();
+        }
+        if c.out_sse_cmds.is_empty() {
+            c.out_sse_cmds.shrink_to_fit();
+        }
+        if c.active_fetch_streams.is_empty() {
+            c.active_fetch_streams.shrink_to_fit();
+        }
+        if c.sse_sources.is_empty() {
+            c.sse_sources.shrink_to_fit();
+        }
+        if c.host_cmds.is_empty() {
+            c.host_cmds.shrink_to_fit();
+        }
+        if c.pending_fetches.is_empty() {
+            c.pending_fetches.shrink_to_fit();
+        }
+        if c.pending_mod_imports.is_empty() {
+            c.pending_mod_imports.shrink_to_fit();
+        }
+        if c.microtasks.is_empty() {
+            c.microtasks.shrink_to_fit();
+        }
+        if c.unhandled_rejections.is_empty() {
+            c.unhandled_rejections.shrink_to_fit();
+        }
+        if c.active_event_paths.is_empty() {
+            c.active_event_paths.shrink_to_fit();
+        }
+        if c.upgrading_nodes.is_empty() {
+            c.upgrading_nodes.shrink_to_fit();
+        }
+        if c.pending_host_rpcs.is_empty() {
+            c.pending_host_rpcs.shrink_to_fit();
+        }
+        if c.pending_mv2_exec_rpcs.is_empty() {
+            c.pending_mv2_exec_rpcs.shrink_to_fit();
+        }
+        if c.pending_fetch_promises.is_empty() {
+            c.pending_fetch_promises.shrink_to_fit();
+        }
+        if c.pending_xhr.is_empty() {
+            c.pending_xhr.shrink_to_fit();
+        }
+        c.native_func_own.retain(|_, (w, _)| w.strong_count() > 0);
+        c.native_func_own.shrink_to_fit();
+    }
 
     pub fn eval(&mut self, source: &str) -> Result<JsVal, String> {
         self.ctx.steps = 0;
@@ -4141,8 +5999,8 @@ impl JsEngine {
                 })));
                 let mut ng = ns.borrow_mut();
                 ng.props.remove(&exported);
-                ng.non_enum.remove(&exported);
-                ng.getters.insert(exported, getter);
+                ng.unmark_non_enum(&exported);
+                ng.set_getter(exported, getter);
             };
             let is_self_spec = |spec: &str, resolved: &str| -> bool {
                 resolved == url
@@ -4186,42 +6044,44 @@ impl JsEngine {
                             let (prop_entries, getter_entries): (Vec<(String, JsVal)>, Vec<(String, Rc<JsFunc>)>) = {
                                 let og = o.borrow();
                                 let ps = og.props.iter()
-                                    .filter(|(k, _)| k.as_str() != "default" && !k.starts_with("__madify_") && !og.non_enum.contains(*k))
+                                    .filter(|(k, _)| k.as_str() != "default" && !k.starts_with("__madify_") && !og.is_non_enum(k.as_str()))
                                     .map(|(k, v)| (k.clone(), v.clone()))
                                     .collect();
-                                let gs = og.getters.iter()
-                                    .filter(|(k, _)| k.as_str() != "default" && !k.starts_with("__madify_") && !og.non_enum.contains(*k))
-                                    .map(|(k, g)| (k.clone(), g.clone()))
-                                    .collect();
+                                let gs = og.rare().map(|r| {
+                                    r.getters.iter()
+                                        .filter(|(k, _)| k.as_str() != "default" && !k.starts_with("__madify_") && !r.non_enum.contains(*k))
+                                        .map(|(k, g)| (k.clone(), g.clone()))
+                                        .collect()
+                                }).unwrap_or_default();
                                 (ps, gs)
                             };
                             let mut ng = ns.borrow_mut();
                             for (k, v) in prop_entries {
-                                ng.getters.remove(&k);
-                                ng.non_enum.remove(&k);
+                                ng.remove_getter(&k);
+                                ng.unmark_non_enum(&k);
                                 ng.props.insert(k, v);
                             }
                             for (k, g) in getter_entries {
                                 ng.props.remove(&k);
-                                ng.non_enum.remove(&k);
-                                ng.getters.insert(k, g);
+                                ng.unmark_non_enum(&k);
+                                ng.set_getter(k, g);
                             }
                         }
                     } else {
                         for (src_n, dst_n) in names {
                             if let JsVal::Obj(ref o) = dep_ns {
-                                if let Some(g) = o.borrow().getters.get(src_n).cloned() {
+                                if let Some(g) = o.borrow().get_getter(src_n).cloned() {
                                     let mut ng = ns.borrow_mut();
                                     ng.props.remove(dst_n);
-                                    ng.non_enum.remove(dst_n);
-                                    ng.getters.insert(dst_n.clone(), g);
+                                    ng.unmark_non_enum(dst_n);
+                                    ng.set_getter(dst_n.clone(), g);
                                     continue;
                                 }
                             }
                             let v = get_prop(&mut self.ctx, &dep_ns, src_n).unwrap_or(JsVal::Undef);
                             let mut ng = ns.borrow_mut();
-                            ng.getters.remove(dst_n);
-                            ng.non_enum.remove(dst_n);
+                            ng.remove_getter(dst_n);
+                            ng.unmark_non_enum(dst_n);
                             ng.props.insert(dst_n.clone(), v);
                         }
                     }
@@ -4348,6 +6208,351 @@ impl JsEngine {
             Err(err) => {
                 let e = make_error_obj_with_proto(self.ctx.protos.error_proto.clone(), "TypeError", &format!("Failed to fetch (code {})", err.code));
                 self.ctx.reject_promise(&p, e);
+            }
+        }
+        self.drain_microtasks();
+        self.flush_mutations();
+        self.ctx.deadline = prev_dl;
+    }
+
+    pub fn on_fetch_head(&mut self, fetch_id: u64, head: HttpResponseHead) {
+        let Some(p) = self.ctx.pending_fetch_promises.remove(&fetch_id) else { return };
+        self.ctx.steps = 0;
+        self.ctx.depth = 0;
+        let prev_dl = self.ctx.deadline;
+        if prev_dl.is_none() {
+            self.ctx.deadline = Some(Instant::now() + Duration::from_millis(self.ctx.exec_budget_ms.max(10)));
+        }
+        let stream_rc = Rc::new(RefCell::new(ActiveFetchStream {
+            fetch_id,
+            head,
+            chunks: Vec::new(),
+            ended: false,
+            errored: None,
+            cancelled: false,
+            consumers: Vec::new(),
+            waiters: Vec::new(),
+        }));
+        self.ctx.active_fetch_streams.insert(fetch_id, stream_rc.clone());
+        let resp_val = make_streaming_response_obj(stream_rc, &self.ctx.protos);
+        self.ctx.resolve_promise(&p, resp_val);
+        self.drain_microtasks();
+        self.flush_mutations();
+        self.ctx.deadline = prev_dl;
+    }
+
+    pub fn on_fetch_chunk(&mut self, fetch_id: u64, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let Some(stream_rc) = self.ctx.active_fetch_streams.get(&fetch_id).cloned() else { return };
+        let consumers: Vec<Rc<RefCell<ReadableStreamState>>> = {
+            let mut fs = stream_rc.borrow_mut();
+            if fs.ended || fs.cancelled || fs.errored.is_some() {
+                return;
+            }
+            fs.chunks.push(bytes.clone());
+            fs.consumers.clone()
+        };
+        if consumers.is_empty() {
+            return;
+        }
+        self.ctx.steps = 0;
+        self.ctx.depth = 0;
+        let prev_dl = self.ctx.deadline;
+        if prev_dl.is_none() {
+            self.ctx.deadline = Some(Instant::now() + Duration::from_millis(self.ctx.exec_budget_ms.max(10)));
+        }
+        for st in consumers {
+            let chunk_val = make_uint8_chunk(&self.ctx, bytes.clone());
+            let next_read = {
+                let mut sg = st.borrow_mut();
+                if !matches!(sg.status, StreamStatus::Open) {
+                    None
+                } else if let Some(p) = sg.pending_reads.pop_front() {
+                    Some(p)
+                } else {
+                    sg.queue.push_back(chunk_val.clone());
+                    None
+                }
+            };
+            if let Some(p) = next_read {
+                let res = make_gen_result(&self.ctx, chunk_val, false);
+                self.ctx.resolve_promise(&p, res);
+            }
+        }
+        self.drain_microtasks();
+        self.flush_mutations();
+        self.ctx.deadline = prev_dl;
+    }
+
+    pub fn on_fetch_end(&mut self, fetch_id: u64) {
+        let Some(stream_rc) = self.ctx.active_fetch_streams.remove(&fetch_id) else { return };
+        let (consumers, waiters, all_bytes) = {
+            let mut fs = stream_rc.borrow_mut();
+            if fs.ended || fs.errored.is_some() {
+                return;
+            }
+            fs.ended = true;
+            let waiters = std::mem::take(&mut fs.waiters);
+            let consumers = std::mem::take(&mut fs.consumers);
+            let bytes = if !waiters.is_empty() {
+                let total: usize = fs.chunks.iter().map(Vec::len).sum();
+                let mut out = Vec::with_capacity(total);
+                for ch in &fs.chunks {
+                    out.extend_from_slice(ch);
+                }
+                out
+            } else {
+                Vec::new()
+            };
+            (consumers, waiters, bytes)
+        };
+        self.ctx.steps = 0;
+        self.ctx.depth = 0;
+        let prev_dl = self.ctx.deadline;
+        if prev_dl.is_none() {
+            self.ctx.deadline = Some(Instant::now() + Duration::from_millis(self.ctx.exec_budget_ms.max(10)));
+        }
+        for st in consumers {
+            readable_close(&mut self.ctx, &st);
+        }
+        for waiter in waiters {
+            deliver_fetch_body_bytes(&mut self.ctx, &waiter.promise, waiter.kind, all_bytes.clone());
+        }
+        self.drain_microtasks();
+        self.flush_mutations();
+        self.ctx.deadline = prev_dl;
+    }
+
+    pub fn on_fetch_error(&mut self, fetch_id: u64, err: NetErr) {
+        if let Some(xhr) = self.ctx.pending_xhr.remove(&fetch_id) {
+            self.ctx.steps = 0;
+            self.ctx.depth = 0;
+            let prev_dl = self.ctx.deadline;
+            if prev_dl.is_none() {
+                self.ctx.deadline = Some(Instant::now() + Duration::from_millis(self.ctx.exec_budget_ms.max(10)));
+            }
+            apply_xhr_response(&mut self.ctx, &xhr, Err(err));
+            self.drain_microtasks();
+            self.flush_mutations();
+            self.ctx.deadline = prev_dl;
+            return;
+        }
+        let msg = format!("Failed to fetch (code {})", err.code);
+        if let Some(p) = self.ctx.pending_fetch_promises.remove(&fetch_id) {
+            self.ctx.steps = 0;
+            self.ctx.depth = 0;
+            let prev_dl = self.ctx.deadline;
+            if prev_dl.is_none() {
+                self.ctx.deadline = Some(Instant::now() + Duration::from_millis(self.ctx.exec_budget_ms.max(10)));
+            }
+            let e = make_error_obj_with_proto(self.ctx.protos.error_proto.clone(), "TypeError", &msg);
+            self.ctx.reject_promise(&p, e);
+            self.drain_microtasks();
+            self.flush_mutations();
+            self.ctx.deadline = prev_dl;
+            return;
+        }
+        let Some(stream_rc) = self.ctx.active_fetch_streams.remove(&fetch_id) else { return };
+        let (consumers, waiters) = {
+            let mut fs = stream_rc.borrow_mut();
+            if fs.ended || fs.errored.is_some() {
+                return;
+            }
+            fs.errored = Some(msg.clone());
+            (std::mem::take(&mut fs.consumers), std::mem::take(&mut fs.waiters))
+        };
+        self.ctx.steps = 0;
+        self.ctx.depth = 0;
+        let prev_dl = self.ctx.deadline;
+        if prev_dl.is_none() {
+            self.ctx.deadline = Some(Instant::now() + Duration::from_millis(self.ctx.exec_budget_ms.max(10)));
+        }
+        let err_val = make_error_obj_with_proto(self.ctx.protos.error_proto.clone(), "TypeError", &msg);
+        for st in consumers {
+            readable_error(&mut self.ctx, &st, err_val.clone());
+        }
+        for waiter in waiters {
+            self.ctx.reject_promise(&waiter.promise, err_val.clone());
+        }
+        self.drain_microtasks();
+        self.flush_mutations();
+        self.ctx.deadline = prev_dl;
+    }
+
+    pub fn on_sse_event(&mut self, sse_id: u64, ev: SseEvent) {
+        let Some(es) = self.ctx.sse_sources.get(&sse_id).cloned() else { return };
+        let prev_dl = self.ctx.deadline;
+        if prev_dl.is_none() {
+            self.ctx.deadline = Some(Instant::now() + Duration::from_millis(self.ctx.exec_budget_ms.max(10)));
+        }
+        self.ctx.steps = 0;
+        self.ctx.depth = 0;
+        let ts = self.ctx.start_instant.elapsed().as_secs_f64() * 1000.0;
+        match ev {
+            SseEvent::Open => {
+                es.borrow_mut().props.insert("readyState".into(), JsVal::Num(1.0));
+                let ev_obj = JsObject::with_proto(self.ctx.protos.event_proto.clone());
+                {
+                    let mut eg = ev_obj.borrow_mut();
+                    eg.props.insert("type".into(), JsVal::Str("open".into()));
+                    eg.props.insert("target".into(), JsVal::Obj(es.clone()));
+                    eg.props.insert("currentTarget".into(), JsVal::Obj(es.clone()));
+                    eg.props.insert("timeStamp".into(), JsVal::Num(ts));
+                }
+                fire_obj_event(&mut self.ctx, &es, "open", JsVal::Obj(ev_obj));
+            }
+            SseEvent::Message { event_type, data, last_event_id, origin } => {
+                let ev_name = if event_type.is_empty() { "message" } else { event_type.as_str() };
+                let ev_obj = JsObject::with_proto(self.ctx.protos.message_event_proto.clone());
+                {
+                    let mut eg = ev_obj.borrow_mut();
+                    eg.props.insert("type".into(), JsVal::Str(ev_name.to_string()));
+                    eg.props.insert("data".into(), JsVal::Str(data));
+                    eg.props.insert("lastEventId".into(), JsVal::Str(last_event_id));
+                    eg.props.insert("origin".into(), JsVal::Str(origin));
+                    eg.props.insert("source".into(), JsVal::Null);
+                    eg.props.insert("ports".into(), js_arr_empty());
+                    eg.props.insert("target".into(), JsVal::Obj(es.clone()));
+                    eg.props.insert("currentTarget".into(), JsVal::Obj(es.clone()));
+                    eg.props.insert("timeStamp".into(), JsVal::Num(ts));
+                }
+                fire_obj_event(&mut self.ctx, &es, ev_name, JsVal::Obj(ev_obj));
+            }
+            SseEvent::Reconnecting => {
+                es.borrow_mut().props.insert("readyState".into(), JsVal::Num(0.0));
+                let ev_obj = JsObject::with_proto(self.ctx.protos.event_proto.clone());
+                {
+                    let mut eg = ev_obj.borrow_mut();
+                    eg.props.insert("type".into(), JsVal::Str("error".into()));
+                    eg.props.insert("target".into(), JsVal::Obj(es.clone()));
+                    eg.props.insert("currentTarget".into(), JsVal::Obj(es.clone()));
+                    eg.props.insert("timeStamp".into(), JsVal::Num(ts));
+                }
+                fire_obj_event(&mut self.ctx, &es, "error", JsVal::Obj(ev_obj));
+            }
+            SseEvent::Closed => {
+                es.borrow_mut().props.insert("readyState".into(), JsVal::Num(2.0));
+                self.ctx.sse_sources.remove(&sse_id);
+                let ev_obj = JsObject::with_proto(self.ctx.protos.event_proto.clone());
+                {
+                    let mut eg = ev_obj.borrow_mut();
+                    eg.props.insert("type".into(), JsVal::Str("error".into()));
+                    eg.props.insert("target".into(), JsVal::Obj(es.clone()));
+                    eg.props.insert("currentTarget".into(), JsVal::Obj(es.clone()));
+                    eg.props.insert("timeStamp".into(), JsVal::Num(ts));
+                }
+                fire_obj_event(&mut self.ctx, &es, "error", JsVal::Obj(ev_obj));
+            }
+        }
+        self.drain_microtasks();
+        self.flush_mutations();
+        self.ctx.deadline = prev_dl;
+    }
+
+    pub fn resolve_media_source_blob_url(&mut self, url: &str, node: NodeId) -> Option<u64> {
+        let JsVal::Obj(ms_obj) = self.ctx.blob_urls.get(url).cloned()? else {
+            return None;
+        };
+        attach_media_source_to_node(&mut self.ctx, node, ms_obj)
+    }
+
+    pub fn on_mse_event(&mut self, node: NodeId, ev: MseEvent) {
+        let Some(ms_obj) = self.ctx.mse_nodes.get(&node).cloned() else { return };
+        let Some(ms_state) = ms_obj.borrow().rare().and_then(|r| r.media_source.clone()) else { return };
+        let prev_dl = self.ctx.deadline;
+        if prev_dl.is_none() {
+            self.ctx.deadline = Some(Instant::now() + Duration::from_millis(self.ctx.exec_budget_ms.max(10)));
+        }
+        self.ctx.steps = 0;
+        self.ctx.depth = 0;
+        let find_sb = |sb_id: u64| -> Option<(Rc<RefCell<SourceBufferState>>, Rc<RefCell<JsObject>>)> {
+            let ms = ms_state.borrow();
+            for sb in &ms.buffers {
+                let g = sb.borrow();
+                if g.sb_id == sb_id {
+                    if let Some(obj) = g.sb_obj.upgrade() {
+                        return Some((sb.clone(), obj));
+                    }
+                }
+            }
+            None
+        };
+        match ev {
+            MseEvent::SourceOpen => {
+                ms_state.borrow_mut().ready_state = MediaSourceReadyState::Open;
+                let ev_val = make_simple_event(&self.ctx, "sourceopen");
+                fire_obj_event(&mut self.ctx, &ms_obj, "sourceopen", ev_val);
+            }
+            MseEvent::SourceEnded => {
+                ms_state.borrow_mut().ready_state = MediaSourceReadyState::Ended;
+                let ev_val = make_simple_event(&self.ctx, "sourceended");
+                fire_obj_event(&mut self.ctx, &ms_obj, "sourceended", ev_val);
+            }
+            MseEvent::SourceClose => {
+                ms_state.borrow_mut().ready_state = MediaSourceReadyState::Closed;
+                let ev_val = make_simple_event(&self.ctx, "sourceclose");
+                fire_obj_event(&mut self.ctx, &ms_obj, "sourceclose", ev_val);
+            }
+            MseEvent::UpdateStart { sb_id } => {
+                if let Some((sb, sb_obj)) = find_sb(sb_id) {
+                    sb.borrow_mut().updating = true;
+                    let ev_val = make_simple_event(&self.ctx, "updatestart");
+                    fire_obj_event(&mut self.ctx, &sb_obj, "updatestart", ev_val);
+                }
+            }
+            MseEvent::Update { sb_id, buffered, duration } => {
+                if let Some((sb, sb_obj)) = find_sb(sb_id) {
+                    {
+                        let mut sg = sb.borrow_mut();
+                        sg.ranges = buffered.clone();
+                        sg.cursor_sec = buffered.last().map_or(0.0, |&(_, e)| e);
+                    }
+                    if duration.is_finite() && duration > 0.0 {
+                        ms_state.borrow_mut().duration = duration;
+                    }
+                    sync_mse_snapshot(&self.ctx, node, &ms_state, &buffered, duration);
+                    let ev_val = make_simple_event(&self.ctx, "update");
+                    fire_obj_event(&mut self.ctx, &sb_obj, "update", ev_val);
+                }
+            }
+            MseEvent::UpdateEnd { sb_id, buffered, duration } => {
+                if let Some((sb, sb_obj)) = find_sb(sb_id) {
+                    {
+                        let mut sg = sb.borrow_mut();
+                        sg.ranges = buffered.clone();
+                        sg.cursor_sec = buffered.last().map_or(0.0, |&(_, e)| e);
+                        sg.updating = false;
+                    }
+                    if duration.is_finite() && duration > 0.0 {
+                        ms_state.borrow_mut().duration = duration;
+                    }
+                    sync_mse_snapshot(&self.ctx, node, &ms_state, &buffered, duration);
+                    let ev_val = make_simple_event(&self.ctx, "updateend");
+                    fire_obj_event(&mut self.ctx, &sb_obj, "updateend", ev_val);
+                }
+            }
+            MseEvent::Abort { sb_id } => {
+                if let Some((sb, sb_obj)) = find_sb(sb_id) {
+                    sb.borrow_mut().updating = false;
+                    let ev_ab = make_simple_event(&self.ctx, "abort");
+                    fire_obj_event(&mut self.ctx, &sb_obj, "abort", ev_ab);
+                    let ev_end = make_simple_event(&self.ctx, "updateend");
+                    fire_obj_event(&mut self.ctx, &sb_obj, "updateend", ev_end);
+                }
+            }
+            MseEvent::Error { sb_id, hr } => {
+                if let Some((sb, sb_obj)) = find_sb(sb_id) {
+                    sb.borrow_mut().updating = false;
+                    let ev_err = make_simple_event(&self.ctx, "error");
+                    if let JsVal::Obj(ref eo) = ev_err {
+                        eo.borrow_mut().props.insert("code".into(), JsVal::Num(hr as f64));
+                    }
+                    fire_obj_event(&mut self.ctx, &sb_obj, "error", ev_err);
+                    let ev_end = make_simple_event(&self.ctx, "updateend");
+                    fire_obj_event(&mut self.ctx, &sb_obj, "updateend", ev_end);
+                }
             }
         }
         self.drain_microtasks();
@@ -4928,6 +7133,22 @@ impl JsEngine {
             return;
         }
         self.ctx.ready_state = state.to_string();
+        match state {
+            "loading" => update_perf_timing(&self.ctx, &["domLoading"]),
+            "interactive" => update_perf_timing(
+                &self.ctx,
+                &[
+                    "domInteractive",
+                    "domContentLoadedEventStart",
+                    "domContentLoadedEventEnd",
+                ],
+            ),
+            "complete" => update_perf_timing(
+                &self.ctx,
+                &["domComplete", "loadEventStart", "loadEventEnd"],
+            ),
+            _ => {}
+        }
         let Some(doc_root) = self.ctx.doc.as_ref().map(|d| d.borrow().root) else {
             return;
         };
@@ -4977,9 +7198,19 @@ impl JsEngine {
             ep.props.insert("defaultPrevented".into(), JsVal::Bool(false));
             ep.props.insert("eventPhase".into(), JsVal::Num(0.0));
         }
+        if ev_type == "DOMContentLoaded" {
+            update_perf_timing(&self.ctx, &["domContentLoadedEventStart"]);
+        } else if ev_type == "load" {
+            update_perf_timing(&self.ctx, &["loadEventStart"]);
+        }
         dispatch_node_event_obj(&mut self.ctx, target, &ev);
         self.drain_microtasks();
         self.flush_mutations();
+        if ev_type == "DOMContentLoaded" {
+            update_perf_timing(&self.ctx, &["domContentLoadedEventEnd"]);
+        } else if ev_type == "load" {
+            update_perf_timing(&self.ctx, &["loadEventEnd"]);
+        }
         self.ctx.deadline = prev_dl;
     }
 
@@ -6206,8 +8437,9 @@ fn resolve_blob_url_from_ctx(ctx: &JsCtx, url: &str) -> Option<(Vec<u8>, String)
         _ => return None,
     };
     let g = obj.borrow();
-    let buf = g.buffer.as_ref()?.borrow();
-    let bytes = match g.byte_view {
+    let r = g.rare()?;
+    let buf = r.buffer.as_ref()?.borrow();
+    let bytes = match r.byte_view {
         Some((off, len)) => {
             let s = off.min(buf.len());
             let e = off.saturating_add(len).min(buf.len());
@@ -6246,8 +8478,8 @@ fn is_response_unusable(resp_o: &Rc<RefCell<JsObject>>) -> bool {
     if g.props.get("bodyUsed").is_some_and(JsVal::is_truthy) {
         return true;
     }
-    if let Some(JsVal::Obj(so)) = &g.resp_body_stream {
-        if let Some(st) = &so.borrow().readable_stream {
+    if let Some(JsVal::Obj(so)) = g.rare().and_then(|r| r.resp_body_stream.as_ref()) {
+        if let Some(st) = so.borrow().rare().and_then(|r| r.readable_stream.as_ref()) {
             if st.borrow().locked {
                 return true;
             }
@@ -6263,10 +8495,10 @@ fn consume_response_body(ctx: &mut JsCtx, resp_o: &Rc<RefCell<JsObject>>) -> boo
     let existing_stream = {
         let mut g = resp_o.borrow_mut();
         g.props.insert("bodyUsed".into(), JsVal::Bool(true));
-        g.resp_body_stream.clone()
+        g.rare().and_then(|r| r.resp_body_stream.clone())
     };
     if let Some(JsVal::Obj(so)) = existing_stream {
-        if let Some(st) = so.borrow().readable_stream.clone() {
+        if let Some(st) = so.borrow().rare().and_then(|r| r.readable_stream.clone()) {
             let (reads, closed_p) = {
                 let mut sg = st.borrow_mut();
                 sg.status = StreamStatus::Closed;
@@ -6308,20 +8540,243 @@ fn make_response_obj(resp: HttpResponse, protos: &Intrinsics) -> JsVal {
         p.props.insert("headers".into(), headers_obj);
         p.props.insert("type".into(), JsVal::Str(resp_type.into()));
         p.props.insert("bodyUsed".into(), JsVal::Bool(false));
-        p.getters.insert("body".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+        p.set_getter("body".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
             let Some(resp_o) = o_weak.upgrade() else {
                 return Ok(JsVal::Null);
             };
-            if let Some(existing) = resp_o.borrow().resp_body_stream.clone() {
+            if let Some(existing) = resp_o.borrow().rare().and_then(|r| r.resp_body_stream.clone()) {
                 return Ok(existing);
             }
             let used = resp_o.borrow().props.get("bodyUsed").is_some_and(JsVal::is_truthy);
             let bytes = if used { Vec::new() } else { resp_for_body.body.clone() };
             let stream = make_readable_stream_from_bytes(c, bytes, Some(o_weak.clone()));
-            resp_o.borrow_mut().resp_body_stream = Some(stream.clone());
+            resp_o.borrow_mut().rare_mut().resp_body_stream = Some(stream.clone());
             Ok(stream)
         }))));
-        p.resp_data = Some(resp_rc);
+        p.rare_mut().resp_data = Some(resp_rc);
+    }
+    JsVal::Obj(o)
+}
+
+fn make_uint8_chunk(ctx: &JsCtx, bytes: Vec<u8>) -> JsVal {
+    let len = bytes.len();
+    let buf = Rc::new(RefCell::new(bytes));
+    let ab = make_array_buffer_obj(buf.clone(), ctx.protos.array_buffer_proto.clone());
+    make_typed_array_obj(TypedArrayKind::Uint8, buf, 0, len, ab, ctx.protos.uint8_array_proto.clone())
+}
+
+fn deliver_fetch_body_bytes(c: &mut JsCtx, pr: &PromiseHandle, kind: FetchBodyConsumer, bytes: Vec<u8>) {
+    match kind {
+        FetchBodyConsumer::Text => {
+            c.resolve_promise(pr, JsVal::Str(String::from_utf8_lossy(&bytes).into_owned()));
+        }
+        FetchBodyConsumer::Json => {
+            let txt = String::from_utf8_lossy(&bytes).into_owned();
+            let parse_res = (|| -> Result<JsVal, JsErr> {
+                let json_obj = c.global.borrow().get("JSON").unwrap_or(JsVal::Undef);
+                let parse_fn = get_prop(c, &json_obj, "parse")?;
+                if matches!(parse_fn, JsVal::Func(_) | JsVal::Class(_)) {
+                    return call_val(c, &parse_fn, json_obj, vec![JsVal::Str(txt)]);
+                }
+                serde_json::from_str::<Value>(&txt)
+                    .map(|v| JsVal::from_json_with_protos(&v, &c.protos))
+                    .map_err(|e| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "SyntaxError", &e.to_string())))
+            })();
+            match parse_res {
+                Ok(v) => c.resolve_promise(pr, v),
+                Err(e) => {
+                    let err = e.to_js_with_proto(&c.protos.error_proto);
+                    c.reject_promise(pr, err);
+                }
+            }
+        }
+        FetchBodyConsumer::ArrayBuffer => {
+            let ab = make_array_buffer_obj(Rc::new(RefCell::new(bytes)), c.protos.array_buffer_proto.clone());
+            c.resolve_promise(pr, ab);
+        }
+        FetchBodyConsumer::Blob(ct) => {
+            let blob = make_blob_obj(bytes, ct, c.protos.blob_proto.clone());
+            c.resolve_promise(pr, blob);
+        }
+        FetchBodyConsumer::Bytes => {
+            let u8a = make_uint8_chunk(c, bytes);
+            c.resolve_promise(pr, u8a);
+        }
+        FetchBodyConsumer::CachePut { origin, cache_name, req_url, status, status_text, headers_json } => {
+            let entry = CacheStorageEntry {
+                origin,
+                cache_name,
+                req_url,
+                status,
+                status_text,
+                headers_json,
+                body: bytes,
+            };
+            match c.cache_storage.put(&entry) {
+                Ok(()) => c.resolve_promise(pr, JsVal::Undef),
+                Err(e) => c.reject_promise(pr, make_error_obj_with_proto(c.protos.error_proto.clone(), "Error", &e)),
+            }
+        }
+    }
+}
+
+fn consume_response_body_async(
+    c: &mut JsCtx,
+    this: JsVal,
+    mk_kind: fn(String) -> FetchBodyConsumer,
+) -> Result<JsVal, JsErr> {
+    let pr = c.new_promise();
+    let JsVal::Obj(o) = this else {
+        deliver_fetch_body_bytes(c, &pr, mk_kind(String::new()), Vec::new());
+        return Ok(JsVal::Promise(pr));
+    };
+    if !consume_response_body(c, &o) {
+        c.reject_promise(&pr, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Body is unusable"));
+        return Ok(JsVal::Promise(pr));
+    }
+    let fs_opt = o.borrow().rare().and_then(|r| r.fetch_stream.clone());
+    if let Some(fs_rc) = fs_opt {
+        let outcome = {
+            let mut fs = fs_rc.borrow_mut();
+            let ct = fs.head.content_type.clone();
+            if let Some(ref msg) = fs.errored {
+                Some(Err(msg.clone()))
+            } else if fs.cancelled {
+                Some(Err("Body stream was cancelled".to_string()))
+            } else if fs.ended {
+                let total: usize = fs.chunks.iter().map(Vec::len).sum();
+                let mut out = Vec::with_capacity(total);
+                for ch in &fs.chunks {
+                    out.extend_from_slice(ch);
+                }
+                Some(Ok((out, ct)))
+            } else {
+                fs.waiters.push(FetchBodyWaiter {
+                    promise: pr.clone(),
+                    kind: mk_kind(ct),
+                });
+                None
+            }
+        };
+        if let Some(res) = outcome {
+            match res {
+                Ok((bytes, ct)) => deliver_fetch_body_bytes(c, &pr, mk_kind(ct), bytes),
+                Err(msg) => {
+                    let e = make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", &msg);
+                    c.reject_promise(&pr, e);
+                }
+            }
+        }
+        return Ok(JsVal::Promise(pr));
+    }
+    let (bytes, ct) = o
+        .borrow()
+        .rare()
+        .and_then(|r| r.resp_data.as_ref())
+        .map(|r| (r.body.clone(), r.content_type.clone()))
+        .unwrap_or_default();
+    deliver_fetch_body_bytes(c, &pr, mk_kind(ct), bytes);
+    Ok(JsVal::Promise(pr))
+}
+
+fn make_readable_stream_for_fetch(
+    ctx: &JsCtx,
+    stream_rc: Rc<RefCell<ActiveFetchStream>>,
+    owner_resp: Weak<RefCell<JsObject>>,
+) -> JsVal {
+    let (status, pre_chunks) = {
+        let fs = stream_rc.borrow();
+        let st = if let Some(ref msg) = fs.errored {
+            StreamStatus::Errored(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "TypeError", msg))
+        } else if fs.ended || fs.cancelled {
+            StreamStatus::Closed
+        } else {
+            StreamStatus::Open
+        };
+        (st, fs.chunks.clone())
+    };
+    let mut queue = VecDeque::with_capacity(pre_chunks.len());
+    for ch in pre_chunks {
+        if !ch.is_empty() {
+            queue.push_back(make_uint8_chunk(ctx, ch));
+        }
+    }
+    let state = Rc::new(RefCell::new(ReadableStreamState {
+        status,
+        queue,
+        pending_reads: VecDeque::new(),
+        locked: false,
+        reader_closed: None,
+        source_this: JsVal::Undef,
+        pull_fn: None,
+        cancel_fn: None,
+        pulling: false,
+        pull_again: false,
+        high_water_mark: 1.0,
+        owner_resp: Some(owner_resp),
+    }));
+    let st_weak = Rc::downgrade(&state);
+    let fs_cancel = stream_rc.clone();
+    state.borrow_mut().cancel_fn = Some(nf(move |c, _, _| {
+        let cancel_fid = {
+            let mut fs = fs_cancel.borrow_mut();
+            if let Some(st_rc) = st_weak.upgrade() {
+                fs.consumers.retain(|x| !Rc::ptr_eq(x, &st_rc));
+            }
+            if !fs.ended && !fs.cancelled && fs.consumers.is_empty() && fs.waiters.is_empty() {
+                fs.cancelled = true;
+                Some(fs.fetch_id)
+            } else {
+                None
+            }
+        };
+        if let Some(fid) = cancel_fid {
+            c.active_fetch_streams.remove(&fid);
+            c.out_fetch_cancels.push(fid);
+        }
+        Ok(JsVal::Undef)
+    }));
+    {
+        let mut fs = stream_rc.borrow_mut();
+        if !fs.ended && !fs.cancelled && fs.errored.is_none() {
+            fs.consumers.push(state.clone());
+        }
+    }
+    let obj = JsObject::with_proto(ctx.protos.readable_stream_proto.clone());
+    obj.borrow_mut().rare_mut().readable_stream = Some(state);
+    JsVal::Obj(obj)
+}
+
+fn make_streaming_response_obj(stream_rc: Rc<RefCell<ActiveFetchStream>>, protos: &Intrinsics) -> JsVal {
+    let head = stream_rc.borrow().head.clone();
+    let ok = !head.is_opaque && (200..300).contains(&head.status);
+    let resp_type = if head.is_opaque { "opaque" } else { "basic" };
+    let headers_obj = make_headers_obj(head.headers.clone());
+    let o = JsObject::with_proto(protos.response_proto.clone());
+    let o_weak = Rc::downgrade(&o);
+    let fs_body = stream_rc.clone();
+    {
+        let mut p = o.borrow_mut();
+        p.props.insert("ok".into(), JsVal::Bool(ok));
+        p.props.insert("status".into(), JsVal::Num(head.status as f64));
+        p.props.insert("statusText".into(), JsVal::Str(head.status_text));
+        p.props.insert("url".into(), JsVal::Str(head.final_url));
+        p.props.insert("redirected".into(), JsVal::Bool(head.redirected));
+        p.props.insert("headers".into(), headers_obj);
+        p.props.insert("type".into(), JsVal::Str(resp_type.into()));
+        p.props.insert("bodyUsed".into(), JsVal::Bool(false));
+        p.set_getter("body".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+            let Some(resp_o) = o_weak.upgrade() else {
+                return Ok(JsVal::Null);
+            };
+            if let Some(existing) = resp_o.borrow().rare().and_then(|r| r.resp_body_stream.clone()) {
+                return Ok(existing);
+            }
+            let stream = make_readable_stream_for_fetch(c, fs_body.clone(), o_weak.clone());
+            resp_o.borrow_mut().rare_mut().resp_body_stream = Some(stream.clone());
+            Ok(stream)
+        }))));
+        p.rare_mut().fetch_stream = Some(stream_rc);
     }
     JsVal::Obj(o)
 }
@@ -6329,7 +8784,7 @@ fn make_response_obj(resp: HttpResponse, protos: &Intrinsics) -> JsVal {
 fn make_headers_obj(initial: Vec<(String, String)>) -> JsVal {
     let map = Rc::new(RefCell::new(initial.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect::<Vec<(String, String)>>()));
     let o = make_obj();
-    o.borrow_mut().headers_store = Some(map.clone());
+    o.borrow_mut().rare_mut().headers_store = Some(map.clone());
     let m1 = map.clone();
     o.borrow_mut().props.insert("get".into(), nf(move |_, _, a| {
         let k = a.first().map(JsVal::to_str_val).unwrap_or_default().to_ascii_lowercase();
@@ -6397,10 +8852,10 @@ fn make_native_class(
         private_setters: HashMap::new(),
         private_static_methods: HashMap::new(),
     });
-    if cls.prototype.borrow().ctor_weak.is_none() {
-        cls.prototype.borrow_mut().ctor_weak = Some(Rc::downgrade(&cls));
+    if cls.prototype.borrow().rare().is_none_or(|r| r.ctor_weak.is_none()) {
+        cls.prototype.borrow_mut().rare_mut().ctor_weak = Some(Rc::downgrade(&cls));
     }
-    cls.statics.borrow_mut().owner_cls = Some(Rc::downgrade(&cls));
+    cls.statics.borrow_mut().rare_mut().owner_cls = Some(Rc::downgrade(&cls));
     cls
 }
 
@@ -6480,7 +8935,7 @@ fn make_origin_storage_obj(proto: Rc<RefCell<JsObject>>, is_local: bool) -> JsVa
             let store = if is_local { &c.local_storage } else { &c.session_storage };
             Ok(store.key(&origin, idx as usize).map(JsVal::Str).unwrap_or(JsVal::Null))
         }));
-        op.getters.insert("length".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+        op.set_getter("length".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
             let origin = ParsedUrl::parse(&c.page_url).map(|u| u.origin()).unwrap_or_default();
             let store = if is_local { &c.local_storage } else { &c.session_storage };
             Ok(JsVal::Num(store.len(&origin) as f64))
@@ -6489,26 +8944,491 @@ fn make_origin_storage_obj(proto: Rc<RefCell<JsObject>>, is_local: bool) -> JsVa
     JsVal::Obj(o)
 }
 
-const IDB_SCHEMA_DB_NAME: &str = "__madify_idb_schema__";
+const IDB_DATE_SENTINEL: &str = "__madify_idb_date";
+const IDB_BIN_SENTINEL: &str = "__madify_idb_bin";
+
+#[derive(Clone, Debug)]
+struct IdbKeyRangeData {
+    lower: Option<Value>,
+    upper: Option<Value>,
+    lower_open: bool,
+    upper_open: bool,
+}
+
+impl IdbKeyRangeData {
+    fn includes(&self, key: &Value) -> bool {
+        if let Some(ref lo) = self.lower {
+            let ord = idb_cmp_json_key(key, lo);
+            if self.lower_open {
+                if ord != std::cmp::Ordering::Greater {
+                    return false;
+                }
+            } else if ord == std::cmp::Ordering::Less {
+                return false;
+            }
+        }
+        if let Some(ref hi) = self.upper {
+            let ord = idb_cmp_json_key(key, hi);
+            if self.upper_open {
+                if ord != std::cmp::Ordering::Less {
+                    return false;
+                }
+            } else if ord == std::cmp::Ordering::Greater {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn exact_single_key(&self) -> Option<&Value> {
+        if self.lower_open || self.upper_open {
+            return None;
+        }
+        match (&self.lower, &self.upper) {
+            (Some(lo), Some(hi)) if idb_cmp_json_key(lo, hi) == std::cmp::Ordering::Equal => Some(lo),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum IdbKeyPath {
+    Single(String),
+    Compound(Vec<String>),
+}
+
+impl IdbKeyPath {
+    fn to_json_string(&self) -> String {
+        match self {
+            Self::Single(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()),
+            Self::Compound(v) => serde_json::to_string(v).unwrap_or_else(|_| "[]".into()),
+        }
+    }
+
+    fn from_stored(raw: &str) -> Option<Self> {
+        if let Ok(v) = serde_json::from_str::<Value>(raw) {
+            return match v {
+                Value::String(s) => Some(Self::Single(s)),
+                Value::Array(arr) => {
+                    let parts: Vec<String> = arr
+                        .into_iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect();
+                    if parts.is_empty() { None } else { Some(Self::Compound(parts)) }
+                }
+                Value::Null => None,
+                _ => None,
+            };
+        }
+        if raw.is_empty() {
+            None
+        } else {
+            Some(Self::Single(raw.to_string()))
+        }
+    }
+
+    fn to_js(&self) -> JsVal {
+        match self {
+            Self::Single(s) => JsVal::Str(s.clone()),
+            Self::Compound(v) => js_arr(v.iter().cloned().map(JsVal::Str).collect()),
+        }
+    }
+
+    fn is_valid_segment(seg: &str) -> bool {
+        let mut chars = seg.chars();
+        let Some(first) = chars.next() else { return false };
+        if !(first == '_' || first == '$' || first.is_alphabetic()) {
+            return false;
+        }
+        chars.all(|ch| ch == '_' || ch == '$' || ch.is_alphanumeric())
+    }
+
+    fn is_valid_path_str(path: &str) -> bool {
+        if path.is_empty() {
+            return true;
+        }
+        path.split('.').all(Self::is_valid_segment)
+    }
+
+    fn parse_js(v: &JsVal) -> Result<Option<Self>, (&'static str, String)> {
+        match v {
+            JsVal::Undef | JsVal::Null => Ok(None),
+            JsVal::Arr(arr) => {
+                let elems: Vec<String> = arr.borrow().elems.iter().map(JsVal::to_str_val).collect();
+                if elems.is_empty() || !elems.iter().all(|s| Self::is_valid_path_str(s)) {
+                    return Err(("SyntaxError", "Invalid compound keyPath".into()));
+                }
+                Ok(Some(Self::Compound(elems)))
+            }
+            other => {
+                let s = other.to_str_val();
+                if !Self::is_valid_path_str(&s) {
+                    return Err(("SyntaxError", format!("Invalid keyPath: {s}")));
+                }
+                Ok(Some(Self::Single(s)))
+            }
+        }
+    }
+}
 
 fn current_storage_origin(ctx: &JsCtx) -> String {
     ParsedUrl::parse(&ctx.page_url).map(|u| u.origin()).unwrap_or_default()
 }
 
-fn idb_extract_key_path(val: &Value, path: &str) -> Option<Value> {
-    let mut cur = val;
-    for seg in path.split('.') {
-        let Value::Object(map) = cur else { return None };
-        cur = map.get(seg)?;
+fn idb_num_to_json_val(n: f64) -> Option<Value> {
+    if !n.is_finite() {
+        return None;
     }
-    if cur.is_null() { None } else { Some(cur.clone()) }
+    let norm = if n == 0.0 { 0.0 } else { n };
+    if norm.fract() == 0.0 && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&norm) {
+        if norm >= 0.0 {
+            Some(Value::Number((norm as u64).into()))
+        } else {
+            Some(Value::Number((norm as i64).into()))
+        }
+    } else {
+        serde_json::Number::from_f64(norm).map(Value::Number)
+    }
+}
+
+fn idb_json_as_date(v: &Value) -> Option<f64> {
+    let Value::Object(map) = v else { return None };
+    if map.len() != 1 {
+        return None;
+    }
+    let ms = map.get(IDB_DATE_SENTINEL)?.as_f64()?;
+    ms.is_finite().then_some(if ms == 0.0 { 0.0 } else { ms })
+}
+
+fn idb_json_as_binary(v: &Value) -> Option<Vec<u8>> {
+    let Value::Object(map) = v else { return None };
+    if map.len() != 1 {
+        return None;
+    }
+    let b64 = map.get(IDB_BIN_SENTINEL)?.as_str()?;
+    b64_decode(b64)
+}
+
+fn idb_is_valid_json_key(v: &Value) -> bool {
+    match v {
+        Value::Number(n) => n.as_f64().is_some_and(f64::is_finite),
+        Value::String(_) => true,
+        Value::Array(a) => a.iter().all(idb_is_valid_json_key),
+        Value::Object(_) => idb_json_as_date(v).is_some() || idb_json_as_binary(v).is_some(),
+        _ => false,
+    }
+}
+
+fn idb_normalize_key_value(v: &Value) -> Value {
+    match v {
+        Value::Number(n) => n
+            .as_f64()
+            .and_then(idb_num_to_json_val)
+            .unwrap_or_else(|| v.clone()),
+        Value::Array(a) => Value::Array(a.iter().map(idb_normalize_key_value).collect()),
+        Value::Object(_) => {
+            if let Some(ms) = idb_json_as_date(v) {
+                let mut m = serde_json::Map::new();
+                if let Some(nv) = idb_num_to_json_val(ms) {
+                    m.insert(IDB_DATE_SENTINEL.into(), nv);
+                    return Value::Object(m);
+                }
+            }
+            v.clone()
+        }
+        _ => v.clone(),
+    }
+}
+
+fn idb_canonical_key_json(v: &Value) -> String {
+    let norm = idb_normalize_key_value(v);
+    serde_json::to_string(&norm).unwrap_or_else(|_| "null".into())
+}
+
+fn idb_js_to_key_json_inner(
+    v: &JsVal,
+    seen: &mut HashSet<usize>,
+    depth: usize,
+) -> Result<Value, (&'static str, String)> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(("DataError", "Key nesting exceeds maximum depth.".into()));
+    }
+    match v {
+        JsVal::Num(n) => idb_num_to_json_val(*n)
+            .ok_or_else(|| ("DataError", "The parameter is not a valid key.".into())),
+        JsVal::Str(s) => Ok(Value::String(s.clone())),
+        JsVal::Arr(arr) => {
+            let ptr = Rc::as_ptr(arr) as usize;
+            if !seen.insert(ptr) {
+                return Err(("DataError", "The parameter is not a valid key.".into()));
+            }
+            let elems = arr.borrow().elems.clone();
+            let mut out = Vec::with_capacity(elems.len());
+            for el in &elems {
+                let k = idb_js_to_key_json_inner(el, seen, depth + 1);
+                if k.is_err() {
+                    seen.remove(&ptr);
+                    return k;
+                }
+                out.push(k?);
+            }
+            seen.remove(&ptr);
+            Ok(Value::Array(out))
+        }
+        JsVal::Obj(o) => {
+            if let Some(ms) = o.borrow().props.get("__madify_date_ms").map(JsVal::to_num) {
+                let Some(nv) = idb_num_to_json_val(ms) else {
+                    return Err(("DataError", "The parameter is not a valid key.".into()));
+                };
+                let mut m = serde_json::Map::new();
+                m.insert(IDB_DATE_SENTINEL.into(), nv);
+                return Ok(Value::Object(m));
+            }
+            if let Some(bytes) = extract_buffer_source_bytes(v) {
+                let mut m = serde_json::Map::new();
+                m.insert(IDB_BIN_SENTINEL.into(), Value::String(b64_encode(&bytes)));
+                return Ok(Value::Object(m));
+            }
+            Err(("DataError", "The parameter is not a valid key.".into()))
+        }
+        _ => Err(("DataError", "The parameter is not a valid key.".into())),
+    }
+}
+
+fn idb_js_to_key_json(ctx: &JsCtx, v: &JsVal) -> Result<Value, JsErr> {
+    let mut seen = HashSet::new();
+    idb_js_to_key_json_inner(v, &mut seen, 0)
+        .map_err(|(kind, msg)| JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), kind, &msg)))
+}
+
+fn idb_val_to_json_depth(v: &JsVal, depth: usize) -> Value {
+    if depth > MAX_JSON_DEPTH {
+        return Value::Null;
+    }
+    match v {
+        JsVal::Undef | JsVal::Null | JsVal::Symbol(_, _) => Value::Null,
+        JsVal::Bool(b) => Value::Bool(*b),
+        JsVal::Num(n) => idb_num_to_json_val(*n).unwrap_or(Value::Null),
+        JsVal::BigInt(n) => Value::String(bigint_to_i128(*n).to_string()),
+        JsVal::Str(s) => Value::String(s.clone()),
+        JsVal::Arr(a) => Value::Array(
+            a.borrow()
+                .elems
+                .iter()
+                .map(|el| idb_val_to_json_depth(el, depth + 1))
+                .collect(),
+        ),
+        JsVal::Obj(o) => {
+            if let Some(ms) = o.borrow().props.get("__madify_date_ms").map(JsVal::to_num) {
+                if let Some(nv) = idb_num_to_json_val(ms) {
+                    let mut m = serde_json::Map::new();
+                    m.insert(IDB_DATE_SENTINEL.into(), nv);
+                    return Value::Object(m);
+                }
+                return Value::Null;
+            }
+            if let Some(bytes) = extract_buffer_source_bytes(v) {
+                let mut m = serde_json::Map::new();
+                m.insert(IDB_BIN_SENTINEL.into(), Value::String(b64_encode(&bytes)));
+                return Value::Object(m);
+            }
+            let mut m = serde_json::Map::new();
+            let g = o.borrow();
+            for (k, val) in &g.props {
+                if !matches!(val, JsVal::Func(_) | JsVal::Undef | JsVal::Symbol(_, _))
+                    && !k.starts_with("__madify_")
+                    && !g.is_non_enum(k)
+                {
+                    m.insert(k.clone(), idb_val_to_json_depth(val, depth + 1));
+                }
+            }
+            Value::Object(m)
+        }
+        JsVal::Proxy(p) => idb_val_to_json_depth(&p.borrow().target, depth + 1),
+        _ => Value::Null,
+    }
+}
+
+fn idb_val_to_json(v: &JsVal) -> Value {
+    idb_val_to_json_depth(v, 0)
+}
+
+fn idb_val_from_json(v: &Value, protos: &Intrinsics) -> JsVal {
+    match v {
+        Value::Null => JsVal::Null,
+        Value::Bool(b) => JsVal::Bool(*b),
+        Value::Number(n) => JsVal::Num(n.as_f64().unwrap_or(0.0)),
+        Value::String(s) => JsVal::Str(s.clone()),
+        Value::Array(a) => js_arr(a.iter().map(|x| idb_val_from_json(x, protos)).collect()),
+        Value::Object(map) => {
+            if let Some(ms) = idb_json_as_date(v) {
+                return make_date_obj(ms, protos.date_proto.clone());
+            }
+            if let Some(bytes) = idb_json_as_binary(v) {
+                return make_array_buffer_obj(Rc::new(RefCell::new(bytes)), protos.array_buffer_proto.clone());
+            }
+            let obj = JsObject::with_proto(protos.object_proto.clone());
+            {
+                let mut g = obj.borrow_mut();
+                for (k, val) in map {
+                    g.props.insert(k.clone(), idb_val_from_json(val, protos));
+                }
+            }
+            JsVal::Obj(obj)
+        }
+    }
+}
+
+fn idb_key_json_to_jsval(v: &Value, protos: &Intrinsics) -> JsVal {
+    idb_val_from_json(v, protos)
+}
+
+fn idb_key_rank(v: &Value) -> u8 {
+    match v {
+        Value::Number(_) => 0,
+        Value::Object(_) if idb_json_as_date(v).is_some() => 1,
+        Value::String(_) => 2,
+        Value::Object(_) if idb_json_as_binary(v).is_some() => 3,
+        Value::Array(_) => 4,
+        _ => 5,
+    }
+}
+
+fn idb_cmp_json_key(a: &Value, b: &Value) -> std::cmp::Ordering {
+    let ra = idb_key_rank(a);
+    let rb = idb_key_rank(b);
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
+    match ra {
+        0 => {
+            let fa = a.as_f64().unwrap_or(0.0);
+            let fb = b.as_f64().unwrap_or(0.0);
+            let fa = if fa == 0.0 { 0.0 } else { fa };
+            let fb = if fb == 0.0 { 0.0 } else { fb };
+            fa.total_cmp(&fb)
+        }
+        1 => {
+            let da = idb_json_as_date(a).unwrap_or(0.0);
+            let db = idb_json_as_date(b).unwrap_or(0.0);
+            da.total_cmp(&db)
+        }
+        2 => {
+            let sa = a.as_str().unwrap_or("");
+            let sb = b.as_str().unwrap_or("");
+            sa.encode_utf16().cmp(sb.encode_utf16())
+        }
+        3 => {
+            let ba = idb_json_as_binary(a).unwrap_or_default();
+            let bb = idb_json_as_binary(b).unwrap_or_default();
+            ba.cmp(&bb)
+        }
+        4 => {
+            if let (Value::Array(aa), Value::Array(ab)) = (a, b) {
+                for (xa, xb) in aa.iter().zip(ab.iter()) {
+                    let ord = idb_cmp_json_key(xa, xb);
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                aa.len().cmp(&ab.len())
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        }
+        _ => a.to_string().cmp(&b.to_string()),
+    }
+}
+
+fn idb_eval_single_path(val: &Value, path: &str) -> Option<Value> {
+    if path.is_empty() {
+        return Some(val.clone());
+    }
+    let mut cur = val;
+    let segs: Vec<&str> = path.split('.').collect();
+    for (idx, seg) in segs.iter().enumerate() {
+        let is_last = idx + 1 == segs.len();
+        match cur {
+            Value::String(s) if *seg == "length" && is_last => {
+                return Some(Value::Number((s.encode_utf16().count() as u64).into()));
+            }
+            Value::Array(a) if *seg == "length" && is_last => {
+                return Some(Value::Number((a.len() as u64).into()));
+            }
+            Value::Object(map) => {
+                if idb_json_as_date(cur).is_some() || idb_json_as_binary(cur).is_some() {
+                    return None;
+                }
+                cur = map.get(*seg)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(cur.clone())
+}
+
+fn idb_extract_store_key(val: &Value, kp: &IdbKeyPath) -> Option<Value> {
+    match kp {
+        IdbKeyPath::Single(path) => {
+            let v = idb_eval_single_path(val, path)?;
+            idb_is_valid_json_key(&v).then(|| idb_normalize_key_value(&v))
+        }
+        IdbKeyPath::Compound(paths) => {
+            let mut parts = Vec::with_capacity(paths.len());
+            for p in paths {
+                let v = idb_eval_single_path(val, p)?;
+                if !idb_is_valid_json_key(&v) {
+                    return None;
+                }
+                parts.push(idb_normalize_key_value(&v));
+            }
+            Some(Value::Array(parts))
+        }
+    }
+}
+
+fn idb_extract_index_keys(val: &Value, kp: &IdbKeyPath, multi_entry: bool) -> Vec<String> {
+    if !multi_entry {
+        return match idb_extract_store_key(val, kp) {
+            Some(k) => vec![idb_canonical_key_json(&k)],
+            None => Vec::new(),
+        };
+    }
+    let IdbKeyPath::Single(path) = kp else {
+        return Vec::new();
+    };
+    let Some(evaluated) = idb_eval_single_path(val, path) else {
+        return Vec::new();
+    };
+    match evaluated {
+        Value::Array(items) => {
+            let mut unique_vals: Vec<Value> = Vec::new();
+            for item in items {
+                if !idb_is_valid_json_key(&item) {
+                    continue;
+                }
+                let norm = idb_normalize_key_value(&item);
+                if !unique_vals.iter().any(|prev| idb_cmp_json_key(prev, &norm) == std::cmp::Ordering::Equal) {
+                    unique_vals.push(norm);
+                }
+            }
+            unique_vals.iter().map(idb_canonical_key_json).collect()
+        }
+        other => {
+            if idb_is_valid_json_key(&other) {
+                vec![idb_canonical_key_json(&other)]
+            } else {
+                Vec::new()
+            }
+        }
+    }
 }
 
 fn idb_inject_key_path(val: &mut Value, path: &str, key_val: Value) {
-    let segs: Vec<&str> = path.split('.').collect();
-    if segs.is_empty() {
+    if path.is_empty() {
         return;
     }
+    let segs: Vec<&str> = path.split('.').collect();
     let mut cur = val;
     for seg in &segs[..segs.len() - 1] {
         let Value::Object(map) = cur else { return };
@@ -6521,79 +9441,235 @@ fn idb_inject_key_path(val: &mut Value, path: &str, key_val: Value) {
     }
 }
 
-fn idb_key_rank(v: &Value) -> u8 {
-    match v {
-        Value::Number(_) => 0,
-        Value::String(_) => 1,
-        Value::Array(_) => 2,
-        _ => 3,
-    }
-}
-
-fn idb_cmp_json_key(a: &Value, b: &Value) -> std::cmp::Ordering {
-    let ra = idb_key_rank(a);
-    let rb = idb_key_rank(b);
-    if ra != rb {
-        return ra.cmp(&rb);
-    }
-    match (a, b) {
-        (Value::Number(na), Value::Number(nb)) => {
-            na.as_f64().unwrap_or(0.0).total_cmp(&nb.as_f64().unwrap_or(0.0))
-        }
-        (Value::String(sa), Value::String(sb)) => sa.cmp(sb),
-        (Value::Array(aa), Value::Array(ab)) => {
-            for (xa, xb) in aa.iter().zip(ab.iter()) {
-                let ord = idb_cmp_json_key(xa, xb);
-                if ord != std::cmp::Ordering::Equal {
-                    return ord;
-                }
-            }
-            aa.len().cmp(&ab.len())
-        }
-        _ => a.to_string().cmp(&b.to_string()),
-    }
-}
-
 fn idb_load_store_meta(
     store: &IndexedDbStore,
     origin: &str,
     db_name: &str,
     store_name: &str,
-) -> (Option<String>, bool) {
-    let key_json = serde_json::to_string(store_name).unwrap_or_default();
-    let Ok(Some(raw)) = store.get(origin, IDB_SCHEMA_DB_NAME, db_name, &key_json) else {
-        return (None, false);
-    };
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
-        return (None, false);
-    };
-    let key_path = map
-        .get("keyPath")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let auto_inc = map
-        .get("autoIncrement")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    (key_path, auto_inc)
+) -> (Option<IdbKeyPath>, bool) {
+    match store.get_store_meta(origin, db_name, store_name) {
+        Ok(Some(meta)) => {
+            let kp = meta.key_path_json.as_deref().and_then(IdbKeyPath::from_stored);
+            (kp, meta.auto_inc)
+        }
+        _ => (None, false),
+    }
 }
 
-fn idb_save_store_meta(
-    store: &IndexedDbStore,
-    origin: &str,
-    db_name: &str,
-    store_name: &str,
-    key_path: Option<&str>,
-    auto_inc: bool,
+fn idb_map_store_err(e: String) -> (&'static str, String) {
+    if let Some(msg) = e.strip_prefix("ConstraintError:") {
+        ("ConstraintError", msg.trim().to_string())
+    } else if let Some(msg) = e.strip_prefix("DataError:") {
+        ("DataError", msg.trim().to_string())
+    } else if let Some(msg) = e.strip_prefix("NotFoundError:") {
+        ("NotFoundError", msg.trim().to_string())
+    } else {
+        ("UnknownError", e)
+    }
+}
+
+fn idb_parse_query(
+    ctx: &JsCtx,
+    arg: Option<&JsVal>,
+    required: bool,
+) -> Result<Option<IdbKeyRangeData>, JsErr> {
+    let Some(v) = arg else {
+        return if required {
+            Err(JsErr::Throw(make_error_obj_with_proto(
+                ctx.protos.error_proto.clone(),
+                "DataError",
+                "A valid key or IDBKeyRange is required.",
+            )))
+        } else {
+            Ok(None)
+        };
+    };
+    if matches!(v, JsVal::Undef | JsVal::Null) {
+        return if required {
+            Err(JsErr::Throw(make_error_obj_with_proto(
+                ctx.protos.error_proto.clone(),
+                "DataError",
+                "A valid key or IDBKeyRange is required.",
+            )))
+        } else {
+            Ok(None)
+        };
+    }
+    if let JsVal::Obj(o) = v {
+        if let Some(range) = o.borrow().rare().and_then(|r| r.idb_key_range.clone()) {
+            return Ok(Some(range));
+        }
+    }
+    let key = idb_js_to_key_json(ctx, v)?;
+    Ok(Some(IdbKeyRangeData {
+        lower: Some(key.clone()),
+        upper: Some(key),
+        lower_open: false,
+        upper_open: false,
+    }))
+}
+
+fn idb_parse_count(arg: Option<&JsVal>) -> Option<usize> {
+    let v = arg?;
+    if matches!(v, JsVal::Undef) {
+        return None;
+    }
+    let n = v.to_num();
+    if !n.is_finite() || n <= 0.0 {
+        None
+    } else {
+        Some(n.trunc() as usize)
+    }
+}
+
+fn make_idb_key_range_obj(protos: &Intrinsics, range: IdbKeyRangeData) -> JsVal {
+    let o = JsObject::with_proto(protos.idb_key_range_proto.clone());
+    {
+        let mut g = o.borrow_mut();
+        let lo = range.lower.clone();
+        let hi = range.upper.clone();
+        let lo_open = range.lower_open;
+        let hi_open = range.upper_open;
+        g.rare_mut().idb_key_range = Some(range);
+        g.set_getter("lower".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+            Ok(lo.as_ref().map(|v| idb_key_json_to_jsval(v, &c.protos)).unwrap_or(JsVal::Undef))
+        }))));
+        g.set_getter("upper".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+            Ok(hi.as_ref().map(|v| idb_key_json_to_jsval(v, &c.protos)).unwrap_or(JsVal::Undef))
+        }))));
+        g.set_getter("lowerOpen".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            Ok(JsVal::Bool(lo_open))
+        }))));
+        g.set_getter("upperOpen".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            Ok(JsVal::Bool(hi_open))
+        }))));
+    }
+    JsVal::Obj(o)
+}
+
+fn install_idb_key_range_builtin(
+    global: &EnvRef,
+    protos: &Intrinsics,
+    et_statics: &Rc<RefCell<JsObject>>,
 ) {
-    let key_json = serde_json::to_string(store_name).unwrap_or_default();
-    let meta = json!({
-        "keyPath": key_path,
-        "autoIncrement": auto_inc,
-    })
-    .to_string();
-    let _ = store.put(origin, IDB_SCHEMA_DB_NAME, db_name, Some(&key_json), &meta);
+    let kr_proto = protos.idb_key_range_proto.clone();
+    set_non_enum(&kr_proto, "includes", nf(|c, this, a| {
+        let JsVal::Obj(o) = this else {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "TypeError",
+                "Illegal invocation",
+            )));
+        };
+        let Some(range) = o.borrow().rare().and_then(|r| r.idb_key_range.clone()) else {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "TypeError",
+                "Illegal invocation",
+            )));
+        };
+        let key = idb_js_to_key_json(c, a.first().unwrap_or(&JsVal::Undef))?;
+        Ok(JsVal::Bool(range.includes(&key)))
+    }));
+    let kr_cls = make_native_class(Some("IDBKeyRange"), kr_proto, &protos.function_proto, |c, _, _| {
+        Err(JsErr::Throw(make_error_obj_with_proto(
+            c.protos.error_proto.clone(),
+            "TypeError",
+            "Illegal constructor",
+        )))
+    });
+    {
+        let mut s = kr_cls.statics.borrow_mut();
+        s.props.insert("only".into(), nf(|c, _, a| {
+            let k = idb_js_to_key_json(c, a.first().unwrap_or(&JsVal::Undef))?;
+            Ok(make_idb_key_range_obj(&c.protos, IdbKeyRangeData {
+                lower: Some(k.clone()),
+                upper: Some(k),
+                lower_open: false,
+                upper_open: false,
+            }))
+        }));
+        s.props.insert("lowerBound".into(), nf(|c, _, a| {
+            let lo = idb_js_to_key_json(c, a.first().unwrap_or(&JsVal::Undef))?;
+            let open = a.get(1).is_some_and(JsVal::is_truthy);
+            Ok(make_idb_key_range_obj(&c.protos, IdbKeyRangeData {
+                lower: Some(lo),
+                upper: None,
+                lower_open: open,
+                upper_open: true,
+            }))
+        }));
+        s.props.insert("upperBound".into(), nf(|c, _, a| {
+            let hi = idb_js_to_key_json(c, a.first().unwrap_or(&JsVal::Undef))?;
+            let open = a.get(1).is_some_and(JsVal::is_truthy);
+            Ok(make_idb_key_range_obj(&c.protos, IdbKeyRangeData {
+                lower: None,
+                upper: Some(hi),
+                lower_open: true,
+                upper_open: open,
+            }))
+        }));
+        s.props.insert("bound".into(), nf(|c, _, a| {
+            let lo = idb_js_to_key_json(c, a.first().unwrap_or(&JsVal::Undef))?;
+            let hi = idb_js_to_key_json(c, a.get(1).unwrap_or(&JsVal::Undef))?;
+            let lower_open = a.get(2).is_some_and(JsVal::is_truthy);
+            let upper_open = a.get(3).is_some_and(JsVal::is_truthy);
+            let ord = idb_cmp_json_key(&lo, &hi);
+            if ord == std::cmp::Ordering::Greater
+                || (ord == std::cmp::Ordering::Equal && (lower_open || upper_open))
+            {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "DataError",
+                    "The lower key is greater than the upper key.",
+                )));
+            }
+            Ok(make_idb_key_range_obj(&c.protos, IdbKeyRangeData {
+                lower: Some(lo),
+                upper: Some(hi),
+                lower_open,
+                upper_open,
+            }))
+        }));
+    }
+    global.borrow_mut().define("IDBKeyRange".into(), JsVal::Class(kr_cls), false);
+
+    let mk_illegal = |name: &'static str, proto: Rc<RefCell<JsObject>>| {
+        make_native_class(Some(name), proto, &protos.function_proto, |c, _, _| {
+            Err(JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "TypeError",
+                "Illegal constructor",
+            )))
+        })
+    };
+    let idb_factory_cls = mk_illegal("IDBFactory", protos.idb_factory_proto.clone());
+    let idb_db_cls = mk_illegal("IDBDatabase", protos.idb_database_proto.clone());
+    idb_db_cls.statics.borrow_mut().proto = Some(et_statics.clone());
+    let idb_tx_cls = mk_illegal("IDBTransaction", protos.idb_transaction_proto.clone());
+    idb_tx_cls.statics.borrow_mut().proto = Some(et_statics.clone());
+    let idb_req_cls = mk_illegal("IDBRequest", protos.idb_request_proto.clone());
+    idb_req_cls.statics.borrow_mut().proto = Some(et_statics.clone());
+    let idb_req_statics = idb_req_cls.statics.clone();
+    let idb_open_req_cls = mk_illegal("IDBOpenDBRequest", protos.idb_open_db_request_proto.clone());
+    idb_open_req_cls.statics.borrow_mut().proto = Some(idb_req_statics);
+    let idb_store_cls = mk_illegal("IDBObjectStore", protos.idb_object_store_proto.clone());
+    let idb_idx_cls = mk_illegal("IDBIndex", protos.idb_index_proto.clone());
+    let idb_cur_cls = mk_illegal("IDBCursor", protos.idb_cursor_proto.clone());
+    let idb_cur_statics = idb_cur_cls.statics.clone();
+    let idb_cur_val_cls = mk_illegal("IDBCursorWithValue", protos.idb_cursor_with_value_proto.clone());
+    idb_cur_val_cls.statics.borrow_mut().proto = Some(idb_cur_statics);
+
+    let mut glob = global.borrow_mut();
+    glob.define("IDBFactory".into(), JsVal::Class(idb_factory_cls), false);
+    glob.define("IDBDatabase".into(), JsVal::Class(idb_db_cls), false);
+    glob.define("IDBTransaction".into(), JsVal::Class(idb_tx_cls), false);
+    glob.define("IDBRequest".into(), JsVal::Class(idb_req_cls), false);
+    glob.define("IDBOpenDBRequest".into(), JsVal::Class(idb_open_req_cls), false);
+    glob.define("IDBObjectStore".into(), JsVal::Class(idb_store_cls), false);
+    glob.define("IDBIndex".into(), JsVal::Class(idb_idx_cls), false);
+    glob.define("IDBCursor".into(), JsVal::Class(idb_cur_cls), false);
+    glob.define("IDBCursorWithValue".into(), JsVal::Class(idb_cur_val_cls), false);
 }
 
 fn make_idb_string_list(names: Vec<String>) -> JsVal {
@@ -6616,11 +9692,35 @@ fn make_idb_string_list(names: Vec<String>) -> JsVal {
     JsVal::Arr(arr)
 }
 
+type IdbTxHook = Rc<RefCell<Option<Box<dyn FnOnce(&mut JsCtx)>>>>;
+
 #[derive(Clone)]
 struct IdbTxTrack {
     tx: Rc<RefCell<JsObject>>,
     pending: Rc<Cell<usize>>,
     completed: Rc<Cell<bool>>,
+    aborted: Rc<Cell<bool>>,
+    is_versionchange: bool,
+    on_complete_hook: IdbTxHook,
+    on_abort_hook: IdbTxHook,
+}
+
+fn schedule_idb_tx_complete_check(ctx: &mut JsCtx, tr: IdbTxTrack) {
+    ctx.microtasks.push_back(Microtask::Call {
+        func: nf(move |c2, _, _| {
+            if tr.pending.get() == 0 && !tr.aborted.get() && !tr.completed.replace(true) {
+                let ev = make_idb_event(&c2.protos, "complete", &tr.tx, None);
+                fire_obj_event(c2, &tr.tx, "complete", ev);
+                if let Some(hook) = tr.on_complete_hook.borrow_mut().take() {
+                    hook(c2);
+                }
+            }
+            Ok(JsVal::Undef)
+        }),
+        this: JsVal::Undef,
+        args: Vec::new(),
+        next: None,
+    });
 }
 
 fn make_idb_event(
@@ -6652,7 +9752,12 @@ fn make_idb_request(
     tx: JsVal,
     is_open_req: bool,
 ) -> Rc<RefCell<JsObject>> {
-    let req = JsObject::with_proto(protos.event_target_proto.clone());
+    let req_proto = if is_open_req {
+        protos.idb_open_db_request_proto.clone()
+    } else {
+        protos.idb_request_proto.clone()
+    };
+    let req = JsObject::with_proto(req_proto);
     {
         let mut g = req.borrow_mut();
         g.props.insert("result".into(), JsVal::Undef);
@@ -6701,20 +9806,8 @@ fn finish_idb_request(
     if let Some(tr) = tx_track {
         let rem = tr.pending.get().saturating_sub(1);
         tr.pending.set(rem);
-        if rem == 0 && !tr.completed.get() {
-            let tr_c = tr.clone();
-            ctx.microtasks.push_back(Microtask::Call {
-                func: nf(move |c2, _, _| {
-                    if tr_c.pending.get() == 0 && !tr_c.completed.replace(true) {
-                        let ev = make_idb_event(&c2.protos, "complete", &tr_c.tx, None);
-                        fire_obj_event(c2, &tr_c.tx, "complete", ev);
-                    }
-                    Ok(JsVal::Undef)
-                }),
-                this: JsVal::Undef,
-                args: Vec::new(),
-                next: None,
-            });
+        if rem == 0 && !tr.completed.get() && !tr.aborted.get() {
+            schedule_idb_tx_complete_check(ctx, tr.clone());
         }
     }
 }
@@ -6753,6 +9846,775 @@ where
     JsVal::Obj(req)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdbCursorDir {
+    Next,
+    NextUnique,
+    Prev,
+    PrevUnique,
+}
+
+impl IdbCursorDir {
+    fn parse(ctx: &JsCtx, arg: Option<&JsVal>) -> Result<Self, JsErr> {
+        let Some(v) = arg else { return Ok(Self::Next) };
+        if matches!(v, JsVal::Undef) {
+            return Ok(Self::Next);
+        }
+        match v.to_str_val().as_str() {
+            "next" => Ok(Self::Next),
+            "nextunique" => Ok(Self::NextUnique),
+            "prev" => Ok(Self::Prev),
+            "prevunique" => Ok(Self::PrevUnique),
+            other => Err(JsErr::Throw(make_error_obj_with_proto(
+                ctx.protos.error_proto.clone(),
+                "TypeError",
+                &format!("Invalid IDBCursorDirection: {other}"),
+            ))),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Next => "next",
+            Self::NextUnique => "nextunique",
+            Self::Prev => "prev",
+            Self::PrevUnique => "prevunique",
+        }
+    }
+}
+
+struct IdbCursorEntry {
+    key: Value,
+    primary_key: Value,
+    primary_key_raw: String,
+    val_raw: String,
+}
+
+struct IdbCursorState {
+    origin: String,
+    db_name: String,
+    store_name: String,
+    index_name: Option<String>,
+    store_key_path: Option<IdbKeyPath>,
+    readwrite: bool,
+    source: JsVal,
+    req: Rc<RefCell<JsObject>>,
+    tx_track: Option<IdbTxTrack>,
+    range: Option<IdbKeyRangeData>,
+    dir: IdbCursorDir,
+    with_value: bool,
+    got_value: bool,
+    position: Option<Value>,
+    object_store_position: Option<Value>,
+    current_entry: Option<IdbCursorEntry>,
+    cursor_weak: Weak<RefCell<JsObject>>,
+}
+
+fn idb_load_store_rows_sorted(
+    store: &IndexedDbStore,
+    origin: &str,
+    db_name: &str,
+    store_name: &str,
+    range: Option<&IdbKeyRangeData>,
+) -> Result<Vec<IdbCursorEntry>, String> {
+    let rows = store.get_all(origin, db_name, store_name)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (k_raw, v_raw) in rows {
+        let k_val = serde_json::from_str::<Value>(&k_raw).unwrap_or_else(|_| Value::String(k_raw.clone()));
+        if let Some(r) = range {
+            if !r.includes(&k_val) {
+                continue;
+            }
+        }
+        out.push(IdbCursorEntry {
+            primary_key: k_val.clone(),
+            key: k_val,
+            primary_key_raw: k_raw,
+            val_raw: v_raw,
+        });
+    }
+    out.sort_by(|a, b| idb_cmp_json_key(&a.key, &b.key));
+    Ok(out)
+}
+
+fn idb_load_index_rows_sorted(
+    store: &IndexedDbStore,
+    origin: &str,
+    db_name: &str,
+    store_name: &str,
+    index_name: &str,
+    range: Option<&IdbKeyRangeData>,
+) -> Result<Vec<IdbCursorEntry>, String> {
+    let rows = store.get_index_entries(origin, db_name, store_name, index_name)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let idx_k = serde_json::from_str::<Value>(&row.index_key_json)
+            .unwrap_or_else(|_| Value::String(row.index_key_json.clone()));
+        if let Some(r) = range {
+            if !r.includes(&idx_k) {
+                continue;
+            }
+        }
+        let pk_val = serde_json::from_str::<Value>(&row.primary_key_json)
+            .unwrap_or_else(|_| Value::String(row.primary_key_json.clone()));
+        out.push(IdbCursorEntry {
+            key: idx_k,
+            primary_key: pk_val,
+            primary_key_raw: row.primary_key_json,
+            val_raw: row.val_json,
+        });
+    }
+    out.sort_by(|a, b| {
+        idb_cmp_json_key(&a.key, &b.key)
+            .then_with(|| idb_cmp_json_key(&a.primary_key, &b.primary_key))
+    });
+    Ok(out)
+}
+
+fn idb_cursor_select_entry(
+    entries: Vec<IdbCursorEntry>,
+    dir: IdbCursorDir,
+    prev_pos: Option<&Value>,
+    prev_pk: Option<&Value>,
+    target_key: Option<&Value>,
+    target_pk: Option<&Value>,
+    count: usize,
+) -> Option<IdbCursorEntry> {
+    let skip_n = count.saturating_sub(1);
+    let cmp_pair = |a_k: &Value, a_pk: &Value, b_k: &Value, b_pk: &Value| {
+        idb_cmp_json_key(a_k, b_k).then_with(|| idb_cmp_json_key(a_pk, b_pk))
+    };
+    match dir {
+        IdbCursorDir::Next => entries
+            .into_iter()
+            .filter(|e| {
+                if let (Some(tk), Some(tpk)) = (target_key, target_pk) {
+                    cmp_pair(&e.key, &e.primary_key, tk, tpk) != std::cmp::Ordering::Less
+                } else if let Some(tk) = target_key {
+                    idb_cmp_json_key(&e.key, tk) != std::cmp::Ordering::Less
+                } else if let (Some(pp), Some(ppk)) = (prev_pos, prev_pk) {
+                    cmp_pair(&e.key, &e.primary_key, pp, ppk) == std::cmp::Ordering::Greater
+                } else {
+                    true
+                }
+            })
+            .nth(skip_n),
+        IdbCursorDir::NextUnique => {
+            let mut dedup: Vec<IdbCursorEntry> = Vec::with_capacity(entries.len());
+            for e in entries {
+                let same_as_last = dedup
+                    .last()
+                    .is_some_and(|prev| idb_cmp_json_key(&prev.key, &e.key) == std::cmp::Ordering::Equal);
+                if !same_as_last {
+                    dedup.push(e);
+                }
+            }
+            dedup
+                .into_iter()
+                .filter(|e| {
+                    if let Some(tk) = target_key {
+                        idb_cmp_json_key(&e.key, tk) != std::cmp::Ordering::Less
+                    } else if let Some(pp) = prev_pos {
+                        idb_cmp_json_key(&e.key, pp) == std::cmp::Ordering::Greater
+                    } else {
+                        true
+                    }
+                })
+                .nth(skip_n)
+        }
+        IdbCursorDir::Prev => entries
+            .into_iter()
+            .rev()
+            .filter(|e| {
+                if let (Some(tk), Some(tpk)) = (target_key, target_pk) {
+                    cmp_pair(&e.key, &e.primary_key, tk, tpk) != std::cmp::Ordering::Greater
+                } else if let Some(tk) = target_key {
+                    idb_cmp_json_key(&e.key, tk) != std::cmp::Ordering::Greater
+                } else if let (Some(pp), Some(ppk)) = (prev_pos, prev_pk) {
+                    cmp_pair(&e.key, &e.primary_key, pp, ppk) == std::cmp::Ordering::Less
+                } else {
+                    true
+                }
+            })
+            .nth(skip_n),
+        IdbCursorDir::PrevUnique => {
+            let mut dedup: Vec<IdbCursorEntry> = Vec::with_capacity(entries.len());
+            for e in entries {
+                let same_as_last = dedup
+                    .last()
+                    .is_some_and(|prev| idb_cmp_json_key(&prev.key, &e.key) == std::cmp::Ordering::Equal);
+                if !same_as_last {
+                    dedup.push(e);
+                }
+            }
+            dedup
+                .into_iter()
+                .rev()
+                .filter(|e| {
+                    if let Some(tk) = target_key {
+                        idb_cmp_json_key(&e.key, tk) != std::cmp::Ordering::Greater
+                    } else if let Some(pp) = prev_pos {
+                        idb_cmp_json_key(&e.key, pp) == std::cmp::Ordering::Less
+                    } else {
+                        true
+                    }
+                })
+                .nth(skip_n)
+        }
+    }
+}
+
+fn schedule_idb_cursor_step(
+    ctx: &mut JsCtx,
+    state: Rc<RefCell<IdbCursorState>>,
+    cursor_obj: Rc<RefCell<JsObject>>,
+    target_key: Option<Value>,
+    target_pk: Option<Value>,
+    count: usize,
+) {
+    let (req, tx_track) = {
+        let mut st = state.borrow_mut();
+        st.got_value = false;
+        let mut rg = st.req.borrow_mut();
+        rg.props.insert("readyState".into(), JsVal::Str("pending".into()));
+        rg.props.insert("result".into(), JsVal::Undef);
+        rg.props.insert("error".into(), JsVal::Null);
+        drop(rg);
+        if let Some(ref tr) = st.tx_track {
+            tr.pending.set(tr.pending.get() + 1);
+        }
+        (st.req.clone(), st.tx_track.clone())
+    };
+    let st_cell = Rc::new(RefCell::new(Some((target_key, target_pk))));
+    ctx.microtasks.push_back(Microtask::Call {
+        func: nf(move |c, _, _| {
+            let Some((tk, tpk)) = st_cell.borrow_mut().take() else {
+                return Ok(JsVal::Undef);
+            };
+            let res: Result<JsVal, (&'static str, String)> = (|| {
+                let (origin, db_name, store_name, index_name, range, dir, prev_pos, prev_pk) = {
+                    let st = state.borrow();
+                    (
+                        st.origin.clone(),
+                        st.db_name.clone(),
+                        st.store_name.clone(),
+                        st.index_name.clone(),
+                        st.range.clone(),
+                        st.dir,
+                        st.position.clone(),
+                        st.object_store_position.clone(),
+                    )
+                };
+                let rows = match index_name {
+                    Some(ref idx) => idb_load_index_rows_sorted(&c.indexed_db, &origin, &db_name, &store_name, idx, range.as_ref()),
+                    None => idb_load_store_rows_sorted(&c.indexed_db, &origin, &db_name, &store_name, range.as_ref()),
+                }
+                .map_err(|e| ("UnknownError", e))?;
+                let next = idb_cursor_select_entry(
+                    rows,
+                    dir,
+                    prev_pos.as_ref(),
+                    prev_pk.as_ref(),
+                    tk.as_ref(),
+                    tpk.as_ref(),
+                    count,
+                );
+                match next {
+                    Some(entry) => {
+                        let mut st = state.borrow_mut();
+                        st.position = Some(entry.key.clone());
+                        st.object_store_position = Some(entry.primary_key.clone());
+                        st.current_entry = Some(entry);
+                        st.got_value = true;
+                        Ok(JsVal::Obj(cursor_obj.clone()))
+                    }
+                    None => {
+                        let mut st = state.borrow_mut();
+                        st.current_entry = None;
+                        st.got_value = false;
+                        Ok(JsVal::Null)
+                    }
+                }
+            })();
+            finish_idb_request(c, &req, res, tx_track.as_ref());
+            Ok(JsVal::Undef)
+        }),
+        this: JsVal::Undef,
+        args: Vec::new(),
+        next: None,
+    });
+}
+
+fn make_idb_cursor_obj(ctx: &JsCtx, state: Rc<RefCell<IdbCursorState>>) -> Rc<RefCell<JsObject>> {
+    let (source, dir_str, req, with_value) = {
+        let st = state.borrow();
+        (st.source.clone(), st.dir.as_str(), st.req.clone(), st.with_value)
+    };
+    let cur_proto = if with_value {
+        ctx.protos.idb_cursor_with_value_proto.clone()
+    } else {
+        ctx.protos.idb_cursor_proto.clone()
+    };
+    let cur = JsObject::with_proto(cur_proto);
+    state.borrow_mut().cursor_weak = Rc::downgrade(&cur);
+    {
+        let mut g = cur.borrow_mut();
+        g.props.insert("source".into(), source);
+        g.props.insert("direction".into(), JsVal::Str(dir_str.into()));
+        g.props.insert("request".into(), JsVal::Obj(req));
+
+        let st_k = state.clone();
+        g.set_getter("key".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+            let st = st_k.borrow();
+            Ok(st.current_entry.as_ref().map(|e| idb_key_json_to_jsval(&e.key, &c.protos)).unwrap_or(JsVal::Undef))
+        }))));
+
+        let st_pk = state.clone();
+        g.set_getter("primaryKey".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+            let st = st_pk.borrow();
+            Ok(st.current_entry.as_ref().map(|e| idb_key_json_to_jsval(&e.primary_key, &c.protos)).unwrap_or(JsVal::Undef))
+        }))));
+
+        if with_value {
+            let st_v = state.clone();
+            g.set_getter("value".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+                let st = st_v.borrow();
+                let Some(ref e) = st.current_entry else { return Ok(JsVal::Undef) };
+                let val = serde_json::from_str::<Value>(&e.val_raw)
+                    .map(|v| idb_val_from_json(&v, &c.protos))
+                    .unwrap_or(JsVal::Undef);
+                Ok(val)
+            }))));
+        }
+
+        let st_cont = state.clone();
+        g.props.insert("continue".into(), nf(move |c, this, a| {
+            let (got_value, dir, prev_pos, cursor_o) = {
+                let st = st_cont.borrow();
+                let co = match this {
+                    JsVal::Obj(o) => o,
+                    _ => st.cursor_weak.upgrade().ok_or_else(|| {
+                        JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "InvalidStateError", "Cursor is not active"))
+                    })?,
+                };
+                (st.got_value, st.dir, st.position.clone(), co)
+            };
+            if !got_value {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidStateError",
+                    "The cursor is being iterated or has iterated past its end.",
+                )));
+            }
+            let target_key = match a.first() {
+                None | Some(JsVal::Undef) => None,
+                Some(v) => {
+                    let k = idb_js_to_key_json(c, v)?;
+                    if let Some(ref pp) = prev_pos {
+                        let ord = idb_cmp_json_key(&k, pp);
+                        let invalid = match dir {
+                            IdbCursorDir::Next | IdbCursorDir::NextUnique => ord != std::cmp::Ordering::Greater,
+                            IdbCursorDir::Prev | IdbCursorDir::PrevUnique => ord != std::cmp::Ordering::Less,
+                        };
+                        if invalid {
+                            return Err(JsErr::Throw(make_error_obj_with_proto(
+                                c.protos.error_proto.clone(),
+                                "DataError",
+                                "The key parameter is not in the direction of the cursor.",
+                            )));
+                        }
+                    }
+                    Some(k)
+                }
+            };
+            schedule_idb_cursor_step(c, st_cont.clone(), cursor_o, target_key, None, 1);
+            Ok(JsVal::Undef)
+        }));
+
+        let st_cpk = state.clone();
+        g.props.insert("continuePrimaryKey".into(), nf(move |c, this, a| {
+            let (got_value, dir, is_index, prev_pos, prev_pk, cursor_o) = {
+                let st = st_cpk.borrow();
+                let co = match this {
+                    JsVal::Obj(o) => o,
+                    _ => st.cursor_weak.upgrade().ok_or_else(|| {
+                        JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "InvalidStateError", "Cursor is not active"))
+                    })?,
+                };
+                (
+                    st.got_value,
+                    st.dir,
+                    st.index_name.is_some(),
+                    st.position.clone(),
+                    st.object_store_position.clone(),
+                    co,
+                )
+            };
+            if !is_index || matches!(dir, IdbCursorDir::NextUnique | IdbCursorDir::PrevUnique) {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidAccessError",
+                    "continuePrimaryKey requires a non-unique index cursor.",
+                )));
+            }
+            if !got_value {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidStateError",
+                    "The cursor is being iterated or has iterated past its end.",
+                )));
+            }
+            let k = idb_js_to_key_json(c, a.first().unwrap_or(&JsVal::Undef))?;
+            let pk = idb_js_to_key_json(c, a.get(1).unwrap_or(&JsVal::Undef))?;
+            if let (Some(ref pp), Some(ref ppk)) = (prev_pos, prev_pk) {
+                let ord = idb_cmp_json_key(&k, pp).then_with(|| idb_cmp_json_key(&pk, ppk));
+                let invalid = match dir {
+                    IdbCursorDir::Next => ord != std::cmp::Ordering::Greater,
+                    IdbCursorDir::Prev => ord != std::cmp::Ordering::Less,
+                    _ => true,
+                };
+                if invalid {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "DataError",
+                        "The key/primaryKey parameter is not in the direction of the cursor.",
+                    )));
+                }
+            }
+            schedule_idb_cursor_step(c, st_cpk.clone(), cursor_o, Some(k), Some(pk), 1);
+            Ok(JsVal::Undef)
+        }));
+
+        let st_adv = state.clone();
+        g.props.insert("advance".into(), nf(move |c, this, a| {
+            let raw = a.first().map_or(0.0, JsVal::to_num);
+            if !raw.is_finite() || raw < 1.0 {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "TypeError",
+                    "IDBCursor.advance requires a positive integer count.",
+                )));
+            }
+            let count = raw.trunc() as usize;
+            let (got_value, cursor_o) = {
+                let st = st_adv.borrow();
+                let co = match this {
+                    JsVal::Obj(o) => o,
+                    _ => st.cursor_weak.upgrade().ok_or_else(|| {
+                        JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "InvalidStateError", "Cursor is not active"))
+                    })?,
+                };
+                (st.got_value, co)
+            };
+            if !got_value {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidStateError",
+                    "The cursor is being iterated or has iterated past its end.",
+                )));
+            }
+            schedule_idb_cursor_step(c, st_adv.clone(), cursor_o, None, None, count);
+            Ok(JsVal::Undef)
+        }));
+
+        let st_upd = state.clone();
+        g.props.insert("update".into(), nf(move |c, this, a| {
+            let (readwrite, with_value, got_value, origin, db_name, store_name, store_kp, tx_track, pk_val, pk_raw) = {
+                let st = st_upd.borrow();
+                let Some(ref cur_e) = st.current_entry else {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "InvalidStateError",
+                        "Cursor has no current record.",
+                    )));
+                };
+                (
+                    st.readwrite,
+                    st.with_value,
+                    st.got_value,
+                    st.origin.clone(),
+                    st.db_name.clone(),
+                    st.store_name.clone(),
+                    st.store_key_path.clone(),
+                    st.tx_track.clone(),
+                    cur_e.primary_key.clone(),
+                    cur_e.primary_key_raw.clone(),
+                )
+            };
+            if !readwrite {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "ReadOnlyError",
+                    "The transaction is read-only",
+                )));
+            }
+            if !with_value || !got_value {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidStateError",
+                    "Cannot call update() on a key cursor or inactive cursor.",
+                )));
+            }
+            let val = a.first().cloned().unwrap_or(JsVal::Undef);
+            let val_json = idb_val_to_json(&val);
+            if let Some(ref kp) = store_kp {
+                let Some(extracted) = idb_extract_store_key(&val_json, kp) else {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "DataError",
+                        "Evaluating the object store's key path did not yield a key.",
+                    )));
+                };
+                if idb_cmp_json_key(&extracted, &pk_val) != std::cmp::Ordering::Equal {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "DataError",
+                        "The key of the updated value does not match the cursor's primary key.",
+                    )));
+                }
+            }
+            let val_str = serde_json::to_string(&val_json).unwrap_or_else(|_| "null".into());
+            Ok(enqueue_idb_request(c, this, tx_track, move |c2| {
+                let used_key = c2
+                    .indexed_db
+                    .put_with_indexes(
+                        &origin,
+                        &db_name,
+                        &store_name,
+                        Some(&pk_raw),
+                        &val_str,
+                        false,
+                        move |_used_k, raw_v, indexes: &[IdbIndexMeta]| {
+                            let mut per_index = Vec::with_capacity(indexes.len());
+                            for idx in indexes {
+                                if let Some(idx_kp) = IdbKeyPath::from_stored(&idx.key_path_json) {
+                                    let keys = idb_extract_index_keys(&val_json, &idx_kp, idx.multi_entry);
+                                    per_index.push((idx.index_name.clone(), keys));
+                                }
+                            }
+                            Ok((raw_v.to_string(), per_index))
+                        },
+                    )
+                    .map_err(idb_map_store_err)?;
+                let key_js = serde_json::from_str::<Value>(&used_key)
+                    .map(|v| idb_key_json_to_jsval(&v, &c2.protos))
+                    .unwrap_or_else(|_| JsVal::Str(used_key));
+                Ok(key_js)
+            }))
+        }));
+
+        let st_del = state;
+        g.props.insert("delete".into(), nf(move |c, this, _| {
+            let (readwrite, with_value, got_value, origin, db_name, store_name, tx_track, pk_raw) = {
+                let st = st_del.borrow();
+                let Some(ref cur_e) = st.current_entry else {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "InvalidStateError",
+                        "Cursor has no current record.",
+                    )));
+                };
+                (
+                    st.readwrite,
+                    st.with_value,
+                    st.got_value,
+                    st.origin.clone(),
+                    st.db_name.clone(),
+                    st.store_name.clone(),
+                    st.tx_track.clone(),
+                    cur_e.primary_key_raw.clone(),
+                )
+            };
+            if !readwrite {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "ReadOnlyError",
+                    "The transaction is read-only",
+                )));
+            }
+            if !with_value || !got_value {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidStateError",
+                    "Cannot call delete() on a key cursor or inactive cursor.",
+                )));
+            }
+            Ok(enqueue_idb_request(c, this, tx_track, move |c2| {
+                c2.indexed_db
+                    .delete(&origin, &db_name, &store_name, &pk_raw)
+                    .map(|()| JsVal::Undef)
+                    .map_err(|e| ("UnknownError", e))
+            }))
+        }));
+    }
+    cur
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_idb_cursor_req(
+    ctx: &mut JsCtx,
+    source: JsVal,
+    origin: String,
+    db_name: String,
+    store_name: String,
+    index_name: Option<String>,
+    store_key_path: Option<IdbKeyPath>,
+    readwrite: bool,
+    tx_track: Option<IdbTxTrack>,
+    args: &[JsVal],
+    with_value: bool,
+) -> Result<JsVal, JsErr> {
+    let range = idb_parse_query(ctx, args.first(), false)?;
+    let dir = IdbCursorDir::parse(ctx, args.get(1))?;
+    let tx_val = tx_track
+        .as_ref()
+        .map(|t| JsVal::Obj(t.tx.clone()))
+        .unwrap_or(JsVal::Null);
+    let req = make_idb_request(&ctx.protos, source.clone(), tx_val, false);
+    let state = Rc::new(RefCell::new(IdbCursorState {
+        origin,
+        db_name,
+        store_name,
+        index_name,
+        store_key_path,
+        readwrite,
+        source,
+        req: req.clone(),
+        tx_track,
+        range,
+        dir,
+        with_value,
+        got_value: false,
+        position: None,
+        object_store_position: None,
+        current_entry: None,
+        cursor_weak: Weak::new(),
+    }));
+    let cursor_obj = make_idb_cursor_obj(ctx, state.clone());
+    schedule_idb_cursor_step(ctx, state, cursor_obj, None, None, 1);
+    Ok(JsVal::Obj(req))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_idb_index_obj(
+    ctx: &JsCtx,
+    origin: String,
+    db_name: String,
+    store_name: String,
+    store_obj: JsVal,
+    store_key_path: Option<IdbKeyPath>,
+    readwrite: bool,
+    meta: IdbIndexMeta,
+    tx_track: Option<IdbTxTrack>,
+) -> JsVal {
+    let o = JsObject::with_proto(ctx.protos.idb_index_proto.clone());
+    let idx_name = meta.index_name.clone();
+    let kp_val = IdbKeyPath::from_stored(&meta.key_path_json)
+        .map(|kp| kp.to_js())
+        .unwrap_or(JsVal::Null);
+    {
+        let mut g = o.borrow_mut();
+        g.props.insert("name".into(), JsVal::Str(idx_name.clone()));
+        g.props.insert("objectStore".into(), store_obj);
+        g.props.insert("keyPath".into(), kp_val);
+        g.props.insert("unique".into(), JsVal::Bool(meta.unique));
+        g.props.insert("multiEntry".into(), JsVal::Bool(meta.multi_entry));
+
+        let (o1, d1, s1, i1, tr1) = (origin.clone(), db_name.clone(), store_name.clone(), idx_name.clone(), tx_track.clone());
+        g.props.insert("get".into(), nf(move |c, this, a| {
+            let range = idb_parse_query(c, a.first(), true)?;
+            let (oo, dd, ss, ii) = (o1.clone(), d1.clone(), s1.clone(), i1.clone());
+            Ok(enqueue_idb_request(c, this, tr1.clone(), move |c2| {
+                let rows = idb_load_index_rows_sorted(&c2.indexed_db, &oo, &dd, &ss, &ii, range.as_ref())
+                    .map_err(|e| ("UnknownError", e))?;
+                match rows.first() {
+                    Some(row) => {
+                        let val = serde_json::from_str::<Value>(&row.val_raw)
+                            .map(|v| idb_val_from_json(&v, &c2.protos))
+                            .unwrap_or(JsVal::Undef);
+                        Ok(val)
+                    }
+                    None => Ok(JsVal::Undef),
+                }
+            }))
+        }));
+
+        let (o2, d2, s2, i2, tr2) = (origin.clone(), db_name.clone(), store_name.clone(), idx_name.clone(), tx_track.clone());
+        g.props.insert("getKey".into(), nf(move |c, this, a| {
+            let range = idb_parse_query(c, a.first(), true)?;
+            let (oo, dd, ss, ii) = (o2.clone(), d2.clone(), s2.clone(), i2.clone());
+            Ok(enqueue_idb_request(c, this, tr2.clone(), move |c2| {
+                let rows = idb_load_index_rows_sorted(&c2.indexed_db, &oo, &dd, &ss, &ii, range.as_ref())
+                    .map_err(|e| ("UnknownError", e))?;
+                match rows.first() {
+                    Some(row) => Ok(idb_key_json_to_jsval(&row.primary_key, &c2.protos)),
+                    None => Ok(JsVal::Undef),
+                }
+            }))
+        }));
+
+        let (o3, d3, s3, i3, tr3) = (origin.clone(), db_name.clone(), store_name.clone(), idx_name.clone(), tx_track.clone());
+        g.props.insert("getAll".into(), nf(move |c, this, a| {
+            let range = idb_parse_query(c, a.first(), false)?;
+            let limit = idb_parse_count(a.get(1));
+            let (oo, dd, ss, ii) = (o3.clone(), d3.clone(), s3.clone(), i3.clone());
+            Ok(enqueue_idb_request(c, this, tr3.clone(), move |c2| {
+                let rows = idb_load_index_rows_sorted(&c2.indexed_db, &oo, &dd, &ss, &ii, range.as_ref())
+                    .map_err(|e| ("UnknownError", e))?;
+                let vals = rows
+                    .into_iter()
+                    .take(limit.unwrap_or(usize::MAX))
+                    .map(|row| {
+                        serde_json::from_str::<Value>(&row.val_raw)
+                            .map(|v| idb_val_from_json(&v, &c2.protos))
+                            .unwrap_or(JsVal::Undef)
+                    })
+                    .collect();
+                Ok(js_arr(vals))
+            }))
+        }));
+
+        let (o4, d4, s4, i4, tr4) = (origin.clone(), db_name.clone(), store_name.clone(), idx_name.clone(), tx_track.clone());
+        g.props.insert("getAllKeys".into(), nf(move |c, this, a| {
+            let range = idb_parse_query(c, a.first(), false)?;
+            let limit = idb_parse_count(a.get(1));
+            let (oo, dd, ss, ii) = (o4.clone(), d4.clone(), s4.clone(), i4.clone());
+            Ok(enqueue_idb_request(c, this, tr4.clone(), move |c2| {
+                let rows = idb_load_index_rows_sorted(&c2.indexed_db, &oo, &dd, &ss, &ii, range.as_ref())
+                    .map_err(|e| ("UnknownError", e))?;
+                let keys = rows
+                    .into_iter()
+                    .take(limit.unwrap_or(usize::MAX))
+                    .map(|row| idb_key_json_to_jsval(&row.primary_key, &c2.protos))
+                    .collect();
+                Ok(js_arr(keys))
+            }))
+        }));
+
+        let (o5, d5, s5, i5, tr5) = (origin.clone(), db_name.clone(), store_name.clone(), idx_name.clone(), tx_track.clone());
+        g.props.insert("count".into(), nf(move |c, this, a| {
+            let range = idb_parse_query(c, a.first(), false)?;
+            let (oo, dd, ss, ii) = (o5.clone(), d5.clone(), s5.clone(), i5.clone());
+            Ok(enqueue_idb_request(c, this, tr5.clone(), move |c2| {
+                let rows = idb_load_index_rows_sorted(&c2.indexed_db, &oo, &dd, &ss, &ii, range.as_ref())
+                    .map_err(|e| ("UnknownError", e))?;
+                Ok(JsVal::Num(rows.len() as f64))
+            }))
+        }));
+
+        let (o6, d6, s6, i6, kp6, tr6) = (origin.clone(), db_name.clone(), store_name.clone(), idx_name.clone(), store_key_path.clone(), tx_track.clone());
+        g.props.insert("openCursor".into(), nf(move |c, this, a| {
+            open_idb_cursor_req(c, this, o6.clone(), d6.clone(), s6.clone(), Some(i6.clone()), kp6.clone(), readwrite, tr6.clone(), &a, true)
+        }));
+
+        let (o7, d7, s7, i7, kp7, tr7) = (origin, db_name, store_name, idx_name, store_key_path, tx_track);
+        g.props.insert("openKeyCursor".into(), nf(move |c, this, a| {
+            open_idb_cursor_req(c, this, o7.clone(), d7.clone(), s7.clone(), Some(i7.clone()), kp7.clone(), readwrite, tr7.clone(), &a, false)
+        }));
+    }
+    JsVal::Obj(o)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn idb_store_write_req(
     ctx: &mut JsCtx,
@@ -6761,7 +10623,7 @@ fn idb_store_write_req(
     db_name: String,
     store_name: String,
     readwrite: bool,
-    key_path: Option<String>,
+    key_path: Option<IdbKeyPath>,
     auto_inc: bool,
     tx_track: Option<IdbTxTrack>,
     args: Vec<JsVal>,
@@ -6776,7 +10638,7 @@ fn idb_store_write_req(
     }
     let val = args.first().cloned().unwrap_or(JsVal::Undef);
     let key_arg = args.get(1).filter(|v| !matches!(v, JsVal::Undef)).cloned();
-    let mut val_json = val.to_json();
+    let mut val_json = idb_val_to_json(&val);
     let resolved_key = if let Some(k) = key_arg {
         if key_path.is_some() {
             return Err(JsErr::Throw(make_error_obj_with_proto(
@@ -6785,10 +10647,11 @@ fn idb_store_write_req(
                 "The object store uses in-line keys and the key parameter was provided",
             )));
         }
-        Some(serde_json::to_string(&k.to_json()).unwrap_or_else(|_| "null".into()))
+        let k_val = idb_js_to_key_json(ctx, &k)?;
+        Some(idb_canonical_key_json(&k_val))
     } else if let Some(ref kp) = key_path {
-        if let Some(extracted) = idb_extract_key_path(&val_json, kp) {
-            Some(serde_json::to_string(&extracted).unwrap_or_else(|_| "null".into()))
+        if let Some(extracted) = idb_extract_store_key(&val_json, kp) {
+            Some(idb_canonical_key_json(&extracted))
         } else if auto_inc {
             None
         } else {
@@ -6808,33 +10671,45 @@ fn idb_store_write_req(
         )));
     };
     Ok(enqueue_idb_request(ctx, source, tx_track, move |c2| {
-        let idb = c2.indexed_db.clone();
-        if is_add {
-            if let Some(ref k_json) = resolved_key {
-                match idb.get(&origin, &db_name, &store_name, k_json) {
-                    Ok(Some(_)) => {
-                        return Err(("ConstraintError", "Key already exists in the object store.".into()));
-                    }
-                    Ok(None) => {}
-                    Err(e) => return Err(("UnknownError", e)),
-                }
-            }
-        }
         let val_str = serde_json::to_string(&val_json).unwrap_or_else(|_| "null".into());
-        let used_key = idb
-            .put(&origin, &db_name, &store_name, resolved_key.as_deref(), &val_str)
-            .map_err(|e| ("UnknownError", e))?;
-        if resolved_key.is_none() {
-            if let Some(ref kp) = key_path {
-                if let Ok(key_val) = serde_json::from_str::<Value>(&used_key) {
-                    idb_inject_key_path(&mut val_json, kp, key_val);
-                    let updated_str = serde_json::to_string(&val_json).unwrap_or(val_str);
-                    let _ = idb.put(&origin, &db_name, &store_name, Some(&used_key), &updated_str);
-                }
-            }
-        }
+        let generated_key = resolved_key.is_none();
+        let used_key = c2
+            .indexed_db
+            .put_with_indexes(
+                &origin,
+                &db_name,
+                &store_name,
+                resolved_key.as_deref(),
+                &val_str,
+                is_add,
+                move |k_used, raw_v, indexes: &[IdbIndexMeta]| {
+                    let mut injected = false;
+                    if generated_key {
+                        if let Some(IdbKeyPath::Single(ref kp)) = key_path {
+                            if let Ok(key_val) = serde_json::from_str::<Value>(k_used) {
+                                idb_inject_key_path(&mut val_json, kp, key_val);
+                                injected = true;
+                            }
+                        }
+                    }
+                    let final_val_str = if injected {
+                        serde_json::to_string(&val_json).unwrap_or_else(|_| raw_v.to_string())
+                    } else {
+                        raw_v.to_string()
+                    };
+                    let mut per_index = Vec::with_capacity(indexes.len());
+                    for idx in indexes {
+                        if let Some(idx_kp) = IdbKeyPath::from_stored(&idx.key_path_json) {
+                            let keys = idb_extract_index_keys(&val_json, &idx_kp, idx.multi_entry);
+                            per_index.push((idx.index_name.clone(), keys));
+                        }
+                    }
+                    Ok((final_val_str, per_index))
+                },
+            )
+            .map_err(idb_map_store_err)?;
         let key_js = serde_json::from_str::<Value>(&used_key)
-            .map(|v| JsVal::from_json_with_protos(&v, &c2.protos))
+            .map(|v| idb_key_json_to_jsval(&v, &c2.protos))
             .unwrap_or_else(|_| JsVal::Str(used_key));
         Ok(key_js)
     }))
@@ -6847,49 +10722,98 @@ fn make_idb_object_store_obj(
     db_name: String,
     store_name: String,
     readwrite: bool,
-    key_path: Option<String>,
+    key_path: Option<IdbKeyPath>,
     auto_inc: bool,
     tx_track: Option<IdbTxTrack>,
 ) -> JsVal {
-    let o = JsObject::with_proto(ctx.protos.object_proto.clone());
+    let o = JsObject::with_proto(ctx.protos.idb_object_store_proto.clone());
     let tx_val = tx_track
         .as_ref()
         .map(|t| JsVal::Obj(t.tx.clone()))
         .unwrap_or(JsVal::Null);
+    let is_versionchange = tx_track.as_ref().is_some_and(|t| t.is_versionchange);
     {
         let mut g = o.borrow_mut();
         g.props.insert("name".into(), JsVal::Str(store_name.clone()));
         g.props.insert(
             "keyPath".into(),
-            key_path.clone().map(JsVal::Str).unwrap_or(JsVal::Null),
+            key_path.as_ref().map(IdbKeyPath::to_js).unwrap_or(JsVal::Null),
         );
         g.props.insert("autoIncrement".into(), JsVal::Bool(auto_inc));
         g.props.insert("transaction".into(), tx_val);
+
+        let (o_in, d_in, s_in) = (origin.clone(), db_name.clone(), store_name.clone());
+        g.set_getter("indexNames".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+            let names: Vec<String> = c
+                .indexed_db
+                .list_indexes(&o_in, &d_in, &s_in)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| m.index_name)
+                .collect();
+            Ok(make_idb_string_list(names))
+        }))));
 
         let (o1, d1, s1, kp1, tr1) = (origin.clone(), db_name.clone(), store_name.clone(), key_path.clone(), tx_track.clone());
         g.props.insert("put".into(), nf(move |c, this, a| {
             idb_store_write_req(c, this, o1.clone(), d1.clone(), s1.clone(), readwrite, kp1.clone(), auto_inc, tr1.clone(), a, false)
         }));
 
-        let (o2, d2, s2, kp2, tr2) = (origin.clone(), db_name.clone(), store_name.clone(), key_path, tx_track.clone());
+        let (o2, d2, s2, kp2, tr2) = (origin.clone(), db_name.clone(), store_name.clone(), key_path.clone(), tx_track.clone());
         g.props.insert("add".into(), nf(move |c, this, a| {
             idb_store_write_req(c, this, o2.clone(), d2.clone(), s2.clone(), readwrite, kp2.clone(), auto_inc, tr2.clone(), a, true)
         }));
 
         let (o3, d3, s3, tr3) = (origin.clone(), db_name.clone(), store_name.clone(), tx_track.clone());
         g.props.insert("get".into(), nf(move |c, this, a| {
-            let key_json = serde_json::to_string(&a.first().cloned().unwrap_or(JsVal::Undef).to_json()).unwrap_or_else(|_| "null".into());
+            let range = idb_parse_query(c, a.first(), true)?.unwrap();
             let (oo, dd, ss) = (o3.clone(), d3.clone(), s3.clone());
             Ok(enqueue_idb_request(c, this, tr3.clone(), move |c2| {
-                match c2.indexed_db.get(&oo, &dd, &ss, &key_json) {
-                    Ok(Some(raw)) => {
-                        let val = serde_json::from_str::<Value>(&raw)
-                            .map(|v| JsVal::from_json_with_protos(&v, &c2.protos))
+                if let Some(exact_k) = range.exact_single_key() {
+                    let key_json = idb_canonical_key_json(exact_k);
+                    return match c2.indexed_db.get(&oo, &dd, &ss, &key_json) {
+                        Ok(Some(raw)) => {
+                            let val = serde_json::from_str::<Value>(&raw)
+                                .map(|v| idb_val_from_json(&v, &c2.protos))
+                                .unwrap_or(JsVal::Undef);
+                            Ok(val)
+                        }
+                        Ok(None) => Ok(JsVal::Undef),
+                        Err(e) => Err(("UnknownError", e)),
+                    };
+                }
+                let rows = idb_load_store_rows_sorted(&c2.indexed_db, &oo, &dd, &ss, Some(&range))
+                    .map_err(|e| ("UnknownError", e))?;
+                match rows.first() {
+                    Some(row) => {
+                        let val = serde_json::from_str::<Value>(&row.val_raw)
+                            .map(|v| idb_val_from_json(&v, &c2.protos))
                             .unwrap_or(JsVal::Undef);
                         Ok(val)
                     }
-                    Ok(None) => Ok(JsVal::Undef),
-                    Err(e) => Err(("UnknownError", e)),
+                    None => Ok(JsVal::Undef),
+                }
+            }))
+        }));
+
+        let (o3k, d3k, s3k, tr3k) = (origin.clone(), db_name.clone(), store_name.clone(), tx_track.clone());
+        g.props.insert("getKey".into(), nf(move |c, this, a| {
+            let range = idb_parse_query(c, a.first(), true)?.unwrap();
+            let (oo, dd, ss) = (o3k.clone(), d3k.clone(), s3k.clone());
+            Ok(enqueue_idb_request(c, this, tr3k.clone(), move |c2| {
+                if let Some(exact_k) = range.exact_single_key() {
+                    let key_json = idb_canonical_key_json(exact_k);
+                    return match c2.indexed_db.get(&oo, &dd, &ss, &key_json) {
+                        Ok(Some(_)) => Ok(idb_key_json_to_jsval(exact_k, &c2.protos)),
+                        Ok(None) => Ok(JsVal::Undef),
+                        Err(e) => Err(("UnknownError", e)),
+                    };
+                }
+                let rows = idb_load_store_rows_sorted(&c2.indexed_db, &oo, &dd, &ss, Some(&range))
+                    .map_err(|e| ("UnknownError", e))?;
+                match rows.first() {
+                    Some(row) => Ok(idb_key_json_to_jsval(&row.primary_key, &c2.protos)),
+                    None => Ok(JsVal::Undef),
                 }
             }))
         }));
@@ -6903,11 +10827,22 @@ fn make_idb_object_store_obj(
                     "The transaction is read-only",
                 )));
             }
-            let key_json = serde_json::to_string(&a.first().cloned().unwrap_or(JsVal::Undef).to_json()).unwrap_or_else(|_| "null".into());
+            let range = idb_parse_query(c, a.first(), true)?.unwrap();
             let (oo, dd, ss) = (o4.clone(), d4.clone(), s4.clone());
             Ok(enqueue_idb_request(c, this, tr4.clone(), move |c2| {
+                if let Some(exact_k) = range.exact_single_key() {
+                    let key_json = idb_canonical_key_json(exact_k);
+                    return c2
+                        .indexed_db
+                        .delete(&oo, &dd, &ss, &key_json)
+                        .map(|()| JsVal::Undef)
+                        .map_err(|e| ("UnknownError", e));
+                }
+                let rows = idb_load_store_rows_sorted(&c2.indexed_db, &oo, &dd, &ss, Some(&range))
+                    .map_err(|e| ("UnknownError", e))?;
+                let pks: Vec<String> = rows.into_iter().map(|r| r.primary_key_raw).collect();
                 c2.indexed_db
-                    .delete(&oo, &dd, &ss, &key_json)
+                    .delete_keys(&oo, &dd, &ss, &pks)
                     .map(|()| JsVal::Undef)
                     .map_err(|e| ("UnknownError", e))
             }))
@@ -6932,52 +10867,192 @@ fn make_idb_object_store_obj(
         }));
 
         let (o6, d6, s6, tr6) = (origin.clone(), db_name.clone(), store_name.clone(), tx_track.clone());
-        g.props.insert("getAll".into(), nf(move |c, this, _| {
+        g.props.insert("getAll".into(), nf(move |c, this, a| {
+            let range = idb_parse_query(c, a.first(), false)?;
+            let limit = idb_parse_count(a.get(1));
             let (oo, dd, ss) = (o6.clone(), d6.clone(), s6.clone());
             Ok(enqueue_idb_request(c, this, tr6.clone(), move |c2| {
-                let rows = c2.indexed_db.get_all(&oo, &dd, &ss).map_err(|e| ("UnknownError", e))?;
-                let mut parsed: Vec<(Value, Value)> = rows
+                let rows = idb_load_store_rows_sorted(&c2.indexed_db, &oo, &dd, &ss, range.as_ref())
+                    .map_err(|e| ("UnknownError", e))?;
+                let vals = rows
                     .into_iter()
-                    .map(|(k, v)| {
-                        let kv = serde_json::from_str::<Value>(&k).unwrap_or(Value::String(k));
-                        let vv = serde_json::from_str::<Value>(&v).unwrap_or(Value::Null);
-                        (kv, vv)
+                    .take(limit.unwrap_or(usize::MAX))
+                    .map(|row| {
+                        serde_json::from_str::<Value>(&row.val_raw)
+                            .map(|v| idb_val_from_json(&v, &c2.protos))
+                            .unwrap_or(JsVal::Undef)
                     })
-                    .collect();
-                parsed.sort_by(|(ka, _), (kb, _)| idb_cmp_json_key(ka, kb));
-                let vals = parsed
-                    .into_iter()
-                    .map(|(_, v)| JsVal::from_json_with_protos(&v, &c2.protos))
                     .collect();
                 Ok(js_arr(vals))
             }))
         }));
 
         let (o7, d7, s7, tr7) = (origin.clone(), db_name.clone(), store_name.clone(), tx_track.clone());
-        g.props.insert("getAllKeys".into(), nf(move |c, this, _| {
+        g.props.insert("getAllKeys".into(), nf(move |c, this, a| {
+            let range = idb_parse_query(c, a.first(), false)?;
+            let limit = idb_parse_count(a.get(1));
             let (oo, dd, ss) = (o7.clone(), d7.clone(), s7.clone());
             Ok(enqueue_idb_request(c, this, tr7.clone(), move |c2| {
-                let rows = c2.indexed_db.get_all(&oo, &dd, &ss).map_err(|e| ("UnknownError", e))?;
-                let mut keys: Vec<Value> = rows
+                let rows = idb_load_store_rows_sorted(&c2.indexed_db, &oo, &dd, &ss, range.as_ref())
+                    .map_err(|e| ("UnknownError", e))?;
+                let out = rows
                     .into_iter()
-                    .map(|(k, _)| serde_json::from_str::<Value>(&k).unwrap_or(Value::String(k)))
-                    .collect();
-                keys.sort_by(idb_cmp_json_key);
-                let out = keys
-                    .into_iter()
-                    .map(|k| JsVal::from_json_with_protos(&k, &c2.protos))
+                    .take(limit.unwrap_or(usize::MAX))
+                    .map(|row| idb_key_json_to_jsval(&row.primary_key, &c2.protos))
                     .collect();
                 Ok(js_arr(out))
             }))
         }));
 
-        let (o8, d8, s8, tr8) = (origin, db_name, store_name, tx_track);
-        g.props.insert("count".into(), nf(move |c, this, _| {
+        let (o8, d8, s8, tr8) = (origin.clone(), db_name.clone(), store_name.clone(), tx_track.clone());
+        g.props.insert("count".into(), nf(move |c, this, a| {
+            let range = idb_parse_query(c, a.first(), false)?;
             let (oo, dd, ss) = (o8.clone(), d8.clone(), s8.clone());
             Ok(enqueue_idb_request(c, this, tr8.clone(), move |c2| {
-                let n = c2.indexed_db.count(&oo, &dd, &ss).map_err(|e| ("UnknownError", e))?;
-                Ok(JsVal::Num(n as f64))
+                if let Some(ref r) = range {
+                    let rows = idb_load_store_rows_sorted(&c2.indexed_db, &oo, &dd, &ss, Some(r))
+                        .map_err(|e| ("UnknownError", e))?;
+                    Ok(JsVal::Num(rows.len() as f64))
+                } else {
+                    let n = c2.indexed_db.count(&oo, &dd, &ss).map_err(|e| ("UnknownError", e))?;
+                    Ok(JsVal::Num(n as f64))
+                }
             }))
+        }));
+
+        let (o_ci, d_ci, s_ci, kp_ci, tr_ci) = (origin.clone(), db_name.clone(), store_name.clone(), key_path.clone(), tx_track.clone());
+        g.props.insert("createIndex".into(), nf(move |c, this, a| {
+            if !is_versionchange {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidStateError",
+                    "createIndex() may only be called during a versionchange transaction.",
+                )));
+            }
+            let idx_name = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            let Some(idx_kp) = IdbKeyPath::parse_js(a.get(1).unwrap_or(&JsVal::Undef))
+                .map_err(|(k, m)| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), k, &m)))?
+            else {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "SyntaxError",
+                    "createIndex requires a valid keyPath.",
+                )));
+            };
+            let (unique, multi_entry) = match a.get(2) {
+                Some(JsVal::Obj(opts)) => {
+                    let og = opts.borrow();
+                    (
+                        og.props.get("unique").is_some_and(JsVal::is_truthy),
+                        og.props.get("multiEntry").is_some_and(JsVal::is_truthy),
+                    )
+                }
+                _ => (false, false),
+            };
+            if multi_entry && matches!(idx_kp, IdbKeyPath::Compound(_)) {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidAccessError",
+                    "Cannot create a multiEntry index with a compound keyPath.",
+                )));
+            }
+            let existing_rows = c
+                .indexed_db
+                .get_all(&o_ci, &d_ci, &s_ci)
+                .map_err(|e| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "UnknownError", &e)))?;
+            let mut initial_entries: Vec<(String, String)> = Vec::new();
+            for (pk_raw, val_raw) in existing_rows {
+                if let Ok(val_json) = serde_json::from_str::<Value>(&val_raw) {
+                    for ik in idb_extract_index_keys(&val_json, &idx_kp, multi_entry) {
+                        initial_entries.push((ik, pk_raw.clone()));
+                    }
+                }
+            }
+            let kp_json = idx_kp.to_json_string();
+            c.indexed_db
+                .create_index(&o_ci, &d_ci, &s_ci, &idx_name, &kp_json, unique, multi_entry, &initial_entries)
+                .map_err(|e| {
+                    let (kind, msg) = idb_map_store_err(e);
+                    JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), kind, &msg))
+                })?;
+            let meta = IdbIndexMeta {
+                index_name: idx_name,
+                key_path_json: kp_json,
+                unique,
+                multi_entry,
+            };
+            Ok(make_idb_index_obj(
+                c,
+                o_ci.clone(),
+                d_ci.clone(),
+                s_ci.clone(),
+                this,
+                kp_ci.clone(),
+                readwrite,
+                meta,
+                tr_ci.clone(),
+            ))
+        }));
+
+        let (o_gi, d_gi, s_gi, kp_gi, tr_gi) = (origin.clone(), db_name.clone(), store_name.clone(), key_path.clone(), tx_track.clone());
+        g.props.insert("index".into(), nf(move |c, this, a| {
+            let idx_name = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            let meta = c
+                .indexed_db
+                .get_index(&o_gi, &d_gi, &s_gi, &idx_name)
+                .map_err(|e| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "UnknownError", &e)))?
+                .ok_or_else(|| {
+                    JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "NotFoundError",
+                        &format!("No index named {idx_name} on object store {s_gi}"),
+                    ))
+                })?;
+            Ok(make_idb_index_obj(
+                c,
+                o_gi.clone(),
+                d_gi.clone(),
+                s_gi.clone(),
+                this,
+                kp_gi.clone(),
+                readwrite,
+                meta,
+                tr_gi.clone(),
+            ))
+        }));
+
+        let (o_di, d_di, s_di) = (origin.clone(), db_name.clone(), store_name.clone());
+        g.props.insert("deleteIndex".into(), nf(move |c, _, a| {
+            if !is_versionchange {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidStateError",
+                    "deleteIndex() may only be called during a versionchange transaction.",
+                )));
+            }
+            let idx_name = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            let removed = c
+                .indexed_db
+                .delete_index(&o_di, &d_di, &s_di, &idx_name)
+                .map_err(|e| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "UnknownError", &e)))?;
+            if !removed {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "NotFoundError",
+                    &format!("No index named {idx_name} on object store {s_di}"),
+                )));
+            }
+            Ok(JsVal::Undef)
+        }));
+
+        let (o_oc, d_oc, s_oc, kp_oc, tr_oc) = (origin.clone(), db_name.clone(), store_name.clone(), key_path.clone(), tx_track.clone());
+        g.props.insert("openCursor".into(), nf(move |c, this, a| {
+            open_idb_cursor_req(c, this, o_oc.clone(), d_oc.clone(), s_oc.clone(), None, kp_oc.clone(), readwrite, tr_oc.clone(), &a, true)
+        }));
+
+        let (o_okc, d_okc, s_okc, kp_okc, tr_okc) = (origin, db_name, store_name, key_path, tx_track);
+        g.props.insert("openKeyCursor".into(), nf(move |c, this, a| {
+            open_idb_cursor_req(c, this, o_okc.clone(), d_okc.clone(), s_okc.clone(), None, kp_okc.clone(), readwrite, tr_okc.clone(), &a, false)
         }));
     }
     JsVal::Obj(o)
@@ -6991,22 +11066,43 @@ fn make_idb_transaction_obj(
     mode: String,
     db_val: JsVal,
     schedule_auto_complete: bool,
-) -> Rc<RefCell<JsObject>> {
-    let tx = JsObject::with_proto(ctx.protos.event_target_proto.clone());
+) -> (Rc<RefCell<JsObject>>, IdbTxTrack) {
+    let tx = JsObject::with_proto(ctx.protos.idb_transaction_proto.clone());
     let pending = Rc::new(Cell::new(0usize));
     let completed = Rc::new(Cell::new(false));
-    let readwrite = mode == "readwrite" || mode == "versionchange";
+    let aborted = Rc::new(Cell::new(false));
+    let is_versionchange = mode == "versionchange";
+    let readwrite = mode == "readwrite" || is_versionchange;
+    let on_complete_hook: IdbTxHook = Rc::new(RefCell::new(None));
+    let on_abort_hook: IdbTxHook = Rc::new(RefCell::new(None));
+    let track = IdbTxTrack {
+        tx: tx.clone(),
+        pending,
+        completed,
+        aborted,
+        is_versionchange,
+        on_complete_hook,
+        on_abort_hook,
+    };
     {
         let mut g = tx.borrow_mut();
         g.props.insert("mode".into(), JsVal::Str(mode));
         g.props.insert("db".into(), db_val);
-        g.props.insert("objectStoreNames".into(), make_idb_string_list(scope_stores.clone()));
+        if is_versionchange {
+            let (o_n, d_n) = (origin.clone(), db_name.clone());
+            g.set_getter("objectStoreNames".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+                let stores = c.indexed_db.list_stores(&o_n, &d_n).unwrap_or_default();
+                Ok(make_idb_string_list(stores))
+            }))));
+        } else {
+            g.props.insert("objectStoreNames".into(), make_idb_string_list(scope_stores.clone()));
+        }
         g.props.insert("oncomplete".into(), JsVal::Null);
         g.props.insert("onerror".into(), JsVal::Null);
         g.props.insert("onabort".into(), JsVal::Null);
-        let (o1, d1, p1, c1) = (origin, db_name, pending.clone(), completed.clone());
+        let (o1, d1, tr_os) = (origin, db_name, track.clone());
         let scope_rc = Rc::new(scope_stores);
-        g.props.insert("objectStore".into(), nf(move |c, this, a| {
+        g.props.insert("objectStore".into(), nf(move |c, _, a| {
             let name = a.first().map(JsVal::to_str_val).unwrap_or_default();
             let in_scope = scope_rc.is_empty() || scope_rc.iter().any(|s| s == &name);
             let exists = c.indexed_db.list_stores(&o1, &d1).unwrap_or_default().iter().any(|s| s == &name);
@@ -7018,22 +11114,18 @@ fn make_idb_transaction_obj(
                 )));
             }
             let (key_path, auto_inc) = idb_load_store_meta(&c.indexed_db, &o1, &d1, &name);
-            let track = match this {
-                JsVal::Obj(tx_o) => Some(IdbTxTrack {
-                    tx: tx_o,
-                    pending: p1.clone(),
-                    completed: c1.clone(),
-                }),
-                _ => None,
-            };
-            Ok(make_idb_object_store_obj(c, o1.clone(), d1.clone(), name, readwrite, key_path, auto_inc, track))
+            Ok(make_idb_object_store_obj(c, o1.clone(), d1.clone(), name, readwrite, key_path, auto_inc, Some(tr_os.clone())))
         }));
-        let c_abort = completed.clone();
+        let tr_abort = track.clone();
         g.props.insert("abort".into(), nf(move |c, this, _| {
             if let JsVal::Obj(tx_o) = this {
-                if !c_abort.replace(true) {
+                if !tr_abort.completed.replace(true) {
+                    tr_abort.aborted.set(true);
                     let ev = make_idb_event(&c.protos, "abort", &tx_o, None);
                     fire_obj_event(c, &tx_o, "abort", ev);
+                    if let Some(hook) = tr_abort.on_abort_hook.borrow_mut().take() {
+                        hook(c);
+                    }
                 }
             }
             Ok(JsVal::Undef)
@@ -7041,27 +11133,19 @@ fn make_idb_transaction_obj(
         g.props.insert("commit".into(), nf(|_, _, _| Ok(JsVal::Undef)));
     }
     if schedule_auto_complete {
-        let tx_c = tx.clone();
-        let p_c = pending;
-        let comp_c = completed;
-        ctx.microtasks.push_back(Microtask::Call {
-            func: nf(move |c2, _, _| {
-                if p_c.get() == 0 && !comp_c.replace(true) {
-                    let ev = make_idb_event(&c2.protos, "complete", &tx_c, None);
-                    fire_obj_event(c2, &tx_c, "complete", ev);
-                }
-                Ok(JsVal::Undef)
-            }),
-            this: JsVal::Undef,
-            args: Vec::new(),
-            next: None,
-        });
+        schedule_idb_tx_complete_check(ctx, track.clone());
     }
-    tx
+    (tx, track)
 }
 
-fn make_idb_database_obj(ctx: &JsCtx, origin: String, db_name: String, version: u64) -> Rc<RefCell<JsObject>> {
-    let db = JsObject::with_proto(ctx.protos.event_target_proto.clone());
+fn make_idb_database_obj(
+    ctx: &JsCtx,
+    origin: String,
+    db_name: String,
+    version: u64,
+    active_upgrade_tx: Rc<RefCell<Option<IdbTxTrack>>>,
+) -> Rc<RefCell<JsObject>> {
+    let db = JsObject::with_proto(ctx.protos.idb_database_proto.clone());
     {
         let mut g = db.borrow_mut();
         g.props.insert("name".into(), JsVal::Str(db_name.clone()));
@@ -7071,43 +11155,82 @@ fn make_idb_database_obj(ctx: &JsCtx, origin: String, db_name: String, version: 
         g.props.insert("onversionchange".into(), JsVal::Null);
 
         let (o_names, d_names) = (origin.clone(), db_name.clone());
-        g.getters.insert("objectStoreNames".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+        g.set_getter("objectStoreNames".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
             let stores = c.indexed_db.list_stores(&o_names, &d_names).unwrap_or_default();
             Ok(make_idb_string_list(stores))
         }))));
 
-        let (o_create, d_create) = (origin.clone(), db_name.clone());
+        let (o_create, d_create, upg_create) = (origin.clone(), db_name.clone(), active_upgrade_tx.clone());
         g.props.insert("createObjectStore".into(), nf(move |c, _, a| {
+            let Some(upg_tr) = upg_create.borrow().clone() else {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidStateError",
+                    "createObjectStore() may only be called during a versionchange transaction.",
+                )));
+            };
             let store_name = a.first().map(JsVal::to_str_val).unwrap_or_default();
-            let mut key_path: Option<String> = None;
+            let mut key_path: Option<IdbKeyPath> = None;
             let mut auto_inc = false;
             if let Some(JsVal::Obj(opts)) = a.get(1) {
-                let og = opts.borrow();
-                if let Some(kp) = og.props.get("keyPath") {
-                    if !matches!(kp, JsVal::Null | JsVal::Undef) {
-                        let s = kp.to_str_val();
-                        if !s.is_empty() {
-                            key_path = Some(s);
-                        }
-                    }
+                let (kp_raw, ai) = {
+                    let og = opts.borrow();
+                    (
+                        og.props.get("keyPath").cloned(),
+                        og.props.get("autoIncrement").is_some_and(JsVal::is_truthy),
+                    )
+                };
+                if let Some(kp_v) = kp_raw {
+                    key_path = IdbKeyPath::parse_js(&kp_v)
+                        .map_err(|(k, m)| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), k, &m)))?;
                 }
-                auto_inc = og.props.get("autoIncrement").is_some_and(JsVal::is_truthy);
+                auto_inc = ai;
             }
+            if auto_inc {
+                if matches!(key_path, Some(IdbKeyPath::Compound(_)))
+                    || matches!(key_path, Some(IdbKeyPath::Single(ref s)) if s.is_empty())
+                {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "InvalidAccessError",
+                        "autoIncrement cannot be used with empty or compound keyPath.",
+                    )));
+                }
+            }
+            if c.indexed_db.list_stores(&o_create, &d_create).unwrap_or_default().iter().any(|s| s == &store_name) {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "ConstraintError",
+                    &format!("Object store named {store_name} already exists."),
+                )));
+            }
+            let kp_stored = key_path.as_ref().map(IdbKeyPath::to_json_string);
             c.indexed_db
-                .create_store(&o_create, &d_create, &store_name, key_path.as_deref(), auto_inc)
+                .create_store(&o_create, &d_create, &store_name, kp_stored.as_deref(), auto_inc)
                 .map_err(|e| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "UnknownError", &e)))?;
-            idb_save_store_meta(&c.indexed_db, &o_create, &d_create, &store_name, key_path.as_deref(), auto_inc);
-            Ok(make_idb_object_store_obj(c, o_create.clone(), d_create.clone(), store_name, true, key_path, auto_inc, None))
+            Ok(make_idb_object_store_obj(c, o_create.clone(), d_create.clone(), store_name, true, key_path, auto_inc, Some(upg_tr)))
         }));
 
-        let (o_del, d_del) = (origin.clone(), db_name.clone());
+        let (o_del, d_del, upg_del) = (origin.clone(), db_name.clone(), active_upgrade_tx);
         g.props.insert("deleteObjectStore".into(), nf(move |c, _, a| {
+            if upg_del.borrow().is_none() {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidStateError",
+                    "deleteObjectStore() may only be called during a versionchange transaction.",
+                )));
+            }
             let store_name = a.first().map(JsVal::to_str_val).unwrap_or_default();
+            if !c.indexed_db.list_stores(&o_del, &d_del).unwrap_or_default().iter().any(|s| s == &store_name) {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "NotFoundError",
+                    &format!("No object store named {store_name}."),
+                )));
+            }
             c.indexed_db
                 .delete_store(&o_del, &d_del, &store_name)
                 .map_err(|e| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "UnknownError", &e)))?;
-            let key_json = serde_json::to_string(&store_name).unwrap_or_default();
-            let _ = c.indexed_db.delete(&o_del, IDB_SCHEMA_DB_NAME, &d_del, &key_json);
             Ok(JsVal::Undef)
         }));
 
@@ -7123,7 +11246,14 @@ fn make_idb_database_obj(ctx: &JsCtx, origin: String, db_name: String, version: 
                 .filter(|v| !matches!(v, JsVal::Undef))
                 .map(JsVal::to_str_val)
                 .unwrap_or_else(|| "readonly".into());
-            let tx = make_idb_transaction_obj(c, o_tx.clone(), d_tx.clone(), scope_stores, mode, this, true);
+            if !matches!(mode.as_str(), "readonly" | "readwrite") {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "TypeError",
+                    &format!("Invalid IDBTransactionMode: {mode}"),
+                )));
+            }
+            let (tx, _) = make_idb_transaction_obj(c, o_tx.clone(), d_tx.clone(), scope_stores, mode, this, true);
             Ok(JsVal::Obj(tx))
         }));
 
@@ -7136,6 +11266,16 @@ fn make_indexed_db_obj(proto: Rc<RefCell<JsObject>>) -> JsVal {
     let o = JsObject::with_proto(proto);
     {
         let mut g = o.borrow_mut();
+        g.props.insert("cmp".into(), nf(|c, _, a| {
+            let k1 = idb_js_to_key_json(c, a.first().unwrap_or(&JsVal::Undef))?;
+            let k2 = idb_js_to_key_json(c, a.get(1).unwrap_or(&JsVal::Undef))?;
+            let res = match idb_cmp_json_key(&k1, &k2) {
+                std::cmp::Ordering::Less => -1.0,
+                std::cmp::Ordering::Equal => 0.0,
+                std::cmp::Ordering::Greater => 1.0,
+            };
+            Ok(JsVal::Num(res))
+        }));
         g.props.insert("open".into(), nf(|c, _, a| {
             let name = a.first().map(JsVal::to_str_val).unwrap_or_default();
             let requested_version = match a.get(1) {
@@ -7186,9 +11326,10 @@ fn make_indexed_db_obj(proto: Rc<RefCell<JsObject>>) -> JsVal {
                             return Ok(JsVal::Undef);
                         }
                     }
-                    let db_obj = make_idb_database_obj(c2, origin.clone(), name.clone(), target_version);
+                    let active_upgrade_tx: Rc<RefCell<Option<IdbTxTrack>>> = Rc::new(RefCell::new(None));
+                    let db_obj = make_idb_database_obj(c2, origin.clone(), name.clone(), target_version, active_upgrade_tx.clone());
                     if needs_upgrade {
-                        let upgrade_tx = make_idb_transaction_obj(
+                        let (upgrade_tx, upgrade_track) = make_idb_transaction_obj(
                             c2,
                             origin.clone(),
                             name.clone(),
@@ -7197,6 +11338,33 @@ fn make_indexed_db_obj(proto: Rc<RefCell<JsObject>>) -> JsVal {
                             JsVal::Obj(db_obj.clone()),
                             false,
                         );
+                        *active_upgrade_tx.borrow_mut() = Some(upgrade_track.clone());
+                        {
+                            let req_ok = req_c.clone();
+                            let upg_clear = active_upgrade_tx.clone();
+                            *upgrade_track.on_complete_hook.borrow_mut() = Some(Box::new(move |c3| {
+                                *upg_clear.borrow_mut() = None;
+                                {
+                                    let mut rg = req_ok.borrow_mut();
+                                    rg.props.insert("transaction".into(), JsVal::Null);
+                                    rg.props.insert("readyState".into(), JsVal::Str("done".into()));
+                                }
+                                let ev = make_idb_event(&c3.protos, "success", &req_ok, None);
+                                fire_obj_event(c3, &req_ok, "success", ev);
+                            }));
+                        }
+                        {
+                            let req_ab = req_c.clone();
+                            let upg_clear = active_upgrade_tx;
+                            *upgrade_track.on_abort_hook.borrow_mut() = Some(Box::new(move |c3| {
+                                *upg_clear.borrow_mut() = None;
+                                {
+                                    let mut rg = req_ab.borrow_mut();
+                                    rg.props.insert("transaction".into(), JsVal::Null);
+                                }
+                                finish_idb_request(c3, &req_ab, Err(("AbortError", "Upgrade transaction was aborted.".into())), None);
+                            }));
+                        }
                         {
                             let mut rg = req_c.borrow_mut();
                             rg.props.insert("result".into(), JsVal::Obj(db_obj));
@@ -7205,22 +11373,7 @@ fn make_indexed_db_obj(proto: Rc<RefCell<JsObject>>) -> JsVal {
                         }
                         let upg_ev = make_idb_event(&c2.protos, "upgradeneeded", &req_c, Some((current_version, target_version)));
                         fire_obj_event(c2, &req_c, "upgradeneeded", upg_ev);
-                        let req_ok = req_c.clone();
-                        c2.microtasks.push_back(Microtask::Call {
-                            func: nf(move |c3, _, _| {
-                                {
-                                    let mut rg = req_ok.borrow_mut();
-                                    rg.props.insert("transaction".into(), JsVal::Null);
-                                    rg.props.insert("readyState".into(), JsVal::Str("done".into()));
-                                }
-                                let ev = make_idb_event(&c3.protos, "success", &req_ok, None);
-                                fire_obj_event(c3, &req_ok, "success", ev);
-                                Ok(JsVal::Undef)
-                            }),
-                            this: JsVal::Undef,
-                            args: Vec::new(),
-                            next: None,
-                        });
+                        schedule_idb_tx_complete_check(c2, upgrade_track);
                     } else {
                         finish_idb_request(c2, &req_c, Ok(JsVal::Obj(db_obj)), None);
                     }
@@ -7239,7 +11392,6 @@ fn make_indexed_db_obj(proto: Rc<RefCell<JsObject>>) -> JsVal {
             let req_c = req.clone();
             c.microtasks.push_back(Microtask::Call {
                 func: nf(move |c2, _, _| {
-                    let _ = c2.indexed_db.delete_store(&origin, IDB_SCHEMA_DB_NAME, &name);
                     let res = c2
                         .indexed_db
                         .delete_db(&origin, &name)
@@ -7330,7 +11482,11 @@ fn make_cache_obj(ctx: &JsCtx, origin: String, cache_name: String) -> JsVal {
                 c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Cache.put requires a Response object"));
                 return Ok(JsVal::Promise(p));
             };
-            if resp_o.borrow().resp_data.is_none() {
+            let has_resp = resp_o
+                .borrow()
+                .rare()
+                .is_some_and(|r| r.resp_data.is_some() || r.fetch_stream.is_some());
+            if !has_resp {
                 c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Cache.put requires a Response object"));
                 return Ok(JsVal::Promise(p));
             }
@@ -7338,12 +11494,58 @@ fn make_cache_obj(ctx: &JsCtx, origin: String, cache_name: String) -> JsVal {
                 c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Response body is already used"));
                 return Ok(JsVal::Promise(p));
             }
+            let fs_opt = resp_o.borrow().rare().and_then(|r| r.fetch_stream.clone());
+            if let Some(fs_rc) = fs_opt {
+                let (status, status_text, headers_json) = {
+                    let rg = resp_o.borrow();
+                    let fs = fs_rc.borrow();
+                    let mut headers = fs.head.headers.clone();
+                    if let Some(JsVal::Obj(ho)) = rg.props.get("headers") {
+                        if let Some(st) = ho.borrow().rare().and_then(|r| r.headers_store.as_ref()) {
+                            headers = st.borrow().clone();
+                        }
+                    }
+                    let headers_json = serde_json::to_string(&headers).unwrap_or_else(|_| "[]".into());
+                    (fs.head.status, fs.head.status_text.clone(), headers_json)
+                };
+                let kind = FetchBodyConsumer::CachePut {
+                    origin: o1.clone(),
+                    cache_name: cn1.clone(),
+                    req_url,
+                    status,
+                    status_text,
+                    headers_json,
+                };
+                let immediate = {
+                    let mut fs = fs_rc.borrow_mut();
+                    if let Some(ref msg) = fs.errored {
+                        Some(Err(msg.clone()))
+                    } else if fs.ended {
+                        let total: usize = fs.chunks.iter().map(Vec::len).sum();
+                        let mut out = Vec::with_capacity(total);
+                        for ch in &fs.chunks {
+                            out.extend_from_slice(ch);
+                        }
+                        Some(Ok((out, kind)))
+                    } else {
+                        fs.waiters.push(FetchBodyWaiter { promise: p.clone(), kind });
+                        None
+                    }
+                };
+                if let Some(res) = immediate {
+                    match res {
+                        Ok((bytes, k)) => deliver_fetch_body_bytes(c, &p, k, bytes),
+                        Err(msg) => c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", &msg)),
+                    }
+                }
+                return Ok(JsVal::Promise(p));
+            }
             let extracted = {
                 let rg = resp_o.borrow();
-                rg.resp_data.as_ref().map(|rd| {
+                rg.rare().and_then(|r| r.resp_data.as_ref()).map(|rd| {
                     let mut headers = rd.headers.clone();
                     if let Some(JsVal::Obj(ho)) = rg.props.get("headers") {
-                        if let Some(st) = &ho.borrow().headers_store {
+                        if let Some(st) = ho.borrow().rare().and_then(|r| r.headers_store.as_ref()) {
                             headers = st.borrow().clone();
                         }
                     }
@@ -7484,7 +11686,7 @@ fn make_url_search_params_obj(
     {
         let mut g = o.borrow_mut();
         g.props.insert("__madify_url_sp".into(), JsVal::Bool(true));
-        g.url_sp_store = Some(pairs.clone());
+        g.rare_mut().url_sp_store = Some(pairs.clone());
         let p_get = pairs.clone();
         g.props.insert("get".into(), nf(move |_, _, qa| {
             let k = qa.first().map(JsVal::to_str_val).unwrap_or_default();
@@ -7580,7 +11782,7 @@ fn make_url_search_params_obj(
             Ok(make_array_iterator(c, items))
         });
         g.props.insert("entries".into(), entries_fn.clone());
-        g.sym_props.insert(SYM_ITERATOR, entries_fn);
+        g.set_sym(SYM_ITERATOR, entries_fn);
         let p_fe = pairs.clone();
         g.props.insert("forEach".into(), nf(move |c, this, qa| {
             let Some(cb) = qa.first().cloned() else { return Ok(JsVal::Undef) };
@@ -7592,7 +11794,7 @@ fn make_url_search_params_obj(
             Ok(JsVal::Undef)
         }));
         let p_sz = pairs.clone();
-        g.getters.insert("size".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("size".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Num(p_sz.borrow().len() as f64))
         }))));
         let p_ts = pairs;
@@ -7610,14 +11812,14 @@ fn make_url_obj(state: Rc<RefCell<JsUrlState>>, url_proto: Rc<RefCell<JsObject>>
     {
         let mut g = o.borrow_mut();
         g.props.insert("__madify_url".into(), JsVal::Bool(true));
-        g.url_state = Some(state.clone());
+        g.rare_mut().url_state = Some(state.clone());
 
         let s_hg = state.clone();
-        g.getters.insert("href".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("href".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Str(s_hg.borrow().href()))
         }))));
         let s_hs = state.clone();
-        g.setters.insert("href".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
+        g.set_setter("href".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
             let raw = a.first().map(JsVal::to_str_val).unwrap_or_default();
             if s_hs.borrow_mut().replace_from_href(&raw).is_err() {
                 return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Invalid URL")));
@@ -7626,16 +11828,16 @@ fn make_url_obj(state: Rc<RefCell<JsUrlState>>, url_proto: Rc<RefCell<JsObject>>
         }))));
 
         let s_og = state.clone();
-        g.getters.insert("origin".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("origin".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Str(s_og.borrow().origin()))
         }))));
 
         let s_pg = state.clone();
-        g.getters.insert("protocol".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("protocol".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Str(format!("{}:", s_pg.borrow().scheme)))
         }))));
         let s_ps = state.clone();
-        g.setters.insert("protocol".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+        g.set_setter("protocol".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
             let raw = a.first().map(JsVal::to_str_val).unwrap_or_default();
             let scheme = raw.trim().split(':').next().unwrap_or("").to_ascii_lowercase();
             if !scheme.is_empty()
@@ -7654,11 +11856,11 @@ fn make_url_obj(state: Rc<RefCell<JsUrlState>>, url_proto: Rc<RefCell<JsObject>>
         }))));
 
         let s_ug = state.clone();
-        g.getters.insert("username".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("username".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Str(s_ug.borrow().username.clone()))
         }))));
         let s_us = state.clone();
-        g.setters.insert("username".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+        g.set_setter("username".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
             let mut st = s_us.borrow_mut();
             if !st.opaque_path {
                 st.username = a.first().map(JsVal::to_str_val).unwrap_or_default();
@@ -7667,11 +11869,11 @@ fn make_url_obj(state: Rc<RefCell<JsUrlState>>, url_proto: Rc<RefCell<JsObject>>
         }))));
 
         let s_pwg = state.clone();
-        g.getters.insert("password".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("password".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Str(s_pwg.borrow().password.clone()))
         }))));
         let s_pws = state.clone();
-        g.setters.insert("password".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+        g.set_setter("password".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
             let mut st = s_pws.borrow_mut();
             if !st.opaque_path {
                 st.password = a.first().map(JsVal::to_str_val).unwrap_or_default();
@@ -7680,11 +11882,11 @@ fn make_url_obj(state: Rc<RefCell<JsUrlState>>, url_proto: Rc<RefCell<JsObject>>
         }))));
 
         let s_hostg = state.clone();
-        g.getters.insert("host".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("host".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Str(s_hostg.borrow().host_with_port()))
         }))));
         let s_hosts = state.clone();
-        g.setters.insert("host".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+        g.set_setter("host".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
             let raw = a.first().map(JsVal::to_str_val).unwrap_or_default();
             let t = raw.trim();
             if t.is_empty() { return Ok(JsVal::Undef); }
@@ -7712,11 +11914,11 @@ fn make_url_obj(state: Rc<RefCell<JsUrlState>>, url_proto: Rc<RefCell<JsObject>>
         }))));
 
         let s_hng = state.clone();
-        g.getters.insert("hostname".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("hostname".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Str(s_hng.borrow().host.clone()))
         }))));
         let s_hns = state.clone();
-        g.setters.insert("hostname".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+        g.set_setter("hostname".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
             let raw = a.first().map(JsVal::to_str_val).unwrap_or_default();
             let t = raw.trim();
             if !t.is_empty() {
@@ -7729,14 +11931,14 @@ fn make_url_obj(state: Rc<RefCell<JsUrlState>>, url_proto: Rc<RefCell<JsObject>>
         }))));
 
         let s_portg = state.clone();
-        g.getters.insert("port".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("port".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             let st = s_portg.borrow();
             let p = st.port.filter(|&n| !JsUrlState::is_default_port(&st.scheme, n))
                 .map(|n| n.to_string()).unwrap_or_default();
             Ok(JsVal::Str(p))
         }))));
         let s_ports = state.clone();
-        g.setters.insert("port".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+        g.set_setter("port".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
             let raw = a.first().map(JsVal::to_str_val).unwrap_or_default();
             let t = raw.trim();
             let mut st = s_ports.borrow_mut();
@@ -7750,11 +11952,11 @@ fn make_url_obj(state: Rc<RefCell<JsUrlState>>, url_proto: Rc<RefCell<JsObject>>
         }))));
 
         let s_pathg = state.clone();
-        g.getters.insert("pathname".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("pathname".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Str(s_pathg.borrow().path.clone()))
         }))));
         let s_paths = state.clone();
-        g.setters.insert("pathname".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+        g.set_setter("pathname".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
             let raw = a.first().map(JsVal::to_str_val).unwrap_or_default();
             let mut st = s_paths.borrow_mut();
             if st.opaque_path {
@@ -7770,12 +11972,12 @@ fn make_url_obj(state: Rc<RefCell<JsUrlState>>, url_proto: Rc<RefCell<JsObject>>
         }))));
 
         let s_sg = state.clone();
-        g.getters.insert("search".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("search".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             let q = s_sg.borrow().effective_query();
             Ok(JsVal::Str(if q.is_empty() { String::new() } else { format!("?{q}") }))
         }))));
         let s_ss = state.clone();
-        g.setters.insert("search".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+        g.set_setter("search".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
             let raw = a.first().map(JsVal::to_str_val).unwrap_or_default();
             let q = raw.strip_prefix('?').unwrap_or(&raw);
             let mut st = s_ss.borrow_mut();
@@ -7790,20 +11992,20 @@ fn make_url_obj(state: Rc<RefCell<JsUrlState>>, url_proto: Rc<RefCell<JsObject>>
         }))));
 
         let s_fg = state.clone();
-        g.getters.insert("hash".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("hash".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             let f = s_fg.borrow().fragment.as_deref().filter(|s| !s.is_empty())
                 .map(|s| format!("#{s}")).unwrap_or_default();
             Ok(JsVal::Str(f))
         }))));
         let s_fs = state.clone();
-        g.setters.insert("hash".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+        g.set_setter("hash".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
             let raw = a.first().map(JsVal::to_str_val).unwrap_or_default();
             let f = raw.strip_prefix('#').unwrap_or(&raw);
             s_fs.borrow_mut().fragment = if f.is_empty() { None } else { Some(f.to_string()) };
             Ok(JsVal::Undef)
         }))));
 
-        g.getters.insert("searchParams".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("searchParams".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(sp.clone())
         }))));
 
@@ -7821,14 +12023,14 @@ fn make_url_obj(state: Rc<RefCell<JsUrlState>>, url_proto: Rc<RefCell<JsObject>>
 
 fn val_to_url_string(ctx: &mut JsCtx, v: &JsVal) -> String {
     if let JsVal::Obj(o) = v {
-        if let Some(ref us) = o.borrow().url_state {
+        if let Some(us) = o.borrow().rare().and_then(|r| r.url_state.as_ref()) {
             return us.borrow().href();
         }
         let (is_req, has_href) = {
             let g = o.borrow();
             let req = g.props.contains_key("__madify_request")
                 || g.proto.as_ref().is_some_and(|p| Rc::ptr_eq(p, &ctx.protos.request_proto));
-            let href = g.getters.contains_key("href")
+            let href = g.has_getter("href")
                 || g.props.get("href").is_some_and(|x| matches!(x, JsVal::Str(_)));
             (req, href)
         };
@@ -7885,9 +12087,10 @@ fn extract_bytes(v: &JsVal) -> Option<Vec<u8>> {
     match v {
         JsVal::Obj(o) => {
             let g = o.borrow();
-            let buf = g.buffer.as_ref()?;
+            let r = g.rare()?;
+            let buf = r.buffer.as_ref()?;
             let b = buf.borrow();
-            match g.byte_view {
+            match r.byte_view {
                 Some((off, len)) => {
                     let s = off.min(b.len());
                     let e = off.saturating_add(len).min(b.len());
@@ -7904,8 +12107,8 @@ fn extract_bytes(v: &JsVal) -> Option<Vec<u8>> {
 fn make_array_buffer_obj(buf: Rc<RefCell<Vec<u8>>>, proto: Rc<RefCell<JsObject>>) -> JsVal {
     let o = JsObject::with_proto(proto);
     let mut g = o.borrow_mut();
-    g.buffer = Some(buf.clone());
-    g.getters.insert("byteLength".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+    g.rare_mut().buffer = Some(buf.clone());
+    g.set_getter("byteLength".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
         Ok(JsVal::Num(buf.borrow().len() as f64))
     }))));
     drop(g);
@@ -7923,14 +12126,17 @@ fn make_typed_array_obj(
     let byte_len = elem_len.saturating_mul(kind.elem_size());
     let o = JsObject::with_proto(proto);
     let mut g = o.borrow_mut();
-    g.buffer = Some(buf);
-    g.byte_view = Some((byte_offset, byte_len));
-    g.typed_kind = Some(kind);
+    {
+        let r = g.rare_mut();
+        r.buffer = Some(buf);
+        r.byte_view = Some((byte_offset, byte_len));
+        r.typed_kind = Some(kind);
+    }
     g.props.insert("buffer".into(), ab_obj);
-    g.non_enum.insert("buffer".into());
-    g.getters.insert("length".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| Ok(JsVal::Num(elem_len as f64))))));
-    g.getters.insert("byteLength".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| Ok(JsVal::Num(byte_len as f64))))));
-    g.getters.insert("byteOffset".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| Ok(JsVal::Num(byte_offset as f64))))));
+    g.mark_non_enum("buffer".into());
+    g.set_getter("length".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| Ok(JsVal::Num(elem_len as f64))))));
+    g.set_getter("byteLength".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| Ok(JsVal::Num(byte_len as f64))))));
+    g.set_getter("byteOffset".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| Ok(JsVal::Num(byte_offset as f64))))));
     drop(g);
     JsVal::Obj(o)
 }
@@ -7944,13 +12150,16 @@ fn make_data_view_obj(
 ) -> JsVal {
     let o = JsObject::with_proto(proto);
     let mut g = o.borrow_mut();
-    g.buffer = Some(buf);
-    g.byte_view = Some((byte_offset, byte_len));
-    g.data_view = true;
+    {
+        let r = g.rare_mut();
+        r.buffer = Some(buf);
+        r.byte_view = Some((byte_offset, byte_len));
+        r.data_view = true;
+    }
     g.props.insert("buffer".into(), ab_obj);
-    g.non_enum.insert("buffer".into());
-    g.getters.insert("byteLength".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| Ok(JsVal::Num(byte_len as f64))))));
-    g.getters.insert("byteOffset".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| Ok(JsVal::Num(byte_offset as f64))))));
+    g.mark_non_enum("buffer".into());
+    g.set_getter("byteLength".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| Ok(JsVal::Num(byte_len as f64))))));
+    g.set_getter("byteOffset".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| Ok(JsVal::Num(byte_offset as f64))))));
     drop(g);
     JsVal::Obj(o)
 }
@@ -7959,7 +12168,7 @@ fn make_blob_obj(bytes: Vec<u8>, mime: String, blob_proto: Rc<RefCell<JsObject>>
     let size = bytes.len();
     let o = JsObject::with_proto(blob_proto);
     let mut g = o.borrow_mut();
-    g.buffer = Some(Rc::new(RefCell::new(bytes)));
+    g.rare_mut().buffer = Some(Rc::new(RefCell::new(bytes)));
     g.props.insert("size".into(), JsVal::Num(size as f64));
     g.props.insert("type".into(), JsVal::Str(mime));
     drop(g);
@@ -7994,10 +12203,10 @@ fn make_abort_signal(c: &mut JsCtx, proto: Rc<RefCell<JsObject>>, aborted: bool,
     });
     let mut sp = sig.borrow_mut();
     sp.props.insert("__madify_abort_id".into(), JsVal::Num(aid as f64));
-    sp.getters.insert("aborted".into(), Rc::new(JsFunc::Native(Rc::new(move |ctx, _, _| {
+    sp.set_getter("aborted".into(), Rc::new(JsFunc::Native(Rc::new(move |ctx, _, _| {
         Ok(JsVal::Bool(ctx.abort_states.get(&aid).is_some_and(|s| s.aborted)))
     }))));
-    sp.getters.insert("reason".into(), Rc::new(JsFunc::Native(Rc::new(move |ctx, _, _| {
+    sp.set_getter("reason".into(), Rc::new(JsFunc::Native(Rc::new(move |ctx, _, _| {
         Ok(ctx.abort_states.get(&aid).map(|s| s.reason.clone()).unwrap_or(JsVal::Undef))
     }))));
     sp.props.insert("addEventListener".into(), nf(move |ctx, _, a| {
@@ -8054,8 +12263,23 @@ fn trigger_abort(c: &mut JsCtx, aid: u64, reason_arg: Option<JsVal>) {
     if !fetch_ids.is_empty() {
         c.pending_fetches.retain(|f| !fetch_ids.contains(&f.fetch_id));
         for fid in fetch_ids {
+            c.out_fetch_cancels.push(fid);
             if let Some(p) = c.pending_fetch_promises.remove(&fid) {
                 c.reject_promise(&p, abort_err.clone());
+            }
+            if let Some(stream_rc) = c.active_fetch_streams.remove(&fid) {
+                let (consumers, waiters) = {
+                    let mut fs = stream_rc.borrow_mut();
+                    fs.cancelled = true;
+                    fs.errored = Some("The operation was aborted.".into());
+                    (std::mem::take(&mut fs.consumers), std::mem::take(&mut fs.waiters))
+                };
+                for st in consumers {
+                    readable_error(c, &st, abort_err.clone());
+                }
+                for w in waiters {
+                    c.reject_promise(&w.promise, abort_err.clone());
+                }
             }
         }
     }
@@ -8137,7 +12361,7 @@ fn add_event_listener_on(ctx: &mut JsCtx, this: &JsVal, ev_type: String, cb: JsV
         }
     } else if let JsVal::Obj(o) = this {
         let mut g = o.borrow_mut();
-        let list = g.ev_listeners.get_or_insert_with(HashMap::new).entry(ev_type.clone()).or_default();
+        let list = g.rare_mut().ev_listeners.get_or_insert_with(HashMap::new).entry(ev_type.clone()).or_default();
         if !list.iter().any(|l| l.capture == capture && strict_eq(&l.cb, &cb)) {
             list.push(entry);
             added = true;
@@ -8160,7 +12384,7 @@ fn add_event_listener_on(ctx: &mut JsCtx, this: &JsVal, ev_type: String, cb: JsV
                 let cb_k = cb;
                 nf(move |_, _, _| {
                     if let Some(obj) = weak_o.upgrade() {
-                        if let Some(map) = obj.borrow_mut().ev_listeners.as_mut() {
+                        if let Some(map) = obj.borrow_mut().rare.as_deref_mut().and_then(|r| r.ev_listeners.as_mut()) {
                             if let Some(list) = map.get_mut(&ev_k) {
                                 list.retain(|l| !(l.capture == capture && strict_eq(&l.cb, &cb_k)));
                             }
@@ -8188,7 +12412,7 @@ fn remove_event_listener_on(ctx: &mut JsCtx, this: &JsVal, ev_type: &str, cb: &J
     }
     if let JsVal::Obj(o) = this {
         let mut g = o.borrow_mut();
-        if let Some(map) = g.ev_listeners.as_mut() {
+        if let Some(map) = g.rare.as_deref_mut().and_then(|r| r.ev_listeners.as_mut()) {
             if let Some(list) = map.get_mut(ev_type) {
                 list.retain(|l| !(l.capture == capture && strict_eq(&l.cb, cb)));
             }
@@ -8202,7 +12426,8 @@ fn listener_still_registered(ctx: &JsCtx, live_node: Option<&(NodeId, String)>, 
         return ctx.listeners.get(key).is_some_and(|list| list.iter().any(|x| x.capture == l.capture && strict_eq(&x.cb, &l.cb)));
     }
     if let Some((obj, ev_name)) = live_obj {
-        return obj.borrow().ev_listeners.as_ref()
+        return obj.borrow().rare()
+            .and_then(|r| r.ev_listeners.as_ref())
             .and_then(|m| m.get(ev_name))
             .is_some_and(|list| list.iter().any(|x| x.capture == l.capture && strict_eq(&x.cb, &l.cb)));
     }
@@ -8615,7 +12840,7 @@ fn fire_obj_event(ctx: &mut JsCtx, obj: &Rc<RefCell<JsObject>>, ev_name: &str, e
     let (on_cb, list) = {
         let mut g = obj.borrow_mut();
         let on_cb = g.props.get(&on_key).cloned().filter(|v| matches!(v, JsVal::Func(_) | JsVal::Class(_)));
-        let list = g.ev_listeners.as_mut().and_then(|m| {
+        let list = g.rare.as_deref_mut().and_then(|r| r.ev_listeners.as_mut()).and_then(|m| {
             let l = m.get_mut(ev_name)?;
             let snap = l.clone();
             l.retain(|e| !e.once);
@@ -8888,10 +13113,15 @@ fn serialize_fetch_body(ctx: &mut JsCtx, body: &JsVal) -> Option<(Vec<u8>, Optio
                 let g = o.borrow();
                 let mime = g.props.get("type").map(JsVal::to_str_val).filter(|s| !s.is_empty());
                 let has_blob_size = g.props.contains_key("size") && g.props.contains_key("type");
+                let (fd, buf_opt, view_opt) = if let Some(r) = g.rare() {
+                    (r.form_data_store.clone(), r.buffer.clone(), r.byte_view)
+                } else {
+                    (None, None, None)
+                };
                 (
-                    g.form_data_store.clone(),
-                    g.buffer.clone(),
-                    g.byte_view,
+                    fd,
+                    buf_opt,
+                    view_opt,
                     if has_blob_size { mime } else { None },
                     g.props.contains_key("__madify_url_sp"),
                 )
@@ -8974,7 +13204,7 @@ fn apply_xhr_response(ctx: &mut JsCtx, xhr: &Rc<RefCell<JsObject>>, res: Result<
                 g.props.insert("status".into(), JsVal::Num(resp.status as f64));
                 g.props.insert("statusText".into(), JsVal::Str(resp.status_text));
                 g.props.insert("responseURL".into(), JsVal::Str(resp.final_url));
-                g.headers_store = Some(Rc::new(RefCell::new(resp.headers)));
+                g.rare_mut().headers_store = Some(Rc::new(RefCell::new(resp.headers)));
             }
             fire_obj_event(ctx, xhr, "readystatechange", mk_ev("readystatechange"));
 
@@ -9009,7 +13239,7 @@ fn apply_xhr_response(ctx: &mut JsCtx, xhr: &Rc<RefCell<JsObject>>, res: Result<
             g.props.insert("statusText".into(), JsVal::Str(String::new()));
             g.props.insert("responseText".into(), JsVal::Str(String::new()));
             g.props.insert("response".into(), empty_resp);
-            g.headers_store = Some(Rc::new(RefCell::new(Vec::new())));
+            g.rare_mut().headers_store = Some(Rc::new(RefCell::new(Vec::new())));
             false
         }
     };
@@ -9050,7 +13280,9 @@ fn computed_style_to_obj(st: &ComputedStyle, obj_proto: &Rc<RefCell<JsObject>>, 
         css::Display::Inline => "inline",
         css::Display::InlineBlock => "inline-block",
         css::Display::Flex => "flex",
+        css::Display::InlineFlex => "inline-flex",
         css::Display::Grid => "grid",
+        css::Display::InlineGrid => "inline-grid",
         css::Display::Table => "table",
         css::Display::TableRow => "table-row",
         css::Display::TableCell => "table-cell",
@@ -9073,6 +13305,8 @@ fn computed_style_to_obj(st: &ComputedStyle, obj_proto: &Rc<RefCell<JsObject>>, 
     let white_space = match st.white_space {
         css::WhiteSpace::Normal => "normal",
         css::WhiteSpace::Pre => "pre",
+        css::WhiteSpace::PreWrap => "pre-wrap",
+        css::WhiteSpace::PreLine => "pre-line",
         css::WhiteSpace::NoWrap => "nowrap",
     };
     let text_deco = match st.text_deco {
@@ -9240,6 +13474,12 @@ fn is_builtin_dom_or_object_proto(protos: &Intrinsics, p: &Rc<RefCell<JsObject>>
         || Rc::ptr_eq(p, &protos.document_fragment_proto)
         || Rc::ptr_eq(p, &protos.shadow_root_proto)
         || Rc::ptr_eq(p, &protos.html_media_element_proto)
+        || Rc::ptr_eq(p, &protos.character_data_proto)
+        || Rc::ptr_eq(p, &protos.text_proto)
+        || Rc::ptr_eq(p, &protos.comment_proto)
+        || Rc::ptr_eq(p, &protos.cdata_section_proto)
+        || Rc::ptr_eq(p, &protos.processing_instruction_proto)
+        || Rc::ptr_eq(p, &protos.window_proto)
         || Rc::ptr_eq(p, &protos.node_proto)
         || Rc::ptr_eq(p, &protos.event_target_proto)
         || Rc::ptr_eq(p, &protos.object_proto)
@@ -9269,6 +13509,12 @@ fn html_dom_class_matches_tag(dom_class: &str, tag: &str) -> bool {
         "HTMLStyleElement" => tag == "style",
         "HTMLTextAreaElement" => tag == "textarea",
         "HTMLSelectElement" => tag == "select",
+        "HTMLOptionElement" => tag == "option",
+        "HTMLLinkElement" => tag == "link",
+        "HTMLParagraphElement" => tag == "p",
+        "HTMLHeadElement" => tag == "head",
+        "HTMLBodyElement" => tag == "body",
+        "HTMLHtmlElement" => tag == "html",
         "HTMLVideoElement" => tag == "video",
         "HTMLAudioElement" => tag == "audio",
         _ => false,
@@ -9289,6 +13535,8 @@ fn dom_proto_for_doc_node(db: &Document, id: NodeId, protos: &Intrinsics) -> Rc<
         Some(NodeKind::Document) => protos.document_proto.clone(),
         Some(NodeKind::ShadowRoot { .. }) => protos.shadow_root_proto.clone(),
         Some(NodeKind::Fragment) => protos.document_fragment_proto.clone(),
+        Some(NodeKind::Text(_)) => protos.text_proto.clone(),
+        Some(NodeKind::Comment(_)) => protos.comment_proto.clone(),
         _ => protos.node_proto.clone(),
     }
 }
@@ -9326,7 +13574,7 @@ fn set_obj_proto_setter(
             }
             guard += 1;
             let g = c.borrow();
-            if let Some(st) = g.setters.get(prop).cloned() {
+            if let Some(st) = g.get_setter(prop).cloned() {
                 found = Some(st);
                 break;
             }
@@ -9445,7 +13693,20 @@ fn custom_elem_proto_for_node(ctx: &JsCtx, id: NodeId) -> Option<Rc<RefCell<JsOb
     match &def.ctor {
         JsVal::Class(cls) => Some(cls.prototype.clone()),
         JsVal::Func(f) => match f.as_ref() {
-            JsFunc::User { prototype, .. } => prototype.borrow().clone(),
+            JsFunc::User { is_arrow: false, prototype, .. } => {
+                if let Some(own) = func_own_obj_existing(ctx, f) {
+                    if let Some(JsVal::Obj(p)) = own.borrow().props.get("prototype") {
+                        return Some(p.clone());
+                    }
+                }
+                prototype.borrow().clone()
+            }
+            JsFunc::Native(_) => func_own_obj_existing(ctx, f).and_then(|own| {
+                match own.borrow().props.get("prototype") {
+                    Some(JsVal::Obj(p)) => Some(p.clone()),
+                    _ => None,
+                }
+            }),
             _ => None,
         },
         _ => None,
@@ -9465,13 +13726,17 @@ fn get_custom_elem_proto_prop(
         }
         let (getter, val, ctor_w, ctor_fn_w, next) = {
             let g = c.borrow();
-            (
-                g.getters.get(prop).cloned(),
-                g.props.get(prop).cloned(),
-                if prop == "constructor" { g.ctor_weak.clone() } else { None },
-                if prop == "constructor" { g.ctor_fn_weak.clone() } else { None },
-                g.proto.clone(),
-            )
+            if let Some(r) = g.rare() {
+                (
+                    r.getters.get(prop).cloned(),
+                    g.props.get(prop).cloned(),
+                    if prop == "constructor" { r.ctor_weak.clone() } else { None },
+                    if prop == "constructor" { r.ctor_fn_weak.clone() } else { None },
+                    g.proto.clone(),
+                )
+            } else {
+                (None, g.props.get(prop).cloned(), None, None, g.proto.clone())
+            }
         };
         if let Some(gt) = getter {
             return Ok(Some(call_val(ctx, &JsVal::Func(gt), this_val, Vec::new())?));
@@ -9504,7 +13769,7 @@ fn set_custom_elem_proto_setter(
         }
         let (setter, next) = {
             let g = c.borrow();
-            (g.setters.get(prop).cloned(), g.proto.clone())
+            (g.get_setter(prop).cloned(), g.proto.clone())
         };
         if let Some(st) = setter {
             let _ = call_val(ctx, &JsVal::Func(st), this_val, vec![val])?;
@@ -9752,10 +14017,16 @@ fn collect_obj_own_enum_keys(o: &Rc<RefCell<JsObject>>) -> Vec<String> {
     let mut keys: Vec<String> = g
         .props
         .keys()
-        .chain(g.getters.keys())
-        .filter(|k| !g.non_enum.contains(*k) && !k.starts_with("__madify_"))
+        .filter(|k| !g.is_non_enum(k.as_str()) && !k.starts_with("__madify_"))
         .cloned()
         .collect();
+    if let Some(r) = g.rare() {
+        for k in r.getters.keys() {
+            if !r.non_enum.contains(k) && !k.starts_with("__madify_") {
+                keys.push(k.clone());
+            }
+        }
+    }
     keys.sort();
     keys.dedup();
     keys
@@ -10025,19 +14296,19 @@ fn run_element_animate(ctx: &mut JsCtx, id: NodeId, args: Vec<JsVal>) -> Result<
         ag.props.insert("effect".into(), JsVal::Obj(effect_obj));
 
         let s = st.clone();
-        ag.getters.insert("playState".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        ag.set_getter("playState".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Str(s.borrow().play_state.clone()))
         }))));
         let s = st.clone();
-        ag.getters.insert("finished".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        ag.set_getter("finished".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Promise(s.borrow().finished_promise.clone()))
         }))));
         let s = st.clone();
-        ag.getters.insert("currentTime".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        ag.set_getter("currentTime".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Num(s.borrow().current_time))
         }))));
         let s = st.clone();
-        ag.setters.insert("currentTime".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+        ag.set_setter("currentTime".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
             let v = a.first().map_or(0.0, JsVal::to_num);
             if v.is_finite() {
                 s.borrow_mut().current_time = v;
@@ -10045,11 +14316,11 @@ fn run_element_animate(ctx: &mut JsCtx, id: NodeId, args: Vec<JsVal>) -> Result<
             Ok(JsVal::Undef)
         }))));
         let s = st.clone();
-        ag.getters.insert("startTime".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        ag.set_getter("startTime".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Num(s.borrow().start_time))
         }))));
         let s = st.clone();
-        ag.setters.insert("startTime".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+        ag.set_setter("startTime".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
             let v = a.first().map_or(0.0, JsVal::to_num);
             if v.is_finite() {
                 s.borrow_mut().start_time = v;
@@ -10057,11 +14328,11 @@ fn run_element_animate(ctx: &mut JsCtx, id: NodeId, args: Vec<JsVal>) -> Result<
             Ok(JsVal::Undef)
         }))));
         let s = st.clone();
-        ag.getters.insert("playbackRate".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        ag.set_getter("playbackRate".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Num(s.borrow().playback_rate))
         }))));
         let s = st.clone();
-        ag.setters.insert("playbackRate".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+        ag.set_setter("playbackRate".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
             let v = a.first().map_or(1.0, JsVal::to_num);
             if v.is_finite() {
                 s.borrow_mut().playback_rate = v;
@@ -10197,7 +14468,7 @@ fn run_element_get_animations(ctx: &JsCtx, id: NodeId) -> Result<JsVal, JsErr> {
 fn make_extra_doc_obj(doc: Rc<RefCell<Document>>, id: NodeId, protos: &Intrinsics) -> JsVal {
     let proto = dom_proto_for_doc_node(&doc.borrow(), id, protos);
     let o = JsObject::with_proto(proto);
-    o.borrow_mut().extra_doc = Some((doc, id));
+    o.borrow_mut().rare_mut().extra_doc = Some((doc, id));
     JsVal::Obj(o)
 }
 
@@ -10506,7 +14777,7 @@ fn encode_canvas_png_data_url(buf: &CanvasBuffer) -> String {
 }
 
 fn make_class_list_obj(ctx: &JsCtx, doc: Rc<RefCell<Document>>, id: NodeId) -> JsVal {
-    let cl = make_obj_ctx(ctx);
+    let cl = JsObject::with_proto(ctx.protos.dom_token_list_proto.clone());
     let mut cg = cl.borrow_mut();
     let d1 = doc.clone();
     cg.props.insert("add".into(), nf(move |_, _, a| {
@@ -10548,16 +14819,16 @@ fn make_class_list_obj(ctx: &JsCtx, doc: Rc<RefCell<Document>>, id: NodeId) -> J
         Ok(JsVal::Bool(true))
     }));
     let d6 = doc.clone();
-    cg.getters.insert("length".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+    cg.set_getter("length".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
         let n = d6.borrow().get_attr(id, "class").map(|s| s.split_whitespace().count()).unwrap_or(0);
         Ok(JsVal::Num(n as f64))
     }))));
     let d7 = doc.clone();
-    cg.getters.insert("value".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+    cg.set_getter("value".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
         Ok(JsVal::Str(d7.borrow().get_attr(id, "class").unwrap_or("").to_string()))
     }))));
     let d8 = doc.clone();
-    cg.setters.insert("value".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+    cg.set_setter("value".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
         let v = a.first().map(JsVal::to_str_val).unwrap_or_default();
         d8.borrow_mut().set_attr(id, "class", &v);
         Ok(JsVal::Undef)
@@ -10834,18 +15105,18 @@ fn make_canvas_2d_ctx(ctx: &mut JsCtx, id: NodeId) -> JsVal {
     let state = Rc::new(RefCell::new(CanvasState::default()));
     let stack = Rc::new(RefCell::new(Vec::<CanvasState>::new()));
     let path = Rc::new(RefCell::new(Vec::<Vec<(f64, f64)>>::new()));
-    let o = JsObject::with_proto(ctx.protos.object_proto.clone());
+    let o = JsObject::with_proto(ctx.protos.canvas_2d_proto.clone());
     {
         let mut g = o.borrow_mut();
         g.props.insert("canvas".into(), JsVal::Node(id));
         g.props.insert("fillStyle".into(), JsVal::Str("#000000".into()));
         g.props.insert("strokeStyle".into(), JsVal::Str("#000000".into()));
         let st_lw_g = state.clone();
-        g.getters.insert("lineWidth".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("lineWidth".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Num(st_lw_g.borrow().line_width))
         }))));
         let st_lw_s = state.clone();
-        g.setters.insert("lineWidth".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+        g.set_setter("lineWidth".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
             let lw = a.first().map_or(f64::NAN, JsVal::to_num);
             if lw.is_finite() && lw > 0.0 {
                 st_lw_s.borrow_mut().line_width = lw;
@@ -11737,7 +16008,7 @@ fn make_gl_handle(proto: Rc<RefCell<JsObject>>, key: &str, id: u32) -> JsVal {
     {
         let mut g = o.borrow_mut();
         g.props.insert(key.into(), JsVal::Num(id as f64));
-        g.non_enum.insert(key.into());
+        g.mark_non_enum(key.into());
     }
     JsVal::Obj(o)
 }
@@ -11764,7 +16035,7 @@ fn make_gl_uniform_loc(proto: Rc<RefCell<JsObject>>, loc: i32) -> JsVal {
     {
         let mut g = o.borrow_mut();
         g.props.insert("__gl_loc".into(), JsVal::Num(loc as f64));
-        g.non_enum.insert("__gl_loc".into());
+        g.mark_non_enum("__gl_loc".into());
     }
     JsVal::Obj(o)
 }
@@ -11790,7 +16061,7 @@ fn extract_gl_buffer_bytes(
 ) -> Option<Vec<u8>> {
     let v = val?;
     let elem_size = match v {
-        JsVal::Obj(o) => o.borrow().typed_kind.map_or(1, TypedArrayKind::elem_size),
+        JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.typed_kind).map_or(1, TypedArrayKind::elem_size),
         _ => 1,
     };
     let raw = extract_bytes(v)?;
@@ -11839,7 +16110,7 @@ fn extract_f32_vec(
         JsVal::Obj(o) => {
             let g = o.borrow();
             let (Some(kind), Some(buf), Some((off, byte_len))) =
-                (g.typed_kind, g.buffer.as_ref(), g.byte_view)
+                g.rare().map_or((None, None, None), |r| (r.typed_kind, r.buffer.as_ref(), r.byte_view))
             else {
                 return Vec::new();
             };
@@ -12030,7 +16301,12 @@ fn make_canvas_webgl_ctx(ctx: &mut JsCtx, id: NodeId, is_webgl2: bool) -> JsVal 
         return JsVal::Null;
     };
     let gl_rc = Rc::new(RefCell::new(gl_ctx));
-    let o = JsObject::with_proto(ctx.protos.object_proto.clone());
+    let gl_proto = if is_webgl2 {
+        ctx.protos.webgl2_proto.clone()
+    } else {
+        ctx.protos.webgl_proto.clone()
+    };
+    let o = JsObject::with_proto(gl_proto);
     {
         let mut g = o.borrow_mut();
         for &(name, val) in GL_CONSTS {
@@ -12042,7 +16318,7 @@ fn make_canvas_webgl_ctx(ctx: &mut JsCtx, id: NodeId, is_webgl2: bool) -> JsVal 
         g.props.insert("canvas".into(), JsVal::Node(id));
 
         let gl_w = gl_rc.clone();
-        g.getters.insert(
+        g.set_getter(
             "drawingBufferWidth".into(),
             Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
                 sync_webgl_canvas_size(c, id, &gl_w);
@@ -12050,7 +16326,7 @@ fn make_canvas_webgl_ctx(ctx: &mut JsCtx, id: NodeId, is_webgl2: bool) -> JsVal 
             }))),
         );
         let gl_h = gl_rc.clone();
-        g.getters.insert(
+        g.set_getter(
             "drawingBufferHeight".into(),
             Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
                 sync_webgl_canvas_size(c, id, &gl_h);
@@ -12565,7 +16841,7 @@ fn make_canvas_webgl_ctx(ctx: &mut JsCtx, id: NodeId, is_webgl2: bool) -> JsVal 
             if let Some(JsVal::Obj(dst)) = a.get(6) {
                 let (buf_opt, view_opt, kind_opt) = {
                     let dg = dst.borrow();
-                    (dg.buffer.clone(), dg.byte_view, dg.typed_kind)
+                    dg.rare().map_or((None, None, None), |r| (r.buffer.clone(), r.byte_view, r.typed_kind))
                 };
                 if let Some(buf) = buf_opt {
                     let mut b = buf.borrow_mut();
@@ -12761,12 +17037,16 @@ fn object_to_string_tag(ctx: &mut JsCtx, v: &JsVal) -> String {
             let g = o.borrow();
             if g.props.contains_key("__madify_date_ms") { "Date".into() }
             else if g.props.contains_key("__madify_err_kind") { "Error".into() }
-            else if let Some(k) = g.typed_kind { k.tag().into() }
-            else if g.data_view { "DataView".into() }
-            else if g.weak_map.is_some() { "WeakMap".into() }
-            else if g.weak_set.is_some() { "WeakSet".into() }
-            else if g.resp_data.is_some() { "Response".into() }
-            else if g.buffer.is_some() && g.byte_view.is_none() && !g.props.contains_key("size") { "ArrayBuffer".into() }
+            else if let Some(r) = g.rare() {
+                if let Some(k) = r.typed_kind { k.tag().into() }
+                else if r.data_view { "DataView".into() }
+                else if r.weak_map.is_some() { "WeakMap".into() }
+                else if r.weak_set.is_some() { "WeakSet".into() }
+                else if r.resp_data.is_some() || r.fetch_stream.is_some() { "Response".into() }
+                else if r.idb_key_range.is_some() { "IDBKeyRange".into() }
+                else if r.buffer.is_some() && r.byte_view.is_none() && !g.props.contains_key("size") { "ArrayBuffer".into() }
+                else { "Object".into() }
+            }
             else { "Object".into() }
         }
     }
@@ -12782,25 +17062,33 @@ fn func_own_obj_existing(ctx: &JsCtx, f: &Rc<JsFunc>) -> Option<Rc<RefCell<JsObj
         .and_then(|(w, o)| w.upgrade().filter(|rc| Rc::ptr_eq(rc, f)).map(|_| o.clone()))
 }
 
+fn ensure_native_func_own(
+    native_func_own: &mut HashMap<usize, (Weak<JsFunc>, Rc<RefCell<JsObject>>)>,
+    f: &Rc<JsFunc>,
+    function_proto: &Rc<RefCell<JsObject>>,
+) -> Rc<RefCell<JsObject>> {
+    let key = Rc::as_ptr(f) as usize;
+    if let Some((w, o)) = native_func_own.get(&key) {
+        if w.upgrade().is_some_and(|rc| Rc::ptr_eq(&rc, f)) {
+            return o.clone();
+        }
+    }
+    let o = JsObject::with_proto(function_proto.clone());
+    o.borrow_mut().rare_mut().owner_fn = Some(Rc::downgrade(f));
+    native_func_own.insert(key, (Rc::downgrade(f), o.clone()));
+    o
+}
+
 fn func_own_obj_or_init(ctx: &mut JsCtx, f: &Rc<JsFunc>) -> Rc<RefCell<JsObject>> {
     if let JsFunc::User { own, .. } = f.as_ref() {
         let mut og = own.borrow_mut();
         return og.get_or_insert_with(|| {
             let o = JsObject::with_proto(ctx.protos.function_proto.clone());
-            o.borrow_mut().owner_fn = Some(Rc::downgrade(f));
+            o.borrow_mut().rare_mut().owner_fn = Some(Rc::downgrade(f));
             o
         }).clone();
     }
-    let key = Rc::as_ptr(f) as usize;
-    if let Some((w, o)) = ctx.native_func_own.get(&key) {
-        if w.upgrade().is_some_and(|rc| Rc::ptr_eq(&rc, f)) {
-            return o.clone();
-        }
-    }
-    let o = JsObject::with_proto(ctx.protos.function_proto.clone());
-    o.borrow_mut().owner_fn = Some(Rc::downgrade(f));
-    ctx.native_func_own.insert(key, (Rc::downgrade(f), o.clone()));
-    o
+    ensure_native_func_own(&mut ctx.native_func_own, f, &ctx.protos.function_proto)
 }
 
 fn val_to_proto_obj(ctx: &mut JsCtx, v: &JsVal) -> Result<Option<Rc<RefCell<JsObject>>>, JsErr> {
@@ -12811,7 +17099,7 @@ fn val_to_proto_obj(ctx: &mut JsCtx, v: &JsVal) -> Result<Option<Rc<RefCell<JsOb
         JsVal::Class(cls) => Ok(Some(cls.statics.clone())),
         JsVal::Arr(arr) => {
             let shadow = JsObject::with_proto(ctx.protos.array_proto.clone());
-            shadow.borrow_mut().backing_arr = Some(arr.clone());
+            shadow.borrow_mut().rare_mut().backing_arr = Some(arr.clone());
             Ok(Some(shadow))
         }
         _ => Err(JsErr::Throw(make_error_obj_with_proto(
@@ -12825,12 +17113,14 @@ fn val_to_proto_obj(ctx: &mut JsCtx, v: &JsVal) -> Result<Option<Rc<RefCell<JsOb
 fn own_enum_keys(o: &Rc<RefCell<JsObject>>) -> Vec<String> {
     let g = o.borrow();
     let mut keys: Vec<String> = g.props.keys()
-        .filter(|k| !k.starts_with("__madify_") && !g.non_enum.contains(*k))
+        .filter(|k| !k.starts_with("__madify_") && !g.is_non_enum(k.as_str()))
         .cloned()
         .collect();
-    for k in g.getters.keys().chain(g.setters.keys()) {
-        if !k.starts_with("__madify_") && !g.non_enum.contains(k) && !keys.contains(k) {
-            keys.push(k.clone());
+    if let Some(r) = g.rare() {
+        for k in r.getters.keys().chain(r.setters.keys()) {
+            if !k.starts_with("__madify_") && !r.non_enum.contains(k) && !keys.contains(k) {
+                keys.push(k.clone());
+            }
         }
     }
     keys
@@ -12844,18 +17134,29 @@ fn node_own_obj_or_init(ctx: &mut JsCtx, id: NodeId) -> Rc<RefCell<JsObject>> {
     ctx.node_expandos.entry(id).or_insert_with(JsObject::new).clone()
 }
 
+fn regexp_expando_existing(r: &Rc<RefCell<JsRegExp>>) -> Option<Rc<RefCell<JsObject>>> {
+    r.borrow().expando.clone()
+}
+
+fn regexp_expando_or_init(ctx: &JsCtx, r: &Rc<RefCell<JsRegExp>>) -> Rc<RefCell<JsObject>> {
+    r.borrow_mut()
+        .expando
+        .get_or_insert_with(|| JsObject::with_proto(ctx.protos.regexp_proto.clone()))
+        .clone()
+}
+
 fn define_prop_on_target(c: &mut JsCtx, target: &JsVal, key: &JsVal, desc: &Rc<RefCell<JsObject>>) -> bool {
     match (target, key) {
         (JsVal::Obj(o), JsVal::Symbol(sid, _)) => {
             if let Some(v) = desc.borrow().props.get("value") {
-                o.borrow_mut().sym_props.insert(*sid, v.clone());
+                o.borrow_mut().set_sym(*sid, v.clone());
             }
             true
         }
         (JsVal::Obj(o), k) => {
             let ks = k.to_str_val();
             apply_prop_descriptor(o, &ks, desc);
-            if o.borrow().props.contains_key("__madify_global") && !c.global.borrow().lexical_vars.contains(&ks) {
+            if o.borrow().props.contains_key("__madify_global") && !c.global.borrow().is_lexical(&ks) {
                 if let Some(v) = desc.borrow().props.get("value").cloned() {
                     c.global.borrow_mut().define(ks, v, false);
                 }
@@ -12865,7 +17166,7 @@ fn define_prop_on_target(c: &mut JsCtx, target: &JsVal, key: &JsVal, desc: &Rc<R
         (JsVal::Func(f), JsVal::Symbol(sid, _)) => {
             let own_obj = func_own_obj_or_init(c, f);
             if let Some(v) = desc.borrow().props.get("value") {
-                own_obj.borrow_mut().sym_props.insert(*sid, v.clone());
+                own_obj.borrow_mut().set_sym(*sid, v.clone());
             }
             true
         }
@@ -12896,7 +17197,7 @@ fn define_prop_on_target(c: &mut JsCtx, target: &JsVal, key: &JsVal, desc: &Rc<R
         }
         (JsVal::Class(cls), JsVal::Symbol(sid, _)) => {
             if let Some(v) = desc.borrow().props.get("value") {
-                cls.statics.borrow_mut().sym_props.insert(*sid, v.clone());
+                cls.statics.borrow_mut().set_sym(*sid, v.clone());
             }
             true
         }
@@ -12915,9 +17216,19 @@ fn define_prop_on_target(c: &mut JsCtx, target: &JsVal, key: &JsVal, desc: &Rc<R
             if let Some(v) = desc.borrow().props.get("value").cloned() {
                 let ks = k.to_str_val();
                 if let Ok(idx) = ks.parse::<usize>() {
-                    if ks == idx.to_string() && idx < ar.borrow().elems.len() {
+                    if ks == idx.to_string() && idx < 1_000_000 {
                         let mut g = ar.borrow_mut();
-                        if !g.frozen { g.elems[idx] = v; }
+                        if !g.frozen {
+                            let old_len = g.elems.len();
+                            if idx >= old_len {
+                                g.elems.resize(idx + 1, JsVal::Undef);
+                                if idx > old_len {
+                                    g.mark_hole_range(old_len, idx);
+                                }
+                            }
+                            g.elems[idx] = v;
+                            g.clear_hole(idx);
+                        }
                         return true;
                     }
                 }
@@ -12925,10 +17236,29 @@ fn define_prop_on_target(c: &mut JsCtx, target: &JsVal, key: &JsVal, desc: &Rc<R
             }
             true
         }
+        (JsVal::RegExp(r), JsVal::Symbol(sid, _)) => {
+            let exp = regexp_expando_or_init(c, r);
+            if let Some(v) = desc.borrow().props.get("value") {
+                exp.borrow_mut().set_sym(*sid, v.clone());
+            }
+            true
+        }
+        (JsVal::RegExp(r), k) => {
+            let ks = k.to_str_val();
+            if ks == "lastIndex" {
+                if let Some(v) = desc.borrow().props.get("value") {
+                    r.borrow_mut().last_index = v.to_num().max(0.0) as usize;
+                }
+                return true;
+            }
+            let exp = regexp_expando_or_init(c, r);
+            apply_prop_descriptor(&exp, &ks, desc);
+            true
+        }
         (JsVal::Node(id), JsVal::Symbol(sid, _)) => {
             let own_obj = node_own_obj_or_init(c, *id);
             if let Some(v) = desc.borrow().props.get("value") {
-                own_obj.borrow_mut().sym_props.insert(*sid, v.clone());
+                own_obj.borrow_mut().set_sym(*sid, v.clone());
             }
             true
         }
@@ -12959,7 +17289,13 @@ fn proto_of_val(ctx: &JsCtx, v: &JsVal) -> Result<Option<Rc<RefCell<JsObject>>>,
             }
         }
         JsVal::Class(c) => Ok(c.statics.borrow().proto.clone()),
-        JsVal::RegExp(_) => Ok(Some(ctx.protos.regexp_proto.clone())),
+        JsVal::RegExp(r) => {
+            if let Some(exp) = regexp_expando_existing(r) {
+                Ok(exp.borrow().proto.clone())
+            } else {
+                Ok(Some(ctx.protos.regexp_proto.clone()))
+            }
+        }
         JsVal::Promise(_) => Ok(Some(ctx.protos.promise_proto.clone())),
         JsVal::Map(_) => Ok(Some(ctx.protos.map_proto.clone())),
         JsVal::Set(_) => Ok(Some(ctx.protos.set_proto.clone())),
@@ -12980,14 +17316,16 @@ fn proto_of_val(ctx: &JsCtx, v: &JsVal) -> Result<Option<Rc<RefCell<JsObject>>>,
 fn proto_val_of(ctx: &JsCtx, v: &JsVal) -> Result<JsVal, JsErr> {
     let Some(p) = proto_of_val(ctx, v)? else { return Ok(JsVal::Null) };
     let g = p.borrow();
-    if let Some(cls) = g.owner_cls.as_ref().and_then(Weak::upgrade) {
-        return Ok(JsVal::Class(cls));
-    }
-    if let Some(f) = g.owner_fn.as_ref().and_then(Weak::upgrade) {
-        return Ok(JsVal::Func(f));
-    }
-    if let Some(arr) = g.backing_arr.clone() {
-        return Ok(JsVal::Arr(arr));
+    if let Some(r) = g.rare() {
+        if let Some(cls) = r.owner_cls.as_ref().and_then(Weak::upgrade) {
+            return Ok(JsVal::Class(cls));
+        }
+        if let Some(f) = r.owner_fn.as_ref().and_then(Weak::upgrade) {
+            return Ok(JsVal::Func(f));
+        }
+        if let Some(arr) = r.backing_arr.clone() {
+            return Ok(JsVal::Arr(arr));
+        }
     }
     drop(g);
     Ok(JsVal::Obj(p))
@@ -13195,24 +17533,37 @@ fn install_core_protos(protos: &Intrinsics) {
         set_non_enum(op, "hasOwnProperty", nf(|c, this, a| {
             let key = a.first().unwrap_or(&JsVal::Undef);
             let has = match (&this, key) {
-                (JsVal::Obj(o), JsVal::Symbol(sid, _)) => o.borrow().sym_props.contains_key(sid),
+                (JsVal::Obj(o), JsVal::Symbol(sid, _)) => o.borrow().has_sym(*sid),
                 (JsVal::Obj(o), k) => {
                     let ks = k.to_str_val();
                     let g = o.borrow();
-                    g.props.contains_key(&ks) || g.getters.contains_key(&ks) || g.setters.contains_key(&ks)
+                    g.props.contains_key(&ks) || g.has_accessor(&ks)
                 }
                 (JsVal::Arr(ar), JsVal::Symbol(sid, _)) => ar.borrow().get_sym(*sid).is_some(),
                 (JsVal::Arr(ar), k) => {
                     let ks = k.to_str_val();
                     let g = ar.borrow();
-                    ks == "length" || ks.parse::<usize>().is_ok_and(|i| i < g.elems.len()) || g.get_prop(&ks).is_some()
+                    ks == "length"
+                        || ks.parse::<usize>().is_ok_and(|i| ks == i.to_string() && i < g.elems.len() && !g.is_hole(i))
+                        || g.get_prop(&ks).is_some()
+                }
+                (JsVal::RegExp(r), JsVal::Symbol(sid, _)) => {
+                    regexp_expando_existing(r).is_some_and(|o| o.borrow().has_sym(*sid))
+                }
+                (JsVal::RegExp(r), k) => {
+                    let ks = k.to_str_val();
+                    ks == "lastIndex"
+                        || regexp_expando_existing(r).is_some_and(|o| {
+                            let g = o.borrow();
+                            g.props.contains_key(&ks) || g.has_accessor(&ks)
+                        })
                 }
                 (JsVal::Str(s), k) => {
                     let ks = k.to_str_val();
                     ks == "length" || ks.parse::<usize>().is_ok_and(|i| i < s.chars().count())
                 }
                 (JsVal::Func(f), JsVal::Symbol(sid, _)) => {
-                    func_own_obj_existing(c, f).is_some_and(|o| o.borrow().sym_props.contains_key(sid))
+                    func_own_obj_existing(c, f).is_some_and(|o| o.borrow().has_sym(*sid))
                 }
                 (JsVal::Func(f), k) => {
                     let ks = k.to_str_val();
@@ -13223,24 +17574,24 @@ fn install_core_protos(protos: &Intrinsics) {
                     } else {
                         func_own_obj_existing(c, f).is_some_and(|o| {
                             let g = o.borrow();
-                            g.props.contains_key(&ks) || g.getters.contains_key(&ks) || g.setters.contains_key(&ks)
+                            g.props.contains_key(&ks) || g.has_accessor(&ks)
                         })
                     }
                 }
-                (JsVal::Class(cls), JsVal::Symbol(sid, _)) => cls.statics.borrow().sym_props.contains_key(sid),
+                (JsVal::Class(cls), JsVal::Symbol(sid, _)) => cls.statics.borrow().has_sym(*sid),
                 (JsVal::Class(cls), k) => {
                     let ks = k.to_str_val();
                     let g = cls.statics.borrow();
-                    ks == "prototype" || ks == "name" || g.props.contains_key(&ks) || g.getters.contains_key(&ks) || g.setters.contains_key(&ks)
+                    ks == "prototype" || ks == "name" || g.props.contains_key(&ks) || g.has_accessor(&ks)
                 }
                 (JsVal::Node(id), JsVal::Symbol(sid, _)) => {
-                    node_own_obj_existing(c, *id).is_some_and(|o| o.borrow().sym_props.contains_key(sid))
+                    node_own_obj_existing(c, *id).is_some_and(|o| o.borrow().has_sym(*sid))
                 }
                 (JsVal::Node(id), k) => {
                     let ks = k.to_str_val();
                     node_own_obj_existing(c, *id).is_some_and(|o| {
                         let g = o.borrow();
-                        g.props.contains_key(&ks) || g.getters.contains_key(&ks) || g.setters.contains_key(&ks)
+                        g.props.contains_key(&ks) || g.has_accessor(&ks)
                     })
                 }
                 _ => false,
@@ -13252,7 +17603,7 @@ fn install_core_protos(protos: &Intrinsics) {
             if let JsVal::Arr(arr) = &this {
                 let mut cur = proto_of_val(c, arg)?;
                 while let Some(p) = cur {
-                    if p.borrow().backing_arr.as_ref().is_some_and(|ba| Rc::ptr_eq(ba, arr)) {
+                    if p.borrow().rare().and_then(|r| r.backing_arr.as_ref()).is_some_and(|ba| Rc::ptr_eq(ba, arr)) {
                         return Ok(JsVal::Bool(true));
                     }
                     cur = p.borrow().proto.clone();
@@ -13280,31 +17631,39 @@ fn install_core_protos(protos: &Intrinsics) {
             let en = match this {
                 JsVal::Obj(o) => {
                     let g = o.borrow();
-                    (g.props.contains_key(&k) || g.getters.contains_key(&k) || g.setters.contains_key(&k)) && !k.starts_with("__madify_") && !g.non_enum.contains(&k)
+                    (g.props.contains_key(&k) || g.has_accessor(&k)) && !k.starts_with("__madify_") && !g.is_non_enum(&k)
                 }
                 JsVal::Func(f) => func_own_obj_existing(c, &f).is_some_and(|o| {
                     let g = o.borrow();
-                    (g.props.contains_key(&k) || g.getters.contains_key(&k) || g.setters.contains_key(&k)) && !k.starts_with("__madify_") && !g.non_enum.contains(&k)
+                    (g.props.contains_key(&k) || g.has_accessor(&k)) && !k.starts_with("__madify_") && !g.is_non_enum(&k)
                 }),
                 JsVal::Class(cls) => {
                     let g = cls.statics.borrow();
-                    (g.props.contains_key(&k) || g.getters.contains_key(&k) || g.setters.contains_key(&k)) && !k.starts_with("__madify_") && !g.non_enum.contains(&k)
+                    (g.props.contains_key(&k) || g.has_accessor(&k)) && !k.starts_with("__madify_") && !g.is_non_enum(&k)
                 }
-                JsVal::Arr(ar) => k.parse::<usize>().is_ok_and(|i| i < ar.borrow().elems.len()) || ar.borrow().get_prop(&k).is_some(),
+                JsVal::Arr(ar) => {
+                    let g = ar.borrow();
+                    k.parse::<usize>().is_ok_and(|i| k == i.to_string() && i < g.elems.len() && !g.is_hole(i))
+                        || g.get_prop(&k).is_some()
+                }
+                JsVal::RegExp(r) => regexp_expando_existing(&r).is_some_and(|o| {
+                    let g = o.borrow();
+                    (g.props.contains_key(&k) || g.has_accessor(&k)) && !k.starts_with("__madify_") && !g.is_non_enum(&k)
+                }),
                 JsVal::Node(id) => node_own_obj_existing(c, id).is_some_and(|o| {
                     let g = o.borrow();
-                    (g.props.contains_key(&k) || g.getters.contains_key(&k) || g.setters.contains_key(&k)) && !k.starts_with("__madify_") && !g.non_enum.contains(&k)
+                    (g.props.contains_key(&k) || g.has_accessor(&k)) && !k.starts_with("__madify_") && !g.is_non_enum(&k)
                 }),
                 _ => false,
             };
             Ok(JsVal::Bool(en))
         }));
         let mut og = op.borrow_mut();
-        og.non_enum.insert("__proto__".into());
-        og.getters.insert("__proto__".into(), Rc::new(JsFunc::Native(Rc::new(|c, this, _| {
+        og.mark_non_enum("__proto__".into());
+        og.set_getter("__proto__".into(), Rc::new(JsFunc::Native(Rc::new(|c, this, _| {
             proto_val_of(c, &this)
         }))));
-        og.setters.insert("__proto__".into(), Rc::new(JsFunc::Native(Rc::new(|c, this, a| {
+        og.set_setter("__proto__".into(), Rc::new(JsFunc::Native(Rc::new(|c, this, a| {
             let Some(pv) = a.first() else { return Ok(JsVal::Undef) };
             if !matches!(pv, JsVal::Obj(_) | JsVal::Null | JsVal::Func(_) | JsVal::Class(_) | JsVal::Arr(_)) {
                 return Ok(JsVal::Undef);
@@ -13317,6 +17676,10 @@ fn install_core_protos(protos: &Intrinsics) {
                     set_proto_checked(&own_obj, np)?;
                 }
                 JsVal::Class(cls) => set_proto_checked(&cls.statics, np)?,
+                JsVal::RegExp(r) => {
+                    let exp = regexp_expando_or_init(c, &r);
+                    set_proto_checked(&exp, np)?;
+                }
                 JsVal::Node(id) => { c.node_proto_overrides.insert(id, np); }
                 _ => {}
             }
@@ -13398,6 +17761,52 @@ fn install_core_protos(protos: &Intrinsics) {
                 }
             }
         };
+        let read_sparse_elems = |c: &mut JsCtx, this: &JsVal| -> Result<Vec<Option<JsVal>>, JsErr> {
+            match this {
+                JsVal::Arr(ar) => {
+                    let g = ar.borrow();
+                    let mut out = Vec::with_capacity(g.elems.len());
+                    if g.has_any_holes() {
+                        for (i, v) in g.elems.iter().enumerate() {
+                            if g.is_hole(i) {
+                                out.push(None);
+                            } else {
+                                out.push(Some(v.clone()));
+                            }
+                        }
+                    } else {
+                        for v in &g.elems {
+                            out.push(Some(v.clone()));
+                        }
+                    }
+                    Ok(out)
+                }
+                JsVal::Str(s) => Ok(s.chars().map(|ch| Some(JsVal::Str(ch.to_string()))).collect()),
+                JsVal::Obj(o) if o.borrow().rare().and_then(|r| r.typed_kind).is_some() => {
+                    let len = get_prop(c, this, "length")?.to_num();
+                    let n = if len.is_finite() && len > 0.0 { len.min(1_000_000.0) as usize } else { 0 };
+                    let mut out = Vec::with_capacity(n);
+                    for i in 0..n {
+                        out.push(Some(get_prop(c, this, &i.to_string())?));
+                    }
+                    Ok(out)
+                }
+                _ => {
+                    let len = get_prop(c, this, "length")?.to_num();
+                    let n = if len.is_finite() && len > 0.0 { len.min(1_000_000.0) as usize } else { 0 };
+                    let mut out = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let k = i.to_string();
+                        if has_prop_val(c, this, &JsVal::Str(k.clone()))? {
+                            out.push(Some(get_prop(c, this, &k)?));
+                        } else {
+                            out.push(None);
+                        }
+                    }
+                    Ok(out)
+                }
+            }
+        };
         const MAX_SAFE_INTEGER_U64: u64 = 9_007_199_254_740_991;
         fn js_to_length(v: &JsVal) -> u64 {
             let n = v.to_num();
@@ -13412,8 +17821,11 @@ fn install_core_protos(protos: &Intrinsics) {
         set_non_enum(ap, "push", nf(|c, this, args| {
             if let JsVal::Arr(a) = this {
                 let mut g = a.borrow_mut();
+                let old_len = g.elems.len();
                 g.elems.extend(args);
-                return Ok(JsVal::Num(g.elems.len() as f64));
+                let new_len = g.elems.len();
+                g.clear_hole_range(old_len, new_len);
+                return Ok(JsVal::Num(new_len as f64));
             }
             let mut len = js_to_length(&get_prop(c, &this, "length")?);
             let arg_count = args.len() as u64;
@@ -13432,19 +17844,45 @@ fn install_core_protos(protos: &Intrinsics) {
             Ok(JsVal::Num(len as f64))
         }));
         set_non_enum(ap, "pop", nf(|_, this, _| {
-            if let JsVal::Arr(a) = this { Ok(a.borrow_mut().elems.pop().unwrap_or(JsVal::Undef)) }
-            else { Ok(JsVal::Undef) }
+            if let JsVal::Arr(a) = this {
+                let mut g = a.borrow_mut();
+                let v = g.elems.pop().unwrap_or(JsVal::Undef);
+                let new_len = g.elems.len();
+                g.truncate_holes(new_len);
+                Ok(v)
+            } else {
+                Ok(JsVal::Undef)
+            }
         }));
         set_non_enum(ap, "shift", nf(|_, this, _| {
             if let JsVal::Arr(a) = this {
                 let mut g = a.borrow_mut();
-                Ok(if g.elems.is_empty() { JsVal::Undef } else { g.elems.remove(0) })
-            } else { Ok(JsVal::Undef) }
+                if g.elems.is_empty() {
+                    return Ok(JsVal::Undef);
+                }
+                let v = g.elems.remove(0);
+                if g.has_any_holes() {
+                    let new_len = g.elems.len();
+                    let old_bits = g.holes.take().unwrap();
+                    g.copy_holes_from(&old_bits, 1, new_len, 0);
+                }
+                Ok(v)
+            } else {
+                Ok(JsVal::Undef)
+            }
         }));
         set_non_enum(ap, "unshift", nf(|c, this, args| {
             if let JsVal::Arr(a) = this {
                 let mut g = a.borrow_mut();
-                for (i, v) in args.into_iter().enumerate() { g.elems.insert(i, v); }
+                let shift = args.len();
+                if shift > 0 {
+                    let old_len = g.elems.len();
+                    let old_bits = if g.has_any_holes() { g.holes.take() } else { None };
+                    for (i, v) in args.into_iter().enumerate() { g.elems.insert(i, v); }
+                    if let Some(bits) = old_bits {
+                        g.copy_holes_from(&bits, 0, old_len, shift);
+                    }
+                }
                 return Ok(JsVal::Num(g.elems.len() as f64));
             }
             let len = js_to_length(&get_prop(c, &this, "length")?);
@@ -13464,7 +17902,7 @@ fn install_core_protos(protos: &Intrinsics) {
                     let has = match &this {
                         JsVal::Obj(o) => {
                             let g = o.borrow();
-                            g.props.contains_key(&from_key) || g.getters.contains_key(&from_key)
+                            g.props.contains_key(&from_key) || g.has_getter(&from_key)
                         }
                         _ => true,
                     };
@@ -13499,32 +17937,123 @@ fn install_core_protos(protos: &Intrinsics) {
         }));
         set_non_enum(ap, "indexOf", nf(move |c, this, args| {
             let needle = args.first().unwrap_or(&JsVal::Undef);
-            let elems = read_elems(c, &this)?;
+            let sparse = read_sparse_elems(c, &this)?;
             let from = args.get(1).filter(|v| !matches!(v, JsVal::Undef)).map_or(0, |v| v.to_num() as i64);
-            let start = norm_idx(from, elems.len() as i64);
-            Ok(JsVal::Num(elems[start..].iter().position(|x| strict_eq(x, needle)).map(|i| (start + i) as f64).unwrap_or(-1.0)))
+            let start = norm_idx(from, sparse.len() as i64);
+            for (i, slot) in sparse.iter().enumerate().skip(start) {
+                if let Some(x) = slot {
+                    if strict_eq(x, needle) {
+                        return Ok(JsVal::Num(i as f64));
+                    }
+                }
+            }
+            Ok(JsVal::Num(-1.0))
         }));
         set_non_enum(ap, "lastIndexOf", nf(move |c, this, args| {
             let needle = args.first().unwrap_or(&JsVal::Undef);
-            let elems = read_elems(c, &this)?;
-            Ok(JsVal::Num(elems.iter().rposition(|x| strict_eq(x, needle)).map(|i| i as f64).unwrap_or(-1.0)))
+            let sparse = read_sparse_elems(c, &this)?;
+            if sparse.is_empty() {
+                return Ok(JsVal::Num(-1.0));
+            }
+            let len = sparse.len() as i64;
+            let from = match args.get(1) {
+                None => len - 1,
+                Some(v) => {
+                    let n = v.to_num();
+                    if n.is_nan() { 0 } else if n.is_infinite() { if n > 0.0 { len - 1 } else { -1 } } else { n.trunc() as i64 }
+                }
+            };
+            let start = if from >= 0 { from.min(len - 1) } else { len + from };
+            if start < 0 {
+                return Ok(JsVal::Num(-1.0));
+            }
+            for i in (0..=start as usize).rev() {
+                if let Some(ref x) = sparse[i] {
+                    if strict_eq(x, needle) {
+                        return Ok(JsVal::Num(i as f64));
+                    }
+                }
+            }
+            Ok(JsVal::Num(-1.0))
         }));
         set_non_enum(ap, "slice", nf(move |c, this, args| {
-            let elems = read_elems(c, &this)?;
-            let len = elems.len() as i64;
+            let sparse = read_sparse_elems(c, &this)?;
+            let len = sparse.len() as i64;
             let s = norm_idx(args.first().filter(|v| !matches!(v, JsVal::Undef)).map_or(0, |v| v.to_num() as i64), len);
             let e = norm_idx(args.get(1).filter(|v| !matches!(v, JsVal::Undef)).map_or(len, |v| v.to_num() as i64), len);
-            Ok(js_arr(if e > s { elems[s..e].to_vec() } else { Vec::new() }))
+            if e <= s {
+                return Ok(js_arr_empty());
+            }
+            let out_arr = JsArray::from_vec(Vec::with_capacity(e - s));
+            {
+                let mut og = out_arr.borrow_mut();
+                for (dst_i, slot) in sparse[s..e].iter().enumerate() {
+                    match slot {
+                        Some(v) => og.elems.push(v.clone()),
+                        None => {
+                            og.elems.push(JsVal::Undef);
+                            og.mark_hole(dst_i);
+                        }
+                    }
+                }
+            }
+            Ok(JsVal::Arr(out_arr))
         }));
         set_non_enum(ap, "concat", nf(move |c, this, args| {
-            let mut out = read_elems(c, &this)?;
-            for x in args {
-                if let JsVal::Arr(oa) = x { out.extend(oa.borrow().elems.clone()); } else { out.push(x); }
+            let this_sparse = if matches!(&this, JsVal::Arr(_)) {
+                None
+            } else {
+                Some(read_sparse_elems(c, &this)?)
+            };
+            let out_arr = JsArray::from_vec(Vec::new());
+            {
+                let mut og = out_arr.borrow_mut();
+                if let JsVal::Arr(ar) = &this {
+                    let g = ar.borrow();
+                    og.elems.extend(g.elems.iter().cloned());
+                    if let Some(bits) = g.holes.as_deref() {
+                        og.copy_holes_from(bits, 0, g.elems.len(), 0);
+                    }
+                } else if let Some(sparse) = this_sparse {
+                    for (i, slot) in sparse.into_iter().enumerate() {
+                        match slot {
+                            Some(v) => og.elems.push(v),
+                            None => {
+                                og.elems.push(JsVal::Undef);
+                                og.mark_hole(i);
+                            }
+                        }
+                    }
+                }
+                for x in args {
+                    if let JsVal::Arr(oa) = x {
+                        let base = og.elems.len();
+                        let g = oa.borrow();
+                        og.elems.extend(g.elems.iter().cloned());
+                        if let Some(bits) = g.holes.as_deref() {
+                            og.copy_holes_from(bits, 0, g.elems.len(), base);
+                        }
+                    } else {
+                        og.elems.push(x);
+                    }
+                }
             }
-            Ok(js_arr(out))
+            Ok(JsVal::Arr(out_arr))
         }));
         set_non_enum(ap, "reverse", nf(|_, this, _| {
-            if let JsVal::Arr(a) = &this { a.borrow_mut().elems.reverse(); }
+            if let JsVal::Arr(a) = &this {
+                let mut g = a.borrow_mut();
+                let len = g.elems.len();
+                g.elems.reverse();
+                if g.has_any_holes() {
+                    let old_bits = g.holes.take().unwrap();
+                    for i in 0..len {
+                        if old_bits.get(i >> 6).is_some_and(|&w| (w & (1u64 << (i & 63))) != 0) {
+                            g.mark_hole(len - 1 - i);
+                        }
+                    }
+                }
+            }
             Ok(this)
         }));
         set_non_enum(ap, "toString", nf(move |c, this, _| {
@@ -13538,13 +18067,17 @@ fn install_core_protos(protos: &Intrinsics) {
         set_non_enum(ap, "flat", nf(move |c, this, args| {
             let raw_d = args.first().filter(|v| !matches!(v, JsVal::Undef)).map_or(1.0, JsVal::to_num);
             let depth = if raw_d.is_nan() || raw_d <= 0.0 { 0 } else if raw_d.is_infinite() { 64 } else { (raw_d as usize).min(64) };
-            fn flatten(items: &[JsVal], d: usize, out: &mut Vec<JsVal>, seen: &mut HashSet<usize>) {
-                for x in items {
+            fn flatten(items: &[Option<JsVal>], d: usize, out: &mut Vec<JsVal>, seen: &mut HashSet<usize>) {
+                for slot in items {
+                    let Some(x) = slot else { continue };
                     if d > 0 {
                         if let JsVal::Arr(inner) = x {
                             let ptr = Rc::as_ptr(inner) as usize;
                             if seen.insert(ptr) {
-                                let snap = inner.borrow().elems.clone();
+                                let snap: Vec<Option<JsVal>> = {
+                                    let g = inner.borrow();
+                                    g.elems.iter().enumerate().map(|(i, v)| if g.is_hole(i) { None } else { Some(v.clone()) }).collect()
+                                };
                                 flatten(&snap, d - 1, out, seen);
                                 seen.remove(&ptr);
                             }
@@ -13554,20 +18087,31 @@ fn install_core_protos(protos: &Intrinsics) {
                     out.push(x.clone());
                 }
             }
-            let elems = read_elems(c, &this)?;
+            let sparse = read_sparse_elems(c, &this)?;
             let mut seen = HashSet::new();
             if let JsVal::Arr(ar) = &this { seen.insert(Rc::as_ptr(ar) as usize); }
             let mut out = Vec::new();
-            flatten(&elems, depth, &mut out, &mut seen);
+            flatten(&sparse, depth, &mut out, &mut seen);
             Ok(js_arr(out))
         }));
         set_non_enum(ap, "flatMap", nf(move |c, this, args| {
             let Some(cb) = args.first() else { return Ok(js_arr_empty()) };
-            let elems = read_elems(c, &this)?;
+            let this_arg = args.get(1).cloned().unwrap_or(JsVal::Undef);
+            let sparse = read_sparse_elems(c, &this)?;
             let mut out = Vec::new();
-            for (i, v) in elems.into_iter().enumerate() {
-                let r = call_val(c, cb, JsVal::Undef, vec![v, JsVal::Num(i as f64), this.clone()])?;
-                if let JsVal::Arr(inner) = r { out.extend(inner.borrow().elems.clone()); } else { out.push(r); }
+            for (i, slot) in sparse.into_iter().enumerate() {
+                let Some(v) = slot else { continue };
+                let r = call_val(c, cb, this_arg.clone(), vec![v, JsVal::Num(i as f64), this.clone()])?;
+                if let JsVal::Arr(inner) = r {
+                    let g = inner.borrow();
+                    for (j, iv) in g.elems.iter().enumerate() {
+                        if !g.is_hole(j) {
+                            out.push(iv.clone());
+                        }
+                    }
+                } else {
+                    out.push(r);
+                }
             }
             Ok(js_arr(out))
         }));
@@ -13585,23 +18129,35 @@ fn install_core_protos(protos: &Intrinsics) {
                 let s = norm_idx(args.get(1).filter(|v| !matches!(v, JsVal::Undef)).map_or(0, |v| v.to_num() as i64), len);
                 let e = norm_idx(args.get(2).filter(|v| !matches!(v, JsVal::Undef)).map_or(len, |v| v.to_num() as i64), len);
                 for slot in g.elems.iter_mut().take(e).skip(s) { *slot = val.clone(); }
+                g.clear_hole_range(s, e);
             }
             Ok(this)
         }));
         set_non_enum(ap, "splice", nf(|_, this, args| {
             let JsVal::Arr(a) = this else { return Ok(js_arr_empty()) };
             let mut g = a.borrow_mut();
-            let len = g.elems.len() as i64;
-            let s = norm_idx(args.first().map_or(0, |v| v.to_num() as i64), len);
-            let dc = args.get(1).map_or(g.elems.len() - s, |v| v.to_num().max(0.0) as usize).min(g.elems.len() - s);
+            let old_len = g.elems.len();
+            let s = norm_idx(args.first().map_or(0, |v| v.to_num() as i64), old_len as i64);
+            let dc = args.get(1).map_or(old_len - s, |v| v.to_num().max(0.0) as usize).min(old_len - s);
+            let insert_items: Vec<JsVal> = args.into_iter().skip(2).collect();
+            let ins_len = insert_items.len();
+            let old_bits = if g.has_any_holes() { g.holes.take() } else { None };
             let removed: Vec<JsVal> = g.elems.drain(s..s + dc).collect();
-            for (i, item) in args.into_iter().skip(2).enumerate() { g.elems.insert(s + i, item); }
-            Ok(js_arr(removed))
+            for (i, item) in insert_items.into_iter().enumerate() { g.elems.insert(s + i, item); }
+            let rem_arr = JsArray::from_vec(removed);
+            if let Some(bits) = old_bits {
+                rem_arr.borrow_mut().copy_holes_from(&bits, s, dc, 0);
+                g.copy_holes_from(&bits, 0, s, 0);
+                let tail = old_len - (s + dc);
+                g.copy_holes_from(&bits, s + dc, tail, s + ins_len);
+            }
+            Ok(JsVal::Arr(rem_arr))
         }));
         set_non_enum(ap, "forEach", nf(move |c, this, args| {
             let Some(cb) = args.first() else { return Ok(JsVal::Undef) };
             let this_arg = args.get(1).cloned().unwrap_or(JsVal::Undef);
-            for (i, v) in read_elems(c, &this)?.into_iter().enumerate() {
+            for (i, slot) in read_sparse_elems(c, &this)?.into_iter().enumerate() {
+                let Some(v) = slot else { continue };
                 call_val(c, cb, this_arg.clone(), vec![v, JsVal::Num(i as f64), this.clone()])?;
             }
             Ok(JsVal::Undef)
@@ -13609,17 +18165,29 @@ fn install_core_protos(protos: &Intrinsics) {
         set_non_enum(ap, "map", nf(move |c, this, args| {
             let Some(cb) = args.first() else { return Ok(js_arr_empty()) };
             let this_arg = args.get(1).cloned().unwrap_or(JsVal::Undef);
-            let mut out = Vec::new();
-            for (i, v) in read_elems(c, &this)?.into_iter().enumerate() {
-                out.push(call_val(c, cb, this_arg.clone(), vec![v, JsVal::Num(i as f64), this.clone()])?);
+            let sparse = read_sparse_elems(c, &this)?;
+            let out_arr = JsArray::from_vec(Vec::with_capacity(sparse.len()));
+            for (i, slot) in sparse.into_iter().enumerate() {
+                match slot {
+                    Some(v) => {
+                        let mapped = call_val(c, cb, this_arg.clone(), vec![v, JsVal::Num(i as f64), this.clone()])?;
+                        out_arr.borrow_mut().elems.push(mapped);
+                    }
+                    None => {
+                        let mut og = out_arr.borrow_mut();
+                        og.elems.push(JsVal::Undef);
+                        og.mark_hole(i);
+                    }
+                }
             }
-            Ok(js_arr(out))
+            Ok(JsVal::Arr(out_arr))
         }));
         set_non_enum(ap, "filter", nf(move |c, this, args| {
             let Some(cb) = args.first() else { return Ok(js_arr_empty()) };
             let this_arg = args.get(1).cloned().unwrap_or(JsVal::Undef);
             let mut out = Vec::new();
-            for (i, v) in read_elems(c, &this)?.into_iter().enumerate() {
+            for (i, slot) in read_sparse_elems(c, &this)?.into_iter().enumerate() {
+                let Some(v) = slot else { continue };
                 if call_val(c, cb, this_arg.clone(), vec![v.clone(), JsVal::Num(i as f64), this.clone()])?.is_truthy() {
                     out.push(v);
                 }
@@ -13649,7 +18217,8 @@ fn install_core_protos(protos: &Intrinsics) {
         set_non_enum(ap, "some", nf(move |c, this, args| {
             let Some(cb) = args.first() else { return Ok(JsVal::Bool(false)) };
             let this_arg = args.get(1).cloned().unwrap_or(JsVal::Undef);
-            for (i, v) in read_elems(c, &this)?.into_iter().enumerate() {
+            for (i, slot) in read_sparse_elems(c, &this)?.into_iter().enumerate() {
+                let Some(v) = slot else { continue };
                 if call_val(c, cb, this_arg.clone(), vec![v, JsVal::Num(i as f64), this.clone()])?.is_truthy() {
                     return Ok(JsVal::Bool(true));
                 }
@@ -13659,7 +18228,8 @@ fn install_core_protos(protos: &Intrinsics) {
         set_non_enum(ap, "every", nf(move |c, this, args| {
             let Some(cb) = args.first() else { return Ok(JsVal::Bool(true)) };
             let this_arg = args.get(1).cloned().unwrap_or(JsVal::Undef);
-            for (i, v) in read_elems(c, &this)?.into_iter().enumerate() {
+            for (i, slot) in read_sparse_elems(c, &this)?.into_iter().enumerate() {
+                let Some(v) = slot else { continue };
                 if !call_val(c, cb, this_arg.clone(), vec![v, JsVal::Num(i as f64), this.clone()])?.is_truthy() {
                     return Ok(JsVal::Bool(false));
                 }
@@ -13668,31 +18238,74 @@ fn install_core_protos(protos: &Intrinsics) {
         }));
         set_non_enum(ap, "reduce", nf(move |c, this, args| {
             let Some(cb) = args.first() else { return Ok(JsVal::Undef) };
-            let items = read_elems(c, &this)?;
-            let (mut acc, start) = if let Some(init) = args.get(1) { (init.clone(), 0) }
-                                   else if !items.is_empty() { (items[0].clone(), 1) }
-                                   else { return Ok(JsVal::Undef) };
-            for (i, v) in items.into_iter().enumerate().skip(start) {
-                acc = call_val(c, cb, JsVal::Undef, vec![acc, v, JsVal::Num(i as f64), this.clone()])?;
+            let sparse = read_sparse_elems(c, &this)?;
+            let mut acc_opt = args.get(1).cloned();
+            for (i, slot) in sparse.into_iter().enumerate() {
+                let Some(v) = slot else { continue };
+                match acc_opt {
+                    None => acc_opt = Some(v),
+                    Some(acc) => {
+                        acc_opt = Some(call_val(c, cb, JsVal::Undef, vec![acc, v, JsVal::Num(i as f64), this.clone()])?);
+                    }
+                }
             }
-            Ok(acc)
+            acc_opt.ok_or_else(|| {
+                JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "TypeError",
+                    "Reduce of empty array with no initial value",
+                ))
+            })
         }));
         set_non_enum(ap, "reduceRight", nf(move |c, this, args| {
             let Some(cb) = args.first() else { return Ok(JsVal::Undef) };
-            let items = read_elems(c, &this)?;
-            let (mut acc, end) = if let Some(init) = args.get(1) { (init.clone(), items.len()) }
-                                 else if !items.is_empty() { (items[items.len() - 1].clone(), items.len() - 1) }
-                                 else { return Ok(JsVal::Undef) };
-            for i in (0..end).rev() {
-                acc = call_val(c, cb, JsVal::Undef, vec![acc, items[i].clone(), JsVal::Num(i as f64), this.clone()])?;
+            let sparse = read_sparse_elems(c, &this)?;
+            let mut acc_opt = args.get(1).cloned();
+            for i in (0..sparse.len()).rev() {
+                let Some(v) = sparse[i].clone() else { continue };
+                match acc_opt {
+                    None => acc_opt = Some(v),
+                    Some(acc) => {
+                        acc_opt = Some(call_val(c, cb, JsVal::Undef, vec![acc, v, JsVal::Num(i as f64), this.clone()])?);
+                    }
+                }
             }
-            Ok(acc)
+            acc_opt.ok_or_else(|| {
+                JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "TypeError",
+                    "Reduce of empty array with no initial value",
+                ))
+            })
         }));
         set_non_enum(ap, "sort", nf(|c, this, args| {
             let JsVal::Arr(a) = &this else { return Ok(this) };
-            let mut items = a.borrow().elems.clone();
+            let (mut items, hole_count) = {
+                let g = a.borrow();
+                if g.has_any_holes() {
+                    let mut present = Vec::with_capacity(g.elems.len());
+                    let mut holes = 0usize;
+                    for (i, v) in g.elems.iter().enumerate() {
+                        if g.is_hole(i) { holes += 1; } else { present.push(v.clone()); }
+                    }
+                    (present, holes)
+                } else {
+                    (g.elems.clone(), 0)
+                }
+            };
             js_sort_items(c, &mut items, args.first())?;
-            a.borrow_mut().elems = items;
+            let mut g = a.borrow_mut();
+            let present_len = items.len();
+            if hole_count > 0 {
+                items.resize(present_len + hole_count, JsVal::Undef);
+                g.elems = items;
+                g.holes = None;
+                g.mark_hole_range(present_len, present_len + hole_count);
+            } else {
+                g.elems = items;
+                g.holes = None;
+            }
+            drop(g);
             Ok(this)
         }));
         set_non_enum(ap, "keys", nf(move |c, this, _| {
@@ -13768,8 +18381,13 @@ fn install_core_protos(protos: &Intrinsics) {
                 let end = norm_idx(args.get(2).filter(|v| !matches!(v, JsVal::Undef)).map_or(len, |v| v.to_num() as i64), len);
                 if start < end && to < g.elems.len() {
                     let count = (end - start).min(g.elems.len() - to);
-                    let copied: Vec<JsVal> = g.elems[start..start + count].to_vec();
-                    for (i, v) in copied.into_iter().enumerate() { g.elems[to + i] = v; }
+                    let copied: Vec<(JsVal, bool)> = (0..count)
+                        .map(|i| (g.elems[start + i].clone(), g.is_hole(start + i)))
+                        .collect();
+                    for (i, (v, is_h)) in copied.into_iter().enumerate() {
+                        g.elems[to + i] = v;
+                        if is_h { g.mark_hole(to + i); } else { g.clear_hole(to + i); }
+                    }
                 }
             }
             Ok(this)
@@ -14184,7 +18802,8 @@ fn install_core_protos(protos: &Intrinsics) {
 
         let bip = &protos.bigint_proto;
         set_non_enum(bip, "toString", nf(|_, this, a| {
-            let JsVal::BigInt(val) = this else { return Err(JsErr::Throw(make_error_obj("TypeError", "Not a BigInt"))) };
+            let JsVal::BigInt(raw) = this else { return Err(JsErr::Throw(make_error_obj("TypeError", "Not a BigInt"))) };
+            let val = bigint_to_i128(raw);
             let radix = a.first().filter(|v| !matches!(v, JsVal::Undef)).map_or(10, |v| v.to_num() as u32);
             if radix == 10 || !(2..=36).contains(&radix) { return Ok(JsVal::Str(val.to_string())); }
             let neg = val < 0;
@@ -14276,8 +18895,8 @@ fn install_core_protos(protos: &Intrinsics) {
     // Map.prototype & Set.prototype
     {
         let mp = &protos.map_proto;
-        mp.borrow_mut().non_enum.insert("size".into());
-        mp.borrow_mut().getters.insert("size".into(), Rc::new(JsFunc::Native(Rc::new(|_, this, _| {
+        mp.borrow_mut().mark_non_enum("size".into());
+        mp.borrow_mut().set_getter("size".into(), Rc::new(JsFunc::Native(Rc::new(|_, this, _| {
             let n = match this { JsVal::Map(m) => m.borrow().len() as f64, _ => 0.0 };
             Ok(JsVal::Num(n))
         }))));
@@ -14341,8 +18960,8 @@ fn install_core_protos(protos: &Intrinsics) {
         }));
 
         let sp = &protos.set_proto;
-        sp.borrow_mut().non_enum.insert("size".into());
-        sp.borrow_mut().getters.insert("size".into(), Rc::new(JsFunc::Native(Rc::new(|_, this, _| {
+        sp.borrow_mut().mark_non_enum("size".into());
+        sp.borrow_mut().set_getter("size".into(), Rc::new(JsFunc::Native(Rc::new(|_, this, _| {
             let n = match this { JsVal::Set(s) => s.borrow().len() as f64, _ => 0.0 };
             Ok(JsVal::Num(n))
         }))));
@@ -14404,7 +19023,7 @@ fn install_core_protos(protos: &Intrinsics) {
         let wmp = &protos.weak_map_proto;
         set_non_enum(wmp, "get", nf(|_, this, a| {
             let JsVal::Obj(o) = this else { return Ok(JsVal::Undef) };
-            let Some(wm) = o.borrow().weak_map.clone() else { return Ok(JsVal::Undef) };
+            let Some(wm) = o.borrow().rare().and_then(|r| r.weak_map.clone()) else { return Ok(JsVal::Undef) };
             let Some(k) = a.first().and_then(weak_key_of) else { return Ok(JsVal::Undef) };
             let mut g = wm.borrow_mut();
             g.retain(|(ek, _)| ek.is_alive());
@@ -14413,7 +19032,7 @@ fn install_core_protos(protos: &Intrinsics) {
         }));
         set_non_enum(wmp, "has", nf(|_, this, a| {
             let JsVal::Obj(o) = this else { return Ok(JsVal::Bool(false)) };
-            let Some(wm) = o.borrow().weak_map.clone() else { return Ok(JsVal::Bool(false)) };
+            let Some(wm) = o.borrow().rare().and_then(|r| r.weak_map.clone()) else { return Ok(JsVal::Bool(false)) };
             let Some(k) = a.first().and_then(weak_key_of) else { return Ok(JsVal::Bool(false)) };
             let mut g = wm.borrow_mut();
             g.retain(|(ek, _)| ek.is_alive());
@@ -14422,7 +19041,7 @@ fn install_core_protos(protos: &Intrinsics) {
         }));
         set_non_enum(wmp, "set", nf(|c, this, a| {
             let JsVal::Obj(o) = &this else { return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Not a WeakMap"))) };
-            let Some(wm) = o.borrow().weak_map.clone() else { return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Not a WeakMap"))) };
+            let Some(wm) = o.borrow().rare().and_then(|r| r.weak_map.clone()) else { return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Not a WeakMap"))) };
             let Some(k) = a.first().and_then(weak_key_of) else {
                 return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Invalid value used as weak map key")));
             };
@@ -14434,7 +19053,7 @@ fn install_core_protos(protos: &Intrinsics) {
         }));
         set_non_enum(wmp, "delete", nf(|_, this, a| {
             let JsVal::Obj(o) = this else { return Ok(JsVal::Bool(false)) };
-            let Some(wm) = o.borrow().weak_map.clone() else { return Ok(JsVal::Bool(false)) };
+            let Some(wm) = o.borrow().rare().and_then(|r| r.weak_map.clone()) else { return Ok(JsVal::Bool(false)) };
             let Some(k) = a.first().and_then(weak_key_of) else { return Ok(JsVal::Bool(false)) };
             let mut g = wm.borrow_mut();
             g.retain(|(ek, _)| ek.is_alive());
@@ -14446,7 +19065,7 @@ fn install_core_protos(protos: &Intrinsics) {
         let wsp = &protos.weak_set_proto;
         set_non_enum(wsp, "add", nf(|c, this, a| {
             let JsVal::Obj(o) = &this else { return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Not a WeakSet"))) };
-            let Some(ws) = o.borrow().weak_set.clone() else { return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Not a WeakSet"))) };
+            let Some(ws) = o.borrow().rare().and_then(|r| r.weak_set.clone()) else { return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Not a WeakSet"))) };
             let Some(k) = a.first().and_then(weak_key_of) else {
                 return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Invalid value used in weak set")));
             };
@@ -14457,7 +19076,7 @@ fn install_core_protos(protos: &Intrinsics) {
         }));
         set_non_enum(wsp, "has", nf(|_, this, a| {
             let JsVal::Obj(o) = this else { return Ok(JsVal::Bool(false)) };
-            let Some(ws) = o.borrow().weak_set.clone() else { return Ok(JsVal::Bool(false)) };
+            let Some(ws) = o.borrow().rare().and_then(|r| r.weak_set.clone()) else { return Ok(JsVal::Bool(false)) };
             let Some(k) = a.first().and_then(weak_key_of) else { return Ok(JsVal::Bool(false)) };
             let mut g = ws.borrow_mut();
             g.retain(WeakKey::is_alive);
@@ -14465,7 +19084,7 @@ fn install_core_protos(protos: &Intrinsics) {
         }));
         set_non_enum(wsp, "delete", nf(|_, this, a| {
             let JsVal::Obj(o) = this else { return Ok(JsVal::Bool(false)) };
-            let Some(ws) = o.borrow().weak_set.clone() else { return Ok(JsVal::Bool(false)) };
+            let Some(ws) = o.borrow().rare().and_then(|r| r.weak_set.clone()) else { return Ok(JsVal::Bool(false)) };
             let Some(k) = a.first().and_then(weak_key_of) else { return Ok(JsVal::Bool(false)) };
             let mut g = ws.borrow_mut();
             g.retain(WeakKey::is_alive);
@@ -14620,84 +19239,11 @@ fn install_core_protos(protos: &Intrinsics) {
     // Response.prototype & Request.prototype
     {
         let rsp = &protos.response_proto;
-        set_non_enum(rsp, "text", nf(|c, this, _| {
-            let pr = c.new_promise();
-            let txt = match this {
-                JsVal::Obj(o) => {
-                    if !consume_response_body(c, &o) {
-                        c.reject_promise(&pr, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Body is unusable"));
-                        return Ok(JsVal::Promise(pr));
-                    }
-                    o.borrow().resp_data.as_ref().map(|r| String::from_utf8_lossy(&r.body).into_owned()).unwrap_or_default()
-                }
-                _ => String::new(),
-            };
-            c.resolve_promise(&pr, JsVal::Str(txt));
-            Ok(JsVal::Promise(pr))
-        }));
-        set_non_enum(rsp, "json", nf(|c, this, _| {
-            let pr = c.new_promise();
-            let txt = match this {
-                JsVal::Obj(o) => {
-                    if !consume_response_body(c, &o) {
-                        c.reject_promise(&pr, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Body is unusable"));
-                        return Ok(JsVal::Promise(pr));
-                    }
-                    o.borrow().resp_data.as_ref().map(|r| String::from_utf8_lossy(&r.body).into_owned()).unwrap_or_default()
-                }
-                _ => String::new(),
-            };
-            let parse_res = (|| -> Result<JsVal, JsErr> {
-                let json_obj = c.global.borrow().get("JSON").unwrap_or(JsVal::Undef);
-                let parse_fn = get_prop(c, &json_obj, "parse")?;
-                if matches!(parse_fn, JsVal::Func(_) | JsVal::Class(_)) {
-                    return call_val(c, &parse_fn, json_obj, vec![JsVal::Str(txt)]);
-                }
-                serde_json::from_str::<Value>(&txt)
-                    .map(|v| JsVal::from_json_with_protos(&v, &c.protos))
-                    .map_err(|e| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "SyntaxError", &e.to_string())))
-            })();
-            match parse_res {
-                Ok(v) => c.resolve_promise(&pr, v),
-                Err(e) => {
-                    let err = e.to_js_with_proto(&c.protos.error_proto);
-                    c.reject_promise(&pr, err);
-                }
-            }
-            Ok(JsVal::Promise(pr))
-        }));
-        set_non_enum(rsp, "arrayBuffer", nf(|c, this, _| {
-            let pr = c.new_promise();
-            let bytes = match this {
-                JsVal::Obj(o) => {
-                    if !consume_response_body(c, &o) {
-                        c.reject_promise(&pr, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Body is unusable"));
-                        return Ok(JsVal::Promise(pr));
-                    }
-                    o.borrow().resp_data.as_ref().map(|r| r.body.clone()).unwrap_or_default()
-                }
-                _ => Vec::new(),
-            };
-            let ab = make_array_buffer_obj(Rc::new(RefCell::new(bytes)), c.protos.array_buffer_proto.clone());
-            c.resolve_promise(&pr, ab);
-            Ok(JsVal::Promise(pr))
-        }));
-        set_non_enum(rsp, "blob", nf(|c, this, _| {
-            let pr = c.new_promise();
-            let (bytes, ct) = match this {
-                JsVal::Obj(o) => {
-                    if !consume_response_body(c, &o) {
-                        c.reject_promise(&pr, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Body is unusable"));
-                        return Ok(JsVal::Promise(pr));
-                    }
-                    o.borrow().resp_data.as_ref().map(|r| (r.body.clone(), r.content_type.clone())).unwrap_or_default()
-                }
-                _ => (Vec::new(), String::new()),
-            };
-            let blob = make_blob_obj(bytes, ct, c.protos.blob_proto.clone());
-            c.resolve_promise(&pr, blob);
-            Ok(JsVal::Promise(pr))
-        }));
+        set_non_enum(rsp, "text", nf(|c, this, _| consume_response_body_async(c, this, |_| FetchBodyConsumer::Text)));
+        set_non_enum(rsp, "json", nf(|c, this, _| consume_response_body_async(c, this, |_| FetchBodyConsumer::Json)));
+        set_non_enum(rsp, "arrayBuffer", nf(|c, this, _| consume_response_body_async(c, this, |_| FetchBodyConsumer::ArrayBuffer)));
+        set_non_enum(rsp, "blob", nf(|c, this, _| consume_response_body_async(c, this, FetchBodyConsumer::Blob)));
+        set_non_enum(rsp, "bytes", nf(|c, this, _| consume_response_body_async(c, this, |_| FetchBodyConsumer::Bytes)));
         set_non_enum(rsp, "clone", nf(|c, this, _| {
             let JsVal::Obj(o) = this else {
                 return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Illegal invocation")));
@@ -14705,7 +19251,10 @@ fn install_core_protos(protos: &Intrinsics) {
             if is_response_unusable(&o) {
                 return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Response body is already used")));
             }
-            let resp = o.borrow().resp_data.as_ref().map(|r| (**r).clone());
+            if let Some(fs_rc) = o.borrow().rare().and_then(|r| r.fetch_stream.clone()) {
+                return Ok(make_streaming_response_obj(fs_rc, &c.protos));
+            }
+            let resp = o.borrow().rare().and_then(|r| r.resp_data.as_ref()).map(|r| (**r).clone());
             match resp {
                 Some(r) => Ok(make_response_obj(r, &c.protos)),
                 None => Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Illegal invocation"))),
@@ -14870,7 +19419,7 @@ fn make_iframe_content_window(ctx: &JsCtx, id: NodeId) -> JsVal {
             });
             Ok(JsVal::Undef)
         }));
-        g.getters.insert("document".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+        g.set_getter("document".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
             let doc_opt = c.layout_bridge.as_ref().and_then(|b| b.borrow().iframe_docs.get(&id).cloned());
             Ok(match doc_opt {
                 Some(sub_doc) => {
@@ -14892,12 +19441,12 @@ fn set_dom_accessor(
 ) {
     let mut g = obj.borrow_mut();
     g.props.remove(key);
-    g.non_enum.remove(key);
-    g.getters.insert(key.to_string(), Rc::new(JsFunc::Native(Rc::new(get))));
+    g.unmark_non_enum(key);
+    g.set_getter(key.to_string(), Rc::new(JsFunc::Native(Rc::new(get))));
     if let Some(s) = set {
-        g.setters.insert(key.to_string(), s);
+        g.set_setter(key.to_string(), s);
     } else {
-        g.setters.remove(key);
+        g.remove_setter(key);
     }
 }
 
@@ -14917,7 +19466,7 @@ fn resolve_dom_doc(ctx: &JsCtx, val: &JsVal) -> Result<(Rc<RefCell<Document>>, N
         }
         JsVal::Obj(o) => {
             let g = o.borrow();
-            if let Some((d, id)) = g.extra_doc.clone() {
+            if let Some((d, id)) = g.rare().and_then(|r| r.extra_doc.clone()) {
                 return Ok((d, id, false));
             }
             if g.props.contains_key("__madify_doc") {
@@ -15015,7 +19564,7 @@ fn resolve_child_for_doc(
             }
         }
         JsVal::Obj(o) => {
-            let (src_d, src_id) = o.borrow().extra_doc.clone()?;
+            let (src_d, src_id) = o.borrow().rare().and_then(|r| r.extra_doc.clone())?;
             if Rc::ptr_eq(&src_d, dst_doc) {
                 Some(src_id)
             } else {
@@ -15031,7 +19580,7 @@ fn resolve_same_doc_node(dst_doc: &Rc<RefCell<Document>>, dst_is_main: bool, val
     match val {
         JsVal::Node(id) if dst_is_main => Some(*id),
         JsVal::Obj(o) => {
-            let (src_d, src_id) = o.borrow().extra_doc.clone()?;
+            let (src_d, src_id) = o.borrow().rare().and_then(|r| r.extra_doc.clone())?;
             if Rc::ptr_eq(&src_d, dst_doc) { Some(src_id) } else { None }
         }
         _ => None,
@@ -15058,7 +19607,7 @@ fn sync_style_attr_in(c: &JsCtx, d: &Rc<RefCell<Document>>, id: NodeId, is_main:
 }
 
 fn make_node_style_obj(ctx: &JsCtx, doc: &Rc<RefCell<Document>>, id: NodeId, is_main: bool) -> JsVal {
-    let st_o = make_obj_ctx(ctx);
+    let st_o = JsObject::with_proto(ctx.protos.css_style_declaration_proto.clone());
     {
         let mut sp = st_o.borrow_mut();
         if is_main {
@@ -15103,10 +19652,10 @@ fn make_node_style_obj(ctx: &JsCtx, doc: &Rc<RefCell<Document>>, id: NodeId, is_
         sync_style_attr_in(c, &d3, id, is_main, &o);
         Ok(JsVal::Str(old))
     }));
-    sp.getters.insert("cssText".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+    sp.set_getter("cssText".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
         Ok(JsVal::Str(d4.borrow().get_attr(id, "style").map(String::from).unwrap_or_default()))
     }))));
-    sp.setters.insert("cssText".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
+    sp.set_setter("cssText".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
         let Some(o) = w4.upgrade() else { return Ok(JsVal::Undef) };
         let raw = a.first().map(JsVal::to_str_val).unwrap_or_default();
         {
@@ -15267,10 +19816,10 @@ fn make_named_node_map(ctx: &JsCtx, doc: &Rc<RefCell<Document>>, id: NodeId, is_
             ag.props.insert("nodeType".into(), JsVal::Num(2.0));
             ag.props.insert("nodeName".into(), JsVal::Str(k.clone()));
             ag.props.insert("specified".into(), JsVal::Bool(true));
-            ag.getters.insert("value".into(), val_getter.clone());
-            ag.setters.insert("value".into(), val_setter.clone());
-            ag.getters.insert("nodeValue".into(), val_getter);
-            ag.setters.insert("nodeValue".into(), val_setter);
+            ag.set_getter("value".into(), val_getter.clone());
+            ag.set_setter("value".into(), val_setter.clone());
+            ag.set_getter("nodeValue".into(), val_getter);
+            ag.set_setter("nodeValue".into(), val_setter);
         }
         list.push(JsVal::Obj(ao));
     }
@@ -15538,23 +20087,23 @@ fn make_tree_walker(ctx: &mut JsCtx, args: Vec<JsVal>) -> Result<JsVal, JsErr> {
     {
         let mut g = tw.borrow_mut();
         let s = state.clone();
-        g.getters.insert("root".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("root".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(s.borrow().root_val.clone())
         }))));
         let s = state.clone();
-        g.getters.insert("whatToShow".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("whatToShow".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Num(s.borrow().what_to_show as f64))
         }))));
         let s = state.clone();
-        g.getters.insert("filter".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("filter".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(s.borrow().filter.clone())
         }))));
         let s = state.clone();
-        g.getters.insert("currentNode".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("currentNode".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(s.borrow().current_val.clone())
         }))));
         let s = state.clone();
-        g.setters.insert("currentNode".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
+        g.set_setter("currentNode".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
             let Some(nv) = a.first().cloned() else {
                 return Err(dom_illegal_invocation(c));
             };
@@ -16207,13 +20756,13 @@ fn install_dom_prototypes(protos: &Intrinsics) {
     set_non_enum(ep, "append", append_fn.clone());
     set_non_enum(ep, "prepend", prepend_fn.clone());
     set_non_enum(ep, "replaceChildren", replace_children_fn.clone());
-    set_non_enum(ep, "remove", nf(|c, this, _| {
+    let remove_fn = nf(|c, this, _| {
         let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
         if is_main { notify_custom_elem_disconnected(c, id); }
         doc.borrow_mut().remove_node(id);
         Ok(JsVal::Undef)
-    }));
-    set_non_enum(ep, "before", nf(|c, this, a| {
+    });
+    let before_fn = nf(|c, this, a| {
         let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
         let Some(parent) = doc.borrow().parent_of(id) else { return Ok(JsVal::Undef) };
         for arg in a {
@@ -16228,8 +20777,8 @@ fn install_dom_prototypes(protos: &Intrinsics) {
             }
         }
         Ok(JsVal::Undef)
-    }));
-    set_non_enum(ep, "after", nf(|c, this, a| {
+    });
+    let after_fn = nf(|c, this, a| {
         let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
         let (parent, next) = {
             let db = doc.borrow();
@@ -16248,8 +20797,8 @@ fn install_dom_prototypes(protos: &Intrinsics) {
             }
         }
         Ok(JsVal::Undef)
-    }));
-    set_non_enum(ep, "replaceWith", nf(|c, this, a| {
+    });
+    let replace_with_fn = nf(|c, this, a| {
         let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
         let Some(parent) = doc.borrow().parent_of(id) else { return Ok(JsVal::Undef) };
         for arg in a {
@@ -16266,7 +20815,11 @@ fn install_dom_prototypes(protos: &Intrinsics) {
         if is_main { notify_custom_elem_disconnected(c, id); }
         doc.borrow_mut().remove_node(id);
         Ok(JsVal::Undef)
-    }));
+    });
+    set_non_enum(ep, "remove", remove_fn.clone());
+    set_non_enum(ep, "before", before_fn.clone());
+    set_non_enum(ep, "after", after_fn.clone());
+    set_non_enum(ep, "replaceWith", replace_with_fn.clone());
     set_non_enum(ep, "insertAdjacentHTML", nf(|c, this, a| {
         let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
         let pos = a.first().map(JsVal::to_str_val).unwrap_or_default().to_ascii_lowercase();
@@ -16875,6 +21428,175 @@ fn install_dom_prototypes(protos: &Intrinsics) {
         Ok(JsVal::Null)
     }, None);
 
+    // --- CharacterData.prototype & Text.prototype ---
+    let cdp = &protos.character_data_proto;
+    fn read_char_data(doc: &Document, id: NodeId) -> Option<String> {
+        doc.nodes.get(id.0).and_then(|n| match &n.kind {
+            NodeKind::Text(t) | NodeKind::Comment(t) => Some(t.clone()),
+            _ => None,
+        })
+    }
+    fn replace_char_data_units(
+        c: &JsCtx,
+        doc: &Rc<RefCell<Document>>,
+        id: NodeId,
+        offset: usize,
+        count: usize,
+        repl: &str,
+    ) -> Result<(), JsErr> {
+        let cur = read_char_data(&doc.borrow(), id).unwrap_or_default();
+        let units: Vec<u16> = cur.encode_utf16().collect();
+        if offset > units.len() {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "IndexSizeError",
+                "The offset is greater than the character data length",
+            )));
+        }
+        let end = offset.saturating_add(count).min(units.len());
+        let mut next_units = Vec::with_capacity(units.len() - (end - offset) + repl.len());
+        next_units.extend_from_slice(&units[..offset]);
+        next_units.extend(repl.encode_utf16());
+        next_units.extend_from_slice(&units[end..]);
+        let next_str = String::from_utf16_lossy(&next_units);
+        doc.borrow_mut().set_text_data(id, &next_str);
+        Ok(())
+    }
+    set_dom_accessor(
+        cdp,
+        "data",
+        |c, this, _| {
+            let (doc, id, _) = resolve_dom_doc(c, &this)?;
+            let text = read_char_data(&doc.borrow(), id).unwrap_or_default();
+            Ok(JsVal::Str(text))
+        },
+        Some(Rc::new(JsFunc::Native(Rc::new(|c, this, a| {
+            let (doc, id, _) = resolve_dom_doc(c, &this)?;
+            let val = match a.first() {
+                Some(JsVal::Null) | None => String::new(),
+                Some(v) => v.to_str_val(),
+            };
+            doc.borrow_mut().set_text_data(id, &val);
+            Ok(JsVal::Undef)
+        })))),
+    );
+    set_dom_accessor(cdp, "length", |c, this, _| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let len = read_char_data(&doc.borrow(), id).map_or(0, |s| s.encode_utf16().count());
+        Ok(JsVal::Num(len as f64))
+    }, None);
+    set_non_enum(cdp, "substringData", nf(|c, this, a| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let offset = a.first().map_or(0, |v| to_u32_wrap(v.to_num()) as usize);
+        let count = a.get(1).map_or(0, |v| to_u32_wrap(v.to_num()) as usize);
+        let cur = read_char_data(&doc.borrow(), id).unwrap_or_default();
+        let units: Vec<u16> = cur.encode_utf16().collect();
+        if offset > units.len() {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "IndexSizeError",
+                "The offset is greater than the character data length",
+            )));
+        }
+        let end = offset.saturating_add(count).min(units.len());
+        Ok(JsVal::Str(String::from_utf16_lossy(&units[offset..end])))
+    }));
+    set_non_enum(cdp, "appendData", nf(|c, this, a| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let extra = a.first().map(JsVal::to_str_val).unwrap_or_default();
+        let mut next = read_char_data(&doc.borrow(), id).unwrap_or_default();
+        next.push_str(&extra);
+        doc.borrow_mut().set_text_data(id, &next);
+        Ok(JsVal::Undef)
+    }));
+    set_non_enum(cdp, "insertData", nf(|c, this, a| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let offset = a.first().map_or(0, |v| to_u32_wrap(v.to_num()) as usize);
+        let data = a.get(1).map(JsVal::to_str_val).unwrap_or_default();
+        replace_char_data_units(c, &doc, id, offset, 0, &data)?;
+        Ok(JsVal::Undef)
+    }));
+    set_non_enum(cdp, "deleteData", nf(|c, this, a| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let offset = a.first().map_or(0, |v| to_u32_wrap(v.to_num()) as usize);
+        let count = a.get(1).map_or(0, |v| to_u32_wrap(v.to_num()) as usize);
+        replace_char_data_units(c, &doc, id, offset, count, "")?;
+        Ok(JsVal::Undef)
+    }));
+    set_non_enum(cdp, "replaceData", nf(|c, this, a| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let offset = a.first().map_or(0, |v| to_u32_wrap(v.to_num()) as usize);
+        let count = a.get(1).map_or(0, |v| to_u32_wrap(v.to_num()) as usize);
+        let data = a.get(2).map(JsVal::to_str_val).unwrap_or_default();
+        replace_char_data_units(c, &doc, id, offset, count, &data)?;
+        Ok(JsVal::Undef)
+    }));
+    set_non_enum(cdp, "remove", remove_fn);
+    set_non_enum(cdp, "before", before_fn);
+    set_non_enum(cdp, "after", after_fn);
+    set_non_enum(cdp, "replaceWith", replace_with_fn);
+    set_dom_accessor(cdp, "nextElementSibling", |c, this, _| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let hit = doc.borrow().next_element_sibling(id);
+        Ok(hit.map(|n| wrap_dom_node(c, &doc, n, is_main)).unwrap_or(JsVal::Null))
+    }, None);
+    set_dom_accessor(cdp, "previousElementSibling", |c, this, _| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let hit = doc.borrow().prev_element_sibling(id);
+        Ok(hit.map(|n| wrap_dom_node(c, &doc, n, is_main)).unwrap_or(JsVal::Null))
+    }, None);
+
+    let tp = &protos.text_proto;
+    set_non_enum(tp, "splitText", nf(|c, this, a| {
+        let (doc, id, is_main) = resolve_dom_doc(c, &this)?;
+        let offset = a.first().map_or(0, |v| to_u32_wrap(v.to_num()) as usize);
+        let cur = read_char_data(&doc.borrow(), id).unwrap_or_default();
+        let units: Vec<u16> = cur.encode_utf16().collect();
+        if offset > units.len() {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "IndexSizeError",
+                "The offset is greater than the text node length",
+            )));
+        }
+        let head = String::from_utf16_lossy(&units[..offset]);
+        let tail = String::from_utf16_lossy(&units[offset..]);
+        let new_id = {
+            let mut db = doc.borrow_mut();
+            db.set_text_data(id, &head);
+            let nid = db.create_text(&tail);
+            if let Some(parent) = db.parent_of(id) {
+                let next = db.next_sibling(id);
+                db.insert_before(parent, nid, next);
+            }
+            nid
+        };
+        Ok(wrap_dom_node(c, &doc, new_id, is_main))
+    }));
+    set_dom_accessor(tp, "wholeText", |c, this, _| {
+        let (doc, id, _) = resolve_dom_doc(c, &this)?;
+        let db = doc.borrow();
+        let mut start = id;
+        while let Some(prev) = db.prev_sibling(start) {
+            if matches!(db.nodes.get(prev.0).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+                start = prev;
+            } else {
+                break;
+            }
+        }
+        let mut out = String::new();
+        let mut cur = Some(start);
+        while let Some(nid) = cur {
+            if let Some(NodeKind::Text(t)) = db.nodes.get(nid.0).map(|n| &n.kind) {
+                out.push_str(t);
+                cur = db.next_sibling(nid);
+            } else {
+                break;
+            }
+        }
+        Ok(JsVal::Str(out))
+    }, None);
+
     // --- Document.prototype ---
     let dp = &protos.document_proto;
     set_non_enum(dp, "createElement", nf(|c, this, a| {
@@ -16982,6 +21704,18 @@ fn install_dom_prototypes(protos: &Intrinsics) {
     set_non_enum(dp, "querySelectorAll", qsa_fn);
     set_non_enum(dp, "getElementsByTagName", get_by_tag_fn);
     set_non_enum(dp, "getElementsByClassName", get_by_cls_fn);
+    set_non_enum(dp, "getElementsByName", nf(|c, this, a| {
+        let (doc, _, is_main) = resolve_dom_doc(c, &this)?;
+        let name = a.first().map(JsVal::to_str_val).unwrap_or_default();
+        let ids: Vec<NodeId> = {
+            let db = doc.borrow();
+            db.iter_elements(db.root)
+                .into_iter()
+                .filter(|&nid| db.get_attr(nid, "name") == Some(name.as_str()))
+                .collect()
+        };
+        Ok(js_arr(ids.into_iter().map(|n| wrap_dom_node(c, &doc, n, is_main)).collect()))
+    }));
 
     set_dom_accessor(dp, "documentElement", |c, this, _| {
         let (doc, _, is_main) = resolve_dom_doc(c, &this)?;
@@ -17040,7 +21774,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     install_core_protos(&protos);
     let fn_proto = &protos.function_proto;
 
-    let win = JsObject::with_proto(protos.event_target_proto.clone());
+    let win = JsObject::with_proto(protos.window_proto.clone());
     win.borrow_mut().props.insert("__madify_global".into(), JsVal::Bool(true));
     ctx.win_obj = Some(win.clone());
     {
@@ -17051,8 +21785,8 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             Ok(c.win_obj.clone().map(JsVal::Obj).unwrap_or(JsVal::Null))
         })));
         let mut wg = win.borrow_mut();
-        wg.getters.insert("top".into(), parent_getter.clone());
-        wg.getters.insert("parent".into(), parent_getter);
+        wg.set_getter("top".into(), parent_getter.clone());
+        wg.set_getter("parent".into(), parent_getter);
     }
     global.borrow_mut().define("window".into(), JsVal::Obj(win.clone()), false);
     global.borrow_mut().define("globalThis".into(), JsVal::Obj(win.clone()), false);
@@ -17211,6 +21945,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     });
     html_elem_cls.statics.borrow_mut().proto = Some(elem_cls.statics.clone());
     html_elem_cls.statics.borrow_mut().props.insert("__madify_dom_class".into(), JsVal::Str("HTMLElement".into()));
+    let et_statics = et_cls.statics.clone();
     let node_statics = node_cls.statics.clone();
     let elem_statics = elem_cls.statics.clone();
     let html_elem_statics = html_elem_cls.statics.clone();
@@ -17260,10 +21995,96 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         }
         Ok(JsVal::Obj(JsObject::with_proto(c.protos.document_fragment_proto.clone())))
     });
-    doc_frag_cls.statics.borrow_mut().proto = Some(node_statics);
+    doc_frag_cls.statics.borrow_mut().proto = Some(node_statics.clone());
     doc_frag_cls.statics.borrow_mut().props.insert("__madify_dom_class".into(), JsVal::Str("DocumentFragment".into()));
     let doc_frag_statics = doc_frag_cls.statics.clone();
     global.borrow_mut().define("DocumentFragment".into(), JsVal::Class(doc_frag_cls), false);
+
+    let win_cls = make_native_class(Some("Window"), protos.window_proto.clone(), fn_proto, |c, _, _| {
+        Err(JsErr::Throw(make_error_obj_with_proto(
+            c.protos.error_proto.clone(),
+            "TypeError",
+            "Illegal constructor",
+        )))
+    });
+    win_cls.statics.borrow_mut().proto = Some(et_statics.clone());
+    global.borrow_mut().define("Window".into(), JsVal::Class(win_cls), false);
+
+    let char_data_cls = make_native_class(Some("CharacterData"), protos.character_data_proto.clone(), fn_proto, |c, this, _| {
+        if matches!(this, JsVal::Node(_)) {
+            return Ok(this);
+        }
+        Err(JsErr::Throw(make_error_obj_with_proto(
+            c.protos.error_proto.clone(),
+            "TypeError",
+            "Illegal constructor",
+        )))
+    });
+    char_data_cls.statics.borrow_mut().proto = Some(node_statics);
+    char_data_cls.statics.borrow_mut().props.insert("__madify_dom_class".into(), JsVal::Str("CharacterData".into()));
+    let char_data_statics = char_data_cls.statics.clone();
+    global.borrow_mut().define("CharacterData".into(), JsVal::Class(char_data_cls), false);
+
+    let text_cls = make_native_class(Some("Text"), protos.text_proto.clone(), fn_proto, |c, this, a| {
+        if matches!(this, JsVal::Node(_)) {
+            return Ok(this);
+        }
+        let data = a.first().filter(|v| !matches!(v, JsVal::Undef)).map(JsVal::to_str_val).unwrap_or_default();
+        if let Some(d) = &c.doc {
+            return Ok(JsVal::Node(d.borrow_mut().create_text(&data)));
+        }
+        let o = JsObject::with_proto(c.protos.text_proto.clone());
+        o.borrow_mut().props.insert("data".into(), JsVal::Str(data));
+        Ok(JsVal::Obj(o))
+    });
+    text_cls.statics.borrow_mut().proto = Some(char_data_statics.clone());
+    text_cls.statics.borrow_mut().props.insert("__madify_dom_class".into(), JsVal::Str("Text".into()));
+    let text_statics = text_cls.statics.clone();
+    global.borrow_mut().define("Text".into(), JsVal::Class(text_cls), false);
+
+    let comment_cls = make_native_class(Some("Comment"), protos.comment_proto.clone(), fn_proto, |c, this, a| {
+        if matches!(this, JsVal::Node(_)) {
+            return Ok(this);
+        }
+        let data = a.first().filter(|v| !matches!(v, JsVal::Undef)).map(JsVal::to_str_val).unwrap_or_default();
+        if let Some(d) = &c.doc {
+            return Ok(JsVal::Node(d.borrow_mut().create_comment(&data)));
+        }
+        let o = JsObject::with_proto(c.protos.comment_proto.clone());
+        o.borrow_mut().props.insert("data".into(), JsVal::Str(data));
+        Ok(JsVal::Obj(o))
+    });
+    comment_cls.statics.borrow_mut().proto = Some(char_data_statics.clone());
+    comment_cls.statics.borrow_mut().props.insert("__madify_dom_class".into(), JsVal::Str("Comment".into()));
+    global.borrow_mut().define("Comment".into(), JsVal::Class(comment_cls), false);
+
+    let cdata_cls = make_native_class(Some("CDATASection"), protos.cdata_section_proto.clone(), fn_proto, |c, this, _| {
+        if matches!(this, JsVal::Node(_)) {
+            return Ok(this);
+        }
+        Err(JsErr::Throw(make_error_obj_with_proto(
+            c.protos.error_proto.clone(),
+            "TypeError",
+            "Illegal constructor",
+        )))
+    });
+    cdata_cls.statics.borrow_mut().proto = Some(text_statics);
+    cdata_cls.statics.borrow_mut().props.insert("__madify_dom_class".into(), JsVal::Str("CDATASection".into()));
+    global.borrow_mut().define("CDATASection".into(), JsVal::Class(cdata_cls), false);
+
+    let pi_cls = make_native_class(Some("ProcessingInstruction"), protos.processing_instruction_proto.clone(), fn_proto, |c, this, _| {
+        if matches!(this, JsVal::Node(_)) {
+            return Ok(this);
+        }
+        Err(JsErr::Throw(make_error_obj_with_proto(
+            c.protos.error_proto.clone(),
+            "TypeError",
+            "Illegal constructor",
+        )))
+    });
+    pi_cls.statics.borrow_mut().proto = Some(char_data_statics);
+    pi_cls.statics.borrow_mut().props.insert("__madify_dom_class".into(), JsVal::Str("ProcessingInstruction".into()));
+    global.borrow_mut().define("ProcessingInstruction".into(), JsVal::Class(pi_cls), false);
 
     let shadow_root_cls = make_native_class(None, protos.shadow_root_proto.clone(), fn_proto, |c, this, _| {
         if matches!(this, JsVal::Node(_)) {
@@ -17320,6 +22141,12 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         ("HTMLStyleElement", "style", false),
         ("HTMLTextAreaElement", "textarea", false),
         ("HTMLSelectElement", "select", false),
+        ("HTMLOptionElement", "option", false),
+        ("HTMLLinkElement", "link", false),
+        ("HTMLParagraphElement", "p", false),
+        ("HTMLHeadElement", "head", false),
+        ("HTMLBodyElement", "body", false),
+        ("HTMLHtmlElement", "html", false),
         ("HTMLVideoElement", "video", true),
         ("HTMLAudioElement", "audio", true),
     ] {
@@ -17328,7 +22155,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             .get(tag)
             .cloned()
             .unwrap_or_else(|| JsObject::with_proto(protos.html_element_proto.clone()));
-        let sub_cls = make_native_class(None, sub_proto, fn_proto, |c, this, _| {
+        let sub_cls = make_native_class(Some(cls_name), sub_proto, fn_proto, |c, this, _| {
             if matches!(this, JsVal::Node(_)) {
                 return Ok(this);
             }
@@ -17346,6 +22173,25 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         global.borrow_mut().define(cls_name.into(), JsVal::Class(sub_cls), false);
     }
 
+    for (cls_name, proto) in [
+        ("NodeList", protos.node_list_proto.clone()),
+        ("HTMLCollection", protos.html_collection_proto.clone()),
+        ("DOMTokenList", protos.dom_token_list_proto.clone()),
+        ("CSSStyleDeclaration", protos.css_style_declaration_proto.clone()),
+        ("CanvasRenderingContext2D", protos.canvas_2d_proto.clone()),
+        ("WebGLRenderingContext", protos.webgl_proto.clone()),
+        ("WebGL2RenderingContext", protos.webgl2_proto.clone()),
+    ] {
+        let cls = make_native_class(Some(cls_name), proto, fn_proto, |c, _, _| {
+            Err(JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "TypeError",
+                "Illegal constructor",
+            )))
+        });
+        global.borrow_mut().define(cls_name.into(), JsVal::Class(cls), false);
+    }
+
     // Function & eval
     let func_cls = make_native_class(Some("Function"), protos.function_proto.clone(), fn_proto, |c, _, a| compile_function_ctor(c, a));
     global.borrow_mut().define("Function".into(), JsVal::Class(func_cls), false);
@@ -17360,7 +22206,8 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
 
     global.borrow_mut().define("localStorage".into(), make_origin_storage_obj(protos.object_proto.clone(), true), false);
     global.borrow_mut().define("sessionStorage".into(), make_origin_storage_obj(protos.object_proto.clone(), false), false);
-    global.borrow_mut().define("indexedDB".into(), make_indexed_db_obj(protos.object_proto.clone()), false);
+    global.borrow_mut().define("indexedDB".into(), make_indexed_db_obj(protos.idb_factory_proto.clone()), false);
+    install_idb_key_range_builtin(global, &protos, &et_statics);
     global.borrow_mut().define("caches".into(), make_cache_storage_obj(protos.object_proto.clone()), false);
 
     let nav = make_obj_ctx(ctx);
@@ -17458,6 +22305,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 redirect: RedirectMode::Follow,
                 credentials: CredentialsMode::Include,
                 mode: RequestMode::NoCors,
+                streaming: false,
             });
             Ok(JsVal::Bool(true))
         }));
@@ -17467,10 +22315,10 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     let screen = make_obj_ctx(ctx);
     {
         let mut sp = screen.borrow_mut();
-        sp.getters.insert("width".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| Ok(JsVal::Num(c.layout_bridge.as_ref().map_or(1280.0, |b| b.borrow().vw.max(1.0) as f64)))))));
-        sp.getters.insert("height".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| Ok(JsVal::Num(c.layout_bridge.as_ref().map_or(720.0, |b| b.borrow().vh.max(1.0) as f64)))))));
-        sp.getters.insert("availWidth".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| Ok(JsVal::Num(c.layout_bridge.as_ref().map_or(1280.0, |b| b.borrow().vw.max(1.0) as f64)))))));
-        sp.getters.insert("availHeight".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| Ok(JsVal::Num(c.layout_bridge.as_ref().map_or(720.0, |b| b.borrow().vh.max(1.0) as f64)))))));
+        sp.set_getter("width".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| Ok(JsVal::Num(c.layout_bridge.as_ref().map_or(1280.0, |b| b.borrow().vw.max(1.0) as f64)))))));
+        sp.set_getter("height".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| Ok(JsVal::Num(c.layout_bridge.as_ref().map_or(720.0, |b| b.borrow().vh.max(1.0) as f64)))))));
+        sp.set_getter("availWidth".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| Ok(JsVal::Num(c.layout_bridge.as_ref().map_or(1280.0, |b| b.borrow().vw.max(1.0) as f64)))))));
+        sp.set_getter("availHeight".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| Ok(JsVal::Num(c.layout_bridge.as_ref().map_or(720.0, |b| b.borrow().vh.max(1.0) as f64)))))));
         sp.props.insert("colorDepth".into(), JsVal::Num(24.0));
         sp.props.insert("pixelDepth".into(), JsVal::Num(24.0));
     }
@@ -17488,8 +22336,45 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             drop(eg);
             JsVal::Obj(e)
         };
+        let timing = make_obj_ctx(ctx);
+        {
+            let origin_int = ctx.time_origin_ms.floor();
+            let secure_start = if ctx.page_url.starts_with("https://") || ctx.page_url.starts_with("HTTPS://") {
+                origin_int
+            } else {
+                0.0
+            };
+            let mut tg = timing.borrow_mut();
+            for (k, v) in [
+                ("navigationStart", origin_int),
+                ("unloadEventStart", 0.0),
+                ("unloadEventEnd", 0.0),
+                ("redirectStart", 0.0),
+                ("redirectEnd", 0.0),
+                ("fetchStart", origin_int),
+                ("domainLookupStart", origin_int),
+                ("domainLookupEnd", origin_int),
+                ("connectStart", origin_int),
+                ("connectEnd", origin_int),
+                ("secureConnectionStart", secure_start),
+                ("requestStart", origin_int),
+                ("responseStart", origin_int),
+                ("responseEnd", origin_int),
+                ("domLoading", origin_int),
+                ("domInteractive", origin_int),
+                ("domContentLoadedEventStart", origin_int),
+                ("domContentLoadedEventEnd", origin_int),
+                ("domComplete", origin_int),
+                ("loadEventStart", origin_int),
+                ("loadEventEnd", origin_int),
+            ] {
+                tg.props.insert(k.into(), JsVal::Num(v));
+            }
+        }
+        ctx.perf_timing = Some(timing.clone());
         let mut pp = perf.borrow_mut();
-        pp.props.insert("timeOrigin".into(), JsVal::Num(now_ms() as f64));
+        pp.props.insert("timeOrigin".into(), JsVal::Num(ctx.time_origin_ms));
+        pp.props.insert("timing".into(), JsVal::Obj(timing));
         pp.props.insert("now".into(), nf(|c, _, _| Ok(JsVal::Num(c.start_instant.elapsed().as_secs_f64() * 1000.0))));
         pp.props.insert("mark".into(), nf(move |c, _, a| {
             let name = a.first().map(JsVal::to_str_val).unwrap_or_default();
@@ -17562,16 +22447,19 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         let (buf, off, byte_len) = match &target {
             JsVal::Obj(o) => {
                 let g = o.borrow();
-                let Some(kind) = g.typed_kind else {
+                let Some(r) = g.rare() else {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "getRandomValues argument must be an integer TypedArray")));
+                };
+                let Some(kind) = r.typed_kind else {
                     return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "getRandomValues argument must be an integer TypedArray")));
                 };
                 if matches!(kind, TypedArrayKind::Float32 | TypedArrayKind::Float64) {
                     return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "getRandomValues does not support floating-point TypedArrays")));
                 }
-                let Some(buf) = g.buffer.clone() else {
+                let Some(buf) = r.buffer.clone() else {
                     return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Invalid buffer")));
                 };
-                let (off, len) = g.byte_view.unwrap_or_else(|| (0, buf.borrow().len()));
+                let (off, len) = r.byte_view.unwrap_or_else(|| (0, buf.borrow().len()));
                 (buf, off, len)
             }
             _ => return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "getRandomValues argument must be a TypedArray"))),
@@ -17953,7 +22841,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                         Some(serde_json::Number::from_f64(n).map(Value::Number).unwrap_or(Value::Null))
                     }
                 }
-                JsVal::BigInt(n) => return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", &format!("Do not know how to serialize a BigInt ({n})")))),
+                JsVal::BigInt(n) => return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", &format!("Do not know how to serialize a BigInt ({})", bigint_to_i128(n))))),
                 JsVal::Str(s) => Some(Value::String(s)),
                 JsVal::Arr(ar) => {
                     let snap = ar.borrow().elems.clone();
@@ -17968,7 +22856,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                     let snap: Vec<(String, JsVal)> = {
                         let g = o.borrow();
                         g.props.iter()
-                            .filter(|(k, _)| !k.starts_with("__madify_") && !g.non_enum.contains(*k))
+                            .filter(|(k, _)| !k.starts_with("__madify_") && !g.is_non_enum(k.as_str()))
                             .filter(|(k, _)| repl_keys.is_none_or(|set| set.contains(*k)))
                             .map(|(k, v)| (k.clone(), v.clone()))
                             .collect()
@@ -18026,13 +22914,20 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             }
             Some(JsVal::Arr(arr)) => {
                 let g = arr.borrow();
-                let mut keys: Vec<JsVal> = (0..g.elems.len()).map(|i| JsVal::Str(i.to_string())).collect();
+                let mut keys: Vec<JsVal> = (0..g.elems.len())
+                    .filter(|&i| !g.is_hole(i))
+                    .map(|i| JsVal::Str(i.to_string()))
+                    .collect();
                 if let Some(props) = &g.props {
                     for k in props.keys() {
                         if !k.starts_with("__madify_") { keys.push(JsVal::Str(k.clone())); }
                     }
                 }
                 Ok(js_arr(keys))
+            }
+            Some(JsVal::RegExp(r)) => {
+                let ks = regexp_expando_existing(r).map(|o| own_enum_keys(&o)).unwrap_or_default();
+                Ok(js_arr(ks.into_iter().map(JsVal::Str).collect()))
             }
             _ => Ok(js_arr_empty()),
         }));
@@ -18044,8 +22939,10 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             Some(JsVal::Obj(o)) => {
                 let g = o.borrow();
                 let mut keys: Vec<String> = g.props.keys().filter(|k| !k.starts_with("__madify_")).cloned().collect();
-                for k in g.getters.keys().chain(g.setters.keys()) {
-                    if !k.starts_with("__madify_") && !keys.contains(k) { keys.push(k.clone()); }
+                if let Some(r) = g.rare() {
+                    for k in r.getters.keys().chain(r.setters.keys()) {
+                        if !k.starts_with("__madify_") && !keys.contains(k) { keys.push(k.clone()); }
+                    }
                 }
                 Ok(js_arr(keys.into_iter().map(JsVal::Str).collect()))
             }
@@ -18056,8 +22953,13 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 }
                 if let Some(own_obj) = func_own_obj_existing(c, f) {
                     let g = own_obj.borrow();
-                    for k in g.props.keys().chain(g.getters.keys()).chain(g.setters.keys()) {
+                    for k in g.props.keys() {
                         if !k.starts_with("__madify_") && !keys.contains(k) { keys.push(k.clone()); }
+                    }
+                    if let Some(r) = g.rare() {
+                        for k in r.getters.keys().chain(r.setters.keys()) {
+                            if !k.starts_with("__madify_") && !keys.contains(k) { keys.push(k.clone()); }
+                        }
                     }
                 }
                 Ok(js_arr(keys.into_iter().map(JsVal::Str).collect()))
@@ -18065,8 +22967,13 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             Some(JsVal::Class(cls)) => {
                 let mut keys = vec!["length".to_string(), "name".to_string(), "prototype".to_string()];
                 let g = cls.statics.borrow();
-                for k in g.props.keys().chain(g.getters.keys()).chain(g.setters.keys()) {
+                for k in g.props.keys() {
                     if !k.starts_with("__madify_") && !keys.contains(k) { keys.push(k.clone()); }
+                }
+                if let Some(r) = g.rare() {
+                    for k in r.getters.keys().chain(r.setters.keys()) {
+                        if !k.starts_with("__madify_") && !keys.contains(k) { keys.push(k.clone()); }
+                    }
                 }
                 Ok(js_arr(keys.into_iter().map(JsVal::Str).collect()))
             }
@@ -18074,28 +22981,55 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 let mut keys = Vec::new();
                 if let Some(own_obj) = node_own_obj_existing(c, *id) {
                     let g = own_obj.borrow();
-                    for k in g.props.keys().chain(g.getters.keys()).chain(g.setters.keys()) {
+                    for k in g.props.keys() {
                         if !k.starts_with("__madify_") && !keys.contains(k) { keys.push(k.clone()); }
+                    }
+                    if let Some(r) = g.rare() {
+                        for k in r.getters.keys().chain(r.setters.keys()) {
+                            if !k.starts_with("__madify_") && !keys.contains(k) { keys.push(k.clone()); }
+                        }
                     }
                 }
                 Ok(js_arr(keys.into_iter().map(JsVal::Str).collect()))
             }
             Some(JsVal::Arr(arr)) => {
-                let mut keys: Vec<JsVal> = (0..arr.borrow().elems.len()).map(|i| JsVal::Str(i.to_string())).collect();
+                let g = arr.borrow();
+                let mut keys: Vec<JsVal> = (0..g.elems.len())
+                    .filter(|&i| !g.is_hole(i))
+                    .map(|i| JsVal::Str(i.to_string()))
+                    .collect();
                 keys.push(JsVal::Str("length".into()));
-                if let Some(props) = &arr.borrow().props {
-                    for k in props.keys() { keys.push(JsVal::Str(k.clone())); }
+                if let Some(props) = &g.props {
+                    for k in props.keys() {
+                        if !k.starts_with("__madify_") { keys.push(JsVal::Str(k.clone())); }
+                    }
                 }
                 Ok(js_arr(keys))
+            }
+            Some(JsVal::RegExp(r)) => {
+                let mut keys = vec!["lastIndex".to_string()];
+                if let Some(exp) = regexp_expando_existing(r) {
+                    let g = exp.borrow();
+                    for k in g.props.keys() {
+                        if !k.starts_with("__madify_") && !keys.contains(k) { keys.push(k.clone()); }
+                    }
+                    if let Some(rare) = g.rare() {
+                        for k in rare.getters.keys().chain(rare.setters.keys()) {
+                            if !k.starts_with("__madify_") && !keys.contains(k) { keys.push(k.clone()); }
+                        }
+                    }
+                }
+                Ok(js_arr(keys.into_iter().map(JsVal::Str).collect()))
             }
             _ => Ok(js_arr_empty()),
         }));
         op.props.insert("getOwnPropertySymbols".into(), nf(|c, _, a| match a.first() {
-            Some(JsVal::Obj(o)) => Ok(js_arr(o.borrow().sym_props.keys().map(|&id| JsVal::Symbol(id, None)).collect())),
-            Some(JsVal::Func(f)) => Ok(js_arr(func_own_obj_existing(c, f).map(|o| o.borrow().sym_props.keys().map(|&id| JsVal::Symbol(id, None)).collect()).unwrap_or_default())),
-            Some(JsVal::Class(cls)) => Ok(js_arr(cls.statics.borrow().sym_props.keys().map(|&id| JsVal::Symbol(id, None)).collect())),
+            Some(JsVal::Obj(o)) => Ok(js_arr(o.borrow().rare().map(|r| r.sym_props.keys().map(|&id| JsVal::Symbol(id, None)).collect()).unwrap_or_default())),
+            Some(JsVal::Func(f)) => Ok(js_arr(func_own_obj_existing(c, f).and_then(|o| o.borrow().rare().map(|r| r.sym_props.keys().map(|&id| JsVal::Symbol(id, None)).collect())).unwrap_or_default())),
+            Some(JsVal::Class(cls)) => Ok(js_arr(cls.statics.borrow().rare().map(|r| r.sym_props.keys().map(|&id| JsVal::Symbol(id, None)).collect()).unwrap_or_default())),
             Some(JsVal::Arr(ar)) => Ok(js_arr(ar.borrow().sym_props.as_ref().map(|m| m.keys().map(|&id| JsVal::Symbol(id, None)).collect()).unwrap_or_default())),
-            Some(JsVal::Node(id)) => Ok(js_arr(node_own_obj_existing(c, *id).map(|o| o.borrow().sym_props.keys().map(|&sid| JsVal::Symbol(sid, None)).collect()).unwrap_or_default())),
+            Some(JsVal::Node(id)) => Ok(js_arr(node_own_obj_existing(c, *id).and_then(|o| o.borrow().rare().map(|r| r.sym_props.keys().map(|&sid| JsVal::Symbol(sid, None)).collect())).unwrap_or_default())),
+            Some(JsVal::RegExp(r)) => Ok(js_arr(regexp_expando_existing(r).and_then(|o| o.borrow().rare().map(|rare| rare.sym_props.keys().map(|&sid| JsVal::Symbol(sid, None)).collect())).unwrap_or_default())),
             _ => Ok(js_arr_empty()),
         }));
         op.props.insert("values".into(), nf(|c, _, a| match a.first() {
@@ -18133,7 +23067,28 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 }
                 Ok(js_arr(out))
             }
-            Some(JsVal::Arr(arr)) => Ok(js_arr(arr.borrow().elems.clone())),
+            Some(JsVal::RegExp(r)) => {
+                let Some(exp) = regexp_expando_existing(r) else { return Ok(js_arr_empty()) };
+                let keys = own_enum_keys(&exp);
+                let mut out = Vec::with_capacity(keys.len());
+                for k in keys {
+                    out.push(get_obj_prop(c, &exp, &k, JsVal::RegExp(r.clone()))?);
+                }
+                Ok(js_arr(out))
+            }
+            Some(JsVal::Arr(arr)) => {
+                let g = arr.borrow();
+                let mut out: Vec<JsVal> = g.elems.iter().enumerate()
+                    .filter(|&(i, _)| !g.is_hole(i))
+                    .map(|(_, v)| v.clone())
+                    .collect();
+                if let Some(props) = &g.props {
+                    for (k, v) in props.iter() {
+                        if !k.starts_with("__madify_") { out.push(v.clone()); }
+                    }
+                }
+                Ok(js_arr(out))
+            }
             _ => Ok(js_arr_empty()),
         }));
         op.props.insert("entries".into(), nf(|c, _, a| match a.first() {
@@ -18175,20 +23130,41 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 }
                 Ok(js_arr(out))
             }
+            Some(JsVal::RegExp(r)) => {
+                let Some(exp) = regexp_expando_existing(r) else { return Ok(js_arr_empty()) };
+                let keys = own_enum_keys(&exp);
+                let mut out = Vec::with_capacity(keys.len());
+                for k in keys {
+                    let v = get_obj_prop(c, &exp, &k, JsVal::RegExp(r.clone()))?;
+                    out.push(js_arr(vec![JsVal::Str(k), v]));
+                }
+                Ok(js_arr(out))
+            }
             Some(JsVal::Arr(arr)) => {
-                let elems = arr.borrow().elems.clone();
-                Ok(js_arr(elems.into_iter().enumerate().map(|(i, v)| js_arr(vec![JsVal::Str(i.to_string()), v])).collect()))
+                let g = arr.borrow();
+                let mut out: Vec<JsVal> = g.elems.iter().enumerate()
+                    .filter(|&(i, _)| !g.is_hole(i))
+                    .map(|(i, v)| js_arr(vec![JsVal::Str(i.to_string()), v.clone()]))
+                    .collect();
+                if let Some(props) = &g.props {
+                    for (k, v) in props.iter() {
+                        if !k.starts_with("__madify_") {
+                            out.push(js_arr(vec![JsVal::Str(k.clone()), v.clone()]));
+                        }
+                    }
+                }
+                Ok(js_arr(out))
             }
             _ => Ok(js_arr_empty()),
         }));
         op.props.insert("assign".into(), nf(|c, _, a| {
             let dst = match a.first().cloned() {
-                Some(v @ (JsVal::Obj(_) | JsVal::Func(_) | JsVal::Class(_) | JsVal::Arr(_) | JsVal::Node(_) | JsVal::Proxy(_))) => v,
+                Some(v @ (JsVal::Obj(_) | JsVal::Func(_) | JsVal::Class(_) | JsVal::Arr(_) | JsVal::Node(_) | JsVal::RegExp(_) | JsVal::Proxy(_))) => v,
                 _ => return Ok(JsVal::Obj(make_obj_ctx(c))),
             };
             let copy_from_obj = |c: &mut JsCtx, dst: &JsVal, s: &Rc<RefCell<JsObject>>, recv: JsVal| -> Result<(), JsErr> {
                 let keys = own_enum_keys(s);
-                let sym_entries: Vec<(u64, JsVal)> = s.borrow().sym_props.iter().map(|(&sym, v)| (sym, v.clone())).collect();
+                let sym_entries: Vec<(u64, JsVal)> = s.borrow().rare().map(|r| r.sym_props.iter().map(|(&sym, v)| (sym, v.clone())).collect()).unwrap_or_default();
                 for k in keys {
                     let v = get_obj_prop(c, s, &k, recv.clone())?;
                     set_prop(c, dst, &k, v)?;
@@ -18212,13 +23188,22 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                             copy_from_obj(c, &dst, &s, src.clone())?;
                         }
                     }
+                    JsVal::RegExp(r) => {
+                        if let Some(s) = regexp_expando_existing(r) {
+                            copy_from_obj(c, &dst, &s, src.clone())?;
+                        }
+                    }
                     JsVal::Arr(arr) => {
-                        let (elems, extra): (Vec<JsVal>, Vec<(String, JsVal)>) = {
+                        let (elems, extra): (Vec<(usize, JsVal)>, Vec<(String, JsVal)>) = {
                             let g = arr.borrow();
+                            let el = g.elems.iter().enumerate()
+                                .filter(|&(i, _)| !g.is_hole(i))
+                                .map(|(i, v)| (i, v.clone()))
+                                .collect();
                             let ex = g.props.as_ref().map(|m| m.iter().filter(|(k, _)| !k.starts_with("__madify_")).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
-                            (g.elems.clone(), ex)
+                            (el, ex)
                         };
-                        for (i, v) in elems.into_iter().enumerate() {
+                        for (i, v) in elems {
                             set_prop(c, &dst, &i.to_string(), v)?;
                         }
                         for (k, v) in extra {
@@ -18243,7 +23228,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                     if let Some(k) = pair.first() {
                         let v = pair.get(1).cloned().unwrap_or(JsVal::Undef);
                         if let JsVal::Symbol(sid, _) = k {
-                            o.borrow_mut().sym_props.insert(*sid, v);
+                            o.borrow_mut().set_sym(*sid, v);
                         } else {
                             o.borrow_mut().props.insert(k.to_str_val(), v);
                         }
@@ -18258,7 +23243,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 Some(JsVal::Null) => JsObject::new(),
                 Some(JsVal::Arr(arr)) => {
                     let shadow = JsObject::with_proto(c.protos.array_proto.clone());
-                    shadow.borrow_mut().backing_arr = Some(arr.clone());
+                    shadow.borrow_mut().rare_mut().backing_arr = Some(arr.clone());
                     JsObject::with_proto(shadow)
                 }
                 Some(JsVal::Func(f)) => JsObject::with_proto(func_own_obj_or_init(c, f)),
@@ -18269,11 +23254,13 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 let entries: Vec<(JsVal, JsVal)> = {
                     let g = descs.borrow();
                     let mut out: Vec<(JsVal, JsVal)> = g.props.iter()
-                        .filter(|(k, _)| !k.starts_with("__madify_") && !g.non_enum.contains(*k))
+                        .filter(|(k, _)| !k.starts_with("__madify_") && !g.is_non_enum(k.as_str()))
                         .map(|(k, v)| (JsVal::Str(k.clone()), v.clone()))
                         .collect();
-                    for (&sid, v) in &g.sym_props {
-                        out.push((JsVal::Symbol(sid, None), v.clone()));
+                    if let Some(r) = g.rare() {
+                        for (&sid, v) in &r.sym_props {
+                            out.push((JsVal::Symbol(sid, None), v.clone()));
+                        }
                     }
                     out
                 };
@@ -18286,11 +23273,12 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             }
             Ok(JsVal::Obj(o))
         }));
-        op.props.insert("freeze".into(), nf(|_, _, a| {
+        op.props.insert("freeze".into(), nf(|c, _, a| {
             if let Some(v) = a.into_iter().next() {
                 match &v {
                     JsVal::Obj(o) => o.borrow_mut().frozen = true,
                     JsVal::Arr(ar) => ar.borrow_mut().frozen = true,
+                    JsVal::RegExp(r) => regexp_expando_or_init(c, r).borrow_mut().frozen = true,
                     _ => {}
                 }
                 Ok(v)
@@ -18302,11 +23290,13 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         op.props.insert("isFrozen".into(), nf(|_, _, a| Ok(JsVal::Bool(match a.first() {
             Some(JsVal::Obj(o)) => o.borrow().frozen,
             Some(JsVal::Arr(ar)) => ar.borrow().frozen,
+            Some(JsVal::RegExp(r)) => regexp_expando_existing(r).is_some_and(|o| o.borrow().frozen),
             _ => true,
         }))));
         op.props.insert("isSealed".into(), nf(|_, _, a| Ok(JsVal::Bool(match a.first() {
             Some(JsVal::Obj(o)) => o.borrow().frozen,
             Some(JsVal::Arr(ar)) => ar.borrow().frozen,
+            Some(JsVal::RegExp(r)) => regexp_expando_existing(r).is_some_and(|o| o.borrow().frozen),
             _ => true,
         }))));
         op.props.insert("defineProperties".into(), nf(|c, _, a| {
@@ -18316,11 +23306,13 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             let entries: Vec<(JsVal, JsVal)> = {
                 let g = descs.borrow();
                 let mut out: Vec<(JsVal, JsVal)> = g.props.iter()
-                    .filter(|(k, _)| !k.starts_with("__madify_") && !g.non_enum.contains(*k))
+                    .filter(|(k, _)| !k.starts_with("__madify_") && !g.is_non_enum(k.as_str()))
                     .map(|(k, v)| (JsVal::Str(k.clone()), v.clone()))
                     .collect();
-                for (&sid, v) in &g.sym_props {
-                    out.push((JsVal::Symbol(sid, None), v.clone()));
+                if let Some(r) = g.rare() {
+                    for (&sid, v) in &r.sym_props {
+                        out.push((JsVal::Symbol(sid, None), v.clone()));
+                    }
                 }
                 out
             };
@@ -18339,7 +23331,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 let desc = get_own_prop_desc(c, target, &k)?;
                 if !matches!(desc, JsVal::Undef) {
                     if let JsVal::Symbol(sid, _) = k {
-                        out.borrow_mut().sym_props.insert(sid, desc);
+                        out.borrow_mut().set_sym(sid, desc);
                     } else {
                         out.borrow_mut().props.insert(k.to_str_val(), desc);
                     }
@@ -18357,14 +23349,14 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             Ok(JsVal::Bool(same))
         }));
         op.props.insert("hasOwn".into(), nf(|c, _, a| match (a.first(), a.get(1)) {
-            (Some(JsVal::Obj(o)), Some(JsVal::Symbol(sid, _))) => Ok(JsVal::Bool(o.borrow().sym_props.contains_key(sid))),
+            (Some(JsVal::Obj(o)), Some(JsVal::Symbol(sid, _))) => Ok(JsVal::Bool(o.borrow().has_sym(*sid))),
             (Some(JsVal::Obj(o)), Some(k)) => {
                 let ks = k.to_str_val();
                 let g = o.borrow();
-                Ok(JsVal::Bool(g.props.contains_key(&ks) || g.getters.contains_key(&ks) || g.setters.contains_key(&ks)))
+                Ok(JsVal::Bool(g.props.contains_key(&ks) || g.has_accessor(&ks)))
             }
             (Some(JsVal::Func(f)), Some(JsVal::Symbol(sid, _))) => {
-                Ok(JsVal::Bool(func_own_obj_existing(c, f).is_some_and(|o| o.borrow().sym_props.contains_key(sid))))
+                Ok(JsVal::Bool(func_own_obj_existing(c, f).is_some_and(|o| o.borrow().has_sym(*sid))))
             }
             (Some(JsVal::Func(f)), Some(k)) => {
                 let ks = k.to_str_val();
@@ -18372,30 +23364,46 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                     || (ks == "prototype" && matches!(f.as_ref(), JsFunc::User { is_arrow: false, .. }))
                     || func_own_obj_existing(c, f).is_some_and(|o| {
                         let g = o.borrow();
-                        g.props.contains_key(&ks) || g.getters.contains_key(&ks) || g.setters.contains_key(&ks)
+                        g.props.contains_key(&ks) || g.has_accessor(&ks)
                     });
                 Ok(JsVal::Bool(has))
             }
-            (Some(JsVal::Class(cls)), Some(JsVal::Symbol(sid, _))) => Ok(JsVal::Bool(cls.statics.borrow().sym_props.contains_key(sid))),
+            (Some(JsVal::Class(cls)), Some(JsVal::Symbol(sid, _))) => Ok(JsVal::Bool(cls.statics.borrow().has_sym(*sid))),
             (Some(JsVal::Class(cls)), Some(k)) => {
                 let ks = k.to_str_val();
                 let g = cls.statics.borrow();
-                Ok(JsVal::Bool(ks == "prototype" || ks == "name" || g.props.contains_key(&ks) || g.getters.contains_key(&ks) || g.setters.contains_key(&ks)))
+                Ok(JsVal::Bool(ks == "prototype" || ks == "name" || g.props.contains_key(&ks) || g.has_accessor(&ks)))
             }
             (Some(JsVal::Arr(ar)), Some(JsVal::Symbol(sid, _))) => Ok(JsVal::Bool(ar.borrow().get_sym(*sid).is_some())),
             (Some(JsVal::Arr(ar)), Some(k)) => {
                 let ks = k.to_str_val();
                 let g = ar.borrow();
-                Ok(JsVal::Bool(ks == "length" || ks.parse::<usize>().is_ok_and(|i| i < g.elems.len()) || g.get_prop(&ks).is_some()))
+                Ok(JsVal::Bool(
+                    ks == "length"
+                        || ks.parse::<usize>().is_ok_and(|i| ks == i.to_string() && i < g.elems.len() && !g.is_hole(i))
+                        || g.get_prop(&ks).is_some(),
+                ))
+            }
+            (Some(JsVal::RegExp(r)), Some(JsVal::Symbol(sid, _))) => {
+                Ok(JsVal::Bool(regexp_expando_existing(r).is_some_and(|o| o.borrow().has_sym(*sid))))
+            }
+            (Some(JsVal::RegExp(r)), Some(k)) => {
+                let ks = k.to_str_val();
+                let has = ks == "lastIndex"
+                    || regexp_expando_existing(r).is_some_and(|o| {
+                        let g = o.borrow();
+                        g.props.contains_key(&ks) || g.has_accessor(&ks)
+                    });
+                Ok(JsVal::Bool(has))
             }
             (Some(JsVal::Node(id)), Some(JsVal::Symbol(sid, _))) => {
-                Ok(JsVal::Bool(node_own_obj_existing(c, *id).is_some_and(|o| o.borrow().sym_props.contains_key(sid))))
+                Ok(JsVal::Bool(node_own_obj_existing(c, *id).is_some_and(|o| o.borrow().has_sym(*sid))))
             }
             (Some(JsVal::Node(id)), Some(k)) => {
                 let ks = k.to_str_val();
                 let has = node_own_obj_existing(c, *id).is_some_and(|o| {
                     let g = o.borrow();
-                    g.props.contains_key(&ks) || g.getters.contains_key(&ks) || g.setters.contains_key(&ks)
+                    g.props.contains_key(&ks) || g.has_accessor(&ks)
                 });
                 Ok(JsVal::Bool(has))
             }
@@ -18427,6 +23435,11 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                     Ok(target)
                 }
                 JsVal::Class(cls) => { set_proto_checked(&cls.statics, new_proto)?; Ok(target) }
+                JsVal::RegExp(r) => {
+                    let exp = regexp_expando_or_init(c, r);
+                    set_proto_checked(&exp, new_proto)?;
+                    Ok(target)
+                }
                 JsVal::Node(id) => { c.node_proto_overrides.insert(*id, new_proto); Ok(target) }
                 _ => Ok(target),
             }
@@ -18449,7 +23462,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         if a.len() == 1 {
             if let JsVal::Num(n) = a[0] {
                 if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= 1_000_000.0 {
-                    return Ok(js_arr(vec![JsVal::Undef; n as usize]));
+                    return Ok(JsVal::Arr(JsArray::with_holes(n as usize)));
                 }
                 return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "RangeError", "Invalid array length")));
             }
@@ -18537,7 +23550,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     let bigint_cls = make_native_class(None, protos.bigint_proto.clone(), fn_proto, |c, _, a| {
         let v = a.first().unwrap_or(&JsVal::Undef);
         let n = match v {
-            JsVal::BigInt(x) => *x,
+            JsVal::BigInt(x) => bigint_to_i128(*x),
             JsVal::Bool(b) => if *b { 1 } else { 0 },
             JsVal::Num(x) => {
                 if !x.is_finite() || x.fract() != 0.0 {
@@ -18548,31 +23561,31 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             JsVal::Str(s) => parse_bigint_str(s).map_err(|e| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "SyntaxError", &e)))?,
             _ => return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Cannot convert value to BigInt"))),
         };
-        Ok(JsVal::BigInt(n))
+        Ok(JsVal::BigInt(bigint_from_i128(n)))
     });
     bigint_cls.statics.borrow_mut().props.insert("__madify_non_ctor".into(), JsVal::Bool(true));
     bigint_cls.statics.borrow_mut().props.insert("asIntN".into(), nf(|_, _, a| {
         let bits = a.first().map_or(0, |v| v.to_num().max(0.0).min(128.0) as u32);
-        let val = match a.get(1) { Some(JsVal::BigInt(x)) => *x, _ => 0 };
-        if bits == 0 { return Ok(JsVal::BigInt(0)); }
-        if bits >= 128 { return Ok(JsVal::BigInt(val)); }
+        let val = match a.get(1) { Some(JsVal::BigInt(x)) => bigint_to_i128(*x), _ => 0 };
+        if bits == 0 { return Ok(JsVal::BigInt(bigint_from_i128(0))); }
+        if bits >= 128 { return Ok(JsVal::BigInt(bigint_from_i128(val))); }
         let shift = 128 - bits;
-        Ok(JsVal::BigInt((val << shift) >> shift))
+        Ok(JsVal::BigInt(bigint_from_i128((val << shift) >> shift)))
     }));
     bigint_cls.statics.borrow_mut().props.insert("asUintN".into(), nf(|_, _, a| {
         let bits = a.first().map_or(0, |v| v.to_num().max(0.0).min(128.0) as u32);
-        let val = match a.get(1) { Some(JsVal::BigInt(x)) => *x as u128, _ => 0 };
-        if bits == 0 { return Ok(JsVal::BigInt(0)); }
-        if bits >= 128 { return Ok(JsVal::BigInt(val as i128)); }
+        let val = match a.get(1) { Some(JsVal::BigInt(x)) => bigint_to_i128(*x) as u128, _ => 0 };
+        if bits == 0 { return Ok(JsVal::BigInt(bigint_from_i128(0))); }
+        if bits >= 128 { return Ok(JsVal::BigInt(bigint_from_i128(val as i128))); }
         let mask = (1u128 << bits) - 1;
-        Ok(JsVal::BigInt((val & mask) as i128))
+        Ok(JsVal::BigInt(bigint_from_i128((val & mask) as i128)))
     }));
     global.borrow_mut().define("BigInt".into(), JsVal::Class(bigint_cls), false);
 
     // Symbol (callable only; not constructible with `new`)
     let sym_cls = make_native_class(None, protos.symbol_proto.clone(), fn_proto, |_, _, a| {
         let id = SYM_SEQ.fetch_add(1, Ordering::Relaxed);
-        let desc = a.first().filter(|v| !matches!(v, JsVal::Undef)).map(JsVal::to_str_val);
+        let desc = a.first().filter(|v| !matches!(v, JsVal::Undef)).map(|v| Rc::<str>::from(v.to_str_val()));
         Ok(JsVal::Symbol(id, desc))
     });
     {
@@ -18594,7 +23607,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 c.sym_registry.insert(key.clone(), nid);
                 nid
             };
-            Ok(JsVal::Symbol(id, Some(key)))
+            Ok(JsVal::Symbol(id, Some(key.into())))
         }));
         sp.props.insert("keyFor".into(), nf(|c, _, a| {
             let Some(JsVal::Symbol(id, _)) = a.first() else { return Ok(JsVal::Undef) };
@@ -18675,11 +23688,11 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 g.props.insert("errors".into(), js_arr(errs));
                 if let Some(cv) = cause_opt {
                     g.props.insert("cause".into(), cv);
-                    g.non_enum.insert("cause".into());
+                    g.mark_non_enum("cause".into());
                 }
-                g.non_enum.insert("name".into());
-                g.non_enum.insert("message".into());
-                g.non_enum.insert("stack".into());
+                g.mark_non_enum("name".into());
+                g.mark_non_enum("message".into());
+                g.mark_non_enum("stack".into());
                 drop(g);
                 return Ok(JsVal::Obj(o));
             }
@@ -18697,11 +23710,11 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 g.props.entry("stack".into()).or_insert_with(|| JsVal::Str(stack));
                 if let Some(cv) = cause_opt {
                     g.props.insert("cause".into(), cv);
-                    g.non_enum.insert("cause".into());
+                    g.mark_non_enum("cause".into());
                 }
-                g.non_enum.insert("name".into());
-                g.non_enum.insert("message".into());
-                g.non_enum.insert("stack".into());
+                g.mark_non_enum("name".into());
+                g.mark_non_enum("message".into());
+                g.mark_non_enum("stack".into());
             }
             Ok(JsVal::Obj(o))
         });
@@ -18737,7 +23750,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 if let JsVal::Obj(o) = target {
                     let mut g = o.borrow_mut();
                     g.props.insert("stack".into(), JsVal::Str(stack));
-                    g.non_enum.insert("stack".into());
+                    g.mark_non_enum("stack".into());
                 } else {
                     let _ = set_prop(c, target, "stack", JsVal::Str(stack));
                 }
@@ -18762,7 +23775,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         g.props.insert("name".into(), JsVal::Str(name));
         g.props.insert("message".into(), JsVal::Str(msg));
         g.props.insert("stack".into(), JsVal::Str(stack));
-        g.non_enum.insert("stack".into());
+        g.mark_non_enum("stack".into());
         drop(g);
         Ok(JsVal::Obj(o))
     });
@@ -19066,7 +24079,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         };
         let flags = RegexFlags::parse(&flags_s).map_err(|e| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "SyntaxError", &e)))?;
         let re = JsRegex::compile(&pat, flags).map_err(|e| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "SyntaxError", &e)))?;
-        Ok(JsVal::RegExp(Rc::new(RefCell::new(JsRegExp { inner: re, last_index: 0 }))))
+        Ok(JsVal::RegExp(Rc::new(RefCell::new(JsRegExp { inner: re, last_index: 0, expando: None }))))
     });
     global.borrow_mut().define("RegExp".into(), JsVal::Class(regex_cls), false);
 
@@ -19107,7 +24120,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             }
         }
         let o = JsObject::with_proto(c.protos.weak_map_proto.clone());
-        o.borrow_mut().weak_map = Some(Rc::new(RefCell::new(map)));
+        o.borrow_mut().rare_mut().weak_map = Some(Rc::new(RefCell::new(map)));
         Ok(JsVal::Obj(o))
     });
     global.borrow_mut().define("WeakMap".into(), JsVal::Class(wm_cls), false);
@@ -19124,7 +24137,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             }
         }
         let o = JsObject::with_proto(c.protos.weak_set_proto.clone());
-        o.borrow_mut().weak_set = Some(Rc::new(RefCell::new(set)));
+        o.borrow_mut().rare_mut().weak_set = Some(Rc::new(RefCell::new(set)));
         Ok(JsVal::Obj(o))
     });
     global.borrow_mut().define("WeakSet".into(), JsVal::Class(ws_cls), false);
@@ -19234,6 +24247,10 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                     Ok(JsVal::Bool(set_proto_checked(&own_obj, new_proto).is_ok()))
                 }
                 JsVal::Class(cls) => Ok(JsVal::Bool(set_proto_checked(&cls.statics, new_proto).is_ok())),
+                JsVal::RegExp(r) => {
+                    let exp = regexp_expando_or_init(c, r);
+                    Ok(JsVal::Bool(set_proto_checked(&exp, new_proto).is_ok()))
+                }
                 JsVal::Node(id) => { c.node_proto_overrides.insert(*id, new_proto); Ok(JsVal::Bool(true)) }
                 _ => Ok(JsVal::Bool(false)),
             }
@@ -19241,12 +24258,14 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         rp.props.insert("isExtensible".into(), nf(|_, _, a| Ok(JsVal::Bool(match a.first() {
             Some(JsVal::Obj(o)) => !o.borrow().frozen,
             Some(JsVal::Arr(ar)) => !ar.borrow().frozen,
+            Some(JsVal::RegExp(r)) => !regexp_expando_existing(r).is_some_and(|o| o.borrow().frozen),
             _ => false,
         }))));
-        rp.props.insert("preventExtensions".into(), nf(|_, _, a| {
+        rp.props.insert("preventExtensions".into(), nf(|c, _, a| {
             match a.first() {
                 Some(JsVal::Obj(o)) => { o.borrow_mut().frozen = true; Ok(JsVal::Bool(true)) }
                 Some(JsVal::Arr(ar)) => { ar.borrow_mut().frozen = true; Ok(JsVal::Bool(true)) }
+                Some(JsVal::RegExp(r)) => { regexp_expando_or_init(c, r).borrow_mut().frozen = true; Ok(JsVal::Bool(true)) }
                 _ => Ok(JsVal::Bool(false)),
             }
         }));
@@ -19258,7 +24277,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         match a.first() {
             Some(JsVal::Obj(o)) => {
                 let b = o.borrow();
-                if let Some(store) = &b.headers_store {
+                if let Some(store) = b.rare().and_then(|r| r.headers_store.as_ref()) {
                     init.extend(store.borrow().iter().cloned());
                 } else {
                     for (k, v) in &b.props {
@@ -19287,11 +24306,11 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         match a.first() {
             None | Some(JsVal::Undef) | Some(JsVal::Null) => {}
             Some(JsVal::Obj(o)) => {
-                let sp_clone = o.borrow().url_sp_store.clone();
+                let sp_clone = o.borrow().rare().and_then(|r| r.url_sp_store.clone());
                 if let Some(sp) = sp_clone {
                     pairs = sp.borrow().clone();
                 } else {
-                    let has_iter = o.borrow().sym_props.contains_key(&SYM_ITERATOR);
+                    let has_iter = o.borrow().has_sym(SYM_ITERATOR);
                     if has_iter {
                         for item in iter_to_vec_ctx(c, &JsVal::Obj(o.clone()))? {
                             let row = iter_to_vec_ctx(c, &item)?;
@@ -19304,7 +24323,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                         let mut keys: Vec<String> = {
                             let g = o.borrow();
                             g.props.keys()
-                                .filter(|k| !k.starts_with("__madify_") && !g.non_enum.contains(*k))
+                                .filter(|k| !k.starts_with("__madify_") && !g.is_non_enum(k.as_str()))
                                 .cloned()
                                 .collect()
                         };
@@ -19370,30 +24389,31 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             );
             if let Some(obj) = a.into_iter().next() {
                 if let JsVal::Obj(ref o) = obj {
-                    let ms_state = o.borrow().media_source.clone();
+                    let ms_state = o.borrow().rare().and_then(|r| r.media_source.clone());
                     if let Some(ms) = ms_state {
-                        let should_open = {
-                            let mut st = ms.borrow_mut();
-                            if st.ready_state == MediaSourceReadyState::Closed {
-                                st.ready_state = MediaSourceReadyState::Open;
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if should_open {
-                            let ms_obj = o.clone();
-                            c.microtasks.push_back(Microtask::Call {
-                                func: nf(move |ctx, _, _| {
+                        let ms_obj = o.clone();
+                        let ms_task = ms.clone();
+                        c.microtasks.push_back(Microtask::Call {
+                            func: nf(move |ctx, _, _| {
+                                let should_open = {
+                                    let mut st = ms_task.borrow_mut();
+                                    if st.attached_node.is_none() && st.ready_state == MediaSourceReadyState::Closed {
+                                        st.ready_state = MediaSourceReadyState::Open;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if should_open {
                                     let ev = make_simple_event(ctx, "sourceopen");
                                     fire_obj_event(ctx, &ms_obj, "sourceopen", ev);
-                                    Ok(JsVal::Undef)
-                                }),
-                                this: JsVal::Undef,
-                                args: Vec::new(),
-                                next: None,
-                            });
-                        }
+                                }
+                                Ok(JsVal::Undef)
+                            }),
+                            this: JsVal::Undef,
+                            args: Vec::new(),
+                            next: None,
+                        });
                     }
                 }
                 c.blob_urls.insert(url.clone(), obj);
@@ -19557,7 +24577,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 match h {
                     JsVal::Obj(ho) => {
                         let hb = ho.borrow();
-                        if let Some(store) = &hb.headers_store {
+                        if let Some(store) = hb.rare().and_then(|r| r.headers_store.as_ref()) {
                             headers.extend(store.borrow().iter().cloned());
                         } else {
                             for (k, v) in &hb.props {
@@ -19620,7 +24640,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         let is_req_input = match a.first() {
             Some(JsVal::Obj(src)) => {
                 let g = src.borrow();
-                g.url_state.is_none()
+                g.rare().is_none_or(|r| r.url_state.is_none())
                     && (g.props.contains_key("__madify_request")
                         || g.proto.as_ref().is_some_and(|p| Rc::ptr_eq(p, &c.protos.request_proto)))
             }
@@ -19633,7 +24653,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             let m = g.props.get("method").map(JsVal::to_str_val).unwrap_or_else(|| "GET".into());
             let mut h_pairs = Vec::new();
             if let Some(JsVal::Obj(ho)) = g.props.get("headers") {
-                if let Some(st) = &ho.borrow().headers_store {
+                if let Some(st) = ho.borrow().rare().and_then(|r| r.headers_store.as_ref()) {
                     h_pairs.extend(st.borrow().iter().cloned());
                 }
             }
@@ -19663,7 +24683,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 match h {
                     JsVal::Obj(ho) => {
                         let hb = ho.borrow();
-                        if let Some(store) = &hb.headers_store { pairs.extend(store.borrow().iter().cloned()); }
+                        if let Some(store) = hb.rare().and_then(|r| r.headers_store.as_ref()) { pairs.extend(store.borrow().iter().cloned()); }
                         else {
                             for (k, v) in &hb.props {
                                 if !matches!(v, JsVal::Func(_)) && !k.starts_with("__madify_") { pairs.push((k.clone(), v.to_str_val())); }
@@ -20103,7 +25123,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     let ab_weak = Rc::downgrade(&ab_proto);
     set_non_enum(&ab_proto, "slice", nf(move |c, this, a| {
         let Some(abp) = ab_weak.upgrade() else { return Ok(JsVal::Undef) };
-        let Some(src_buf) = (match this { JsVal::Obj(o) => o.borrow().buffer.clone(), _ => None }) else {
+        let Some(src_buf) = (match this { JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.buffer.clone()), _ => None }) else {
             return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Not an ArrayBuffer")));
         };
         let b = src_buf.borrow();
@@ -20122,7 +25142,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         Ok(make_array_buffer_obj(Rc::new(RefCell::new(vec![0u8; n as usize])), ab_proto_c.clone()))
     });
     ab_cls.statics.borrow_mut().props.insert("isView".into(), nf(|_, _, a| Ok(JsVal::Bool(match a.first() {
-        Some(JsVal::Obj(o)) => { let g = o.borrow(); g.typed_kind.is_some() || g.data_view }
+        Some(JsVal::Obj(o)) => o.borrow().rare().is_some_and(|r| r.typed_kind.is_some() || r.data_view),
         _ => false,
     }))));
     global.borrow_mut().define("ArrayBuffer".into(), JsVal::Class(ab_cls), false);
@@ -20163,7 +25183,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 let g = o.borrow();
                 (
                     g.props.get("encoding").map(JsVal::to_str_val).unwrap_or_else(|| "utf-8".into()),
-                    g.text_decoder_pending.clone(),
+                    g.rare().and_then(|r| r.text_decoder_pending.clone()),
                 )
             }
             _ => ("utf-8".into(), None),
@@ -20266,7 +25286,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         {
             let mut g = o.borrow_mut();
             g.props.insert("encoding".into(), JsVal::Str(encoding.into()));
-            g.text_decoder_pending = Some(Rc::new(RefCell::new(Vec::new())));
+            g.rare_mut().text_decoder_pending = Some(Rc::new(RefCell::new(Vec::new())));
         }
         Ok(JsVal::Obj(o))
     });
@@ -20279,19 +25299,19 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     {
         set_non_enum(&blob_proto, "text", nf(|c, this, _| {
             let p = c.new_promise();
-            let bytes = match this { JsVal::Obj(o) => o.borrow().buffer.as_ref().map(|b| b.borrow().clone()).unwrap_or_default(), _ => Vec::new() };
+            let bytes = match this { JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.buffer.as_ref()).map(|b| b.borrow().clone()).unwrap_or_default(), _ => Vec::new() };
             c.resolve_promise(&p, JsVal::Str(String::from_utf8_lossy(&bytes).into_owned()));
             Ok(JsVal::Promise(p))
         }));
         set_non_enum(&blob_proto, "arrayBuffer", nf(move |c, this, _| {
             let p = c.new_promise();
-            let bytes = match this { JsVal::Obj(o) => o.borrow().buffer.as_ref().map(|b| b.borrow().clone()).unwrap_or_default(), _ => Vec::new() };
+            let bytes = match this { JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.buffer.as_ref()).map(|b| b.borrow().clone()).unwrap_or_default(), _ => Vec::new() };
             c.resolve_promise(&p, make_array_buffer_obj(Rc::new(RefCell::new(bytes)), ab_proto_blob.clone()));
             Ok(JsVal::Promise(p))
         }));
         set_non_enum(&blob_proto, "slice", nf(move |_, this, a| {
             let Some(bp_rc) = blob_weak.upgrade() else { return Ok(JsVal::Undef) };
-            let bytes = match this { JsVal::Obj(o) => o.borrow().buffer.as_ref().map(|b| b.borrow().clone()).unwrap_or_default(), _ => Vec::new() };
+            let bytes = match this { JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.buffer.as_ref()).map(|b| b.borrow().clone()).unwrap_or_default(), _ => Vec::new() };
             let len = bytes.len() as i64;
             let s = norm_idx(a.first().filter(|v| !matches!(v, JsVal::Undef)).map_or(0, |v| v.to_num() as i64), len);
             let e = norm_idx(a.get(1).filter(|v| !matches!(v, JsVal::Undef)).map_or(len, |v| v.to_num() as i64), len);
@@ -20318,7 +25338,51 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         };
         Ok(make_blob_obj(bytes, mime, blob_proto_c.clone()))
     });
+    let blob_statics = blob_cls.statics.clone();
     global.borrow_mut().define("Blob".into(), JsVal::Class(blob_cls), false);
+
+    let file_proto_c = protos.file_proto.clone();
+    let file_cls = make_native_class(Some("File"), protos.file_proto.clone(), fn_proto, move |c, _, a| {
+        if a.len() < 2 {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "TypeError",
+                "Failed to construct 'File': 2 arguments required",
+            )));
+        }
+        let mut bytes = Vec::new();
+        for part in iter_to_vec_ctx(c, &a[0])? {
+            if let Some(b) = extract_bytes(&part) {
+                bytes.extend(b);
+            } else {
+                bytes.extend(part.to_str_val().into_bytes());
+            }
+        }
+        let name = a[1].to_str_val();
+        let (mime, last_mod) = match a.get(2) {
+            Some(JsVal::Obj(o)) => {
+                let g = o.borrow();
+                let m = g.props.get("type").map(JsVal::to_str_val).unwrap_or_default().to_ascii_lowercase();
+                let lm = g.props.get("lastModified").map(JsVal::to_num).filter(|n| n.is_finite()).unwrap_or_else(|| now_ms() as f64);
+                (m, lm)
+            }
+            _ => (String::new(), now_ms() as f64),
+        };
+        let size = bytes.len();
+        let o = JsObject::with_proto(file_proto_c.clone());
+        {
+            let mut g = o.borrow_mut();
+            g.rare_mut().buffer = Some(Rc::new(RefCell::new(bytes)));
+            g.props.insert("size".into(), JsVal::Num(size as f64));
+            g.props.insert("type".into(), JsVal::Str(mime));
+            g.props.insert("name".into(), JsVal::Str(name));
+            g.props.insert("lastModified".into(), JsVal::Num(last_mod));
+            g.props.insert("webkitRelativePath".into(), JsVal::Str(String::new()));
+        }
+        Ok(JsVal::Obj(o))
+    });
+    file_cls.statics.borrow_mut().proto = Some(blob_statics);
+    global.borrow_mut().define("File".into(), JsVal::Class(file_cls), false);
 
     // FormData
     let fd_proto = JsObject::with_proto(protos.object_proto.clone());
@@ -20338,7 +25402,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         let parse_fd_entry = |val: JsVal, fname: Option<&JsVal>| -> FormEntry {
             if let JsVal::Obj(o) = &val {
                 let g = o.borrow();
-                if let Some(buf) = &g.buffer {
+                if let Some(buf) = g.rare().and_then(|r| r.buffer.as_ref()) {
                     if g.props.contains_key("size") && g.props.contains_key("type") {
                         let bytes = buf.borrow().clone();
                         let mime = g.props.get("type").map(JsVal::to_str_val).unwrap_or_default();
@@ -20375,14 +25439,14 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         };
 
         set_non_enum(&fd_proto, "append", nf(move |_, this, a| {
-            let Some(store) = (match this { JsVal::Obj(o) => o.borrow().form_data_store.clone(), _ => None }) else { return Ok(JsVal::Undef) };
+            let Some(store) = (match this { JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.form_data_store.clone()), _ => None }) else { return Ok(JsVal::Undef) };
             let k = a.first().map(JsVal::to_str_val).unwrap_or_default();
             let v = a.get(1).cloned().unwrap_or(JsVal::Undef);
             store.borrow_mut().push((k, parse_fd_entry(v, a.get(2))));
             Ok(JsVal::Undef)
         }));
         set_non_enum(&fd_proto, "set", nf(move |_, this, a| {
-            let Some(store) = (match this { JsVal::Obj(o) => o.borrow().form_data_store.clone(), _ => None }) else { return Ok(JsVal::Undef) };
+            let Some(store) = (match this { JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.form_data_store.clone()), _ => None }) else { return Ok(JsVal::Undef) };
             let k = a.first().map(JsVal::to_str_val).unwrap_or_default();
             let v = a.get(1).cloned().unwrap_or(JsVal::Undef);
             let entry = parse_fd_entry(v, a.get(2));
@@ -20399,44 +25463,44 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             Ok(JsVal::Undef)
         }));
         set_non_enum(&fd_proto, "get", nf(move |c, this, a| {
-            let Some(store) = (match this { JsVal::Obj(o) => o.borrow().form_data_store.clone(), _ => None }) else { return Ok(JsVal::Null) };
+            let Some(store) = (match this { JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.form_data_store.clone()), _ => None }) else { return Ok(JsVal::Null) };
             let k = a.first().map(JsVal::to_str_val).unwrap_or_default();
             let bp = &c.protos.blob_proto;
             let res = store.borrow().iter().find(|(ek, _)| ek == &k).map(|(_, v)| fd_val_of(v, bp)).unwrap_or(JsVal::Null);
             Ok(res)
         }));
         set_non_enum(&fd_proto, "getAll", nf(move |c, this, a| {
-            let Some(store) = (match this { JsVal::Obj(o) => o.borrow().form_data_store.clone(), _ => None }) else { return Ok(js_arr_empty()) };
+            let Some(store) = (match this { JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.form_data_store.clone()), _ => None }) else { return Ok(js_arr_empty()) };
             let k = a.first().map(JsVal::to_str_val).unwrap_or_default();
             let bp = &c.protos.blob_proto;
             let list = store.borrow().iter().filter(|(ek, _)| ek == &k).map(|(_, v)| fd_val_of(v, bp)).collect();
             Ok(js_arr(list))
         }));
         set_non_enum(&fd_proto, "has", nf(|_, this, a| {
-            let Some(store) = (match this { JsVal::Obj(o) => o.borrow().form_data_store.clone(), _ => None }) else { return Ok(JsVal::Bool(false)) };
+            let Some(store) = (match this { JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.form_data_store.clone()), _ => None }) else { return Ok(JsVal::Bool(false)) };
             let k = a.first().map(JsVal::to_str_val).unwrap_or_default();
             let found = store.borrow().iter().any(|(ek, _)| ek == &k);
             Ok(JsVal::Bool(found))
         }));
         set_non_enum(&fd_proto, "delete", nf(|_, this, a| {
-            let Some(store) = (match this { JsVal::Obj(o) => o.borrow().form_data_store.clone(), _ => None }) else { return Ok(JsVal::Undef) };
+            let Some(store) = (match this { JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.form_data_store.clone()), _ => None }) else { return Ok(JsVal::Undef) };
             let k = a.first().map(JsVal::to_str_val).unwrap_or_default();
             store.borrow_mut().retain(|(ek, _)| ek != &k);
             Ok(JsVal::Undef)
         }));
         set_non_enum(&fd_proto, "entries", nf(move |c, this, _| {
-            let store = match this { JsVal::Obj(o) => o.borrow().form_data_store.clone(), _ => None };
+            let store = match this { JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.form_data_store.clone()), _ => None };
             let bp = &c.protos.blob_proto;
             let items = store.map(|s| s.borrow().iter().map(|(k, v)| js_arr(vec![JsVal::Str(k.clone()), fd_val_of(v, bp)])).collect()).unwrap_or_default();
             Ok(make_seq_iter(items, c.protos.object_proto.clone()))
         }));
         set_non_enum(&fd_proto, "keys", nf(move |c, this, _| {
-            let store = match this { JsVal::Obj(o) => o.borrow().form_data_store.clone(), _ => None };
+            let store = match this { JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.form_data_store.clone()), _ => None };
             let items = store.map(|s| s.borrow().iter().map(|(k, _)| JsVal::Str(k.clone())).collect()).unwrap_or_default();
             Ok(make_seq_iter(items, c.protos.object_proto.clone()))
         }));
         set_non_enum(&fd_proto, "values", nf(move |c, this, _| {
-            let store = match this { JsVal::Obj(o) => o.borrow().form_data_store.clone(), _ => None };
+            let store = match this { JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.form_data_store.clone()), _ => None };
             let bp = &c.protos.blob_proto;
             let items = store.map(|s| s.borrow().iter().map(|(_, v)| fd_val_of(v, bp)).collect()).unwrap_or_default();
             Ok(make_seq_iter(items, c.protos.object_proto.clone()))
@@ -20444,7 +25508,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         set_non_enum(&fd_proto, "forEach", nf(move |c, this, a| {
             let Some(cb) = a.first().cloned() else { return Ok(JsVal::Undef) };
             let this_arg = a.get(1).cloned().unwrap_or(JsVal::Undef);
-            let Some(store) = (match &this { JsVal::Obj(o) => o.borrow().form_data_store.clone(), _ => None }) else { return Ok(JsVal::Undef) };
+            let Some(store) = (match &this { JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.form_data_store.clone()), _ => None }) else { return Ok(JsVal::Undef) };
             let snap = store.borrow().clone();
             for (k, v) in snap {
                 let jv = fd_val_of(&v, &c.protos.blob_proto);
@@ -20453,7 +25517,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             Ok(JsVal::Undef)
         }));
         set_non_enum_sym(&fd_proto, SYM_ITERATOR, nf(move |c, this, _| {
-            let store = match this { JsVal::Obj(o) => o.borrow().form_data_store.clone(), _ => None };
+            let store = match this { JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.form_data_store.clone()), _ => None };
             let bp = &c.protos.blob_proto;
             let items = store.map(|s| s.borrow().iter().map(|(k, v)| js_arr(vec![JsVal::Str(k.clone()), fd_val_of(v, bp)])).collect()).unwrap_or_default();
             Ok(make_seq_iter(items, c.protos.object_proto.clone()))
@@ -20474,7 +25538,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             }
         }
         let o = JsObject::with_proto(fd_proto_c.clone());
-        o.borrow_mut().form_data_store = Some(Rc::new(RefCell::new(entries)));
+        o.borrow_mut().rare_mut().form_data_store = Some(Rc::new(RefCell::new(entries)));
         Ok(JsVal::Obj(o))
     });
     global.borrow_mut().define("FormData".into(), JsVal::Class(fd_cls), false);
@@ -20492,7 +25556,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         let is_req_input = match a.first() {
             Some(JsVal::Obj(ro)) => {
                 let g = ro.borrow();
-                g.url_state.is_none()
+                g.rare().is_none_or(|r| r.url_state.is_none())
                     && (g.props.contains_key("__madify_request")
                         || g.proto.as_ref().is_some_and(|p| Rc::ptr_eq(p, &c.protos.request_proto)))
             }
@@ -20505,7 +25569,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 if let Some(m) = g.props.get("method") { method = m.to_str_val().to_ascii_uppercase(); }
                 if let Some(JsVal::Obj(ho)) = g.props.get("headers") {
                     let hb = ho.borrow();
-                    if let Some(store) = &hb.headers_store {
+                    if let Some(store) = hb.rare().and_then(|r| r.headers_store.as_ref()) {
                         headers.extend(store.borrow().iter().cloned());
                     } else {
                         for (k, v) in &hb.props {
@@ -20541,7 +25605,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 match h {
                     JsVal::Obj(ho) => {
                         let hb = ho.borrow();
-                        if let Some(store) = &hb.headers_store {
+                        if let Some(store) = hb.rare().and_then(|r| r.headers_store.as_ref()) {
                             headers.extend(store.borrow().iter().cloned());
                         } else {
                             for (k, v) in &hb.props {
@@ -20615,7 +25679,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 st.fetch_ids.push(id);
             }
         }
-        c.pending_fetches.push(PendingFetch { fetch_id: id, url: resolved, method, headers, body, redirect, credentials, mode });
+        c.pending_fetches.push(PendingFetch { fetch_id: id, url: resolved, method, headers, body, redirect, credentials, mode, streaming: true });
         Ok(JsVal::Promise(p))
     }), false);
 
@@ -20639,7 +25703,9 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 g.props.insert("statusText".into(), JsVal::Str(String::new()));
                 g.props.insert("responseText".into(), JsVal::Str(String::new()));
                 g.props.insert("response".into(), JsVal::Str(String::new()));
-                g.headers_store = None;
+                if let Some(r) = g.rare.as_deref_mut() {
+                    r.headers_store = None;
+                }
             }
             let eo = JsObject::with_proto(c.protos.event_proto.clone());
             eo.borrow_mut().props.insert("type".into(), JsVal::Str("readystatechange".into()));
@@ -20664,14 +25730,14 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         set_non_enum(&xhr_proto, "getResponseHeader", nf(|_, this, a| {
             let JsVal::Obj(o) = this else { return Ok(JsVal::Null) };
             let name = a.first().map(JsVal::to_str_val).unwrap_or_default().to_ascii_lowercase();
-            let store = o.borrow().headers_store.clone();
+            let store = o.borrow().rare().and_then(|r| r.headers_store.clone());
             let Some(st) = store else { return Ok(JsVal::Null) };
             let matched: Vec<String> = st.borrow().iter().filter(|(k, _)| k.eq_ignore_ascii_case(&name)).map(|(_, v)| v.clone()).collect();
             Ok(if matched.is_empty() { JsVal::Null } else { JsVal::Str(matched.join(", ")) })
         }));
         set_non_enum(&xhr_proto, "getAllResponseHeaders", nf(|_, this, _| {
             let JsVal::Obj(o) = this else { return Ok(JsVal::Str(String::new())) };
-            let store = o.borrow().headers_store.clone();
+            let store = o.borrow().rare().and_then(|r| r.headers_store.clone());
             let Some(st) = store else { return Ok(JsVal::Str(String::new())) };
             let s: String = st.borrow().iter().map(|(k, v)| format!("{}: {v}\r\n", k.to_ascii_lowercase())).collect();
             Ok(JsVal::Str(s))
@@ -20747,6 +25813,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                     redirect: RedirectMode::Follow,
                     credentials,
                     mode: RequestMode::Cors,
+                    streaming: false,
                 });
             } else {
                 let req = HttpRequest {
@@ -20822,12 +25889,14 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             if let Some(bytes) = match &data {
                 JsVal::Obj(bo) => {
                     let g = bo.borrow();
-                    g.buffer.as_ref().map(|buf| {
-                        let b = buf.borrow();
-                        match g.byte_view {
-                            Some((off, len)) => b[off.min(b.len())..off.saturating_add(len).min(b.len())].to_vec(),
-                            None => b.clone(),
-                        }
+                    g.rare().and_then(|r| {
+                        r.buffer.as_ref().map(|buf| {
+                            let b = buf.borrow();
+                            match r.byte_view {
+                                Some((off, len)) => b[off.min(b.len())..off.saturating_add(len).min(b.len())].to_vec(),
+                                None => b.clone(),
+                            }
+                        })
                     })
                 }
                 _ => None,
@@ -20890,6 +25959,79 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     }
     global.borrow_mut().define("WebSocket".into(), JsVal::Class(ws_cls), false);
 
+    // EventSource (WHATWG SSE)
+    let es_proto = JsObject::with_proto(protos.event_target_proto.clone());
+    {
+        {
+            let mut ep = es_proto.borrow_mut();
+            ep.props.insert("CONNECTING".into(), JsVal::Num(0.0));
+            ep.props.insert("OPEN".into(), JsVal::Num(1.0));
+            ep.props.insert("CLOSED".into(), JsVal::Num(2.0));
+        }
+        set_non_enum(&es_proto, "close", nf(|c, this, _| {
+            let JsVal::Obj(o) = this else { return Ok(JsVal::Undef) };
+            let sse_id = {
+                let mut g = o.borrow_mut();
+                g.props.insert("readyState".into(), JsVal::Num(2.0));
+                g.props.get("__madify_sse_id").map(|v| v.to_num() as u64).unwrap_or(0)
+            };
+            if sse_id != 0 && c.sse_sources.remove(&sse_id).is_some() {
+                c.out_sse_cmds.push(OutSseCmd::Close { sse_id });
+            }
+            Ok(JsVal::Undef)
+        }));
+    }
+    let es_proto_c = es_proto.clone();
+    let es_cls = make_native_class(Some("EventSource"), es_proto, fn_proto, move |c, _, a| {
+        let raw_url = a.first().map(|v| val_to_url_string(c, v)).unwrap_or_default();
+        if raw_url.trim().is_empty() {
+            return Err(JsErr::Throw(make_error_obj_with_proto(
+                c.protos.error_proto.clone(),
+                "SyntaxError",
+                "Invalid EventSource URL",
+            )));
+        }
+        let resolved = ParsedUrl::parse(&c.page_url)
+            .and_then(|b| b.resolve(&raw_url))
+            .map(|u| u.raw)
+            .unwrap_or(raw_url);
+        let with_credentials = match a.get(1) {
+            Some(JsVal::Obj(init)) => init
+                .borrow()
+                .props
+                .get("withCredentials")
+                .is_some_and(JsVal::is_truthy),
+            _ => false,
+        };
+        let sse_id = c.next_sse_id;
+        c.next_sse_id += 1;
+        let o = JsObject::with_proto(es_proto_c.clone());
+        {
+            let mut g = o.borrow_mut();
+            g.props.insert("__madify_sse_id".into(), JsVal::Num(sse_id as f64));
+            g.props.insert("url".into(), JsVal::Str(resolved.clone()));
+            g.props.insert("withCredentials".into(), JsVal::Bool(with_credentials));
+            g.props.insert("readyState".into(), JsVal::Num(0.0));
+            g.props.insert("onopen".into(), JsVal::Null);
+            g.props.insert("onmessage".into(), JsVal::Null);
+            g.props.insert("onerror".into(), JsVal::Null);
+        }
+        c.sse_sources.insert(sse_id, o.clone());
+        c.out_sse_cmds.push(OutSseCmd::Connect {
+            sse_id,
+            url: resolved,
+            with_credentials,
+        });
+        Ok(JsVal::Obj(o))
+    });
+    {
+        let mut es_s = es_cls.statics.borrow_mut();
+        es_s.props.insert("CONNECTING".into(), JsVal::Num(0.0));
+        es_s.props.insert("OPEN".into(), JsVal::Num(1.0));
+        es_s.props.insert("CLOSED".into(), JsVal::Num(2.0));
+    }
+    global.borrow_mut().define("EventSource".into(), JsVal::Class(es_cls), false);
+
     // DOMParser
     let dp_proto = JsObject::with_proto(protos.object_proto.clone());
     set_non_enum(&dp_proto, "parseFromString", nf(|c, _, a| {
@@ -20908,8 +26050,8 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     let history = JsObject::with_proto(protos.object_proto.clone());
     {
         let mut hp = history.borrow_mut();
-        hp.getters.insert("length".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| Ok(JsVal::Num(c.history_stack.len() as f64))))));
-        hp.getters.insert("state".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        hp.set_getter("length".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| Ok(JsVal::Num(c.history_stack.len() as f64))))));
+        hp.set_getter("state".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(c.history_stack.get(c.history_idx).map(|(_, s)| s.clone()).unwrap_or(JsVal::Null))
         }))));
         hp.props.insert("pushState".into(), nf(|c, _, a| {
@@ -20964,41 +26106,41 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     // window open/close, viewport, scroll, getComputedStyle, matchMedia, customElements
     if let Some(JsVal::Obj(win_o)) = global.borrow().get("window") {
         let mut wg = win_o.borrow_mut();
-        wg.getters.insert("innerWidth".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        wg.set_getter("innerWidth".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Num(c.layout_bridge.as_ref().map_or(0.0, |b| b.borrow().vw as f64)))
         }))));
-        wg.getters.insert("innerHeight".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        wg.set_getter("innerHeight".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Num(c.layout_bridge.as_ref().map_or(0.0, |b| b.borrow().vh as f64)))
         }))));
-        wg.getters.insert("outerWidth".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        wg.set_getter("outerWidth".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Num(c.layout_bridge.as_ref().map_or(0.0, |b| b.borrow().vw as f64)))
         }))));
-        wg.getters.insert("outerHeight".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        wg.set_getter("outerHeight".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Num(c.layout_bridge.as_ref().map_or(0.0, |b| b.borrow().vh as f64)))
         }))));
-        wg.getters.insert("scrollX".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        wg.set_getter("scrollX".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Num(c.layout_bridge.as_ref().map_or(0.0, |b| b.borrow().scroll_x as f64)))
         }))));
-        wg.getters.insert("scrollY".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        wg.set_getter("scrollY".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Num(c.layout_bridge.as_ref().map_or(0.0, |b| b.borrow().scroll_y as f64)))
         }))));
-        wg.getters.insert("pageXOffset".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        wg.set_getter("pageXOffset".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Num(c.layout_bridge.as_ref().map_or(0.0, |b| b.borrow().scroll_x as f64)))
         }))));
-        wg.getters.insert("pageYOffset".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        wg.set_getter("pageYOffset".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Num(c.layout_bridge.as_ref().map_or(0.0, |b| b.borrow().scroll_y as f64)))
         }))));
-        wg.getters.insert("devicePixelRatio".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        wg.set_getter("devicePixelRatio".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             let dpr = c.layout_bridge.as_ref().map_or(1.0, |b| {
                 let d = b.borrow().dpr;
                 if d > 0.0 { d as f64 } else { 1.0 }
             });
             Ok(JsVal::Num(dpr))
         }))));
-        wg.getters.insert("origin".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        wg.set_getter("origin".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Str(ParsedUrl::parse(&c.page_url).map(|p| p.origin()).unwrap_or_else(|| "null".into())))
         }))));
-        wg.getters.insert("isSecureContext".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        wg.set_getter("isSecureContext".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             let secure = ParsedUrl::parse(&c.page_url).is_some_and(|p| {
                 matches!(p.scheme.as_str(), "https" | "chrome-extension")
                     || (p.scheme == "http" && matches!(p.host.as_str(), "localhost" | "127.0.0.1" | "::1"))
@@ -21223,7 +26365,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             (Some(nid), Some(b_rc)) if pseudo_kind.is_none() => b_rc.borrow().node_rects.get(&nid).copied(),
             _ => None,
         };
-        Ok(computed_style_to_obj(&st, &c.protos.object_proto, rect))
+        Ok(computed_style_to_obj(&st, &c.protos.css_style_declaration_proto, rect))
     }), false);
     global.borrow_mut().define("matchMedia".into(), nf(|c, _, a| {
         let query = a.first().map(JsVal::to_str_val).unwrap_or_default();
@@ -21249,73 +26391,84 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         Ok(JsVal::Obj(mql))
     }), false);
 
-    let ce_reg = JsObject::with_proto(protos.object_proto.clone());
-    {
-        let mut cg = ce_reg.borrow_mut();
-        cg.props.insert("define".into(), nf(|c, _, a| {
-            let Some(raw_name) = a.first().map(JsVal::to_str_val) else { return Ok(JsVal::Undef) };
-            let name = raw_name.to_ascii_lowercase();
-            let Some(ctor) = a.get(1).cloned().filter(|v| matches!(v, JsVal::Func(_) | JsVal::Class(_))) else {
-                return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "customElements.define constructor must be a function")));
+    let ce_reg_proto = protos.custom_element_registry_proto.clone();
+    set_non_enum(&ce_reg_proto, "define", nf(|c, _, a| {
+        let Some(raw_name) = a.first().map(JsVal::to_str_val) else { return Ok(JsVal::Undef) };
+        let name = raw_name.to_ascii_lowercase();
+        let Some(ctor) = a.get(1).cloned().filter(|v| matches!(v, JsVal::Func(_) | JsVal::Class(_))) else {
+            return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "customElements.define constructor must be a function")));
+        };
+        let _ = get_prop(c, &ctor, "prototype");
+        let observed_attrs = match get_prop(c, &ctor, "observedAttributes") {
+            Ok(JsVal::Arr(arr)) => arr.borrow().elems.iter().map(JsVal::to_str_val).collect(),
+            _ => Vec::new(),
+        };
+        c.custom_elements.insert(name.clone(), CustomElemDef { ctor: ctor.clone(), observed_attrs });
+        if let Some(waiters) = c.custom_elem_waiters.remove(&name) {
+            for p in waiters { c.resolve_promise(&p, ctor.clone()); }
+        }
+        if let Some(doc_rc) = c.doc.clone() {
+            let ids: Vec<NodeId> = {
+                let db = doc_rc.borrow();
+                collect_subtree_elems_by_tag(&db, db.root, &name)
             };
-            let observed_attrs = match get_prop(c, &ctor, "observedAttributes") {
-                Ok(JsVal::Arr(arr)) => arr.borrow().elems.iter().map(JsVal::to_str_val).collect(),
-                _ => Vec::new(),
-            };
-            c.custom_elements.insert(name.clone(), CustomElemDef { ctor: ctor.clone(), observed_attrs });
-            if let Some(waiters) = c.custom_elem_waiters.remove(&name) {
-                for p in waiters { c.resolve_promise(&p, ctor.clone()); }
-            }
-            if let Some(doc_rc) = c.doc.clone() {
-                let ids: Vec<NodeId> = {
+            for nid in ids {
+                upgrade_custom_elem_node(c, nid);
+                let connected = {
                     let db = doc_rc.borrow();
-                    collect_subtree_elems_by_tag(&db, db.root, &name)
+                    db.nodes.get(nid.0).is_some() && is_node_connected(&db, nid)
                 };
-                for nid in ids {
-                    upgrade_custom_elem_node(c, nid);
-                    let connected = {
-                        let db = doc_rc.borrow();
-                        db.nodes.get(nid.0).is_some() && is_node_connected(&db, nid)
-                    };
-                    if connected {
-                        if let Some(f) = lookup_custom_elem_callback(c, &ctor, "connectedCallback", JsVal::Node(nid)) {
-                            if let Err(err) = call_val(c, &f, JsVal::Node(nid), Vec::new()) {
-                                report_uncaught_error(c, &err);
-                            }
+                if connected {
+                    if let Some(f) = lookup_custom_elem_callback(c, &ctor, "connectedCallback", JsVal::Node(nid)) {
+                        if let Err(err) = call_val(c, &f, JsVal::Node(nid), Vec::new()) {
+                            report_uncaught_error(c, &err);
                         }
                     }
                 }
             }
-            Ok(JsVal::Undef)
-        }));
-        cg.props.insert("get".into(), nf(|c, _, a| {
-            let name = a.first().map(JsVal::to_str_val).unwrap_or_default().to_ascii_lowercase();
-            Ok(c.custom_elements.get(&name).map(|d| d.ctor.clone()).unwrap_or(JsVal::Undef))
-        }));
-        cg.props.insert("whenDefined".into(), nf(|c, _, a| {
-            let name = a.first().map(JsVal::to_str_val).unwrap_or_default().to_ascii_lowercase();
-            let p = c.new_promise();
-            if let Some(def) = c.custom_elements.get(&name) {
-                let ctor = def.ctor.clone();
-                c.resolve_promise(&p, ctor);
-            } else {
-                c.custom_elem_waiters.entry(name).or_default().push(p.clone());
-            }
-            Ok(JsVal::Promise(p))
-        }));
-        cg.props.insert("upgrade".into(), nf(|c, _, a| {
-            let Some(JsVal::Node(root_id)) = a.first() else { return Ok(JsVal::Undef) };
-            let Some(doc_rc) = c.doc.clone() else { return Ok(JsVal::Undef) };
-            let hits = {
-                let db = doc_rc.borrow();
-                collect_subtree_custom_elems(&db, *root_id, &c.custom_elements)
-            };
-            for (nid, _) in hits {
-                upgrade_custom_elem_node(c, nid);
-            }
-            Ok(JsVal::Undef)
-        }));
-    }
+        }
+        Ok(JsVal::Undef)
+    }));
+    set_non_enum(&ce_reg_proto, "get", nf(|c, _, a| {
+        let name = a.first().map(JsVal::to_str_val).unwrap_or_default().to_ascii_lowercase();
+        Ok(c.custom_elements.get(&name).map(|d| d.ctor.clone()).unwrap_or(JsVal::Undef))
+    }));
+    set_non_enum(&ce_reg_proto, "whenDefined", nf(|c, _, a| {
+        let name = a.first().map(JsVal::to_str_val).unwrap_or_default().to_ascii_lowercase();
+        let p = c.new_promise();
+        if let Some(def) = c.custom_elements.get(&name) {
+            let ctor = def.ctor.clone();
+            c.resolve_promise(&p, ctor);
+        } else {
+            c.custom_elem_waiters.entry(name).or_default().push(p.clone());
+        }
+        Ok(JsVal::Promise(p))
+    }));
+    set_non_enum(&ce_reg_proto, "upgrade", nf(|c, _, a| {
+        let Some(JsVal::Node(root_id)) = a.first() else { return Ok(JsVal::Undef) };
+        let Some(doc_rc) = c.doc.clone() else { return Ok(JsVal::Undef) };
+        let hits = {
+            let db = doc_rc.borrow();
+            collect_subtree_custom_elems(&db, *root_id, &c.custom_elements)
+        };
+        for (nid, _) in hits {
+            upgrade_custom_elem_node(c, nid);
+        }
+        Ok(JsVal::Undef)
+    }));
+    set_non_enum(&ce_reg_proto, "getName", nf(|c, _, a| {
+        let Some(ctor) = a.first() else { return Ok(JsVal::Null) };
+        Ok(find_custom_elem_tag(c, ctor).map(JsVal::Str).unwrap_or(JsVal::Null))
+    }));
+    let ce_reg_cls = make_native_class(Some("CustomElementRegistry"), ce_reg_proto.clone(), fn_proto, |c, _, _| {
+        Err(JsErr::Throw(make_error_obj_with_proto(
+            c.protos.error_proto.clone(),
+            "TypeError",
+            "Illegal constructor",
+        )))
+    });
+    global.borrow_mut().define("CustomElementRegistry".into(), JsVal::Class(ce_reg_cls), false);
+    let ce_reg = JsObject::with_proto(ce_reg_proto);
     global.borrow_mut().define("customElements".into(), JsVal::Obj(ce_reg), false);
 
     // importScripts (for MV3 classic service workers adapted by crx::adapt)
@@ -21376,8 +26529,8 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
     let loc = make_obj();
     {
         let mut lp = loc.borrow_mut();
-        lp.getters.insert("href".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| Ok(JsVal::Str(c.page_url.clone()))))));
-        lp.setters.insert("href".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, a| {
+        lp.set_getter("href".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| Ok(JsVal::Str(c.page_url.clone()))))));
+        lp.set_setter("href".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, a| {
             if let Some(u) = a.first() {
                 let raw = u.to_str_val();
                 let target = ParsedUrl::parse(&c.page_url).and_then(|b| b.resolve(&raw)).map(|p| p.raw).unwrap_or(raw);
@@ -21385,22 +26538,22 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             }
             Ok(JsVal::Undef)
         }))));
-        lp.getters.insert("protocol".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        lp.set_getter("protocol".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Str(ParsedUrl::parse(&c.page_url).map(|p| format!("{}:", p.scheme)).unwrap_or_default()))
         }))));
-        lp.getters.insert("hostname".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        lp.set_getter("hostname".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Str(ParsedUrl::parse(&c.page_url).map(|p| p.host).unwrap_or_default()))
         }))));
-        lp.getters.insert("host".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        lp.set_getter("host".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Str(ParsedUrl::parse(&c.page_url).map(|p| match p.port { Some(port) => format!("{}:{port}", p.host), None => p.host }).unwrap_or_default()))
         }))));
-        lp.getters.insert("port".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        lp.set_getter("port".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Str(ParsedUrl::parse(&c.page_url).and_then(|p| p.port).map(|n| n.to_string()).unwrap_or_default()))
         }))));
-        lp.getters.insert("pathname".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        lp.set_getter("pathname".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Str(ParsedUrl::parse(&c.page_url).map(|p| p.path).unwrap_or_default()))
         }))));
-        lp.setters.insert("pathname".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, a| {
+        lp.set_setter("pathname".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, a| {
             if let Some(v) = a.first() {
                 let raw = v.to_str_val();
                 let path = if raw.starts_with('/') { raw } else { format!("/{raw}") };
@@ -21422,10 +26575,10 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             }
             Ok(JsVal::Undef)
         }))));
-        lp.getters.insert("search".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        lp.set_getter("search".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Str(ParsedUrl::parse(&c.page_url).and_then(|p| p.query).filter(|s| !s.is_empty()).map(|q| format!("?{q}")).unwrap_or_default()))
         }))));
-        lp.setters.insert("search".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, a| {
+        lp.set_setter("search".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, a| {
             if let Some(v) = a.first() {
                 let raw = v.to_str_val();
                 let q = raw.strip_prefix('?').unwrap_or(&raw);
@@ -21447,10 +26600,10 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             }
             Ok(JsVal::Undef)
         }))));
-        lp.getters.insert("hash".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        lp.set_getter("hash".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Str(ParsedUrl::parse(&c.page_url).and_then(|p| p.fragment).filter(|s| !s.is_empty()).map(|f| format!("#{f}")).unwrap_or_default()))
         }))));
-        lp.setters.insert("hash".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, a| {
+        lp.set_setter("hash".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, a| {
             if let Some(v) = a.first() {
                 let raw = v.to_str_val();
                 let frag = raw.strip_prefix('#').unwrap_or(&raw);
@@ -21461,7 +26614,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             }
             Ok(JsVal::Undef)
         }))));
-        lp.getters.insert("origin".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        lp.set_getter("origin".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(JsVal::Str(ParsedUrl::parse(&c.page_url).map(|p| p.origin()).unwrap_or_default()))
         }))));
         lp.props.insert("assign".into(), nf(|c, _, a| {
@@ -21492,17 +26645,17 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
         {
             let mut dp = doc_obj.borrow_mut();
             dp.props.insert("__madify_doc".into(), JsVal::Bool(true));
-            dp.getters.insert("URL".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| Ok(JsVal::Str(c.page_url.clone()))))));
-            dp.getters.insert("documentURI".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| Ok(JsVal::Str(c.page_url.clone()))))));
+            dp.set_getter("URL".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| Ok(JsVal::Str(c.page_url.clone()))))));
+            dp.set_getter("documentURI".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| Ok(JsVal::Str(c.page_url.clone()))))));
             let doc_domain: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
             let dd_get = doc_domain.clone();
-            dp.getters.insert("domain".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+            dp.set_getter("domain".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
                 if let Some(ov) = dd_get.borrow().clone() {
                     return Ok(JsVal::Str(ov));
                 }
                 Ok(JsVal::Str(ParsedUrl::parse(&c.page_url).map(|u| u.host).unwrap_or_default()))
             }))));
-            dp.setters.insert("domain".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+            dp.set_setter("domain".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
                 let next = a.first().map(JsVal::to_str_val).unwrap_or_default();
                 *doc_domain.borrow_mut() = Some(next);
                 Ok(JsVal::Undef)
@@ -21513,34 +26666,34 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             dp.props.insert("characterSet".into(), JsVal::Str("UTF-8".into()));
             dp.props.insert("compatMode".into(), JsVal::Str("CSS1Compat".into()));
             dp.props.insert("currentScript".into(), JsVal::Null);
-            dp.getters.insert("scrollingElement".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+            dp.set_getter("scrollingElement".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
                 Ok(c.doc.as_ref().and_then(|d| d.borrow().document_element()).map(JsVal::Node).unwrap_or(JsVal::Null))
             }))));
-            dp.getters.insert("defaultView".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+            dp.set_getter("defaultView".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
                 Ok(c.global.borrow().get("window").unwrap_or(JsVal::Null))
             }))));
-            dp.getters.insert("forms".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+            dp.set_getter("forms".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
                 let list = c.doc.as_ref().map(|d| { let db = d.borrow(); db.get_elements_by_tag_name(db.root, "form").into_iter().map(JsVal::Node).collect() }).unwrap_or_default();
                 Ok(js_arr(list))
             }))));
-            dp.getters.insert("images".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+            dp.set_getter("images".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
                 let list = c.doc.as_ref().map(|d| { let db = d.borrow(); db.get_elements_by_tag_name(db.root, "img").into_iter().map(JsVal::Node).collect() }).unwrap_or_default();
                 Ok(js_arr(list))
             }))));
-            dp.getters.insert("links".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+            dp.set_getter("links".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
                 let list = c.doc.as_ref().map(|d| { let db = d.borrow(); db.query_selector_all(db.root, "a[href]").into_iter().map(JsVal::Node).collect() }).unwrap_or_default();
                 Ok(js_arr(list))
             }))));
-            dp.getters.insert("scripts".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+            dp.set_getter("scripts".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
                 let list = c.doc.as_ref().map(|d| { let db = d.borrow(); db.get_elements_by_tag_name(db.root, "script").into_iter().map(JsVal::Node).collect() }).unwrap_or_default();
                 Ok(js_arr(list))
             }))));
             let doc_adopted = Rc::new(RefCell::new(js_arr_empty()));
             let da_get = doc_adopted.clone();
-            dp.getters.insert("adoptedStyleSheets".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            dp.set_getter("adoptedStyleSheets".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
                 Ok(da_get.borrow().clone())
             }))));
-            dp.setters.insert("adoptedStyleSheets".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
+            dp.set_setter("adoptedStyleSheets".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
                 let next = match a.first() {
                     Some(JsVal::Arr(arr)) => js_arr(arr.borrow().elems.clone()),
                     Some(v) if !matches!(v, JsVal::Null | JsVal::Undef) => js_arr(iter_or_array_like_ctx(c, v)?),
@@ -21563,10 +26716,10 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
                 Ok(JsVal::Undef)
             }));
             dp.props.insert("location".into(), JsVal::Obj(loc));
-            dp.getters.insert("fullscreenElement".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+            dp.set_getter("fullscreenElement".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
                 Ok(c.fullscreen_el.map(JsVal::Node).unwrap_or(JsVal::Null))
             }))));
-            dp.getters.insert("pictureInPictureElement".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+            dp.set_getter("pictureInPictureElement".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
                 Ok(c.pip_el.map(JsVal::Node).unwrap_or(JsVal::Null))
             }))));
             dp.props.insert("exitFullscreen".into(), nf(|c, _, _| {
@@ -21613,7 +26766,7 @@ fn install_builtins(global: &EnvRef, ctx: &mut JsCtx) {
             JsVal::Obj(o) => {
                 let (extra, is_doc) = {
                     let g = o.borrow();
-                    (g.extra_doc.clone(), g.props.contains_key("__madify_doc"))
+                    (g.rare().and_then(|r| r.extra_doc.clone()), g.props.contains_key("__madify_doc"))
                 };
                 if let Some((doc_rc, nid)) = extra {
                     return Ok(JsVal::Str(serialize_in(&doc_rc.borrow(), nid)));
@@ -21814,7 +26967,7 @@ fn make_audio_param_obj(
         g.props.insert("defaultValue".into(), JsVal::Num(default_value as f64));
 
         let g_get = Arc::clone(&graph);
-        g.getters.insert("value".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("value".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             let v = g_get
                 .lock()
                 .ok()
@@ -21830,7 +26983,7 @@ fn make_audio_param_obj(
         }))));
 
         let g_set = Arc::clone(&graph);
-        g.setters.insert("value".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+        g.set_setter("value".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
             let v = a.first().map_or(f64::NAN, JsVal::to_num);
             if v.is_finite() {
                 if let Ok(mut guard) = g_set.lock() {
@@ -21898,7 +27051,7 @@ fn make_audio_node_base(
     let o = JsObject::with_proto(node_proto);
     {
         let mut g = o.borrow_mut();
-        g.audio_node = Some((Arc::clone(&graph), node_id));
+        g.rare_mut().audio_node = Some((Arc::clone(&graph), node_id));
         g.props.insert("numberOfInputs".into(), JsVal::Num(inputs as f64));
         g.props.insert("numberOfOutputs".into(), JsVal::Num(outputs as f64));
         g.props.insert("channelCount".into(), JsVal::Num(2.0));
@@ -21919,7 +27072,7 @@ fn make_audio_node_base(
                     "AudioNode.connect destination is not an AudioNode",
                 )));
             };
-            let Some((dst_graph, dst_id)) = dst_obj.borrow().audio_node.clone() else {
+            let Some((dst_graph, dst_id)) = dst_obj.borrow().rare().and_then(|r| r.audio_node.clone()) else {
                 return Err(JsErr::Throw(make_error_obj_with_proto(
                     c.protos.error_proto.clone(),
                     "TypeError",
@@ -22022,19 +27175,19 @@ fn install_webaudio_builtins(global: &EnvRef, protos: &Intrinsics) {
             let mut g = o.borrow_mut();
 
             let g_sr = Arc::clone(&graph);
-            g.getters.insert("sampleRate".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            g.set_getter("sampleRate".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
                 let sr = g_sr.lock().map(|gd| gd.sample_rate() as f64).unwrap_or(48_000.0);
                 Ok(JsVal::Num(sr))
             }))));
 
             let g_ct = Arc::clone(&graph);
-            g.getters.insert("currentTime".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            g.set_getter("currentTime".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
                 let t = g_ct.lock().map(|gd| gd.current_time()).unwrap_or(0.0);
                 Ok(JsVal::Num(t))
             }))));
 
             let g_st = Arc::clone(&graph);
-            g.getters.insert("state".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            g.set_getter("state".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
                 let st = g_st.lock().map(|gd| gd.state()).unwrap_or(AudioContextState::Closed);
                 let s = match st {
                     AudioContextState::Suspended => "suspended",
@@ -22045,7 +27198,7 @@ fn install_webaudio_builtins(global: &EnvRef, protos: &Intrinsics) {
             }))));
 
             let dest_c = dest_obj.clone();
-            g.getters.insert("destination".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            g.set_getter("destination".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
                 Ok(JsVal::Obj(dest_c.clone()))
             }))));
 
@@ -22089,7 +27242,7 @@ fn install_webaudio_builtins(global: &EnvRef, protos: &Intrinsics) {
                 {
                     let mut ng = node.borrow_mut();
                     let gt = Arc::clone(&g_osc);
-                    ng.getters.insert("type".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+                    ng.set_getter("type".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
                         let s = gt
                             .lock()
                             .ok()
@@ -22106,7 +27259,7 @@ fn install_webaudio_builtins(global: &EnvRef, protos: &Intrinsics) {
                         Ok(JsVal::Str(s.into()))
                     }))));
                     let st = Arc::clone(&g_osc);
-                    ng.setters.insert("type".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+                    ng.set_setter("type".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
                         let w = match a.first().map(JsVal::to_str_val).unwrap_or_default().as_str() {
                             "sine" => Some(OscillatorType::Sine),
                             "square" => Some(OscillatorType::Square),
@@ -22188,7 +27341,7 @@ fn install_webaudio_builtins(global: &EnvRef, protos: &Intrinsics) {
                 {
                     let mut ng = node.borrow_mut();
                     let gt = Arc::clone(&g_flt);
-                    ng.getters.insert("type".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+                    ng.set_getter("type".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
                         let s = gt
                             .lock()
                             .ok()
@@ -22206,7 +27359,7 @@ fn install_webaudio_builtins(global: &EnvRef, protos: &Intrinsics) {
                         Ok(JsVal::Str(s.into()))
                     }))));
                     let st = Arc::clone(&g_flt);
-                    ng.setters.insert("type".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+                    ng.set_setter("type".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
                         let fk = match a.first().map(JsVal::to_str_val).unwrap_or_default().as_str() {
                             "lowpass" => Some(BiquadFilterType::Lowpass),
                             "highpass" => Some(BiquadFilterType::Highpass),
@@ -22286,13 +27439,13 @@ fn install_webaudio_builtins(global: &EnvRef, protos: &Intrinsics) {
                 let bo = JsObject::with_proto(c.protos.object_proto.clone());
                 {
                     let mut bg = bo.borrow_mut();
-                    bg.audio_buffer = Some(buf_data);
+                    bg.rare_mut().audio_buffer = Some(buf_data);
                     bg.props.insert("numberOfChannels".into(), JsVal::Num(num_ch as f64));
                     bg.props.insert("length".into(), JsVal::Num(length as f64));
                     bg.props.insert("sampleRate".into(), JsVal::Num(sr_f));
                     bg.props.insert("duration".into(), JsVal::Num(length as f64 / sr_f));
                     bg.props.insert("__madify_channel_arrays".into(), JsVal::Arr(JsArray::from_vec(ch_views)));
-                    bg.non_enum.insert("__madify_channel_arrays".into());
+                    bg.mark_non_enum("__madify_channel_arrays".into());
                     bg.props.insert("getChannelData".into(), nf(|c, this, a| {
                         let ch_raw = a.first().map_or(f64::NAN, JsVal::to_num);
                         if !ch_raw.is_finite() || ch_raw < 0.0 || ch_raw.fract() != 0.0 {
@@ -22335,7 +27488,7 @@ fn install_webaudio_builtins(global: &EnvRef, protos: &Intrinsics) {
                 let attached: Rc<RefCell<Option<Rc<AudioBufferData>>>> = Rc::new(RefCell::new(None));
                 {
                     let mut ng = node.borrow_mut();
-                    ng.getters.insert("buffer".into(), Rc::new(JsFunc::Native(Rc::new(|_, this, _| {
+                    ng.set_getter("buffer".into(), Rc::new(JsFunc::Native(Rc::new(|_, this, _| {
                         if let JsVal::Obj(o) = this {
                             return Ok(o.borrow().props.get("__madify_audio_buf_js").cloned().unwrap_or(JsVal::Null));
                         }
@@ -22343,7 +27496,7 @@ fn install_webaudio_builtins(global: &EnvRef, protos: &Intrinsics) {
                     }))));
                     let g_bset = Arc::clone(&g_bs);
                     let att_set = attached.clone();
-                    ng.setters.insert("buffer".into(), Rc::new(JsFunc::Native(Rc::new(move |c, this, a| {
+                    ng.set_setter("buffer".into(), Rc::new(JsFunc::Native(Rc::new(move |c, this, a| {
                         let val = a.into_iter().next().unwrap_or(JsVal::Null);
                         match val {
                             JsVal::Null | JsVal::Undef => {
@@ -22360,7 +27513,7 @@ fn install_webaudio_builtins(global: &EnvRef, protos: &Intrinsics) {
                                 Ok(JsVal::Undef)
                             }
                             JsVal::Obj(ref bo) => {
-                                let Some(buf_data) = bo.borrow().audio_buffer.clone() else {
+                                let Some(buf_data) = bo.borrow().rare().and_then(|r| r.audio_buffer.clone()) else {
                                     return Err(JsErr::Throw(make_error_obj_with_proto(
                                         c.protos.error_proto.clone(),
                                         "TypeError",
@@ -22370,7 +27523,7 @@ fn install_webaudio_builtins(global: &EnvRef, protos: &Intrinsics) {
                                 if let JsVal::Obj(o) = this {
                                     let mut og = o.borrow_mut();
                                     og.props.insert("__madify_audio_buf_js".into(), val.clone());
-                                    og.non_enum.insert("__madify_audio_buf_js".into());
+                                    og.mark_non_enum("__madify_audio_buf_js".into());
                                 }
                                 *att_set.borrow_mut() = Some(buf_data.clone());
                                 sync_audio_buffer_to_graph(&g_bset, id, &buf_data);
@@ -22384,7 +27537,7 @@ fn install_webaudio_builtins(global: &EnvRef, protos: &Intrinsics) {
                         }
                     }))));
                     let g_lg = Arc::clone(&g_bs);
-                    ng.getters.insert("loop".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+                    ng.set_getter("loop".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
                         let lp = g_lg
                             .lock()
                             .ok()
@@ -22396,7 +27549,7 @@ fn install_webaudio_builtins(global: &EnvRef, protos: &Intrinsics) {
                         Ok(JsVal::Bool(lp))
                     }))));
                     let g_ls = Arc::clone(&g_bs);
-                    ng.setters.insert("loop".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
+                    ng.set_setter("loop".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, a| {
                         let lp = a.first().is_some_and(JsVal::is_truthy);
                         if let Ok(mut gd) = g_ls.lock() {
                             if let Some(AudioNodeKind::BufferSource { looping, .. }) = gd.node_mut(id) {
@@ -22455,7 +27608,7 @@ fn install_webaudio_builtins(global: &EnvRef, protos: &Intrinsics) {
                 {
                     let mut ng = node.borrow_mut();
                     let g_fg = Arc::clone(&g_an);
-                    ng.getters.insert("fftSize".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+                    ng.set_getter("fftSize".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
                         let sz = g_fg
                             .lock()
                             .ok()
@@ -22467,7 +27620,7 @@ fn install_webaudio_builtins(global: &EnvRef, protos: &Intrinsics) {
                         Ok(JsVal::Num(sz as f64))
                     }))));
                     let g_fs = Arc::clone(&g_an);
-                    ng.setters.insert("fftSize".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
+                    ng.set_setter("fftSize".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
                         let raw = a.first().map_or(f64::NAN, JsVal::to_num);
                         let sz = raw as usize;
                         if !raw.is_finite() || raw.fract() != 0.0 || raw < 32.0 || raw > 32768.0 || !sz.is_power_of_two() {
@@ -22488,7 +27641,7 @@ fn install_webaudio_builtins(global: &EnvRef, protos: &Intrinsics) {
                         Ok(JsVal::Undef)
                     }))));
                     let g_bc = Arc::clone(&g_an);
-                    ng.getters.insert("frequencyBinCount".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+                    ng.set_getter("frequencyBinCount".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
                         let sz = g_bc
                             .lock()
                             .ok()
@@ -22572,19 +27725,110 @@ impl MediaSourceReadyState {
 }
 
 struct SourceBufferState {
+    sb_id: u64,
     updating: bool,
     bytes_appended: Vec<u8>,
     ranges: Vec<(f64, f64)>,
     cursor_sec: f64,
     mode: String,
     timestamp_offset: f64,
+    append_window_start: f64,
+    append_window_end: f64,
     op_seq: u64,
+    sb_obj: Weak<RefCell<JsObject>>,
 }
 
 struct MediaSourceState {
+    ms_id: u64,
     ready_state: MediaSourceReadyState,
     duration: f64,
+    attached_node: Option<NodeId>,
     buffers: Vec<Rc<RefCell<SourceBufferState>>>,
+}
+
+fn attach_media_source_to_node(
+    ctx: &mut JsCtx,
+    node: NodeId,
+    ms_obj: Rc<RefCell<JsObject>>,
+) -> Option<u64> {
+    let ms_state = ms_obj.borrow().rare().and_then(|r| r.media_source.clone())?;
+    let (ms_id, already_attached) = {
+        let mut ms = ms_state.borrow_mut();
+        if ms.attached_node == Some(node) {
+            (ms.ms_id, true)
+        } else {
+            ms.attached_node = Some(node);
+            ms.ready_state = MediaSourceReadyState::Closed;
+            (ms.ms_id, false)
+        }
+    };
+    ctx.mse_nodes.insert(node, ms_obj);
+    if !already_attached {
+        let (has_video, autoplay) = ctx
+            .doc
+            .as_ref()
+            .map(|d| {
+                let db = d.borrow();
+                let is_vid = db
+                    .elem(node)
+                    .is_some_and(|e| e.tag.eq_ignore_ascii_case("video"));
+                let auto = db.get_attr(node, "autoplay").is_some();
+                (is_vid, auto)
+            })
+            .unwrap_or((true, false));
+        ctx.out_media_cmds.push(OutMediaCmd::MseOpen {
+            node,
+            ms_id,
+            has_video,
+            autoplay,
+        });
+    }
+    Some(ms_id)
+}
+
+fn sync_mse_snapshot(
+    ctx: &JsCtx,
+    node: NodeId,
+    ms_state: &Rc<RefCell<MediaSourceState>>,
+    fallback_buffered: &[(f64, f64)],
+    duration: f64,
+) {
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    {
+        let ms = ms_state.borrow();
+        for sb in &ms.buffers {
+            for &(s, e) in &sb.borrow().ranges {
+                merge_time_range(&mut merged, s, e);
+            }
+        }
+    }
+    if merged.is_empty() {
+        merged.extend_from_slice(fallback_buffered);
+    }
+    let mut map = ctx.media_states.borrow_mut();
+    let snap = map.entry(node).or_insert_with(|| MediaStateSnapshot {
+        paused: true,
+        volume: 1.0,
+        playback_rate: 1.0,
+        ..Default::default()
+    });
+    if duration.is_finite() && duration > 0.0 {
+        snap.duration = duration;
+    } else if let Some(&(_, end)) = merged.last() {
+        if snap.duration <= 0.0 || end > snap.duration {
+            snap.duration = end;
+        }
+    }
+    snap.buffered = merged;
+    if snap.duration > 0.0 && snap.seekable.is_empty() {
+        snap.seekable = vec![(0.0, snap.duration)];
+    }
+    if !snap.buffered.is_empty() && snap.ready_state < 3 {
+        snap.ready_state = 3;
+    }
+    if snap.network_state == 0 {
+        snap.network_state = 1;
+    }
 }
 
 fn make_simple_event(ctx: &JsCtx, ev_type: &str) -> JsVal {
@@ -22607,12 +27851,13 @@ fn make_simple_event(ctx: &JsCtx, ev_type: &str) -> JsVal {
 fn extract_buffer_source_bytes(v: &JsVal) -> Option<Vec<u8>> {
     let JsVal::Obj(o) = v else { return None };
     let g = o.borrow();
-    if g.byte_view.is_none() && !g.getters.contains_key("byteLength") {
+    let r = g.rare()?;
+    if r.byte_view.is_none() && !r.getters.contains_key("byteLength") {
         return None;
     }
-    let buf = g.buffer.as_ref()?;
+    let buf = r.buffer.as_ref()?;
     let b = buf.borrow();
-    match g.byte_view {
+    match r.byte_view {
         Some((off, len)) => {
             let s = off.min(b.len());
             let e = off.saturating_add(len).min(b.len());
@@ -22754,12 +27999,63 @@ fn remove_time_range(ranges: &mut Vec<(f64, f64)>, start: f64, end: f64) {
     *ranges = out;
 }
 
+fn make_time_ranges_from_vec(obj_proto: Rc<RefCell<JsObject>>, ranges: Vec<(f64, f64)>) -> JsVal {
+    let ranges_rc = Rc::new(ranges);
+    let o = JsObject::with_proto(obj_proto);
+    {
+        let mut g = o.borrow_mut();
+        let r_len = ranges_rc.clone();
+        g.set_getter("length".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            Ok(JsVal::Num(r_len.len() as f64))
+        }))));
+        let r_start = ranges_rc.clone();
+        g.props.insert("start".into(), nf(move |c, _, a| {
+            let raw = a.first().map_or(f64::NAN, JsVal::to_num);
+            if !raw.is_finite() || raw < 0.0 || raw.fract() != 0.0 {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "IndexSizeError",
+                    "TimeRanges.start index out of range",
+                )));
+            }
+            match r_start.get(raw as usize) {
+                Some(&(s, _)) => Ok(JsVal::Num(s)),
+                None => Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "IndexSizeError",
+                    "TimeRanges.start index out of range",
+                ))),
+            }
+        }));
+        let r_end = ranges_rc;
+        g.props.insert("end".into(), nf(move |c, _, a| {
+            let raw = a.first().map_or(f64::NAN, JsVal::to_num);
+            if !raw.is_finite() || raw < 0.0 || raw.fract() != 0.0 {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "IndexSizeError",
+                    "TimeRanges.end index out of range",
+                )));
+            }
+            match r_end.get(raw as usize) {
+                Some(&(_, e)) => Ok(JsVal::Num(e)),
+                None => Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "IndexSizeError",
+                    "TimeRanges.end index out of range",
+                ))),
+            }
+        }));
+    }
+    JsVal::Obj(o)
+}
+
 fn make_time_ranges_obj(obj_proto: Rc<RefCell<JsObject>>, sb_state: Rc<RefCell<SourceBufferState>>) -> JsVal {
     let o = JsObject::with_proto(obj_proto);
     {
         let mut g = o.borrow_mut();
         let st_len = sb_state.clone();
-        g.getters.insert("length".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("length".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Num(st_len.borrow().ranges.len() as f64))
         }))));
         let st_start = sb_state.clone();
@@ -22813,25 +28109,27 @@ fn make_source_buffer_obj(
     sb_state: Rc<RefCell<SourceBufferState>>,
 ) -> JsVal {
     let o = JsObject::with_proto(sb_proto);
+    sb_state.borrow_mut().sb_obj = Rc::downgrade(&o);
     {
         let mut g = o.borrow_mut();
 
         let st_upd = sb_state.clone();
-        g.getters.insert("updating".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("updating".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Bool(st_upd.borrow().updating))
         }))));
 
         let st_buf = sb_state.clone();
-        g.getters.insert("buffered".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+        g.set_getter("buffered".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
             Ok(make_time_ranges_obj(c.protos.object_proto.clone(), st_buf.clone()))
         }))));
 
         let st_mg = sb_state.clone();
-        g.getters.insert("mode".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("mode".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Str(st_mg.borrow().mode.clone()))
         }))));
         let st_ms = sb_state.clone();
-        g.setters.insert("mode".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
+        let ms_ms = ms_state.clone();
+        g.set_setter("mode".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
             if st_ms.borrow().updating {
                 return Err(JsErr::Throw(make_error_obj_with_proto(
                     c.protos.error_proto.clone(),
@@ -22841,17 +28139,26 @@ fn make_source_buffer_obj(
             }
             let m = a.first().map(JsVal::to_str_val).unwrap_or_default();
             if matches!(m.as_str(), "segments" | "sequence") {
-                st_ms.borrow_mut().mode = m;
+                let sb_id = {
+                    let mut sb = st_ms.borrow_mut();
+                    sb.mode = m.clone();
+                    sb.sb_id
+                };
+                if let Some(node) = ms_ms.borrow().attached_node {
+                    let mode = if m == "sequence" { MseAppendMode::Sequence } else { MseAppendMode::Segments };
+                    c.out_media_cmds.push(OutMediaCmd::MseSetMode { node, sb_id, mode });
+                }
             }
             Ok(JsVal::Undef)
         }))));
 
         let st_tg = sb_state.clone();
-        g.getters.insert("timestampOffset".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("timestampOffset".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Num(st_tg.borrow().timestamp_offset))
         }))));
         let st_ts = sb_state.clone();
-        g.setters.insert("timestampOffset".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
+        let ms_ts = ms_state.clone();
+        g.set_setter("timestampOffset".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
             if st_ts.borrow().updating {
                 return Err(JsErr::Throw(make_error_obj_with_proto(
                     c.protos.error_proto.clone(),
@@ -22861,7 +28168,80 @@ fn make_source_buffer_obj(
             }
             let v = a.first().map_or(f64::NAN, JsVal::to_num);
             if v.is_finite() {
-                st_ts.borrow_mut().timestamp_offset = v;
+                let sb_id = {
+                    let mut sb = st_ts.borrow_mut();
+                    sb.timestamp_offset = v;
+                    sb.sb_id
+                };
+                if let Some(node) = ms_ts.borrow().attached_node {
+                    c.out_media_cmds.push(OutMediaCmd::MseSetTimestampOffset { node, sb_id, offset: v });
+                }
+            }
+            Ok(JsVal::Undef)
+        }))));
+
+        let st_awsg = sb_state.clone();
+        g.set_getter("appendWindowStart".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            Ok(JsVal::Num(st_awsg.borrow().append_window_start))
+        }))));
+        let st_awss = sb_state.clone();
+        let ms_awss = ms_state.clone();
+        g.set_setter("appendWindowStart".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
+            if st_awss.borrow().updating {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidStateError",
+                    "Cannot change appendWindowStart while updating",
+                )));
+            }
+            let v = a.first().map_or(f64::NAN, JsVal::to_num);
+            let (sb_id, end) = {
+                let mut sb = st_awss.borrow_mut();
+                if v.is_nan() || v < 0.0 || v >= sb.append_window_end {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "TypeError",
+                        "Invalid appendWindowStart value",
+                    )));
+                }
+                sb.append_window_start = v;
+                (sb.sb_id, sb.append_window_end)
+            };
+            if let Some(node) = ms_awss.borrow().attached_node {
+                c.out_media_cmds.push(OutMediaCmd::MseSetAppendWindow { node, sb_id, start: v, end });
+            }
+            Ok(JsVal::Undef)
+        }))));
+
+        let st_aweg = sb_state.clone();
+        g.set_getter("appendWindowEnd".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            Ok(JsVal::Num(st_aweg.borrow().append_window_end))
+        }))));
+        let st_awes = sb_state.clone();
+        let ms_awes = ms_state.clone();
+        g.set_setter("appendWindowEnd".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
+            if st_awes.borrow().updating {
+                return Err(JsErr::Throw(make_error_obj_with_proto(
+                    c.protos.error_proto.clone(),
+                    "InvalidStateError",
+                    "Cannot change appendWindowEnd while updating",
+                )));
+            }
+            let v = a.first().map_or(f64::NAN, JsVal::to_num);
+            let (sb_id, start) = {
+                let mut sb = st_awes.borrow_mut();
+                if v.is_nan() || v <= sb.append_window_start {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "TypeError",
+                        "Invalid appendWindowEnd value",
+                    )));
+                }
+                sb.append_window_end = v;
+                (sb.sb_id, sb.append_window_start)
+            };
+            if let Some(node) = ms_awes.borrow().attached_node {
+                c.out_media_cmds.push(OutMediaCmd::MseSetAppendWindow { node, sb_id, start, end: v });
             }
             Ok(JsVal::Undef)
         }))));
@@ -22873,7 +28253,7 @@ fn make_source_buffer_obj(
             let JsVal::Obj(sb_obj) = this else {
                 return Ok(JsVal::Undef);
             };
-            let reopen = {
+            let (reopen, attached_node) = {
                 let mut ms = ms_app.borrow_mut();
                 match ms.ready_state {
                     MediaSourceReadyState::Closed => {
@@ -22885,9 +28265,9 @@ fn make_source_buffer_obj(
                     }
                     MediaSourceReadyState::Ended => {
                         ms.ready_state = MediaSourceReadyState::Open;
-                        true
+                        (true, ms.attached_node)
                     }
-                    MediaSourceReadyState::Open => false,
+                    MediaSourceReadyState::Open => (false, ms.attached_node),
                 }
             };
             if reopen {
@@ -22918,12 +28298,16 @@ fn make_source_buffer_obj(
                     "SourceBuffer.appendBuffer requires an ArrayBuffer or ArrayBufferView",
                 )));
             };
-            let op_id = {
+            let (op_id, sb_id) = {
                 let mut sb = st_app.borrow_mut();
                 sb.updating = true;
                 sb.op_seq += 1;
-                sb.op_seq
+                (sb.op_seq, sb.sb_id)
             };
+            if let Some(node) = attached_node {
+                c.out_media_cmds.push(OutMediaCmd::MseAppendBuffer { node, sb_id, bytes });
+                return Ok(JsVal::Undef);
+            }
             let st_task = st_app.clone();
             let ms_task = ms_app.clone();
             c.microtasks.push_back(Microtask::Call {
@@ -22988,13 +28372,17 @@ fn make_source_buffer_obj(
                     "SourceBuffer.remove requires valid non-negative start < end",
                 )));
             }
-            if ms_rm.borrow().ready_state != MediaSourceReadyState::Open {
-                return Err(JsErr::Throw(make_error_obj_with_proto(
-                    c.protos.error_proto.clone(),
-                    "InvalidStateError",
-                    "MediaSource is not open",
-                )));
-            }
+            let attached_node = {
+                let ms = ms_rm.borrow();
+                if ms.ready_state != MediaSourceReadyState::Open {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "InvalidStateError",
+                        "MediaSource is not open",
+                    )));
+                }
+                ms.attached_node
+            };
             if st_rm.borrow().updating {
                 return Err(JsErr::Throw(make_error_obj_with_proto(
                     c.protos.error_proto.clone(),
@@ -23002,12 +28390,16 @@ fn make_source_buffer_obj(
                     "SourceBuffer is already updating",
                 )));
             }
-            let op_id = {
+            let (op_id, sb_id) = {
                 let mut sb = st_rm.borrow_mut();
                 sb.updating = true;
                 sb.op_seq += 1;
-                sb.op_seq
+                (sb.op_seq, sb.sb_id)
             };
+            if let Some(node) = attached_node {
+                c.out_media_cmds.push(OutMediaCmd::MseRemoveRange { node, sb_id, start, end });
+                return Ok(JsVal::Undef);
+            }
             let st_task = st_rm.clone();
             c.microtasks.push_back(Microtask::Call {
                 func: nf(move |ctx, _, _| {
@@ -23047,12 +28439,21 @@ fn make_source_buffer_obj(
             let JsVal::Obj(sb_obj) = this else {
                 return Ok(JsVal::Undef);
             };
-            if ms_ab.borrow().ready_state != MediaSourceReadyState::Open {
-                return Err(JsErr::Throw(make_error_obj_with_proto(
-                    c.protos.error_proto.clone(),
-                    "InvalidStateError",
-                    "MediaSource is not open",
-                )));
+            let attached_node = {
+                let ms = ms_ab.borrow();
+                if ms.ready_state != MediaSourceReadyState::Open {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "InvalidStateError",
+                        "MediaSource is not open",
+                    )));
+                }
+                ms.attached_node
+            };
+            if let Some(node) = attached_node {
+                let sb_id = st_ab.borrow().sb_id;
+                c.out_media_cmds.push(OutMediaCmd::MseAbort { node, sb_id });
+                return Ok(JsVal::Undef);
             }
             let was_updating = {
                 let mut sb = st_ab.borrow_mut();
@@ -23083,10 +28484,14 @@ fn install_mediasource_builtins(global: &EnvRef, protos: &Intrinsics) {
     let ms_proto_c = ms_proto.clone();
     let sb_proto_c = sb_proto.clone();
 
-    let ms_cls = make_native_class(Some("MediaSource"), ms_proto, fn_proto, move |_, this, _| {
+    let ms_cls = make_native_class(Some("MediaSource"), ms_proto, fn_proto, move |c, this, _| {
+        let ms_id = c.next_mse_id;
+        c.next_mse_id += 1;
         let state = Rc::new(RefCell::new(MediaSourceState {
+            ms_id,
             ready_state: MediaSourceReadyState::Closed,
             duration: f64::NAN,
+            attached_node: None,
             buffers: Vec::new(),
         }));
         let sb_list = JsArray::from_vec(Vec::new());
@@ -23098,21 +28503,21 @@ fn install_mediasource_builtins(global: &EnvRef, protos: &Intrinsics) {
         let ms_weak = Rc::downgrade(&o);
         {
             let mut g = o.borrow_mut();
-            g.media_source = Some(state.clone());
+            g.rare_mut().media_source = Some(state.clone());
             g.props.insert("sourceBuffers".into(), JsVal::Arr(sb_list.clone()));
             g.props.insert("activeSourceBuffers".into(), JsVal::Arr(active_sb_list.clone()));
 
             let st_rs = state.clone();
-            g.getters.insert("readyState".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            g.set_getter("readyState".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
                 Ok(JsVal::Str(st_rs.borrow().ready_state.as_str().into()))
             }))));
 
             let st_dg = state.clone();
-            g.getters.insert("duration".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            g.set_getter("duration".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
                 Ok(JsVal::Num(st_dg.borrow().duration))
             }))));
             let st_ds = state.clone();
-            g.setters.insert("duration".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
+            g.set_setter("duration".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, a| {
                 let v = a.first().map_or(f64::NAN, JsVal::to_num);
                 if v.is_nan() || v < 0.0 {
                     return Err(JsErr::Throw(make_error_obj_with_proto(
@@ -23121,38 +28526,48 @@ fn install_mediasource_builtins(global: &EnvRef, protos: &Intrinsics) {
                         "MediaSource.duration must be a non-negative number",
                     )));
                 }
-                let mut ms = st_ds.borrow_mut();
-                if ms.ready_state != MediaSourceReadyState::Open {
-                    return Err(JsErr::Throw(make_error_obj_with_proto(
-                        c.protos.error_proto.clone(),
-                        "InvalidStateError",
-                        "MediaSource.readyState is not 'open'",
-                    )));
+                let attached_node = {
+                    let mut ms = st_ds.borrow_mut();
+                    if ms.ready_state != MediaSourceReadyState::Open {
+                        return Err(JsErr::Throw(make_error_obj_with_proto(
+                            c.protos.error_proto.clone(),
+                            "InvalidStateError",
+                            "MediaSource.readyState is not 'open'",
+                        )));
+                    }
+                    if ms.buffers.iter().any(|b| b.borrow().updating) {
+                        return Err(JsErr::Throw(make_error_obj_with_proto(
+                            c.protos.error_proto.clone(),
+                            "InvalidStateError",
+                            "Cannot set MediaSource.duration while a SourceBuffer is updating",
+                        )));
+                    }
+                    ms.duration = v;
+                    ms.attached_node
+                };
+                if let Some(node) = attached_node {
+                    c.out_media_cmds.push(OutMediaCmd::MseSetDuration { node, duration: v });
                 }
-                if ms.buffers.iter().any(|b| b.borrow().updating) {
-                    return Err(JsErr::Throw(make_error_obj_with_proto(
-                        c.protos.error_proto.clone(),
-                        "InvalidStateError",
-                        "Cannot set MediaSource.duration while a SourceBuffer is updating",
-                    )));
-                }
-                ms.duration = v;
                 Ok(JsVal::Undef)
             }))));
 
             let st_add = state.clone();
             let sbp_add = sb_proto_c.clone();
-            let sbl_add = sb_list;
-            let asbl_add = active_sb_list;
+            let sbl_add = sb_list.clone();
+            let asbl_add = active_sb_list.clone();
             let msw_add = ms_weak;
             g.props.insert("addSourceBuffer".into(), nf(move |c, _, a| {
-                if st_add.borrow().ready_state != MediaSourceReadyState::Open {
-                    return Err(JsErr::Throw(make_error_obj_with_proto(
-                        c.protos.error_proto.clone(),
-                        "InvalidStateError",
-                        "MediaSource.readyState is not 'open'",
-                    )));
-                }
+                let attached_node = {
+                    let ms = st_add.borrow();
+                    if ms.ready_state != MediaSourceReadyState::Open {
+                        return Err(JsErr::Throw(make_error_obj_with_proto(
+                            c.protos.error_proto.clone(),
+                            "InvalidStateError",
+                            "MediaSource.readyState is not 'open'",
+                        )));
+                    }
+                    ms.attached_node
+                };
                 let mime = a
                     .first()
                     .filter(|v| !matches!(v, JsVal::Undef | JsVal::Null))
@@ -23165,25 +28580,82 @@ fn install_mediasource_builtins(global: &EnvRef, protos: &Intrinsics) {
                         &format!("Unsupported MediaSource MIME type: {mime}"),
                     )));
                 }
+                let sb_id = c.next_mse_id;
+                c.next_mse_id += 1;
                 let sb_state = Rc::new(RefCell::new(SourceBufferState {
+                    sb_id,
                     updating: false,
                     bytes_appended: Vec::new(),
                     ranges: Vec::new(),
                     cursor_sec: 0.0,
                     mode: "segments".into(),
                     timestamp_offset: 0.0,
+                    append_window_start: 0.0,
+                    append_window_end: f64::INFINITY,
                     op_seq: 0,
+                    sb_obj: Weak::new(),
                 }));
                 st_add.borrow_mut().buffers.push(sb_state.clone());
                 let sb_val = make_source_buffer_obj(sbp_add.clone(), st_add.clone(), msw_add.clone(), sb_state);
                 sbl_add.borrow_mut().elems.push(sb_val.clone());
                 asbl_add.borrow_mut().elems.push(sb_val.clone());
+                if let Some(node) = attached_node {
+                    c.out_media_cmds.push(OutMediaCmd::MseAddSourceBuffer { node, sb_id, mime_type: mime });
+                }
                 Ok(sb_val)
             }));
 
+            let st_rm = state.clone();
+            let sbl_rm = sb_list;
+            let asbl_rm = active_sb_list;
+            g.props.insert("removeSourceBuffer".into(), nf(move |c, _, a| {
+                let Some(JsVal::Obj(target_sb)) = a.first() else {
+                    return Err(JsErr::Throw(make_error_obj_with_proto(
+                        c.protos.error_proto.clone(),
+                        "TypeError",
+                        "removeSourceBuffer requires a SourceBuffer",
+                    )));
+                };
+                let (sb_id, attached_node) = {
+                    let mut ms = st_rm.borrow_mut();
+                    let Some(pos) = ms.buffers.iter().position(|b| {
+                        b.borrow().sb_obj.upgrade().is_some_and(|o| Rc::ptr_eq(&o, target_sb))
+                    }) else {
+                        return Err(JsErr::Throw(make_error_obj_with_proto(
+                            c.protos.error_proto.clone(),
+                            "NotFoundError",
+                            "SourceBuffer not found on this MediaSource",
+                        )));
+                    };
+                    let removed = ms.buffers.remove(pos);
+                    let sb_id = removed.borrow().sb_id;
+                    (sb_id, ms.attached_node)
+                };
+                sbl_rm.borrow_mut().elems.retain(|v| !matches!(v, JsVal::Obj(o) if Rc::ptr_eq(o, target_sb)));
+                asbl_rm.borrow_mut().elems.retain(|v| !matches!(v, JsVal::Obj(o) if Rc::ptr_eq(o, target_sb)));
+                if let Some(node) = attached_node {
+                    c.out_media_cmds.push(OutMediaCmd::MseRemoveSourceBuffer { node, sb_id });
+                }
+                Ok(JsVal::Undef)
+            }));
+
             let st_end = state;
-            g.props.insert("endOfStream".into(), nf(move |c, this, _| {
-                {
+            g.props.insert("endOfStream".into(), nf(move |c, this, a| {
+                let err_kind = match a.first() {
+                    None | Some(JsVal::Undef) => MseEndError::None,
+                    Some(v) => match v.to_str_val().as_str() {
+                        "network" => MseEndError::Network,
+                        "decode" => MseEndError::Decode,
+                        _ => {
+                            return Err(JsErr::Throw(make_error_obj_with_proto(
+                                c.protos.error_proto.clone(),
+                                "TypeError",
+                                "Invalid endOfStream error value",
+                            )));
+                        }
+                    },
+                };
+                let attached_node = {
                     let mut ms = st_end.borrow_mut();
                     if ms.ready_state != MediaSourceReadyState::Open {
                         return Err(JsErr::Throw(make_error_obj_with_proto(
@@ -23208,6 +28680,11 @@ fn install_mediasource_builtins(global: &EnvRef, protos: &Intrinsics) {
                             .fold(0.0f64, f64::max);
                         ms.duration = max_end;
                     }
+                    ms.attached_node
+                };
+                if let Some(node) = attached_node {
+                    c.out_media_cmds.push(OutMediaCmd::MseEndOfStream { node, err: err_kind });
+                    return Ok(JsVal::Undef);
                 }
                 if let JsVal::Obj(ms_obj) = this {
                     c.microtasks.push_back(Microtask::Call {
@@ -23298,7 +28775,7 @@ fn make_font_face_set(ctx: &mut JsCtx, protos: &Intrinsics) -> Rc<RefCell<JsObje
         fg.props.insert("onloadingerror".into(), JsVal::Null);
 
         let f_sz = faces.clone();
-        fg.getters.insert("size".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        fg.set_getter("size".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Num(f_sz.borrow().len() as f64))
         }))));
         fg.props.insert("check".into(), nf(|_, _, _| Ok(JsVal::Bool(true))));
@@ -23643,7 +29120,7 @@ fn install_phase6_web_apis(global: &EnvRef, protos: &Intrinsics) {
         ttg.props.insert("isScriptURL".into(), nf(|_, _, a| Ok(JsVal::Bool(is_trusted_kind(a.first(), "ScriptURL")))));
 
         let dp_get = default_policy.clone();
-        ttg.getters.insert("defaultPolicy".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        ttg.set_getter("defaultPolicy".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(dp_get.borrow().clone().unwrap_or(JsVal::Null))
         }))));
 
@@ -24176,28 +29653,28 @@ fn make_range_obj(ctx: &JsCtx, init: Option<RangeState>) -> JsVal {
     {
         let mut g = o.borrow_mut();
         let s = state.clone();
-        g.getters.insert("startContainer".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+        g.set_getter("startContainer".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
             Ok(range_node_to_js(c, s.borrow().start_node))
         }))));
         let s = state.clone();
-        g.getters.insert("startOffset".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("startOffset".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Num(s.borrow().start_offset as f64))
         }))));
         let s = state.clone();
-        g.getters.insert("endContainer".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+        g.set_getter("endContainer".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
             Ok(range_node_to_js(c, s.borrow().end_node))
         }))));
         let s = state.clone();
-        g.getters.insert("endOffset".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("endOffset".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Num(s.borrow().end_offset as f64))
         }))));
         let s = state.clone();
-        g.getters.insert("collapsed".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("collapsed".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             let r = s.borrow();
             Ok(JsVal::Bool(r.start_node == r.end_node && r.start_offset == r.end_offset))
         }))));
         let s = state.clone();
-        g.getters.insert("commonAncestorContainer".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+        g.set_getter("commonAncestorContainer".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
             let r = *s.borrow();
             let anc = c.doc.as_ref().map(|d| range_common_ancestor(&d.borrow(), r.start_node, r.end_node)).unwrap_or(r.start_node);
             Ok(range_node_to_js(c, anc))
@@ -24393,11 +29870,11 @@ fn make_selection_obj(ctx: &JsCtx) -> JsVal {
             let s = c.layout_bridge.as_ref().map(|b| b.borrow().selection_text.clone()).unwrap_or_default();
             Ok(JsVal::Str(s))
         }));
-        g.getters.insert("rangeCount".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        g.set_getter("rangeCount".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             let empty = c.layout_bridge.as_ref().is_none_or(|b| b.borrow().selection_text.is_empty());
             Ok(JsVal::Num(if empty { 0.0 } else { 1.0 }))
         }))));
-        g.getters.insert("isCollapsed".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        g.set_getter("isCollapsed".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             let empty = c.layout_bridge.as_ref().is_none_or(|b| b.borrow().selection_text.is_empty());
             Ok(JsVal::Bool(empty))
         }))));
@@ -24462,6 +29939,7 @@ fn structured_clone_val(
             let cloned = JsVal::RegExp(Rc::new(RefCell::new(JsRegExp {
                 inner: r.borrow().inner.clone(),
                 last_index: 0,
+                expando: None,
             })));
             seen.insert(ptr, cloned.clone());
             Ok(cloned)
@@ -24474,10 +29952,11 @@ fn structured_clone_val(
             let out = JsArray::from_vec(Vec::new());
             let out_val = JsVal::Arr(out.clone());
             seen.insert(ptr, out_val.clone());
-            let (elems, extra_props) = {
+            let (elems, holes, extra_props) = {
                 let g = a.borrow();
                 (
                     g.elems.clone(),
+                    g.holes.clone(),
                     g.props.as_ref().map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>()),
                 )
             };
@@ -24485,7 +29964,11 @@ fn structured_clone_val(
             for el in &elems {
                 cloned_elems.push(structured_clone_val(ctx, el, seen, bufs, depth + 1)?);
             }
-            out.borrow_mut().elems = cloned_elems;
+            {
+                let mut og = out.borrow_mut();
+                og.elems = cloned_elems;
+                og.holes = holes;
+            }
             if let Some(props) = extra_props {
                 for (k, v) in props {
                     let cv = structured_clone_val(ctx, &v, seen, bufs, depth + 1)?;
@@ -24543,7 +30026,7 @@ fn structured_clone_val(
                         let extra: Vec<(String, JsVal)> = g.props.iter()
                             .filter(|(k, _)| {
                                 !k.starts_with("__madify_")
-                                    && !g.non_enum.contains(*k)
+                                    && !g.is_non_enum(k.as_str())
                                     && !matches!(k.as_str(), "name" | "message" | "stack" | "cause" | "errors")
                             })
                             .map(|(k, v)| (k.clone(), v.clone()))
@@ -24562,13 +30045,13 @@ fn structured_clone_val(
                         let cs = structured_clone_val(ctx, &sv, seen, bufs, depth + 1)?;
                         let mut cg = co.borrow_mut();
                         cg.props.insert("stack".into(), cs);
-                        cg.non_enum.insert("stack".into());
+                        cg.mark_non_enum("stack".into());
                     }
                     if let Some(cv) = cause {
                         let cc = structured_clone_val(ctx, &cv, seen, bufs, depth + 1)?;
                         let mut cg = co.borrow_mut();
                         cg.props.insert("cause".into(), cc);
-                        cg.non_enum.insert("cause".into());
+                        cg.mark_non_enum("cause".into());
                     }
                     if let Some(ev) = errors {
                         let ce = structured_clone_val(ctx, &ev, seen, bufs, depth + 1)?;
@@ -24584,9 +30067,14 @@ fn structured_clone_val(
             let (date_ms, kind, is_dv, buf_opt, byte_view, proto_opt, is_blob, blob_meta) = {
                 let g = o.borrow();
                 let dms = g.props.get("__madify_date_ms").map(JsVal::to_num);
-                let has_blob = g.buffer.is_some()
-                    && g.typed_kind.is_none()
-                    && !g.data_view
+                let (kind, is_dv, buf_opt, byte_view) = if let Some(r) = g.rare() {
+                    (r.typed_kind, r.data_view, r.buffer.clone(), r.byte_view)
+                } else {
+                    (None, false, None, None)
+                };
+                let has_blob = buf_opt.is_some()
+                    && kind.is_none()
+                    && !is_dv
                     && g.props.contains_key("size")
                     && g.props.contains_key("type");
                 let bmeta = if has_blob {
@@ -24598,7 +30086,7 @@ fn structured_clone_val(
                 } else {
                     None
                 };
-                (dms, g.typed_kind, g.data_view, g.buffer.clone(), g.byte_view, g.proto.clone(), has_blob, bmeta)
+                (dms, kind, is_dv, buf_opt, byte_view, g.proto.clone(), has_blob, bmeta)
             };
             if let Some(ms) = date_ms {
                 let cloned = make_date_obj(ms, ctx.protos.date_proto.clone());
@@ -24646,13 +30134,15 @@ fn structured_clone_val(
             let (own_props, own_getters): (Vec<(String, JsVal)>, Vec<(String, Rc<JsFunc>)>) = {
                 let g = o.borrow();
                 let ps = g.props.iter()
-                    .filter(|(k, _)| !k.starts_with("__madify_") && !g.non_enum.contains(*k))
+                    .filter(|(k, _)| !k.starts_with("__madify_") && !g.is_non_enum(k.as_str()))
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
-                let gs = g.getters.iter()
-                    .filter(|(k, _)| !k.starts_with("__madify_") && !g.non_enum.contains(*k))
-                    .map(|(k, f)| (k.clone(), f.clone()))
-                    .collect();
+                let gs = g.rare().map(|r| {
+                    r.getters.iter()
+                        .filter(|(k, _)| !k.starts_with("__madify_") && !r.non_enum.contains(*k))
+                        .map(|(k, f)| (k.clone(), f.clone()))
+                        .collect()
+                }).unwrap_or_default();
                 (ps, gs)
             };
             for (k, v) in own_props {
@@ -25056,14 +30546,14 @@ fn make_crypto_key_obj(ctx: &JsCtx, data: CryptoKeyData) -> JsVal {
         g.props.insert("extractable".into(), JsVal::Bool(data.extractable));
         g.props.insert("algorithm".into(), JsVal::Obj(alg_o));
         g.props.insert("usages".into(), usages_arr);
-        g.crypto_key = Some(Rc::new(data));
+        g.rare_mut().crypto_key = Some(Rc::new(data));
     }
     JsVal::Obj(o)
 }
 
 fn crypto_key_of(v: Option<&JsVal>) -> Option<Rc<CryptoKeyData>> {
     match v {
-        Some(JsVal::Obj(o)) => o.borrow().crypto_key.clone(),
+        Some(JsVal::Obj(o)) => o.borrow().rare().and_then(|r| r.crypto_key.clone()),
         _ => None,
     }
 }
@@ -25612,7 +31102,7 @@ fn build_user_script_messaging_api(global: &EnvRef, ext_id: &str) {
         let mut r = runtime.borrow_mut();
         r.props.insert("sendMessage".into(), make_runtime_send_message_fn(eid_s.clone(), true));
         r.props.insert("connect".into(), make_runtime_connect_fn(eid_s, true));
-        r.getters.insert("lastError".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        r.set_getter("lastError".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(c.last_error.as_ref().map(|m| make_error_obj("Error", m)).unwrap_or(JsVal::Null))
         }))));
     }
@@ -25704,7 +31194,7 @@ fn build_chrome_api(global: &EnvRef, rt: Arc<ExtRuntime>, ext_id: &str) {
         for ev in ["onMessage", "onConnect", "onUserScriptMessage", "onUserScriptConnect", "onInstalled", "onStartup"] {
             r.props.insert(ev.into(), make_event_obj(&format!("runtime.{ev}")));
         }
-        r.getters.insert("lastError".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
+        r.set_getter("lastError".into(), Rc::new(JsFunc::Native(Rc::new(|c, _, _| {
             Ok(c.last_error.as_ref().map(|m| make_error_obj("Error", m)).unwrap_or(JsVal::Null))
         }))));
     }
@@ -26643,23 +32133,29 @@ fn apply_prop_descriptor(o: &Rc<RefCell<JsObject>>, key: &str, desc: &Rc<RefCell
         )
     };
     let mut og = o.borrow_mut();
+    let existed = og.props.contains_key(key) || og.has_getter(key) || og.has_setter(key);
     if has_get || has_set {
         og.props.remove(key);
         if has_get {
-            if let Some(g) = getter { og.getters.insert(key.to_string(), g); }
-            else { og.getters.remove(key); }
+            if let Some(g) = getter { og.set_getter(key.to_string(), g); }
+            else { og.remove_getter(key); }
         }
         if has_set {
-            if let Some(s) = setter { og.setters.insert(key.to_string(), s); }
-            else { og.setters.remove(key); }
+            if let Some(s) = setter { og.set_setter(key.to_string(), s); }
+            else { og.remove_setter(key); }
         }
     } else if has_val {
-        og.getters.remove(key);
-        og.setters.remove(key);
+        og.remove_getter(key);
+        og.remove_setter(key);
         if let Some(v) = val { og.props.insert(key.to_string(), v); }
+    } else if !existed {
+        og.props.insert(key.to_string(), JsVal::Undef);
     }
-    if let Some(en) = enumerable {
-        if en { og.non_enum.remove(key); } else { og.non_enum.insert(key.to_string()); }
+    match enumerable {
+        Some(true) => og.unmark_non_enum(key),
+        Some(false) => og.mark_non_enum(key.to_string()),
+        None if !existed => og.mark_non_enum(key.to_string()),
+        None => {}
     }
 }
 
@@ -26750,7 +32246,7 @@ fn make_css_rule_obj(obj_proto: &Rc<RefCell<JsObject>>, rule_text: String) -> Js
 
 fn obj_own_prop_desc(ctx: &JsCtx, o: &Rc<RefCell<JsObject>>, key: &JsVal) -> Option<JsVal> {
     if let JsVal::Symbol(sid, _) = key {
-        if let Some(v) = o.borrow().sym_props.get(sid).cloned() {
+        if let Some(v) = o.borrow().get_sym(*sid).cloned() {
             let desc = make_obj_ctx(ctx);
             let mut dp = desc.borrow_mut();
             dp.props.insert("value".into(), v);
@@ -26764,9 +32260,9 @@ fn obj_own_prop_desc(ctx: &JsCtx, o: &Rc<RefCell<JsObject>>, key: &JsVal) -> Opt
     }
     let ks = key.to_str_val();
     let g = o.borrow();
-    let getter = g.getters.get(&ks).cloned();
-    let setter = g.setters.get(&ks).cloned();
-    let is_enum = !g.non_enum.contains(&ks) && !ks.starts_with("__madify_");
+    let getter = g.get_getter(&ks).cloned();
+    let setter = g.get_setter(&ks).cloned();
+    let is_enum = !g.is_non_enum(&ks) && !ks.starts_with("__madify_");
     if getter.is_some() || setter.is_some() {
         drop(g);
         let desc = make_obj_ctx(ctx);
@@ -26881,8 +32377,11 @@ fn get_own_prop_desc(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<JsV
                 Some((JsVal::Num(g.elems.len() as f64), false))
             } else if let Ok(i) = ks.parse::<usize>() {
                 if ks == i.to_string() {
-                    g.elems.get(i).cloned().map(|v| (v, true))
-                        .or_else(|| g.get_prop(&ks).cloned().map(|v| (v, true)))
+                    if i < g.elems.len() && !g.is_hole(i) {
+                        Some((g.elems[i].clone(), true))
+                    } else {
+                        g.get_prop(&ks).cloned().map(|v| (v, true))
+                    }
                 } else {
                     g.get_prop(&ks).cloned().map(|v| (v, true))
                 }
@@ -26897,6 +32396,24 @@ fn get_own_prop_desc(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<JsV
                 dp.props.insert("writable".into(), JsVal::Bool(true));
                 dp.props.insert("enumerable".into(), JsVal::Bool(en));
                 dp.props.insert("configurable".into(), JsVal::Bool(true));
+                drop(dp);
+                return Ok(JsVal::Obj(desc));
+            }
+        }
+        (JsVal::RegExp(r), _) => {
+            if let Some(exp) = regexp_expando_existing(r) {
+                if let Some(desc) = obj_own_prop_desc(ctx, &exp, key) {
+                    return Ok(desc);
+                }
+            }
+            if !matches!(key, JsVal::Symbol(_, _)) && key.to_str_val() == "lastIndex" {
+                let li = r.borrow().last_index as f64;
+                let desc = make_obj_ctx(ctx);
+                let mut dp = desc.borrow_mut();
+                dp.props.insert("value".into(), JsVal::Num(li));
+                dp.props.insert("writable".into(), JsVal::Bool(true));
+                dp.props.insert("enumerable".into(), JsVal::Bool(false));
+                dp.props.insert("configurable".into(), JsVal::Bool(false));
                 drop(dp);
                 return Ok(JsVal::Obj(desc));
             }
@@ -26919,11 +32436,13 @@ fn own_keys_of(ctx: &mut JsCtx, target: &JsVal) -> Result<Vec<JsVal>, JsErr> {
         JsVal::Obj(o) => {
             let g = o.borrow();
             let mut out: Vec<JsVal> = g.props.keys().filter(|k| !k.starts_with("__madify_")).map(|k| JsVal::Str(k.clone())).collect();
-            for k in g.getters.keys().chain(g.setters.keys()) {
-                let kv = JsVal::Str(k.clone());
-                if !k.starts_with("__madify_") && !out.iter().any(|x| strict_eq(x, &kv)) { out.push(kv); }
+            if let Some(r) = g.rare() {
+                for k in r.getters.keys().chain(r.setters.keys()) {
+                    let kv = JsVal::Str(k.clone());
+                    if !k.starts_with("__madify_") && !out.iter().any(|x| strict_eq(x, &kv)) { out.push(kv); }
+                }
+                for &sid in r.sym_props.keys() { out.push(JsVal::Symbol(sid, None)); }
             }
-            for &sid in g.sym_props.keys() { out.push(JsVal::Symbol(sid, None)); }
             Ok(out)
         }
         JsVal::Func(f) => {
@@ -26934,10 +32453,15 @@ fn own_keys_of(ctx: &mut JsCtx, target: &JsVal) -> Result<Vec<JsVal>, JsErr> {
             let mut syms = Vec::new();
             if let Some(own_obj) = func_own_obj_existing(ctx, f) {
                 let g = own_obj.borrow();
-                for k in g.props.keys().chain(g.getters.keys()).chain(g.setters.keys()) {
+                for k in g.props.keys() {
                     if !k.starts_with("__madify_") && !names.contains(k) { names.push(k.clone()); }
                 }
-                for &sid in g.sym_props.keys() { syms.push(JsVal::Symbol(sid, None)); }
+                if let Some(r) = g.rare() {
+                    for k in r.getters.keys().chain(r.setters.keys()) {
+                        if !k.starts_with("__madify_") && !names.contains(k) { names.push(k.clone()); }
+                    }
+                    for &sid in r.sym_props.keys() { syms.push(JsVal::Symbol(sid, None)); }
+                }
             }
             let mut out: Vec<JsVal> = names.into_iter().map(JsVal::Str).collect();
             out.extend(syms);
@@ -26946,23 +32470,56 @@ fn own_keys_of(ctx: &mut JsCtx, target: &JsVal) -> Result<Vec<JsVal>, JsErr> {
         JsVal::Class(cls) => {
             let mut names = vec!["length".to_string(), "name".to_string(), "prototype".to_string()];
             let g = cls.statics.borrow();
-            for k in g.props.keys().chain(g.getters.keys()).chain(g.setters.keys()) {
+            for k in g.props.keys() {
                 if !k.starts_with("__madify_") && !names.contains(k) { names.push(k.clone()); }
             }
             let mut out: Vec<JsVal> = names.into_iter().map(JsVal::Str).collect();
-            for &sid in g.sym_props.keys() { out.push(JsVal::Symbol(sid, None)); }
+            if let Some(r) = g.rare() {
+                let mut extra_names = Vec::new();
+                for k in r.getters.keys().chain(r.setters.keys()) {
+                    if !k.starts_with("__madify_") && !out.iter().any(|x| matches!(x, JsVal::Str(s) if s == k)) && !extra_names.contains(k) {
+                        extra_names.push(k.clone());
+                    }
+                }
+                out.extend(extra_names.into_iter().map(JsVal::Str));
+                for &sid in r.sym_props.keys() { out.push(JsVal::Symbol(sid, None)); }
+            }
             Ok(out)
         }
         JsVal::Arr(ar) => {
             let g = ar.borrow();
-            let mut out: Vec<JsVal> = (0..g.elems.len()).map(|i| JsVal::Str(i.to_string())).collect();
+            let mut out: Vec<JsVal> = (0..g.elems.len())
+                .filter(|&i| !g.is_hole(i))
+                .map(|i| JsVal::Str(i.to_string()))
+                .collect();
             out.push(JsVal::Str("length".into()));
             if let Some(props) = &g.props {
-                for k in props.keys() { out.push(JsVal::Str(k.clone())); }
+                for k in props.keys() {
+                    if !k.starts_with("__madify_") { out.push(JsVal::Str(k.clone())); }
+                }
             }
             if let Some(syms) = &g.sym_props {
                 for &sid in syms.keys() { out.push(JsVal::Symbol(sid, None)); }
             }
+            Ok(out)
+        }
+        JsVal::RegExp(r) => {
+            let mut names = vec!["lastIndex".to_string()];
+            let mut syms = Vec::new();
+            if let Some(exp) = regexp_expando_existing(r) {
+                let g = exp.borrow();
+                for k in g.props.keys() {
+                    if !k.starts_with("__madify_") && !names.contains(k) { names.push(k.clone()); }
+                }
+                if let Some(rare) = g.rare() {
+                    for k in rare.getters.keys().chain(rare.setters.keys()) {
+                        if !k.starts_with("__madify_") && !names.contains(k) { names.push(k.clone()); }
+                    }
+                    for &sid in rare.sym_props.keys() { syms.push(JsVal::Symbol(sid, None)); }
+                }
+            }
+            let mut out: Vec<JsVal> = names.into_iter().map(JsVal::Str).collect();
+            out.extend(syms);
             Ok(out)
         }
         JsVal::Node(id) => {
@@ -26972,14 +32529,16 @@ fn own_keys_of(ctx: &mut JsCtx, target: &JsVal) -> Result<Vec<JsVal>, JsErr> {
                 for k in g.props.keys().filter(|k| !k.starts_with("__madify_")) {
                     out.push(JsVal::Str(k.clone()));
                 }
-                for k in g.getters.keys().chain(g.setters.keys()) {
-                    let kv = JsVal::Str(k.clone());
-                    if !k.starts_with("__madify_") && !out.iter().any(|x| strict_eq(x, &kv)) {
-                        out.push(kv);
+                if let Some(r) = g.rare() {
+                    for k in r.getters.keys().chain(r.setters.keys()) {
+                        let kv = JsVal::Str(k.clone());
+                        if !k.starts_with("__madify_") && !out.iter().any(|x| strict_eq(x, &kv)) {
+                            out.push(kv);
+                        }
                     }
-                }
-                for &sid in g.sym_props.keys() {
-                    out.push(JsVal::Symbol(sid, None));
+                    for &sid in r.sym_props.keys() {
+                        out.push(JsVal::Symbol(sid, None));
+                    }
                 }
             }
             Ok(out)
@@ -27119,7 +32678,7 @@ fn proxy_set_proto(ctx: &mut JsCtx, p: &Rc<RefCell<JsProxy>>, proto_val: JsVal) 
 fn typed_array_ctx_info(this: &JsVal, err_proto: &Rc<RefCell<JsObject>>) -> Result<(TypedArrayKind, Rc<RefCell<Vec<u8>>>, usize, usize, JsVal), JsErr> {
     let JsVal::Obj(o) = this else { return Err(JsErr::Throw(make_error_obj_with_proto(err_proto.clone(), "TypeError", "Not a TypedArray"))) };
     let g = o.borrow();
-    let (Some(kind), Some(buf), Some((off, byte_len))) = (g.typed_kind, g.buffer.clone(), g.byte_view) else {
+    let (Some(kind), Some(buf), Some((off, byte_len))) = g.rare().map_or((None, None, None), |r| (r.typed_kind, r.buffer.clone(), r.byte_view)) else {
         return Err(JsErr::Throw(make_error_obj_with_proto(err_proto.clone(), "TypeError", "Not a TypedArray")));
     };
     let elem_len = byte_len / kind.elem_size();
@@ -27274,7 +32833,7 @@ fn install_typed_arrays_and_dataview(
                     if let JsVal::Obj(o) = first {
                         let ab_buf = {
                             let g = o.borrow();
-                            if g.byte_view.is_none() && !g.data_view { g.buffer.clone() } else { None }
+                            g.rare().and_then(|r| if r.byte_view.is_none() && !r.data_view { r.buffer.clone() } else { None })
                         };
                         if let Some(buf) = ab_buf {
                             let ab_len = buf.borrow().len();
@@ -27350,8 +32909,8 @@ fn install_typed_arrays_and_dataview(
         let JsVal::Obj(o) = this else { return Err(JsErr::Throw(make_error_obj_with_proto(ep.clone(), "TypeError", "Not a DataView"))) };
         let (buf, off, len) = {
             let g = o.borrow();
-            if !g.data_view { return Err(JsErr::Throw(make_error_obj_with_proto(ep.clone(), "TypeError", "Not a DataView"))); }
-            let (Some(b), Some((off, len))) = (g.buffer.clone(), g.byte_view) else {
+            let Some(r) = g.rare().filter(|r| r.data_view) else { return Err(JsErr::Throw(make_error_obj_with_proto(ep.clone(), "TypeError", "Not a DataView"))); };
+            let (Some(b), Some((off, len))) = (r.buffer.clone(), r.byte_view) else {
                 return Err(JsErr::Throw(make_error_obj_with_proto(ep.clone(), "TypeError", "Not a DataView")));
             };
             (b, off, len)
@@ -27409,7 +32968,7 @@ fn install_typed_arrays_and_dataview(
         let Some(JsVal::Obj(ab)) = a.first() else {
             return Err(JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "First argument to DataView constructor must be an ArrayBuffer")));
         };
-        let buf = ab.borrow().buffer.clone().ok_or_else(|| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Not an ArrayBuffer")))?;
+        let buf = ab.borrow().rare().and_then(|r| r.buffer.clone()).ok_or_else(|| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Not an ArrayBuffer")))?;
         let ab_len = buf.borrow().len();
         let off = a.get(1).filter(|v| !matches!(v, JsVal::Undef)).map_or(0.0, JsVal::to_num);
         if !off.is_finite() || off < 0.0 || (off as usize) > ab_len {
@@ -27513,7 +33072,7 @@ fn make_readable_controller(ctx: &JsCtx, state: Rc<RefCell<ReadableStreamState>>
     let st_err = state;
     {
         let mut g = ctrl.borrow_mut();
-        g.getters.insert("desiredSize".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("desiredSize".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             let s = st_ds.borrow();
             Ok(match s.status {
                 StreamStatus::Errored(_) => JsVal::Null,
@@ -27833,7 +33392,7 @@ fn make_readable_reader(ctx: &mut JsCtx, state: Rc<RefCell<ReadableStreamState>>
             }
             Ok(JsVal::Undef)
         }));
-        g.getters.insert("closed".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("closed".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Promise(closed_slot.borrow().clone()))
         }))));
     }
@@ -28040,7 +33599,7 @@ fn make_readable_stream_from_bytes(
         owner_resp,
     }));
     let obj = JsObject::with_proto(ctx.protos.readable_stream_proto.clone());
-    obj.borrow_mut().readable_stream = Some(state);
+    obj.borrow_mut().rare_mut().readable_stream = Some(state);
     JsVal::Obj(obj)
 }
 
@@ -28366,7 +33925,7 @@ fn make_writable_writer(ctx: &mut JsCtx, state: Rc<RefCell<WritableStreamState>>
             }
             Ok(JsVal::Undef)
         }));
-        g.getters.insert("ready".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
+        g.set_getter("ready".into(), Rc::new(JsFunc::Native(Rc::new(move |c, _, _| {
             let p = c.new_promise();
             if rel_rd.get() {
                 c.reject_promise(&p, make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Writer lock released"));
@@ -28379,7 +33938,7 @@ fn make_writable_writer(ctx: &mut JsCtx, state: Rc<RefCell<WritableStreamState>>
             }
             Ok(JsVal::Promise(p))
         }))));
-        g.getters.insert("closed".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+        g.set_getter("closed".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
             Ok(JsVal::Promise(closed_slot.borrow().clone()))
         }))));
     }
@@ -28392,9 +33951,9 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
     // ReadableStream
     let rs_proto = protos.readable_stream_proto.clone();
     {
-        rs_proto.borrow_mut().getters.insert("locked".into(), Rc::new(JsFunc::Native(Rc::new(|c, this, _| {
+        rs_proto.borrow_mut().set_getter("locked".into(), Rc::new(JsFunc::Native(Rc::new(|c, this, _| {
             let state = match this {
-                JsVal::Obj(o) => o.borrow().readable_stream.clone(),
+                JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.readable_stream.clone()),
                 _ => None,
             }.ok_or_else(|| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Illegal invocation")))?;
             let locked = state.borrow().locked;
@@ -28402,14 +33961,14 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
         }))));
         set_non_enum(&rs_proto, "getReader", nf(|c, this, _| {
             let state = match this {
-                JsVal::Obj(o) => o.borrow().readable_stream.clone(),
+                JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.readable_stream.clone()),
                 _ => None,
             }.ok_or_else(|| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Illegal invocation")))?;
             make_readable_reader(c, state)
         }));
         set_non_enum(&rs_proto, "cancel", nf(|c, this, a| {
             let state = match this {
-                JsVal::Obj(o) => o.borrow().readable_stream.clone(),
+                JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.readable_stream.clone()),
                 _ => None,
             }.ok_or_else(|| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Illegal invocation")))?;
             if state.borrow().locked {
@@ -28427,7 +33986,7 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
         }));
         set_non_enum(&rs_proto, "pipeThrough", nf(|c, this, a| {
             let state = match &this {
-                JsVal::Obj(o) => o.borrow().readable_stream.clone(),
+                JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.readable_stream.clone()),
                 _ => None,
             }.ok_or_else(|| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Illegal invocation")))?;
             let transform = a.first().cloned().unwrap_or(JsVal::Undef);
@@ -28442,7 +34001,7 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
                 )));
             }
             let w_locked = match &writable {
-                JsVal::Obj(wo) => wo.borrow().writable_stream.as_ref().map(|ws| ws.borrow().locked),
+                JsVal::Obj(wo) => wo.borrow().rare().and_then(|r| r.writable_stream.as_ref()).map(|ws| ws.borrow().locked),
                 _ => None,
             }.unwrap_or_else(|| get_prop(c, &writable, "locked").map(|v| v.is_truthy()).unwrap_or(false));
             if w_locked {
@@ -28458,7 +34017,7 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
         }));
         let make_async_iter = nf(|c, this, _| {
             let state = match this {
-                JsVal::Obj(o) => o.borrow().readable_stream.clone(),
+                JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.readable_stream.clone()),
                 _ => None,
             }.ok_or_else(|| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Illegal invocation")))?;
             let reader = make_readable_reader(c, state)?;
@@ -28585,7 +34144,7 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
             }
         }
         let o = JsObject::with_proto(rs_proto_c.clone());
-        o.borrow_mut().readable_stream = Some(state);
+        o.borrow_mut().rare_mut().readable_stream = Some(state);
         Ok(JsVal::Obj(o))
     });
     global.borrow_mut().define("ReadableStream".into(), JsVal::Class(rs_cls), false);
@@ -28593,9 +34152,9 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
     // WritableStream
     let ws_proto = protos.writable_stream_proto.clone();
     {
-        ws_proto.borrow_mut().getters.insert("locked".into(), Rc::new(JsFunc::Native(Rc::new(|c, this, _| {
+        ws_proto.borrow_mut().set_getter("locked".into(), Rc::new(JsFunc::Native(Rc::new(|c, this, _| {
             let state = match this {
-                JsVal::Obj(o) => o.borrow().writable_stream.clone(),
+                JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.writable_stream.clone()),
                 _ => None,
             }.ok_or_else(|| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Illegal invocation")))?;
             let locked = state.borrow().locked;
@@ -28603,14 +34162,14 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
         }))));
         set_non_enum(&ws_proto, "getWriter", nf(|c, this, _| {
             let state = match this {
-                JsVal::Obj(o) => o.borrow().writable_stream.clone(),
+                JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.writable_stream.clone()),
                 _ => None,
             }.ok_or_else(|| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Illegal invocation")))?;
             make_writable_writer(c, state)
         }));
         set_non_enum(&ws_proto, "close", nf(|c, this, _| {
             let state = match this {
-                JsVal::Obj(o) => o.borrow().writable_stream.clone(),
+                JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.writable_stream.clone()),
                 _ => None,
             }.ok_or_else(|| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Illegal invocation")))?;
             if state.borrow().locked {
@@ -28622,7 +34181,7 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
         }));
         set_non_enum(&ws_proto, "abort", nf(|c, this, a| {
             let state = match this {
-                JsVal::Obj(o) => o.borrow().writable_stream.clone(),
+                JsVal::Obj(o) => o.borrow().rare().and_then(|r| r.writable_stream.clone()),
                 _ => None,
             }.ok_or_else(|| JsErr::Throw(make_error_obj_with_proto(c.protos.error_proto.clone(), "TypeError", "Illegal invocation")))?;
             if state.borrow().locked {
@@ -28681,7 +34240,7 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
             }
         }
         let o = JsObject::with_proto(ws_proto_c.clone());
-        o.borrow_mut().writable_stream = Some(state);
+        o.borrow_mut().rare_mut().writable_stream = Some(state);
         Ok(JsVal::Obj(o))
     });
     global.borrow_mut().define("WritableStream".into(), JsVal::Class(ws_cls), false);
@@ -28714,7 +34273,7 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
             owner_resp: None,
         }));
         let readable_obj = JsObject::with_proto(c.protos.readable_stream_proto.clone());
-        readable_obj.borrow_mut().readable_stream = Some(r_state.clone());
+        readable_obj.borrow_mut().rare_mut().readable_stream = Some(r_state.clone());
 
         let t_ctrl = make_obj_ctx(c);
         {
@@ -28737,7 +34296,7 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
                 readable_error(c2, &rs_err, err);
                 Ok(JsVal::Undef)
             }));
-            tg.getters.insert("desiredSize".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
+            tg.set_getter("desiredSize".into(), Rc::new(JsFunc::Native(Rc::new(move |_, _, _| {
                 let s = rs_ds.borrow();
                 Ok(match s.status {
                     StreamStatus::Errored(_) => JsVal::Null,
@@ -28869,7 +34428,7 @@ fn install_streams(global: &EnvRef, protos: &Intrinsics) {
             }
         }
         let writable_obj = JsObject::with_proto(c.protos.writable_stream_proto.clone());
-        writable_obj.borrow_mut().writable_stream = Some(w_state);
+        writable_obj.borrow_mut().rare_mut().writable_stream = Some(w_state);
 
         let o = JsObject::with_proto(ts_proto_c.clone());
         {
@@ -30136,13 +35695,13 @@ fn iter_to_vec(v: &JsVal) -> Vec<JsVal> {
         JsVal::Map(m) => m.borrow().iter().map(|(k, val)| js_arr(vec![k.clone(), val.clone()])).collect(),
         JsVal::Obj(o) => {
             let g = o.borrow();
-            match (g.typed_kind, &g.buffer, g.byte_view) {
-                (Some(kind), Some(buf), Some((off, byte_len))) => {
+            match g.rare().map(|r| (r.typed_kind, &r.buffer, r.byte_view)) {
+                Some((Some(kind), Some(buf), Some((off, byte_len)))) => {
                     let b = buf.borrow();
                     let sz = kind.elem_size();
                     (0..byte_len / sz).map(|i| JsVal::Num(kind.read(&b, off + i * sz).unwrap_or(0.0))).collect()
                 }
-                (None, Some(buf), Some((off, len))) => {
+                Some((None, Some(buf), Some((off, len)))) => {
                     let b = buf.borrow();
                     let s = off.min(b.len());
                     let e = off.saturating_add(len).min(b.len());
@@ -30157,6 +35716,17 @@ fn iter_to_vec(v: &JsVal) -> Vec<JsVal> {
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn update_perf_timing(ctx: &JsCtx, fields: &[&str]) {
+    let Some(ref timing) = ctx.perf_timing else {
+        return;
+    };
+    let ts = (ctx.time_origin_ms + ctx.start_instant.elapsed().as_secs_f64() * 1000.0).floor();
+    let mut tg = timing.borrow_mut();
+    for &field in fields {
+        tg.props.insert(field.to_string(), JsVal::Num(ts));
+    }
 }
 
 // ---------- LEXER ----------
@@ -33281,9 +38851,9 @@ fn make_arguments_obj(ctx: &JsCtx, args: &[JsVal]) -> JsVal {
             g.props.insert(i.to_string(), v.clone());
         }
         g.props.insert("length".into(), JsVal::Num(args.len() as f64));
-        g.non_enum.insert("length".into());
+        g.mark_non_enum("length".into());
         let data = args.to_vec();
-        g.sym_props.insert(SYM_ITERATOR, nf(move |c, _, _| Ok(make_array_iterator(c, data.clone()))));
+        g.set_sym(SYM_ITERATOR, nf(move |c, _, _| Ok(make_array_iterator(c, data.clone()))));
     }
     JsVal::Obj(o)
 }
@@ -34828,7 +40398,7 @@ fn exec_loop(
                 for n in names {
                     if let Some(v) = cg.vars.get(n) {
                         ng.vars.insert(n.clone(), v.clone());
-                        if consts.contains(n) { ng.consts.insert(n.clone(), ()); }
+                        if consts.contains(n) { ng.mark_const(n.clone()); }
                     }
                 }
                 drop(ng);
@@ -35072,7 +40642,7 @@ fn exec_stmt_fn_or_class(
             {
                 let mut eg = env.borrow_mut();
                 if Rc::ptr_eq(env, &ctx.global) {
-                    eg.lexical_vars.insert(name.clone());
+                    eg.mark_lexical(name.clone());
                 }
                 eg.define(name.clone(), JsVal::Class(cls), false);
             }
@@ -35275,15 +40845,22 @@ fn for_in_keys_ctx(ctx: &mut JsCtx, v: &JsVal) -> Vec<JsVal> {
             let (keys, next) = {
                 let g = c.borrow();
                 let mut ks: Vec<String> = g.props.keys()
-                    .chain(g.getters.keys())
-                    .chain(g.setters.keys())
-                    .filter(|k| !k.starts_with("__madify_") && !g.non_enum.contains(*k))
+                    .filter(|k| !k.starts_with("__madify_") && !g.is_non_enum(k.as_str()))
                     .cloned()
                     .collect();
-                if let Some(ref arr) = g.backing_arr {
+                if let Some(r) = g.rare() {
+                    for k in r.getters.keys().chain(r.setters.keys()) {
+                        if !k.starts_with("__madify_") && !r.non_enum.contains(k) {
+                            ks.push(k.clone());
+                        }
+                    }
+                }
+                if let Some(ref arr) = g.rare().and_then(|r| r.backing_arr.as_ref()) {
                     let ag = arr.borrow();
                     for i in 0..ag.elems.len() {
-                        ks.push(i.to_string());
+                        if !ag.is_hole(i) {
+                            ks.push(i.to_string());
+                        }
                     }
                     if let Some(props) = &ag.props {
                         for k in props.keys() {
@@ -35332,7 +40909,10 @@ fn for_in_keys_ctx(ctx: &mut JsCtx, v: &JsVal) -> Vec<JsVal> {
         }
         JsVal::Arr(a) => {
             let g = a.borrow();
-            let mut out: Vec<JsVal> = (0..g.elems.len()).map(|i| JsVal::Str(i.to_string())).collect();
+            let mut out: Vec<JsVal> = (0..g.elems.len())
+                .filter(|&i| !g.is_hole(i))
+                .map(|i| JsVal::Str(i.to_string()))
+                .collect();
             if let Some(props) = &g.props {
                 for k in props.keys() {
                     if !k.starts_with("__madify_") {
@@ -35341,6 +40921,13 @@ fn for_in_keys_ctx(ctx: &mut JsCtx, v: &JsVal) -> Vec<JsVal> {
                 }
             }
             out
+        }
+        JsVal::RegExp(r) => {
+            if let Some(exp) = regexp_expando_existing(r) {
+                walk_obj_chain(exp)
+            } else {
+                walk_obj_chain(ctx.protos.regexp_proto.clone())
+            }
         }
         _ => Vec::new(),
     }
@@ -35362,7 +40949,7 @@ fn collect_pat_names(pat: &Pattern, out: &mut Vec<String>) {
 fn preserve_global_prop_for_lexical(ctx: &JsCtx, name: &str) {
     let old_val = {
         let eg = ctx.global.borrow();
-        if !eg.lexical_vars.contains(name) {
+        if !eg.is_lexical(name) {
             eg.vars.get(name).cloned()
         } else {
             None
@@ -35385,7 +40972,7 @@ fn bind_pattern(ctx: &mut JsCtx, env: &EnvRef, pat: &Pattern, val: JsVal, is_con
                 if let Some(win) = ctx.win_obj.clone() {
                     let (setter, has_getter) = {
                         let wg = win.borrow();
-                        (wg.setters.get(name).cloned(), wg.getters.contains_key(name))
+                        (wg.get_setter(name).cloned(), wg.has_getter(name))
                     };
                     if let Some(st) = setter {
                         let _ = call_val(ctx, &JsVal::Func(st), JsVal::Obj(win), vec![val])?;
@@ -35401,7 +40988,7 @@ fn bind_pattern(ctx: &mut JsCtx, env: &EnvRef, pat: &Pattern, val: JsVal, is_con
             }
             let mut eg = env.borrow_mut();
             if !is_var && Rc::ptr_eq(env, &ctx.global) {
-                eg.lexical_vars.insert(name.clone());
+                eg.mark_lexical(name.clone());
             }
             eg.define(name.clone(), val, is_const);
             Ok(())
@@ -35445,7 +41032,7 @@ fn bind_pattern(ctx: &mut JsCtx, env: &EnvRef, pat: &Pattern, val: JsVal, is_con
                 if let JsVal::Obj(o) = val {
                     let g = o.borrow();
                     for (k, v) in &g.props {
-                        if !used.contains(k) && !k.starts_with("__madify_") && !g.non_enum.contains(k) {
+                        if !used.contains(k) && !k.starts_with("__madify_") && !g.is_non_enum(k) {
                             ro.borrow_mut().props.insert(k.clone(), v.clone());
                         }
                     }
@@ -35483,16 +41070,23 @@ fn build_class(ctx: &mut JsCtx, env: &EnvRef, name: &str, super_expr: Option<&Ex
                         let mut pg = prototype.borrow_mut();
                         pg.get_or_insert_with(|| {
                             let o = JsObject::with_proto(ctx.protos.object_proto.clone());
-                            o.borrow_mut().ctor_fn_weak = Some(Rc::downgrade(&f));
+                            o.borrow_mut().rare_mut().ctor_fn_weak = Some(Rc::downgrade(&f));
                             o
                         }).clone()
                     }
+                    JsFunc::Native(_) => match get_prop(ctx, &JsVal::Func(f.clone()), "prototype")? {
+                        JsVal::Obj(p) => p,
+                        _ => ctx.protos.object_proto.clone(),
+                    },
                     _ => ctx.protos.object_proto.clone(),
                 };
                 let statics = func_own_obj_or_init(ctx, &f);
                 let fn_name = match f.as_ref() {
                     JsFunc::User { name, .. } => name.clone(),
-                    _ => String::new(),
+                    _ => match get_prop(ctx, &JsVal::Func(f.clone()), "name")? {
+                        JsVal::Str(s) => s,
+                        _ => String::new(),
+                    },
                 };
                 Some(Rc::new(JsClass {
                     id: CLASS_SEQ.fetch_add(1, Ordering::Relaxed),
@@ -35520,7 +41114,7 @@ fn build_class(ctx: &mut JsCtx, env: &EnvRef, name: &str, super_expr: Option<&Ex
     }
     let cls_id = CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
     let cls_env = Scope::new(Some(env.clone()));
-    cls_env.borrow_mut().class_id = Some(cls_id);
+    cls_env.borrow_mut().set_class_id(cls_id);
     let prototype = match &super_cls {
         Some(sc) => JsObject::with_proto(sc.prototype.clone()),
         None => JsObject::with_proto(ctx.protos.object_proto.clone()),
@@ -35580,12 +41174,12 @@ fn build_class(ctx: &mut JsCtx, env: &EnvRef, name: &str, super_expr: Option<&Ex
         if let Some(ke) = &m.computed_key {
             let kv = eval_expr(ctx, &cls_env, ke, JsVal::Undef, super_cls.clone())?;
             if let JsVal::Symbol(sid, _) = kv {
-                target.borrow_mut().sym_props.insert(sid, JsVal::Func(f));
+                target.borrow_mut().set_sym(sid, JsVal::Func(f));
             } else {
                 let ks = kv.to_str_val();
                 match m.kind {
-                    MemberKind::Get => { target.borrow_mut().getters.insert(ks, f); }
-                    MemberKind::Set => { target.borrow_mut().setters.insert(ks, f); }
+                    MemberKind::Get => { target.borrow_mut().set_getter(ks, f); }
+                    MemberKind::Set => { target.borrow_mut().set_setter(ks, f); }
                     _ => { set_non_enum(target, &ks, JsVal::Func(f)); }
                 }
             }
@@ -35593,8 +41187,8 @@ fn build_class(ctx: &mut JsCtx, env: &EnvRef, name: &str, super_expr: Option<&Ex
         }
         match m.kind {
             MemberKind::Method => { set_non_enum(target, &m.name, JsVal::Func(f)); }
-            MemberKind::Get => { target.borrow_mut().getters.insert(m.name.clone(), f); }
-            MemberKind::Set => { target.borrow_mut().setters.insert(m.name.clone(), f); }
+            MemberKind::Get => { target.borrow_mut().set_getter(m.name.clone(), f); }
+            MemberKind::Set => { target.borrow_mut().set_setter(m.name.clone(), f); }
             MemberKind::Field | MemberKind::StaticBlock => {}
         }
     }
@@ -35612,10 +41206,10 @@ fn build_class(ctx: &mut JsCtx, env: &EnvRef, name: &str, super_expr: Option<&Ex
         private_setters,
         private_static_methods,
     });
-    if cls.prototype.borrow().ctor_weak.is_none() {
-        cls.prototype.borrow_mut().ctor_weak = Some(Rc::downgrade(&cls));
+    if cls.prototype.borrow().rare().is_none_or(|r| r.ctor_weak.is_none()) {
+        cls.prototype.borrow_mut().rare_mut().ctor_weak = Some(Rc::downgrade(&cls));
     }
-    cls.statics.borrow_mut().owner_cls = Some(Rc::downgrade(&cls));
+    cls.statics.borrow_mut().rare_mut().owner_cls = Some(Rc::downgrade(&cls));
     if !name.is_empty() {
         cls_env.borrow_mut().define(name.to_string(), JsVal::Class(cls.clone()), true);
     }
@@ -35632,7 +41226,7 @@ fn build_class(ctx: &mut JsCtx, env: &EnvRef, name: &str, super_expr: Option<&Ex
                         None => JsVal::Undef,
                     };
                     if is_priv {
-                        cls.statics.borrow_mut().private_slots.get_or_insert_with(HashMap::new).insert((cls.id, fname), val);
+                        cls.statics.borrow_mut().rare_mut().private_slots.get_or_insert_with(HashMap::new).insert((cls.id, fname), val);
                     } else {
                         cls.statics.borrow_mut().props.insert(fname, val);
                     }
@@ -35662,7 +41256,7 @@ fn init_class_fields(ctx: &mut JsCtx, cls: &JsClass, this_val: &JsVal) -> Result
         if *is_private {
             match this_val {
                 JsVal::Obj(o) => {
-                    o.borrow_mut().private_slots.get_or_insert_with(HashMap::new).insert((cls.id, name.clone()), v);
+                    o.borrow_mut().rare_mut().private_slots.get_or_insert_with(HashMap::new).insert((cls.id, name.clone()), v);
                 }
                 JsVal::Node(nid) => {
                     ctx.node_private_slots.entry(*nid).or_default().insert((cls.id, name.clone()), v);
@@ -35790,10 +41384,11 @@ fn call_val_with_target(ctx: &mut JsCtx, callee: &JsVal, this_val: JsVal, args: 
                 } else if *is_async {
                     Ok(start_async_fn(ctx, params, body, env, this_val, bound_super.clone(), args, *is_arrow, *uses_arguments))
                 } else {
-                    if !*is_named_expr
-                        && bound_super.is_none()
-                        && env.borrow().parent.is_none()
-                        && ctx.vm_runtime.is_some()
+                    if (!*is_named_expr
+                        || name.is_empty()
+                        || !compiler::fn_name_used_free_in_body(name, params, body))
+                        && ctx.vm_core.is_some()
+                        && !env_has_with(env)
                     {
                         if let Some(res) = try_run_user_fn_in_vm(
                             ctx,
@@ -35968,11 +41563,15 @@ fn construct_val_with_target(ctx: &mut JsCtx, cval: &JsVal, mut args: Vec<JsVal>
                             let mut pg = prototype.borrow_mut();
                             let p = pg.get_or_insert_with(|| {
                                 let o = JsObject::with_proto(ctx.protos.object_proto.clone());
-                                o.borrow_mut().ctor_fn_weak = Some(Rc::downgrade(f));
+                                o.borrow_mut().rare_mut().ctor_fn_weak = Some(Rc::downgrade(f));
                                 o
                             });
                             p.clone()
                         }
+                        JsFunc::Native(_) => match get_prop(ctx, &cur, "prototype")? {
+                            JsVal::Obj(p) => p,
+                            _ => ctx.protos.object_proto.clone(),
+                        },
                         _ => ctx.protos.object_proto.clone(),
                     }
                 };
@@ -36020,7 +41619,7 @@ fn eval_expr_obj(ctx: &mut JsCtx, env: &EnvRef, props: &[ObjProp], this_val: JsV
                 let k = eval_expr(ctx, env, ke, this_val.clone(), bs.clone())?;
                 let v = eval_expr(ctx, env, ve, this_val.clone(), bs.clone())?;
                 if let JsVal::Symbol(sid, _) = k {
-                    o.borrow_mut().sym_props.insert(sid, v);
+                    o.borrow_mut().set_sym(sid, v);
                 } else {
                     o.borrow_mut().props.insert(k.to_str_val(), v);
                 }
@@ -36036,24 +41635,24 @@ fn eval_expr_obj(ctx: &mut JsCtx, env: &EnvRef, props: &[ObjProp], this_val: JsV
                 };
                 if let Some(src) = src_obj {
                     let keys = own_enum_keys(&src);
-                    let syms: Vec<(u64, JsVal)> = src.borrow().sym_props.iter().map(|(&sid, v)| (sid, v.clone())).collect();
+                    let syms: Vec<(u64, JsVal)> = src.borrow().rare().map(|r| r.sym_props.iter().map(|(&sid, v)| (sid, v.clone())).collect()).unwrap_or_default();
                     for k in keys {
                         let v = get_obj_prop(ctx, &src, &k, sv.clone())?;
                         o.borrow_mut().props.insert(k, v);
                     }
                     let mut og = o.borrow_mut();
-                    for (sid, v) in syms { og.sym_props.insert(sid, v); }
+                    for (sid, v) in syms { og.set_sym(sid, v); }
                 }
             }
             ObjProp::Getter(k, params, body, source) => {
-                o.borrow_mut().getters.insert(k.clone(), Rc::new(JsFunc::User {
+                o.borrow_mut().set_getter(k.clone(), Rc::new(JsFunc::User {
                     name: format!("get {k}"), is_named_expr: false, params: Rc::clone(params), body: Rc::clone(body),
                     env: env.clone(), is_async: false, is_arrow: false, is_gen: false, uses_arguments: fn_uses_arguments(params, body), bound_super: bs.clone(), source: source.clone(),
                     own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
                 }));
             }
             ObjProp::Setter(k, params, body, source) => {
-                o.borrow_mut().setters.insert(k.clone(), Rc::new(JsFunc::User {
+                o.borrow_mut().set_setter(k.clone(), Rc::new(JsFunc::User {
                     name: format!("set {k}"), is_named_expr: false, params: Rc::clone(params), body: Rc::clone(body),
                     env: env.clone(), is_async: false, is_arrow: false, is_gen: false, uses_arguments: fn_uses_arguments(params, body), bound_super: bs.clone(), source: source.clone(),
                     own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
@@ -36061,7 +41660,7 @@ fn eval_expr_obj(ctx: &mut JsCtx, env: &EnvRef, props: &[ObjProp], this_val: JsV
             }
             ObjProp::ComputedGetter(ke, params, body, source) => {
                 let k = eval_expr(ctx, env, ke, this_val.clone(), bs.clone())?.to_str_val();
-                o.borrow_mut().getters.insert(k.clone(), Rc::new(JsFunc::User {
+                o.borrow_mut().set_getter(k.clone(), Rc::new(JsFunc::User {
                     name: format!("get {k}"), is_named_expr: false, params: Rc::clone(params), body: Rc::clone(body),
                     env: env.clone(), is_async: false, is_arrow: false, is_gen: false, uses_arguments: fn_uses_arguments(params, body), bound_super: bs.clone(), source: source.clone(),
                     own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
@@ -36069,7 +41668,7 @@ fn eval_expr_obj(ctx: &mut JsCtx, env: &EnvRef, props: &[ObjProp], this_val: JsV
             }
             ObjProp::ComputedSetter(ke, params, body, source) => {
                 let k = eval_expr(ctx, env, ke, this_val.clone(), bs.clone())?.to_str_val();
-                o.borrow_mut().setters.insert(k.clone(), Rc::new(JsFunc::User {
+                o.borrow_mut().set_setter(k.clone(), Rc::new(JsFunc::User {
                     name: format!("set {k}"), is_named_expr: false, params: Rc::clone(params), body: Rc::clone(body),
                     env: env.clone(), is_async: false, is_arrow: false, is_gen: false, uses_arguments: fn_uses_arguments(params, body), bound_super: bs.clone(), source: source.clone(),
                     own: RefCell::new(None), prototype: RefCell::new(None), bc_chunk: Cell::new(None),
@@ -36249,7 +41848,10 @@ fn eval_expr_unary(ctx: &mut JsCtx, env: &EnvRef, op: &str, inner: &Expr, this_v
     if matches!(op, "++" | "--") {
         let cur = eval_expr(ctx, env, inner, this_val.clone(), bs.clone())?;
         let next = match cur {
-            JsVal::BigInt(n) => JsVal::BigInt(if op == "++" { n.wrapping_add(1) } else { n.wrapping_sub(1) }),
+            JsVal::BigInt(n) => {
+                let v = bigint_to_i128(n);
+                JsVal::BigInt(bigint_from_i128(if op == "++" { v.wrapping_add(1) } else { v.wrapping_sub(1) }))
+            }
             _ => JsVal::Num(if op == "++" { cur.to_num() + 1.0 } else { cur.to_num() - 1.0 }),
         };
         assign_target(ctx, env, inner, next.clone(), this_val, bs)?;
@@ -36258,12 +41860,12 @@ fn eval_expr_unary(ctx: &mut JsCtx, env: &EnvRef, op: &str, inner: &Expr, this_v
     let v = eval_expr(ctx, env, inner, this_val, bs)?;
     Ok(match op {
         "!" => JsVal::Bool(!v.is_truthy()),
-        "-" => match v { JsVal::BigInt(n) => JsVal::BigInt(n.wrapping_neg()), _ => JsVal::Num(-v.to_num()) },
+        "-" => match v { JsVal::BigInt(n) => JsVal::BigInt(bigint_from_i128(bigint_to_i128(n).wrapping_neg())), _ => JsVal::Num(-v.to_num()) },
         "+" => match v {
             JsVal::BigInt(_) => return Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "TypeError", "Cannot convert a BigInt value to a number"))),
             _ => JsVal::Num(v.to_num()),
         },
-        "~" => match v { JsVal::BigInt(n) => JsVal::BigInt(!n), _ => JsVal::Num(!(v.to_num() as i32) as f64) },
+        "~" => match v { JsVal::BigInt(n) => JsVal::BigInt(bigint_from_i128(!bigint_to_i128(n))), _ => JsVal::Num(!(v.to_num() as i32) as f64) },
         "void" => JsVal::Undef,
         _ => v,
     })
@@ -36322,7 +41924,7 @@ fn eval_expr_misc(ctx: &mut JsCtx, env: &EnvRef, expr: &Expr, this_val: JsVal, b
         Expr::Regex(p, f) => {
             let flags = RegexFlags::parse(f).map_err(|e| JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "SyntaxError", &e)))?;
             let re = JsRegex::compile(p, flags).map_err(|e| JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "SyntaxError", &e)))?;
-            Ok(JsVal::RegExp(Rc::new(RefCell::new(JsRegExp { inner: re, last_index: 0 }))))
+            Ok(JsVal::RegExp(Rc::new(RefCell::new(JsRegExp { inner: re, last_index: 0, expando: None }))))
         }
         Expr::Template(cooked, exprs) => {
             let mut s = String::new();
@@ -36362,9 +41964,13 @@ fn eval_expr_misc(ctx: &mut JsCtx, env: &EnvRef, expr: &Expr, this_val: JsVal, b
         }
         Expr::Arr(elems) => {
             let mut out = Vec::new();
+            let mut hole_indices = Vec::new();
             for el in elems {
                 match el {
-                    ArrElem::Hole => out.push(JsVal::Undef),
+                    ArrElem::Hole => {
+                        hole_indices.push(out.len());
+                        out.push(JsVal::Undef);
+                    }
                     ArrElem::Val(e) => out.push(eval_expr(ctx, env, e, this_val.clone(), bs.clone())?),
                     ArrElem::Spread(e) => {
                         let v = eval_expr(ctx, env, e, this_val.clone(), bs.clone())?;
@@ -36372,7 +41978,14 @@ fn eval_expr_misc(ctx: &mut JsCtx, env: &EnvRef, expr: &Expr, this_val: JsVal, b
                     }
                 }
             }
-            Ok(js_arr(out))
+            let arr = JsArray::from_vec(out);
+            if !hole_indices.is_empty() {
+                let mut g = arr.borrow_mut();
+                for idx in hole_indices {
+                    g.mark_hole(idx);
+                }
+            }
+            Ok(JsVal::Arr(arr))
         }
         Expr::Fn { name, params, body, is_async, is_arrow, is_gen, source } => Ok(JsVal::Func(Rc::new(JsFunc::User {
             name: name.clone().unwrap_or_default(), is_named_expr: name.is_some(), params: Rc::clone(params), body: Rc::clone(body), env: env.clone(),
@@ -36416,7 +42029,7 @@ fn eval_expr(ctx: &mut JsCtx, env: &EnvRef, expr: &Expr, this_val: JsVal, bs: Op
         Expr::Null => Ok(JsVal::Null),
         Expr::Bool(b) => Ok(JsVal::Bool(*b)),
         Expr::Num(n) => Ok(JsVal::Num(*n)),
-        Expr::BigInt(n) => Ok(JsVal::BigInt(*n)),
+        Expr::BigInt(n) => Ok(JsVal::BigInt(bigint_from_i128(*n))),
         Expr::Str(s) => Ok(JsVal::Str(s.clone())),
         Expr::This => Ok(env.borrow().get("this").unwrap_or(this_val)),
         Expr::Super => Ok(bs.map(JsVal::Class).unwrap_or(JsVal::Undef)),
@@ -36476,16 +42089,17 @@ fn eval_expr(ctx: &mut JsCtx, env: &EnvRef, expr: &Expr, this_val: JsVal, bs: Op
 
 fn rel_cmp(a: &JsVal, b: &JsVal, op: &str) -> bool {
     if let (JsVal::BigInt(x), JsVal::BigInt(y)) = (a, b) {
-        return match op { "<" => x < y, "<=" => x <= y, ">" => x > y, ">=" => x >= y, _ => false };
+        let (xi, yi) = (bigint_to_i128(*x), bigint_to_i128(*y));
+        return match op { "<" => xi < yi, "<=" => xi <= yi, ">" => xi > yi, ">=" => xi >= yi, _ => false };
     }
     if let (JsVal::BigInt(x), JsVal::Num(y)) = (a, b) {
         if y.is_nan() { return false; }
-        let xf = *x as f64;
+        let xf = bigint_to_i128(*x) as f64;
         return match op { "<" => xf < *y, "<=" => xf <= *y, ">" => xf > *y, ">=" => xf >= *y, _ => false };
     }
     if let (JsVal::Num(x), JsVal::BigInt(y)) = (a, b) {
         if x.is_nan() { return false; }
-        let yf = *y as f64;
+        let yf = bigint_to_i128(*y) as f64;
         return match op { "<" => *x < yf, "<=" => *x <= yf, ">" => *x > yf, ">=" => *x >= yf, _ => false };
     }
     if let (JsVal::Str(x), JsVal::Str(y)) = (a, b) {
@@ -36708,7 +42322,10 @@ fn eval_postfix_chain(
             }
             PostfixStep::PostInc(inc) => {
                 let new_v = match &cur {
-                    JsVal::BigInt(n) => JsVal::BigInt(if inc { n.wrapping_add(1) } else { n.wrapping_sub(1) }),
+                    JsVal::BigInt(n) => {
+                        let v = bigint_to_i128(*n);
+                        JsVal::BigInt(bigint_from_i128(if inc { v.wrapping_add(1) } else { v.wrapping_sub(1) }))
+                    }
                     _ => JsVal::Num(if inc { cur.to_num() + 1.0 } else { cur.to_num() - 1.0 }),
                 };
                 let ret = match &cur {
@@ -36753,23 +42370,29 @@ fn delete_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<bool,
         match target {
             JsVal::Obj(o) => {
                 if o.borrow().frozen { return Ok(false); }
-                o.borrow_mut().sym_props.remove(sid);
+                o.borrow_mut().remove_sym(*sid);
             }
             JsVal::Func(f) => {
                 if let Some(o) = func_own_obj_existing(ctx, f) {
                     if o.borrow().frozen { return Ok(false); }
-                    o.borrow_mut().sym_props.remove(sid);
+                    o.borrow_mut().remove_sym(*sid);
                 }
             }
             JsVal::Class(cls) => {
                 if cls.statics.borrow().frozen { return Ok(false); }
-                cls.statics.borrow_mut().sym_props.remove(sid);
+                cls.statics.borrow_mut().remove_sym(*sid);
             }
             JsVal::Arr(a) => { a.borrow_mut().remove_sym(*sid); }
+            JsVal::RegExp(r) => {
+                if let Some(exp) = regexp_expando_existing(r) {
+                    if exp.borrow().frozen { return Ok(false); }
+                    exp.borrow_mut().remove_sym(*sid);
+                }
+            }
             JsVal::Node(id) => {
                 if let Some(o) = node_own_obj_existing(ctx, *id) {
                     if o.borrow().frozen { return Ok(false); }
-                    o.borrow_mut().sym_props.remove(sid);
+                    o.borrow_mut().remove_sym(*sid);
                 }
             }
             _ => {}
@@ -36790,12 +42413,12 @@ fn delete_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<bool,
             {
                 let mut g = o.borrow_mut();
                 g.props.remove(&prop);
-                g.getters.remove(&prop);
-                g.setters.remove(&prop);
+                g.remove_getter(&prop);
+                g.remove_setter(&prop);
             }
             if is_global {
                 let mut glob = ctx.global.borrow_mut();
-                if !glob.lexical_vars.contains(&prop) && !glob.consts.contains_key(&prop) {
+                if !glob.is_lexical(&prop) && !glob.is_const(&prop) {
                     glob.vars.remove(&prop);
                 }
             }
@@ -36809,34 +42432,47 @@ fn delete_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<bool,
             if let Ok(idx) = prop.parse::<usize>() {
                 if prop == idx.to_string() && idx < g.elems.len() {
                     g.elems[idx] = JsVal::Undef;
+                    g.mark_hole(idx);
                     return Ok(true);
                 }
             }
             g.remove_prop(&prop);
+        }
+        JsVal::RegExp(r) => {
+            if prop == "lastIndex" {
+                return Ok(false);
+            }
+            if let Some(exp) = regexp_expando_existing(r) {
+                if exp.borrow().frozen { return Ok(false); }
+                let mut g = exp.borrow_mut();
+                g.props.remove(&prop);
+                g.remove_getter(&prop);
+                g.remove_setter(&prop);
+            }
         }
         JsVal::Func(f) => {
             if let Some(o) = func_own_obj_existing(ctx, f) {
                 if o.borrow().frozen { return Ok(false); }
                 let mut g = o.borrow_mut();
                 g.props.remove(&prop);
-                g.getters.remove(&prop);
-                g.setters.remove(&prop);
+                g.remove_getter(&prop);
+                g.remove_setter(&prop);
             }
         }
         JsVal::Class(cls) => {
             if cls.statics.borrow().frozen { return Ok(false); }
             let mut g = cls.statics.borrow_mut();
             g.props.remove(&prop);
-            g.getters.remove(&prop);
-            g.setters.remove(&prop);
+            g.remove_getter(&prop);
+            g.remove_setter(&prop);
         }
         JsVal::Node(id) => {
             if let Some(o) = node_own_obj_existing(ctx, *id) {
                 if o.borrow().frozen { return Ok(false); }
                 let mut g = o.borrow_mut();
                 g.props.remove(&prop);
-                g.getters.remove(&prop);
-                g.setters.remove(&prop);
+                g.remove_getter(&prop);
+                g.remove_setter(&prop);
             }
         }
         _ => {}
@@ -36848,13 +42484,13 @@ fn obj_has_prop_chain(o: &Rc<RefCell<JsObject>>, prop: &str) -> bool {
     let mut cur = Some(o.clone());
     while let Some(c) = cur {
         let g = c.borrow();
-        if g.props.contains_key(prop) || g.getters.contains_key(prop) || g.setters.contains_key(prop) {
+        if g.props.contains_key(prop) || g.has_accessor(prop) {
             return true;
         }
-        if let Some(ref arr) = g.backing_arr {
+        if let Some(ref arr) = g.rare().and_then(|r| r.backing_arr.as_ref()) {
             let ag = arr.borrow();
             if prop == "length"
-                || prop.parse::<usize>().is_ok_and(|i| prop == i.to_string() && i < ag.elems.len())
+                || prop.parse::<usize>().is_ok_and(|i| prop == i.to_string() && i < ag.elems.len() && !ag.is_hole(i))
                 || ag.get_prop(prop).is_some()
             {
                 return true;
@@ -36885,7 +42521,7 @@ fn has_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<bool, Js
                 let mut found = false;
                 while let Some(c) = cur {
                     let g = c.borrow();
-                    if g.sym_props.contains_key(sid) || g.backing_arr.as_ref().is_some_and(|a| a.borrow().get_sym(*sid).is_some()) {
+                    if g.rare().is_some_and(|r| r.sym_props.contains_key(sid) || r.backing_arr.as_ref().is_some_and(|a| a.borrow().get_sym(*sid).is_some())) {
                         found = true;
                         break;
                     }
@@ -36893,43 +42529,56 @@ fn has_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<bool, Js
                 }
                 found
             }
-            JsVal::Arr(a) => a.borrow().get_sym(*sid).is_some() || ctx.protos.array_proto.borrow().sym_props.contains_key(sid),
+            JsVal::Arr(a) => a.borrow().get_sym(*sid).is_some() || ctx.protos.array_proto.borrow().has_sym(*sid),
             JsVal::Func(f) => {
                 if let Some(own_obj) = func_own_obj_existing(ctx, f) {
                     let mut cur = Some(own_obj);
                     let mut found = false;
                     while let Some(c) = cur {
-                        if c.borrow().sym_props.contains_key(sid) { found = true; break; }
+                        if c.borrow().has_sym(*sid) { found = true; break; }
                         cur = c.borrow().proto.clone();
                     }
                     found
                 } else {
-                    ctx.protos.function_proto.borrow().sym_props.contains_key(sid)
+                    ctx.protos.function_proto.borrow().has_sym(*sid)
                 }
             }
             JsVal::Class(cls) => {
                 let mut cur = Some(cls.statics.clone());
                 let mut found = false;
                 while let Some(c) = cur {
-                    if c.borrow().sym_props.contains_key(sid) { found = true; break; }
+                    if c.borrow().has_sym(*sid) { found = true; break; }
                     cur = c.borrow().proto.clone();
                 }
                 found
             }
+            JsVal::RegExp(r) => {
+                if let Some(exp) = regexp_expando_existing(r) {
+                    let mut cur = Some(exp);
+                    let mut found = false;
+                    while let Some(c) = cur {
+                        if c.borrow().has_sym(*sid) { found = true; break; }
+                        cur = c.borrow().proto.clone();
+                    }
+                    found
+                } else {
+                    ctx.protos.regexp_proto.borrow().has_sym(*sid)
+                }
+            }
             JsVal::Node(id) => {
-                if node_own_obj_existing(ctx, *id).is_some_and(|o| o.borrow().sym_props.contains_key(sid)) {
+                if node_own_obj_existing(ctx, *id).is_some_and(|o| o.borrow().has_sym(*sid)) {
                     true
                 } else {
                     let mut cur = proto_of_val(ctx, target)?;
                     let mut found = false;
                     while let Some(c) = cur {
-                        if c.borrow().sym_props.contains_key(sid) { found = true; break; }
+                        if c.borrow().has_sym(*sid) { found = true; break; }
                         cur = c.borrow().proto.clone();
                     }
                     found
                 }
             }
-            _ => proto_of_val(ctx, target)?.is_some_and(|p| p.borrow().sym_props.contains_key(sid)),
+            _ => proto_of_val(ctx, target)?.is_some_and(|p| p.borrow().has_sym(*sid)),
         });
     }
     let prop = key.to_str_val();
@@ -36941,7 +42590,7 @@ fn has_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<bool, Js
             };
             if is_global {
                 let glob = ctx.global.borrow();
-                if !glob.lexical_vars.contains(&prop) && glob.has(&prop) {
+                if !glob.is_lexical(&prop) && glob.has(&prop) {
                     return Ok(true);
                 }
             }
@@ -36956,7 +42605,7 @@ fn has_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<bool, Js
             }
             if node_own_obj_existing(ctx, *id).is_some_and(|o| {
                 let g = o.borrow();
-                g.props.contains_key(&prop) || g.getters.contains_key(&prop) || g.setters.contains_key(&prop)
+                g.props.contains_key(&prop) || g.has_accessor(&prop)
             }) {
                 return Ok(true);
             }
@@ -36986,10 +42635,23 @@ fn has_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<bool, Js
             !matches!(node_get_prop(ctx, *id, &prop)?, JsVal::Undef)
         }
         JsVal::Arr(a) => {
+            let g = a.borrow();
             prop == "length"
-                || prop.parse::<usize>().is_ok_and(|i| i < a.borrow().elems.len())
-                || a.borrow().get_prop(&prop).is_some()
+                || prop.parse::<usize>().is_ok_and(|i| prop == i.to_string() && i < g.elems.len() && !g.is_hole(i))
+                || g.get_prop(&prop).is_some()
                 || obj_has_prop_chain(&ctx.protos.array_proto, &prop)
+        }
+        JsVal::RegExp(r) => {
+            if matches!(
+                prop.as_str(),
+                "source" | "flags" | "global" | "ignoreCase" | "multiline" | "dotAll" | "unicode" | "sticky" | "lastIndex"
+            ) {
+                return Ok(true);
+            }
+            if let Some(exp) = regexp_expando_existing(r) {
+                return Ok(obj_has_prop_chain(&exp, &prop));
+            }
+            obj_has_prop_chain(&ctx.protos.regexp_proto, &prop)
         }
         JsVal::Func(f) => {
             if matches!(prop.as_str(), "length" | "name") {
@@ -37016,13 +42678,13 @@ fn private_get(ctx: &mut JsCtx, target: &JsVal, cls_id: u64, name: &str) -> Resu
             if let Some(m) = cls.private_static_methods.get(name) {
                 return Ok(JsVal::Func(m.clone()));
             }
-            if let Some(v) = cls.statics.borrow().private_slots.as_ref().and_then(|s| s.get(&(cls_id, name.to_string())).cloned()) {
+            if let Some(v) = cls.statics.borrow().rare().and_then(|r| r.private_slots.as_ref()).and_then(|s| s.get(&(cls_id, name.to_string())).cloned()) {
                 return Ok(v);
             }
         }
     }
     if let JsVal::Obj(o) = target {
-        if let Some(v) = o.borrow().private_slots.as_ref().and_then(|s| s.get(&(cls_id, name.to_string())).cloned()) {
+        if let Some(v) = o.borrow().rare().and_then(|r| r.private_slots.as_ref()).and_then(|s| s.get(&(cls_id, name.to_string())).cloned()) {
             return Ok(v);
         }
     }
@@ -37045,7 +42707,7 @@ fn private_get(ctx: &mut JsCtx, target: &JsVal, cls_id: u64, name: &str) -> Resu
 fn private_set(ctx: &mut JsCtx, target: &JsVal, cls_id: u64, name: &str, val: JsVal) -> Result<(), JsErr> {
     if let JsVal::Class(cls) = target {
         if cls.id == cls_id {
-            cls.statics.borrow_mut().private_slots.get_or_insert_with(HashMap::new).insert((cls_id, name.to_string()), val);
+            cls.statics.borrow_mut().rare_mut().private_slots.get_or_insert_with(HashMap::new).insert((cls_id, name.to_string()), val);
             return Ok(());
         }
     }
@@ -37056,9 +42718,11 @@ fn private_set(ctx: &mut JsCtx, target: &JsVal, cls_id: u64, name: &str, val: Js
         }
     }
     if let JsVal::Obj(o) = target {
-        if o.borrow().private_slots.as_ref().is_some_and(|s| s.contains_key(&(cls_id, name.to_string()))) {
-            o.borrow_mut().private_slots.as_mut().unwrap().insert((cls_id, name.to_string()), val);
-            return Ok(());
+        if let Some(slots) = o.borrow_mut().rare.as_deref_mut().and_then(|r| r.private_slots.as_mut()) {
+            if slots.contains_key(&(cls_id, name.to_string())) {
+                slots.insert((cls_id, name.to_string()), val);
+                return Ok(());
+            }
         }
     }
     if let JsVal::Node(nid) = target {
@@ -37076,11 +42740,11 @@ fn private_in(ctx: &JsCtx, target: &JsVal, cls_id: u64, name: &str) -> bool {
     if let JsVal::Class(cls) = target {
         if cls.id == cls_id {
             if cls.private_static_methods.contains_key(name) { return true; }
-            return cls.statics.borrow().private_slots.as_ref().is_some_and(|s| s.contains_key(&(cls_id, name.to_string())));
+            return cls.statics.borrow().rare().and_then(|r| r.private_slots.as_ref()).is_some_and(|s| s.contains_key(&(cls_id, name.to_string())));
         }
     }
     if let JsVal::Obj(o) = target {
-        if o.borrow().private_slots.as_ref().is_some_and(|s| s.contains_key(&(cls_id, name.to_string()))) {
+        if o.borrow().rare().and_then(|r| r.private_slots.as_ref()).is_some_and(|s| s.contains_key(&(cls_id, name.to_string()))) {
             return true;
         }
         if let Some(cls) = ctx.active_classes.get(&cls_id) {
@@ -37154,10 +42818,12 @@ fn check_instanceof(ctx: &mut JsCtx, inst: &JsVal, cls: &JsVal) -> Result<bool, 
                     | (JsVal::Func(_) | JsVal::Class(_), "Function") => true,
                     (JsVal::Obj(o), t) => {
                         let g = o.borrow();
-                        (t == "WeakMap" && g.weak_map.is_some())
-                            || (t == "WeakSet" && g.weak_set.is_some())
-                            || (t == "DataView" && g.data_view)
-                            || g.typed_kind.is_some_and(|k| k.tag() == t)
+                        g.rare().is_some_and(|r| {
+                            (t == "WeakMap" && r.weak_map.is_some())
+                                || (t == "WeakSet" && r.weak_set.is_some())
+                                || (t == "DataView" && r.data_view)
+                                || r.typed_kind.is_some_and(|k| k.tag() == t)
+                        })
                     }
                     _ => false,
                 };
@@ -37183,6 +42849,16 @@ fn check_instanceof(ctx: &mut JsCtx, inst: &JsVal, cls: &JsVal) -> Result<bool, 
                         "ShadowRoot" => ctx.doc.as_ref().is_some_and(|d| {
                             d.borrow().nodes.get(id.0).is_some_and(|n| matches!(n.kind, NodeKind::ShadowRoot { .. }))
                         }),
+                        "CharacterData" => ctx.doc.as_ref().is_some_and(|d| {
+                            d.borrow().nodes.get(id.0).is_some_and(|n| matches!(n.kind, NodeKind::Text(_) | NodeKind::Comment(_)))
+                        }),
+                        "Text" => ctx.doc.as_ref().is_some_and(|d| {
+                            d.borrow().nodes.get(id.0).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))
+                        }),
+                        "Comment" => ctx.doc.as_ref().is_some_and(|d| {
+                            d.borrow().nodes.get(id.0).is_some_and(|n| matches!(n.kind, NodeKind::Comment(_)))
+                        }),
+                        "CDATASection" | "ProcessingInstruction" => false,
                         "HTMLMediaElement" => ctx.doc.as_ref().is_some_and(|d| {
                             d.borrow().elem(*id).is_some_and(|e| !is_svg_elem(e.ns.as_deref(), &e.tag) && matches!(e.tag.as_str(), "video" | "audio"))
                         }),
@@ -37197,9 +42873,23 @@ fn check_instanceof(ctx: &mut JsCtx, inst: &JsVal, cls: &JsVal) -> Result<bool, 
         }
         JsVal::Func(f) => match f.as_ref() {
             JsFunc::User { is_arrow: false, prototype, .. } => {
-                let Some(p) = prototype.borrow().clone() else { return Ok(false) };
-                p
+                if let Some(own_obj) = func_own_obj_existing(ctx, f) {
+                    if let Some(JsVal::Obj(p)) = get_obj_prop_opt(ctx, &own_obj, "prototype", cls.clone())? {
+                        p
+                    } else if let Some(p) = prototype.borrow().clone() {
+                        p
+                    } else {
+                        return Ok(false);
+                    }
+                } else {
+                    let Some(p) = prototype.borrow().clone() else { return Ok(false) };
+                    p
+                }
             }
+            JsFunc::Native(_) => match get_prop(ctx, cls, "prototype")? {
+                JsVal::Obj(p) => p,
+                _ => return Ok(false),
+            },
             _ => return Ok(false),
         },
         _ => return Ok(false),
@@ -37225,7 +42915,7 @@ fn add_vals(ctx: &JsCtx, a: &JsVal, b: &JsVal) -> Result<JsVal, JsErr> {
         return Ok(JsVal::Str(format!("{}{}", a.to_str_val(), b.to_str_val())));
     }
     match (a, b) {
-        (JsVal::BigInt(x), JsVal::BigInt(y)) => Ok(JsVal::BigInt(x.wrapping_add(*y))),
+        (JsVal::BigInt(x), JsVal::BigInt(y)) => Ok(JsVal::BigInt(bigint_from_i128(bigint_to_i128(*x).wrapping_add(bigint_to_i128(*y))))),
         (JsVal::BigInt(_), _) | (_, JsVal::BigInt(_)) => {
             Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "TypeError", "Cannot mix BigInt and other types")))
         }
@@ -37236,29 +42926,30 @@ fn add_vals(ctx: &JsCtx, a: &JsVal, b: &JsVal) -> Result<JsVal, JsErr> {
 fn numeric_bin(ctx: &JsCtx, op: &str, a: &JsVal, b: &JsVal) -> Result<JsVal, JsErr> {
     match (a, b) {
         (JsVal::BigInt(x), JsVal::BigInt(y)) => {
+            let (x, y) = (bigint_to_i128(*x), bigint_to_i128(*y));
             let v = match op {
-                "-" => x.wrapping_sub(*y),
-                "*" => x.wrapping_mul(*y),
+                "-" => x.wrapping_sub(y),
+                "*" => x.wrapping_mul(y),
                 "/" => {
-                    if *y == 0 { return Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "RangeError", "Division by zero"))); }
-                    x.wrapping_div(*y)
+                    if y == 0 { return Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "RangeError", "Division by zero"))); }
+                    x.wrapping_div(y)
                 }
                 "%" => {
-                    if *y == 0 { return Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "RangeError", "Division by zero"))); }
-                    x.wrapping_rem(*y)
+                    if y == 0 { return Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "RangeError", "Division by zero"))); }
+                    x.wrapping_rem(y)
                 }
                 "**" => {
-                    if *y < 0 { return Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "RangeError", "Exponent must be positive"))); }
-                    x.wrapping_pow(*y as u32)
+                    if y < 0 { return Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "RangeError", "Exponent must be positive"))); }
+                    x.wrapping_pow(y as u32)
                 }
                 "&" => x & y,
                 "|" => x | y,
                 "^" => x ^ y,
-                "<<" => x.wrapping_shl(*y as u32),
-                ">>" => x.wrapping_shr(*y as u32),
+                "<<" => x.wrapping_shl(y as u32),
+                ">>" => x.wrapping_shr(y as u32),
                 _ => 0,
             };
-            Ok(JsVal::BigInt(v))
+            Ok(JsVal::BigInt(bigint_from_i128(v)))
         }
         (JsVal::BigInt(_), _) | (_, JsVal::BigInt(_)) => {
             Err(JsErr::Throw(make_error_obj_with_proto(ctx.protos.error_proto.clone(), "TypeError", "Cannot mix BigInt and other types")))
@@ -37288,12 +42979,12 @@ fn read_ident_with_receiver(ctx: &mut JsCtx, env: &EnvRef, name: &str) -> Result
         let (is_root, found_val, with_obj, next_parent) = {
             let g = cur.borrow();
             if g.parent.is_none() {
-                if g.lexical_vars.contains(name) {
+                if g.is_lexical(name) {
                     return Ok((g.vars.get(name).cloned().unwrap_or(JsVal::Undef), JsVal::Undef));
                 }
-                (true, None, g.with_obj.clone(), None)
+                (true, None, g.with_obj().cloned(), None)
             } else {
-                (false, g.vars.get(name).cloned(), g.with_obj.clone(), g.parent.clone())
+                (false, g.vars.get(name).cloned(), g.with_obj().cloned(), g.parent.clone())
             }
         };
         if let Some(v) = found_val {
@@ -37316,7 +43007,7 @@ fn read_ident_with_receiver(ctx: &mut JsCtx, env: &EnvRef, name: &str) -> Result
     if let Some(win) = ctx.win_obj.clone() {
         let (getter, has_setter) = {
             let wg = win.borrow();
-            (wg.getters.get(name).cloned(), wg.setters.contains_key(name))
+            (wg.get_getter(name).cloned(), wg.has_setter(name))
         };
         if let Some(gt) = getter {
             return Ok((call_val(ctx, &JsVal::Func(gt), JsVal::Obj(win), Vec::new())?, JsVal::Undef));
@@ -37329,8 +43020,8 @@ fn read_ident_with_receiver(ctx: &mut JsCtx, env: &EnvRef, name: &str) -> Result
         return Ok((v.clone(), JsVal::Undef));
     }
     if let Some(win) = ctx.win_obj.clone() {
-        if let Some(v) = win.borrow().props.get(name) {
-            return Ok((v.clone(), JsVal::Undef));
+        if let Some(v) = get_obj_prop_opt(ctx, &win, name, JsVal::Obj(win.clone()))? {
+            return Ok((v, JsVal::Undef));
         }
     }
     Ok((JsVal::Undef, JsVal::Undef))
@@ -37366,24 +43057,24 @@ fn write_ident(ctx: &mut JsCtx, env: &EnvRef, name: &str, val: JsVal) -> Result<
         let act = {
             let mut g = cur.borrow_mut();
             if g.parent.is_none() {
-                if g.lexical_vars.contains(name) {
-                    if g.consts.contains_key(name) {
+                if g.is_lexical(name) {
+                    if g.is_const(name) {
                         return Err(JsErr::Throw(make_error_obj("TypeError", "Assignment to constant variable")));
                     }
                     g.vars.insert(name.to_string(), val);
                     return Ok(());
                 }
-                match g.with_obj.clone() {
+                match g.with_obj().cloned() {
                     Some(wo) => Act::CheckWith(wo, None, true),
                     None => Act::Break,
                 }
             } else if g.vars.contains_key(name) {
-                if g.consts.contains_key(name) {
+                if g.is_const(name) {
                     return Err(JsErr::Throw(make_error_obj("TypeError", "Assignment to constant variable")));
                 }
                 g.vars.insert(name.to_string(), val);
                 return Ok(());
-            } else if let Some(wo) = g.with_obj.clone() {
+            } else if let Some(wo) = g.with_obj().cloned() {
                 Act::CheckWith(wo, g.parent.clone(), false)
             } else {
                 match g.parent.clone() {
@@ -37410,7 +43101,7 @@ fn write_ident(ctx: &mut JsCtx, env: &EnvRef, name: &str, val: JsVal) -> Result<
     if let Some(win) = ctx.win_obj.clone() {
         let (setter, has_getter) = {
             let wg = win.borrow();
-            (wg.setters.get(name).cloned(), wg.getters.contains_key(name))
+            (wg.get_setter(name).cloned(), wg.has_getter(name))
         };
         if let Some(st) = setter {
             let _ = call_val(ctx, &JsVal::Func(st), JsVal::Obj(win), vec![val])?;
@@ -37497,7 +43188,7 @@ fn assign_target(ctx: &mut JsCtx, env: &EnvRef, lhs: &Expr, val: JsVal, this_val
                         if let JsVal::Obj(o) = &val {
                             let g = o.borrow();
                             for (k, v) in &g.props {
-                                if !used.contains(k) && !k.starts_with("__madify_") && !g.non_enum.contains(k) {
+                                if !used.contains(k) && !k.starts_with("__madify_") && !g.is_non_enum(k) {
                                     ro.borrow_mut().props.insert(k.clone(), v.clone());
                                 }
                             }
@@ -37518,7 +43209,11 @@ fn get_obj_prop_sym(ctx: &mut JsCtx, obj: &Rc<RefCell<JsObject>>, sym: u64, _thi
     while let Some(c) = cur {
         let (val, backing_arr, next) = {
             let g = c.borrow();
-            (g.sym_props.get(&sym).cloned(), g.backing_arr.clone(), g.proto.clone())
+            if let Some(r) = g.rare() {
+                (r.sym_props.get(&sym).cloned(), r.backing_arr.clone(), g.proto.clone())
+            } else {
+                (None, None, g.proto.clone())
+            }
         };
         if let Some(v) = val { return Ok(v); }
         if let Some(arr) = backing_arr {
@@ -37537,14 +43232,18 @@ fn get_obj_prop_opt(ctx: &mut JsCtx, obj: &Rc<RefCell<JsObject>>, prop: &str, th
     while let Some(c) = cur {
         let (getter, val, ctor_w, ctor_fn_w, backing_arr, next) = {
             let g = c.borrow();
-            (
-                g.getters.get(prop).cloned(),
-                g.props.get(prop).cloned(),
-                if prop == "constructor" { g.ctor_weak.clone() } else { None },
-                if prop == "constructor" { g.ctor_fn_weak.clone() } else { None },
-                g.backing_arr.clone(),
-                g.proto.clone(),
-            )
+            if let Some(r) = g.rare() {
+                (
+                    r.getters.get(prop).cloned(),
+                    g.props.get(prop).cloned(),
+                    if prop == "constructor" { r.ctor_weak.clone() } else { None },
+                    if prop == "constructor" { r.ctor_fn_weak.clone() } else { None },
+                    r.backing_arr.clone(),
+                    g.proto.clone(),
+                )
+            } else {
+                (None, g.props.get(prop).cloned(), None, None, None, g.proto.clone())
+            }
         };
         if let Some(gt) = getter { return Ok(Some(call_val(ctx, &JsVal::Func(gt), this_val, Vec::new())?)); }
         if let Some(v) = val { return Ok(Some(v)); }
@@ -37595,9 +43294,16 @@ fn get_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal) -> Result<JsVal, J
                 get_obj_prop_sym(ctx, &fp, *sid, target.clone())
             }
             JsVal::Class(cls) => get_obj_prop_sym(ctx, &cls.statics, *sid, target.clone()),
+            JsVal::RegExp(r) => {
+                if let Some(exp) = regexp_expando_existing(r) {
+                    return get_obj_prop_sym(ctx, &exp, *sid, target.clone());
+                }
+                let rp = ctx.protos.regexp_proto.clone();
+                get_obj_prop_sym(ctx, &rp, *sid, target.clone())
+            }
             JsVal::Node(id) => {
                 if let Some(own_obj) = node_own_obj_existing(ctx, *id) {
-                    if let Some(v) = own_obj.borrow().sym_props.get(sid).cloned() {
+                    if let Some(v) = own_obj.borrow().get_sym(*sid).cloned() {
                         return Ok(v);
                     }
                 }
@@ -37625,24 +43331,30 @@ fn set_prop_val(ctx: &mut JsCtx, target: &JsVal, key: &JsVal, val: JsVal) -> Res
     if let JsVal::Symbol(sid, _) = key {
         match target {
             JsVal::Obj(o) => {
-                if !o.borrow().frozen { o.borrow_mut().sym_props.insert(*sid, val); }
+                if !o.borrow().frozen { o.borrow_mut().set_sym(*sid, val); }
             }
             JsVal::Arr(a) => a.borrow_mut().set_sym(*sid, val),
             JsVal::Func(f) => {
                 let own_obj = func_own_obj_or_init(ctx, f);
                 if !own_obj.borrow().frozen {
-                    own_obj.borrow_mut().sym_props.insert(*sid, val);
+                    own_obj.borrow_mut().set_sym(*sid, val);
                 }
             }
             JsVal::Class(cls) => {
                 if !cls.statics.borrow().frozen {
-                    cls.statics.borrow_mut().sym_props.insert(*sid, val);
+                    cls.statics.borrow_mut().set_sym(*sid, val);
+                }
+            }
+            JsVal::RegExp(r) => {
+                let exp = regexp_expando_or_init(ctx, r);
+                if !exp.borrow().frozen {
+                    exp.borrow_mut().set_sym(*sid, val);
                 }
             }
             JsVal::Node(id) => {
                 let own_obj = node_own_obj_or_init(ctx, *id);
                 if !own_obj.borrow().frozen {
-                    own_obj.borrow_mut().sym_props.insert(*sid, val);
+                    own_obj.borrow_mut().set_sym(*sid, val);
                 }
             }
             _ => {}
@@ -37656,33 +43368,43 @@ fn get_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str) -> Result<JsVal, JsErr>
     match target {
         JsVal::Proxy(p) => proxy_get(ctx, p, &JsVal::Str(prop.to_string()), target.clone()),
         JsVal::Obj(o) => {
-            let extra_doc = o.borrow().extra_doc.clone();
-            let is_doc = o.borrow().props.contains_key("__madify_doc");
-            let is_global = o.borrow().props.contains_key("__madify_global");
+            let (is_doc, is_global, extra_doc, view, global_acc) = {
+                let g = o.borrow();
+                let is_doc = g.props.contains_key("__madify_doc");
+                let is_global = g.props.contains_key("__madify_global");
+                if let Some(r) = g.rare() {
+                    let ga = if is_global {
+                        (r.getters.get(prop).cloned(), r.setters.contains_key(prop))
+                    } else {
+                        (None, false)
+                    };
+                    let view = r.typed_kind.zip(r.buffer.clone()).zip(r.byte_view);
+                    (is_doc, is_global, r.extra_doc.clone(), view, ga)
+                } else {
+                    if !is_doc && !is_global {
+                        if let Some(v) = g.props.get(prop).cloned() {
+                            return Ok(v);
+                        }
+                    }
+                    (is_doc, is_global, None, None, (None, false))
+                }
+            };
             if is_global {
-                let (own_getter, has_own_setter) = {
-                    let g = o.borrow();
-                    (g.getters.get(prop).cloned(), g.setters.contains_key(prop))
-                };
-                if let Some(gt) = own_getter {
+                if let Some(gt) = global_acc.0 {
                     return call_val(ctx, &JsVal::Func(gt), target.clone(), Vec::new());
                 }
-                if has_own_setter {
+                if global_acc.1 {
                     return Ok(JsVal::Undef);
                 }
                 let gv = {
                     let glob = ctx.global.borrow();
-                    if glob.lexical_vars.contains(prop) { None } else { glob.get(prop) }
+                    if glob.is_lexical(prop) { None } else { glob.get(prop) }
                 };
                 if let Some(v) = gv { return Ok(v); }
             }
             if is_doc && prop == "cookie" {
                 return Ok(JsVal::Str(ctx.jar.as_ref().map(|j| j.header_for_js(&ctx.page_url)).unwrap_or_default()));
             }
-            let view = {
-                let g = o.borrow();
-                g.typed_kind.zip(g.buffer.clone()).zip(g.byte_view)
-            };
             if let Some(((kind, buf), (off, byte_len))) = view {
                 if let Ok(idx) = prop.parse::<usize>() {
                     let elem_len = byte_len / kind.elem_size();
@@ -37703,27 +43425,42 @@ fn get_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str) -> Result<JsVal, JsErr>
             Ok(JsVal::Undef)
         }
         JsVal::Func(f) => {
+            let own_opt = func_own_obj_existing(ctx, f);
             if prop == "prototype" {
+                if let Some(ref own_obj) = own_opt {
+                    let (own_getter, has_setter, own_val) = {
+                        let og = own_obj.borrow();
+                        (og.get_getter(prop).cloned(), og.has_setter(prop), og.props.get(prop).cloned())
+                    };
+                    if let Some(gt) = own_getter {
+                        return call_val(ctx, &JsVal::Func(gt), target.clone(), Vec::new());
+                    }
+                    if has_setter {
+                        return Ok(JsVal::Undef);
+                    }
+                    if let Some(v) = own_val {
+                        return Ok(v);
+                    }
+                }
                 if let JsFunc::User { is_arrow: false, prototype, .. } = f.as_ref() {
                     let mut pg = prototype.borrow_mut();
                     let p = pg.get_or_insert_with(|| {
                         let o = JsObject::with_proto(ctx.protos.object_proto.clone());
-                        o.borrow_mut().ctor_fn_weak = Some(Rc::downgrade(f));
+                        o.borrow_mut().rare_mut().ctor_fn_weak = Some(Rc::downgrade(f));
                         o
                     });
                     return Ok(JsVal::Obj(p.clone()));
                 }
-                if let Some(own_obj) = func_own_obj_existing(ctx, f) {
-                    return get_obj_prop(ctx, &own_obj, prop, target.clone());
+                if let Some(ref own_obj) = own_opt {
+                    return get_obj_prop(ctx, own_obj, prop, target.clone());
                 }
                 return Ok(JsVal::Undef);
             }
-            let own_opt = func_own_obj_existing(ctx, f);
             if prop == "length" || prop == "name" {
                 if let Some(ref own_obj) = own_opt {
                     let (own_getter, own_val) = {
                         let og = own_obj.borrow();
-                        (og.getters.get(prop).cloned(), og.props.get(prop).cloned())
+                        (og.get_getter(prop).cloned(), og.props.get(prop).cloned())
                     };
                     if let Some(gt) = own_getter {
                         return call_val(ctx, &JsVal::Func(gt), target.clone(), Vec::new());
@@ -37824,7 +43561,7 @@ fn get_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str) -> Result<JsVal, JsErr>
             if prop == "name" {
                 let (own_getter, own_val) = {
                     let sg = cls.statics.borrow();
-                    (sg.getters.get("name").cloned(), sg.props.get("name").cloned())
+                    (sg.get_getter("name").cloned(), sg.props.get("name").cloned())
                 };
                 if let Some(gt) = own_getter {
                     return call_val(ctx, &JsVal::Func(gt), target.clone(), Vec::new());
@@ -37844,8 +43581,8 @@ fn get_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str) -> Result<JsVal, JsErr>
                 let (getter, has_setter, val) = {
                     let g = own_obj.borrow();
                     (
-                        g.getters.get(prop).cloned(),
-                        g.setters.contains_key(prop),
+                        g.get_getter(prop).cloned(),
+                        g.has_setter(prop),
                         g.props.get(prop).cloned(),
                     )
                 };
@@ -37896,9 +43633,16 @@ fn get_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str) -> Result<JsVal, JsErr>
             "ignoreCase" => Ok(JsVal::Bool(r.borrow().inner.flags.ignore_case)),
             "multiline" => Ok(JsVal::Bool(r.borrow().inner.flags.multiline)),
             "dotAll" => Ok(JsVal::Bool(r.borrow().inner.flags.dot_all)),
+            "unicode" => Ok(JsVal::Bool(r.borrow().inner.flags.unicode)),
             "sticky" => Ok(JsVal::Bool(r.borrow().inner.flags.sticky)),
             "lastIndex" => Ok(JsVal::Num(r.borrow().last_index as f64)),
             _ => {
+                if let Some(exp) = regexp_expando_existing(r) {
+                    if let Some(v) = get_obj_prop_opt(ctx, &exp, prop, target.clone())? {
+                        return Ok(v);
+                    }
+                    return Ok(JsVal::Undef);
+                }
                 let rp = ctx.protos.regexp_proto.clone();
                 get_obj_prop(ctx, &rp, prop, target.clone())
             }
@@ -37915,7 +43659,10 @@ fn get_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str) -> Result<JsVal, JsErr>
             if prop == "length" { return Ok(JsVal::Num(arr.borrow().elems.len() as f64)); }
             if let Ok(idx) = prop.parse::<usize>() {
                 if prop == idx.to_string() {
-                    if let Some(v) = arr.borrow().elems.get(idx).cloned() { return Ok(v); }
+                    let g = arr.borrow();
+                    if idx < g.elems.len() && !g.is_hole(idx) {
+                        return Ok(g.elems[idx].clone());
+                    }
                 }
             }
             if let Some(v) = arr.borrow().get_prop(prop).cloned() { return Ok(v); }
@@ -37943,7 +43690,7 @@ fn get_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str) -> Result<JsVal, JsErr>
             get_obj_prop(ctx, &bip, prop, target.clone())
         }
         JsVal::Symbol(_, desc) => {
-            if prop == "description" { return Ok(desc.clone().map(JsVal::Str).unwrap_or(JsVal::Undef)); }
+            if prop == "description" { return Ok(desc.as_deref().map(|s| JsVal::Str(s.to_string())).unwrap_or(JsVal::Undef)); }
             let syp = ctx.protos.symbol_proto.clone();
             get_obj_prop(ctx, &syp, prop, target.clone())
         }
@@ -38425,14 +44172,51 @@ fn node_get_prop(ctx: &JsCtx, id: NodeId, prop: &str) -> Result<JsVal, JsErr> {
             "videoWidth" => return Ok(JsVal::Num(snap.video_width as f64)),
             "videoHeight" => return Ok(JsVal::Num(snap.video_height as f64)),
             "currentSrc" => return Ok(JsVal::Str(media_effective_src(&doc.borrow(), id))),
+            "srcObject" => return Ok(ctx.node_src_objects.get(&id).cloned().unwrap_or(JsVal::Null)),
+            "buffered" => {
+                let mut ranges = snap.buffered.clone();
+                if ranges.is_empty() {
+                    if let Some(ms_obj) = ctx.mse_nodes.get(&id) {
+                        if let Some(ms_state) = ms_obj.borrow().rare().and_then(|r| r.media_source.clone()) {
+                            for sb in &ms_state.borrow().buffers {
+                                for &(s, e) in &sb.borrow().ranges {
+                                    merge_time_range(&mut ranges, s, e);
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(make_time_ranges_from_vec(ctx.protos.object_proto.clone(), ranges));
+            }
+            "seekable" => {
+                let ranges = if !snap.seekable.is_empty() {
+                    snap.seekable.clone()
+                } else if snap.duration > 0.0 && snap.duration.is_finite() {
+                    vec![(0.0, snap.duration)]
+                } else {
+                    Vec::new()
+                };
+                return Ok(make_time_ranges_from_vec(ctx.protos.object_proto.clone(), ranges));
+            }
             "readyState" => {
-                let src_present = !media_effective_src(&doc.borrow(), id).is_empty();
-                let rs = if snap.duration > 0.0 { 4.0 } else if src_present { 1.0 } else { 0.0 };
+                let rs = if snap.ready_state > 0 {
+                    snap.ready_state as f64
+                } else {
+                    let src_present = !media_effective_src(&doc.borrow(), id).is_empty()
+                        || ctx.node_src_objects.contains_key(&id);
+                    if snap.duration > 0.0 { 4.0 } else if src_present { 1.0 } else { 0.0 }
+                };
                 return Ok(JsVal::Num(rs));
             }
             "networkState" => {
-                let src_present = !media_effective_src(&doc.borrow(), id).is_empty();
-                return Ok(JsVal::Num(if src_present { 1.0 } else { 0.0 }));
+                let ns = if snap.network_state > 0 {
+                    snap.network_state as f64
+                } else {
+                    let src_present = !media_effective_src(&doc.borrow(), id).is_empty()
+                        || ctx.node_src_objects.contains_key(&id);
+                    if src_present { 1.0 } else { 0.0 }
+                };
+                return Ok(JsVal::Num(ns));
             }
             "loop" | "autoplay" | "controls" => {
                 return Ok(JsVal::Bool(doc.borrow().get_attr(id, prop).is_some()));
@@ -39189,14 +44973,22 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                 }
                 return Ok(());
             }
-            let (is_doc, is_global, style_node, dataset_node, frozen, setter, extra_doc) = {
+            let (is_doc, is_global, style_node, dataset_node, frozen, setter, extra_doc, view) = {
                 let g = o.borrow();
-                let mut cur_setter = g.setters.get(prop).cloned();
+                let (mut cur_setter, extra_doc, view) = if let Some(r) = g.rare() {
+                    (
+                        r.setters.get(prop).cloned(),
+                        r.extra_doc.clone(),
+                        r.typed_kind.zip(r.buffer.clone()).zip(r.byte_view),
+                    )
+                } else {
+                    (None, None, None)
+                };
                 if cur_setter.is_none() {
                     let mut cur = g.proto.clone();
                     while let Some(c) = cur {
                         let cg = c.borrow();
-                        if let Some(st) = cg.setters.get(prop).cloned() { cur_setter = Some(st); break; }
+                        if let Some(st) = cg.get_setter(prop).cloned() { cur_setter = Some(st); break; }
                         cur = cg.proto.clone();
                     }
                 }
@@ -39207,7 +44999,8 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                     g.props.get("__madify_dataset_node").map(|v| v.to_num() as usize),
                     g.frozen,
                     cur_setter,
-                    g.extra_doc.clone(),
+                    extra_doc,
+                    view,
                 )
             };
             if let Some(st) = setter {
@@ -39230,10 +45023,10 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
             }
             if frozen { return Ok(()); }
             if is_global {
-                if o.borrow().getters.contains_key(prop) {
+                if o.borrow().has_getter(prop) {
                     return Ok(());
                 }
-                if ctx.global.borrow().lexical_vars.contains(prop) {
+                if ctx.global.borrow().is_lexical(prop) {
                     o.borrow_mut().props.insert(prop.to_string(), val);
                     return Ok(());
                 }
@@ -39265,10 +45058,6 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                 }
                 return Ok(());
             }
-            let view = {
-                let g = o.borrow();
-                g.typed_kind.zip(g.buffer.clone()).zip(g.byte_view)
-            };
             if let Some(((kind, buf), (off, byte_len))) = view {
                 if let Ok(idx) = prop.parse::<usize>() {
                     let elem_len = byte_len / kind.elem_size();
@@ -39302,7 +45091,7 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                 let mut found = None;
                 while let Some(c) = cur {
                     let g = c.borrow();
-                    if let Some(st) = g.setters.get(prop).cloned() { found = Some(st); break; }
+                    if let Some(st) = g.get_setter(prop).cloned() { found = Some(st); break; }
                     cur = g.proto.clone();
                 }
                 found
@@ -39329,7 +45118,7 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                 let mut found = None;
                 while let Some(c) = cur {
                     let g = c.borrow();
-                    if let Some(st) = g.setters.get(prop).cloned() { found = Some(st); break; }
+                    if let Some(st) = g.get_setter(prop).cloned() { found = Some(st); break; }
                     cur = g.proto.clone();
                 }
                 found
@@ -39364,8 +45153,8 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                 let (own_setter, has_own_getter, has_own_data, frozen) = {
                     let g = own_obj.borrow();
                     (
-                        g.setters.get(prop).cloned(),
-                        g.getters.contains_key(prop),
+                        g.get_setter(prop).cloned(),
+                        g.has_getter(prop),
                         g.props.contains_key(prop),
                         g.frozen,
                     )
@@ -39473,11 +45262,34 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                         }
                         return Ok(());
                     }
+                    "srcObject" => {
+                        if matches!(val, JsVal::Null | JsVal::Undef) {
+                            ctx.node_src_objects.remove(id);
+                            ctx.mse_nodes.remove(id);
+                        } else {
+                            ctx.node_src_objects.insert(*id, val.clone());
+                            if let JsVal::Obj(ms_obj) = val {
+                                let _ = attach_media_source_to_node(ctx, *id, ms_obj);
+                            }
+                        }
+                        return Ok(());
+                    }
                     "src" => {
                         let vs = val.to_str_val();
                         let old = ctx.doc.as_ref().and_then(|d| d.borrow().get_attr(*id, "src").map(String::from));
                         if let Some(d) = &ctx.doc { d.borrow_mut().set_attr(*id, "src", &vs); }
-                        ctx.out_media_cmds.push(OutMediaCmd::Reload(*id, vs.clone()));
+                        let attached_mse = if vs.starts_with("blob:") {
+                            if let Some(JsVal::Obj(ms_obj)) = ctx.blob_urls.get(&vs).cloned() {
+                                attach_media_source_to_node(ctx, *id, ms_obj).is_some()
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !attached_mse {
+                            ctx.out_media_cmds.push(OutMediaCmd::Reload(*id, vs.clone()));
+                        }
                         notify_custom_elem_attr_changed(ctx, *id, "src", old, Some(vs));
                         return Ok(());
                     }
@@ -39722,25 +45534,72 @@ fn set_prop(ctx: &mut JsCtx, target: &JsVal, prop: &str, val: JsVal) -> Result<(
                     )));
                 }
                 let new_len = n as usize;
-                if new_len < g.elems.len() { g.elems.truncate(new_len); }
-                else if new_len > g.elems.len() { g.elems.resize(new_len, JsVal::Undef); }
+                let old_len = g.elems.len();
+                if new_len < old_len {
+                    g.elems.truncate(new_len);
+                    g.truncate_holes(new_len);
+                } else if new_len > old_len {
+                    g.elems.resize(new_len, JsVal::Undef);
+                    g.mark_hole_range(old_len, new_len);
+                }
                 return Ok(());
             }
             if let Ok(idx) = prop.parse::<usize>() {
                 if idx < MAX_ARRAY_LEN && prop == idx.to_string() {
-                    if idx >= g.elems.len() {
+                    let old_len = g.elems.len();
+                    if idx >= old_len {
                         if let Some(new_len) = idx.checked_add(1) {
                             g.elems.resize(new_len, JsVal::Undef);
+                            if idx > old_len {
+                                g.mark_hole_range(old_len, idx);
+                            }
                         }
                     }
                     g.elems[idx] = val;
+                    g.clear_hole(idx);
                     return Ok(());
                 }
             }
             g.set_prop(prop.to_string(), val);
             Ok(())
         }
-        JsVal::RegExp(r) if prop == "lastIndex" => { r.borrow_mut().last_index = val.to_num().max(0.0) as usize; Ok(()) }
+        JsVal::RegExp(r) => {
+            if prop == "lastIndex" {
+                r.borrow_mut().last_index = val.to_num().max(0.0) as usize;
+                return Ok(());
+            }
+            if prop == "__proto__" {
+                if matches!(val, JsVal::Obj(_) | JsVal::Null | JsVal::Func(_) | JsVal::Class(_) | JsVal::Arr(_)) {
+                    let np = val_to_proto_obj(ctx, &val)?;
+                    let exp = regexp_expando_or_init(ctx, r);
+                    set_proto_checked(&exp, np)?;
+                }
+                return Ok(());
+            }
+            let exp = regexp_expando_or_init(ctx, r);
+            let setter = {
+                let mut cur = Some(exp.clone());
+                let mut found = None;
+                while let Some(c) = cur {
+                    let g = c.borrow();
+                    if let Some(st) = g.get_setter(prop).cloned() { found = Some(st); break; }
+                    cur = g.proto.clone();
+                }
+                found
+            };
+            if let Some(st) = setter {
+                let _ = call_val(ctx, &JsVal::Func(st), target.clone(), vec![val])?;
+                return Ok(());
+            }
+            let (has_own_getter, frozen) = {
+                let g = exp.borrow();
+                (g.has_getter(prop), g.frozen)
+            };
+            if !has_own_getter && !frozen {
+                exp.borrow_mut().props.insert(prop.to_string(), val);
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -40990,7 +46849,7 @@ mod tests {
         };
         let wm_obj = make_obj();
         let store = Rc::new(RefCell::new(vec![(weak_key_of(&obj_val).unwrap(), JsVal::Num(1.0))]));
-        wm_obj.borrow_mut().weak_map = Some(store.clone());
+        wm_obj.borrow_mut().rare_mut().weak_map = Some(store.clone());
         drop(obj_val);
         assert_eq!(weak_ref.strong_count(), 0);
         store.borrow_mut().retain(|(ek, _)| ek.is_alive());
@@ -46731,5 +52590,1452 @@ mod tests {
         assert!(!check_uses_args("nestedNonArrow"));
         assert!(check_uses_args("asyncWithArgs"));
         assert!(!check_uses_args("asyncNoArgs"));
+    }
+
+    #[test]
+    fn phase9_js_object_scope_val_compact_sizes_and_rare_data() {
+        assert!(
+            std::mem::size_of::<JsObject>() <= 72,
+            "JsObject size {} exceeded 72 B",
+            std::mem::size_of::<JsObject>()
+        );
+        assert!(
+            std::mem::size_of::<Scope>() <= 72,
+            "Scope size {} exceeded 72 B",
+            std::mem::size_of::<Scope>()
+        );
+        assert!(
+            std::mem::size_of::<JsVal>() <= 32,
+            "JsVal size {} exceeded 32 B",
+            std::mem::size_of::<JsVal>()
+        );
+        assert!(
+            std::mem::align_of::<JsVal>() <= 8,
+            "JsVal align {} exceeded 8 B",
+            std::mem::align_of::<JsVal>()
+        );
+
+        for v in [0i128, 1, -1, i64::MIN as i128, i64::MAX as i128, i128::MIN, i128::MAX] {
+            assert_eq!(bigint_to_i128(bigint_from_i128(v)), v);
+        }
+
+        let plain = JsObject::new();
+        {
+            let mut g = plain.borrow_mut();
+            g.props.insert("a".into(), JsVal::Num(10.0));
+            assert!(g.get_getter("a").is_none());
+            assert!(!g.has_getter("a"));
+            g.remove_getter("a");
+            assert!(g.get_setter("a").is_none());
+            assert!(!g.has_setter("a"));
+            g.remove_setter("a");
+            assert!(!g.has_accessor("a"));
+            assert!(!g.is_non_enum("a"));
+            g.unmark_non_enum("a");
+            assert!(g.get_sym(SYM_ITERATOR).is_none());
+            assert!(!g.has_sym(SYM_ITERATOR));
+            g.remove_sym(SYM_ITERATOR);
+            assert!(g.rare().is_none());
+            assert!(g.rare.is_none());
+        }
+
+        let sc = Scope::new(None);
+        {
+            let mut sg = sc.borrow_mut();
+            sg.define("x".into(), JsVal::Num(1.0), false);
+            assert!(!sg.is_const("x"));
+            assert!(!sg.is_lexical("x"));
+            assert!(sg.with_obj().is_none());
+            assert!(sg.class_id().is_none());
+            assert!(sg.rare.is_none());
+
+            sg.define("c".into(), JsVal::Num(2.0), true);
+            assert!(sg.is_const("c"));
+            assert!(sg.set("c", JsVal::Num(3.0)).is_err());
+            sg.mark_lexical("c".into());
+            assert!(sg.is_lexical("c"));
+            sg.set_class_id(77);
+            assert_eq!(sg.class_id(), Some(77));
+            sg.set_with_obj(JsVal::Obj(plain.clone()));
+            assert!(sg.with_obj().is_some());
+            sg.clear_rare();
+            assert!(sg.rare.is_none());
+        }
+
+        let mut eng = JsEngine::new(None, "https://example.test/", None, None);
+        let res = eng.eval(
+            r#"
+            const plainObj = { x: 11, y: 31 };
+            const plainSum = plainObj.x + plainObj.y;
+
+            const acc = {
+                _v: 5,
+                get val() { return this._v * 2; },
+                set val(n) { this._v = n; }
+            };
+            acc.val = 9;
+            Object.defineProperty(acc, "hidden", { value: 99, enumerable: false });
+            const accKeys = Object.keys(acc).sort().join(",");
+            const accAllNames = Object.getOwnPropertyNames(acc).sort().join(",");
+
+            const s1 = Symbol("alpha");
+            const s2 = Symbol.for("shared.key");
+            const symHolder = { [s1]: "v1" };
+            symHolder[s2] = "v2";
+            const symInfo = [
+                s1.description,
+                Symbol.keyFor(s2),
+                symHolder[s1],
+                symHolder[s2],
+                s1 in symHolder,
+                Object.getOwnPropertySymbols(symHolder).length,
+                (delete symHolder[s1], s1 in symHolder)
+            ].join(":");
+
+            class SecretBox {
+                #secret = 40;
+                read() { return this.#secret; }
+                write(v) { this.#secret = v; }
+                static hasSecret(o) { return #secret in o; }
+            }
+            const box = new SecretBox();
+            box.write(42);
+            const privInfo = [box.read(), SecretBox.hasSecret(box), SecretBox.hasSecret({})].join(":");
+
+            let bi = -9007199254740993n;
+            bi++;
+            const biSum = bi + 100000000000000000000n;
+            const biNeg = -bi;
+            const biCmp = (-10n < 5n) && (10n > -5n) && (BigInt.asIntN(8, 255n) === -1n) && (BigInt.asUintN(8, -1n) === 255n);
+            const biHex = (255n).toString(16);
+
+            const globalConst = 123;
+            let constErr = false;
+            try { globalConst = 456; } catch (e) { constErr = true; }
+            let withRes = 0;
+            with ({ k: 7 }) { withRes = k * 3; }
+
+            var liveGlobal = "alive";
+            console.log("scratch-log");
+            performance.mark("m1");
+
+            [
+                plainSum,
+                acc.val,
+                acc.hidden,
+                accKeys,
+                accAllNames,
+                symInfo,
+                privInfo,
+                biSum.toString(),
+                biNeg.toString(),
+                biCmp,
+                biHex,
+                constErr,
+                typeof window.globalConst,
+                withRes
+            ].join("|");
+            "#,
+        ).unwrap();
+        assert_eq!(
+            res.to_str_val(),
+            "42|18|99|_v,val|_v,hidden,val|alpha:shared.key:v1:v2:true:2:false|42:true:false|99990992800745259008|9007199254740992|true|ff|true|undefined|21"
+        );
+
+        if let Some(JsVal::Obj(po)) = eng.global.borrow().get("plainObj") {
+            assert!(po.borrow().rare.is_none(), "plain JS object should not allocate ObjectRareData");
+        } else {
+            panic!("expected plainObj");
+        }
+
+        assert!(!eng.ctx.logs.is_empty());
+        assert!(!eng.ctx.perf_entries.is_empty());
+        eng.trim_memory();
+        assert!(eng.ctx.logs.is_empty());
+        assert!(eng.ctx.perf_entries.is_empty());
+        assert_eq!(eng.eval("liveGlobal").unwrap().to_str_val(), "alive");
+    }
+
+    #[test]
+    fn phase9a_vm_spa_es_module_reentrant_closure_destruct_spread_optchain_and_identity() {
+        let mut eng = JsEngine::new(None, "https://app.example/main.js", None, None);
+
+        // 1. ES module function capturing module-scope let/const (including let x = undefined)
+        let mod_ns = eng
+            .eval_module(
+                "https://app.example/mod.js",
+                r#"
+                let modCount = 10;
+                let maybeUndef = undefined;
+                const factor = 3;
+                export function step(delta) {
+                    modCount += delta;
+                    const seenUndef = maybeUndef === undefined;
+                    maybeUndef = modCount;
+                    return modCount * factor + (seenUndef ? 1 : 0);
+                }
+                "#,
+                &HashMap::new(),
+            )
+            .unwrap();
+        let step_fn = get_prop(&mut eng.ctx, &mod_ns, "step").unwrap();
+        let m1 = call_val(&mut eng.ctx, &step_fn, JsVal::Undef, vec![JsVal::Num(5.0)]).unwrap();
+        let m2 = call_val(&mut eng.ctx, &step_fn, JsVal::Undef, vec![JsVal::Num(2.0)]).unwrap();
+        assert_eq!(m1.to_num(), 46.0);
+        assert_eq!(m2.to_num(), 51.0);
+        assert!(eng.ctx.vm_compiled_calls >= 2);
+
+        // 2. IIFE closures, re-entrant .map/.filter VM closures, new, regex literals,
+        //    destructuring/rest/spread, optional chaining, for..of/for..in, and host-bridge identity
+        let calls_before = eng.ctx.vm_compiled_calls;
+        let out = eng
+            .eval(
+                r#"
+                const bundle = (() => {
+                    let base = 4;
+                    const makeFn = function namedHelper(x) { return x + base; };
+                    return {
+                        run(nums) {
+                            const doubled = nums.map(n => makeFn(n) * 2).filter(v => v >= 12);
+                            const [first, ...tail] = doubled;
+                            const src = { a: 1, b: 2, c: 3 };
+                            const { a, ...rest } = src;
+                            const merged = { ...rest, d: first, totalTail: tail.length };
+                            const re = /foo(\d+)/i;
+                            const reHit = re.exec("xxFOO42yy")[1];
+                            const d = new Date(1000);
+                            const deep = { nested: { fn: (k) => k + 7 } };
+                            const opt1 = deep?.nested?.fn?.(5);
+                            const opt2 = deep?.missing?.nope ?? 99;
+                            let ofSum = 0;
+                            for (const v of [1, 2, 3, 4]) ofSum += v;
+                            const inKeys = [];
+                            for (const k in { p: 1, q: 2 }) inKeys.push(k);
+                            const target = { x: 1 };
+                            const wm = new WeakMap();
+                            wm.set(target, "wm-ok");
+                            Object.assign(target, { y: 2 });
+                            Object.freeze(target);
+                            target.y = 999;
+                            const sameId = wm.get(target) === "wm-ok" && target.x === 1 && target.y === 2;
+                            return [
+                                first,
+                                tail.join(","),
+                                a,
+                                merged.b + merged.c + merged.d + merged.totalTail,
+                                reHit,
+                                d.getTime(),
+                                opt1,
+                                opt2,
+                                ofSum,
+                                inKeys.sort().join(","),
+                                sameId,
+                            ].join("|");
+                        }
+                    };
+                })();
+                bundle.run([1, 2, 3, 4]);
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            out.to_str_val(),
+            "12|14,16|1|19|42|1000|12|99|10|p,q|true"
+        );
+        assert!(
+            eng.ctx.vm_compiled_calls > calls_before + 5,
+            "expected VM to run IIFE + re-entrant map/filter closures, got delta {}",
+            eng.ctx.vm_compiled_calls - calls_before
+        );
+    }
+
+    #[test]
+    fn phase9b_mse_streaming_fetch_and_eventsource_js() {
+        let doc = Rc::new(RefCell::new(html::parse_html(
+            r#"<!doctype html><html><body><video id="v" autoplay></video></body></html>"#,
+        )));
+        let vid_id = doc.borrow().get_element_by_id("v").unwrap();
+        let mut eng = JsEngine::new(Some(doc), "https://stream.example/watch", None, None);
+
+        // 1. Native multi-buffer MSE attached to <video> via srcObject + blob URL resolution
+        eng.eval(
+            r#"
+            globalThis.__mse = { evs: [], bufInfo: "", vidInfo: "" };
+            const vid = document.getElementById("v");
+            const ms = new MediaSource();
+            ms.addEventListener("sourceopen", () => {
+                __mse.evs.push("sourceopen");
+                const sbV = ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+                const sbA = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+                sbV.mode = "sequence";
+                sbV.timestampOffset = 1.5;
+                sbV.appendWindowStart = 0.25;
+                sbV.appendWindowEnd = 10.0;
+                sbV.addEventListener("updatestart", () => __mse.evs.push("v:start"));
+                sbV.addEventListener("update", () => __mse.evs.push("v:upd"));
+                sbV.addEventListener("updateend", () => {
+                    __mse.evs.push("v:end");
+                    __mse.bufInfo = [
+                        sbV.updating,
+                        sbV.buffered.length,
+                        sbV.buffered.start(0),
+                        sbV.buffered.end(0),
+                        ms.duration,
+                        sbV.appendWindowStart,
+                        sbV.appendWindowEnd
+                    ].join(",");
+                    ms.removeSourceBuffer(sbA);
+                    ms.endOfStream();
+                });
+                sbV.appendBuffer(new Uint8Array([1, 2, 3, 4]));
+            });
+            ms.addEventListener("sourceended", () => __mse.evs.push("sourceended"));
+            vid.srcObject = ms;
+            __mse.srcObjSame = vid.srcObject === ms;
+            "#,
+        )
+        .unwrap();
+
+        let cmds1 = std::mem::take(&mut eng.ctx.out_media_cmds);
+        assert!(matches!(
+            cmds1.first(),
+            Some(OutMediaCmd::MseOpen { node, has_video: true, autoplay: true, .. }) if *node == vid_id
+        ));
+
+        eng.on_mse_event(vid_id, MseEvent::SourceOpen);
+        let cmds2 = std::mem::take(&mut eng.ctx.out_media_cmds);
+        let mut sb_v_id = 0u64;
+        let mut saw_mode = false;
+        let mut saw_ts = false;
+        let mut saw_win = false;
+        let mut saw_append = false;
+        for cmd in &cmds2 {
+            match cmd {
+                OutMediaCmd::MseAddSourceBuffer { sb_id, mime_type, .. } if mime_type.starts_with("video/") => {
+                    sb_v_id = *sb_id;
+                }
+                OutMediaCmd::MseSetMode { sb_id, mode: MseAppendMode::Sequence, .. } if *sb_id == sb_v_id => {
+                    saw_mode = true;
+                }
+                OutMediaCmd::MseSetTimestampOffset { sb_id, offset, .. } if *sb_id == sb_v_id && (*offset - 1.5).abs() < 1e-6 => {
+                    saw_ts = true;
+                }
+                OutMediaCmd::MseSetAppendWindow { sb_id, start, end, .. } if *sb_id == sb_v_id && (*start - 0.25).abs() < 1e-6 && (*end - 10.0).abs() < 1e-6 => {
+                    saw_win = true;
+                }
+                OutMediaCmd::MseAppendBuffer { sb_id, bytes, .. } if *sb_id == sb_v_id && bytes == &[1, 2, 3, 4] => {
+                    saw_append = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(sb_v_id > 0 && saw_mode && saw_ts && saw_win && saw_append);
+
+        eng.on_mse_event(vid_id, MseEvent::UpdateStart { sb_id: sb_v_id });
+        eng.on_mse_event(vid_id, MseEvent::Update { sb_id: sb_v_id, buffered: vec![(0.0, 4.0)], duration: 12.0 });
+        eng.on_mse_event(vid_id, MseEvent::UpdateEnd { sb_id: sb_v_id, buffered: vec![(0.0, 4.0)], duration: 12.0 });
+        let cmds3 = std::mem::take(&mut eng.ctx.out_media_cmds);
+        assert!(cmds3.iter().any(|c| matches!(c, OutMediaCmd::MseRemoveSourceBuffer { .. })));
+        assert!(cmds3.iter().any(|c| matches!(c, OutMediaCmd::MseEndOfStream { err: MseEndError::None, .. })));
+        eng.on_mse_event(vid_id, MseEvent::SourceEnded);
+
+        let mse_summary = eng
+            .eval(
+                r#"
+                const v = document.getElementById("v");
+                [
+                    __mse.srcObjSame,
+                    __mse.evs.join(">"),
+                    __mse.bufInfo,
+                    v.buffered.length,
+                    v.buffered.end(0),
+                    v.seekable.end(0),
+                    v.readyState >= 3,
+                    v.networkState >= 1
+                ].join("|")
+                "#,
+            )
+            .unwrap()
+            .to_str_val();
+        assert_eq!(
+            mse_summary,
+            "true|sourceopen>v:start>v:upd>v:end>sourceended|false,1,0,4,12,0.25,10|1|4|12|true|true"
+        );
+
+        // Also verify blob URL resolution to a <video> node
+        let blob_url = eng
+            .eval("const ms2 = new MediaSource(); URL.createObjectURL(ms2)")
+            .unwrap()
+            .to_str_val();
+        assert!(eng.resolve_media_source_blob_url(&blob_url, vid_id).is_some());
+        let cmds_blob = std::mem::take(&mut eng.ctx.out_media_cmds);
+        assert!(cmds_blob.iter().any(|c| matches!(c, OutMediaCmd::MseOpen { node, .. } if *node == vid_id)));
+
+        // 2. Live streaming fetch() with ReadableStream reader, clone() fan-out, bytes(), error, and cancel
+        eng.eval(
+            r#"
+            globalThis.__streamOut = { chunks: [], cloneText: "", bytesLen: 0, cancelDone: false, errMsg: "" };
+            fetch("https://stream.example/feed").then(async (resp) => {
+                const cloned = resp.clone();
+                const cloned2 = resp.clone();
+                cloned.text().then(t => { __streamOut.cloneText = t; });
+                cloned2.bytes().then(b => { __streamOut.bytesLen = b.byteLength; });
+                const reader = resp.body.getReader();
+                const dec = new TextDecoder();
+                while (true) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    __streamOut.chunks.push(dec.decode(value));
+                }
+            });
+            fetch("https://stream.example/cancel-me").then(async (resp) => {
+                const r = resp.body.getReader();
+                await r.cancel("stop");
+                __streamOut.cancelDone = true;
+            });
+            fetch("https://stream.example/fail").catch((e) => {
+                __streamOut.errMsg = e.name;
+            });
+            "#,
+        )
+        .unwrap();
+        let pf = std::mem::take(&mut eng.ctx.pending_fetches);
+        assert_eq!(pf.len(), 3);
+        assert!(pf[0].streaming && pf[1].streaming && pf[2].streaming);
+        let fid1 = pf[0].fetch_id;
+        let fid2 = pf[1].fetch_id;
+        let fid3 = pf[2].fetch_id;
+
+        eng.on_fetch_head(
+            fid1,
+            HttpResponseHead {
+                status: 200,
+                status_text: "OK".into(),
+                final_url: "https://stream.example/feed".into(),
+                headers: vec![("content-type".into(), "text/plain".into())],
+                content_type: "text/plain".into(),
+                content_length: None,
+                redirected: false,
+                is_opaque: false,
+            },
+        );
+        eng.on_fetch_chunk(fid1, b"hello ".to_vec());
+        eng.on_fetch_chunk(fid1, b"world".to_vec());
+        eng.on_fetch_end(fid1);
+
+        eng.on_fetch_head(
+            fid2,
+            HttpResponseHead {
+                status: 200,
+                status_text: "OK".into(),
+                final_url: "https://stream.example/cancel-me".into(),
+                headers: Vec::new(),
+                content_type: String::new(),
+                content_length: None,
+                redirected: false,
+                is_opaque: false,
+            },
+        );
+        eng.on_fetch_error(fid3, NetErr { code: 12029 });
+        let cancels = eng.take_fetch_cancels();
+        assert!(cancels.contains(&fid2));
+        assert_eq!(
+            eng.eval(r#"[__streamOut.chunks.join(""), __streamOut.cloneText, __streamOut.bytesLen, __streamOut.cancelDone, __streamOut.errMsg].join("|")"#)
+                .unwrap()
+                .to_str_val(),
+            "hello world|hello world|11|true|TypeError"
+        );
+
+        // 3. WHATWG EventSource
+        eng.eval(
+            r#"
+            globalThis.__sse = { states: [], msgs: [] };
+            const es = new EventSource("/events", { withCredentials: true });
+            __sse.init = [EventSource.CONNECTING, EventSource.OPEN, EventSource.CLOSED, es.readyState, es.withCredentials, es.url].join(",");
+            es.onopen = () => __sse.states.push("open:" + es.readyState);
+            es.onmessage = (e) => __sse.msgs.push("msg:" + e.data + ":" + e.lastEventId);
+            es.addEventListener("ping", (e) => __sse.msgs.push("ping:" + e.data));
+            es.onerror = () => __sse.states.push("err:" + es.readyState);
+            globalThis.__es = es;
+            "#,
+        )
+        .unwrap();
+        let sse_cmds = eng.take_sse_cmds();
+        assert_eq!(sse_cmds.len(), 1);
+        let sse_id = match &sse_cmds[0] {
+            OutSseCmd::Connect { sse_id, url, with_credentials } => {
+                assert_eq!(url, "https://stream.example/events");
+                assert!(*with_credentials);
+                *sse_id
+            }
+            _ => panic!("expected Connect"),
+        };
+        eng.on_sse_event(sse_id, SseEvent::Open);
+        eng.on_sse_event(
+            sse_id,
+            SseEvent::Message {
+                event_type: "message".into(),
+                data: "hi".into(),
+                last_event_id: "42".into(),
+                origin: "https://stream.example".into(),
+            },
+        );
+        eng.on_sse_event(
+            sse_id,
+            SseEvent::Message {
+                event_type: "ping".into(),
+                data: "ok".into(),
+                last_event_id: "43".into(),
+                origin: "https://stream.example".into(),
+            },
+        );
+        eng.eval("__es.close()").unwrap();
+        let close_cmds = eng.take_sse_cmds();
+        assert!(matches!(close_cmds.as_slice(), [OutSseCmd::Close { sse_id: id }] if *id == sse_id));
+        assert_eq!(
+            eng.eval(r#"[__sse.init, __sse.states.join(","), __sse.msgs.join(","), __es.readyState].join("|")"#)
+                .unwrap()
+                .to_str_val(),
+            "0,1,2,0,true,https://stream.example/events|open:1|msg:hi:42,ping:ok|2"
+        );
+    }
+
+    #[test]
+    fn phase9d_idb_indexes_keyrange_and_cursors_js() {
+        let idb_store = Arc::new(IndexedDbStore::open_in_memory().unwrap());
+        let mut eng = JsEngine::new(None, "https://idb9d.example/app", None, None);
+        eng.set_indexed_db(idb_store);
+
+        // 1. IDBKeyRange factories, read-only bounds, includes(), and W3C indexedDB.cmp ordering
+        let kr_res = eng
+            .eval(
+                r#"
+                const rOnly = IDBKeyRange.only(5);
+                const rLo = IDBKeyRange.lowerBound(3, true);
+                const rHi = IDBKeyRange.upperBound(7, false);
+                const rBnd = IDBKeyRange.bound(2, 6, false, true);
+                const binA = new Uint8Array([1, 2]);
+                const binB = new Uint8Array([1, 3]);
+                const d1 = new Date(1000);
+                const d2 = new Date(2000);
+                let badErr = "";
+                try { IDBKeyRange.bound(5, 2); } catch (e) { badErr = e.name; }
+                let cmpBad = "";
+                try { indexedDB.cmp(NaN, 1); } catch (e) { cmpBad = e.name; }
+                [
+                    rOnly instanceof IDBKeyRange,
+                    rOnly.lower === 5 && rOnly.upper === 5 && !rOnly.lowerOpen && !rOnly.upperOpen,
+                    rOnly.includes(5), rOnly.includes(4),
+                    rLo.lower === 3 && rLo.upper === undefined && rLo.lowerOpen && rLo.upperOpen,
+                    rLo.includes(3), rLo.includes(4),
+                    rHi.includes(7), rHi.includes(8),
+                    rBnd.includes(2), rBnd.includes(5), rBnd.includes(6),
+                    indexedDB.cmp(1, d1),
+                    indexedDB.cmp(d1, d2),
+                    indexedDB.cmp(d2, "a"),
+                    indexedDB.cmp("z", binA),
+                    indexedDB.cmp(binA, binB),
+                    indexedDB.cmp(binB, [1]),
+                    indexedDB.cmp([1, "a"], [1, "b"]),
+                    badErr,
+                    cmpBad
+                ].join("|")
+                "#,
+            )
+            .unwrap()
+            .to_str_val();
+        assert_eq!(
+            kr_res,
+            "true|true|true|false|true|false|true|true|false|true|true|false|-1|-1|-1|-1|-1|-1|-1|DataError|DataError"
+        );
+
+        // 2. Full upgrade ordering, secondary/unique/compound/multiEntry indexes, range queries, cursors
+        eng.eval(
+            r#"
+            globalThis.__r = { order: [] };
+            const req = indexedDB.open("shop", 1);
+            req.onupgradeneeded = (e) => {
+                __r.order.push("upg-start");
+                const db = e.target.result;
+                const upgTx = e.target.transaction;
+                upgTx.oncomplete = () => __r.order.push("upg-tx-complete");
+                const st = db.createObjectStore("users", { keyPath: "id", autoIncrement: true });
+                st.createIndex("byEmail", "email", { unique: true });
+                st.createIndex("byGroupName", ["group", "name"]);
+                st.createIndex("byTag", "tags", { multiEntry: true });
+                __r.idxNames = Array.from(st.indexNames).join(",");
+                const p1 = st.put({ email: "a@x", group: "eng", name: "Ada", tags: ["rust", "js", "rust"] });
+                p1.onsuccess = () => __r.order.push("seed1:" + p1.result);
+                const p2 = st.put({ email: "b@x", group: "eng", name: "Bob", tags: ["js", "sql"] });
+                p2.onsuccess = () => __r.order.push("seed2:" + p2.result);
+                const p3 = st.put({ email: "c@x", group: "ops", name: "Cyd", tags: ["rust", "ops"] });
+                p3.onsuccess = () => __r.order.push("seed3:" + p3.result);
+            };
+            req.onsuccess = (e) => {
+                __r.order.push("open-success");
+                const db = e.target.result;
+                const tx = db.transaction("users", "readwrite");
+                const st = tx.objectStore("users");
+                const byEmail = st.index("byEmail");
+                const byGN = st.index("byGroupName");
+                const byTag = st.index("byTag");
+
+                // Unique index constraint violation
+                const rDup = st.put({ email: "a@x", group: "qa", name: "Dup", tags: [] });
+                rDup.onerror = () => { __r.uniqueErr = rDup.error.name; };
+
+                // Index get, getKey, getAll, getAllKeys, count with IDBKeyRange & count limit
+                const rG = byEmail.get("b@x");
+                rG.onsuccess = () => { __r.byEmailName = rG.result.name; };
+                const rGK = byGN.getKey(["ops", "Cyd"]);
+                rGK.onsuccess = () => { __r.byGNKey = rGK.result; };
+                const rTagAll = byTag.getAllKeys("rust");
+                rTagAll.onsuccess = () => { __r.rustKeys = rTagAll.result.join(","); };
+                const rTagCnt = byTag.count("js");
+                rTagCnt.onsuccess = () => { __r.jsCnt = rTagCnt.result; };
+                const rLim = st.getAll(IDBKeyRange.bound(1, 3), 2);
+                rLim.onsuccess = () => { __r.limNames = rLim.result.map(u => u.name).join(","); };
+                const rSk = st.getKey(IDBKeyRange.lowerBound(2));
+                rSk.onsuccess = () => { __r.firstKeyGe2 = rSk.result; };
+
+                // Cursors across all 4 directions + advance + continuePrimaryKey + update + delete
+                const nextRows = [];
+                const rcNext = byTag.openKeyCursor(null, "next");
+                rcNext.onsuccess = () => {
+                    const c = rcNext.result;
+                    if (!c) { __r.nextRows = nextRows.join(","); return; }
+                    nextRows.push(c.key + ":" + c.primaryKey);
+                    c.continue();
+                };
+
+                const nextUniq = [];
+                const rcNU = byTag.openKeyCursor(null, "nextunique");
+                rcNU.onsuccess = () => {
+                    const c = rcNU.result;
+                    if (!c) { __r.nextUniq = nextUniq.join(","); return; }
+                    nextUniq.push(c.key + ":" + c.primaryKey);
+                    c.continue();
+                };
+
+                const prevUniq = [];
+                const rcPU = byTag.openKeyCursor(null, "prevunique");
+                rcPU.onsuccess = () => {
+                    const c = rcPU.result;
+                    if (!c) { __r.prevUniq = prevUniq.join(","); return; }
+                    prevUniq.push(c.key + ":" + c.primaryKey);
+                    c.continue();
+                };
+
+                const cpkRows = [];
+                let jumped = false;
+                const rcCpk = byTag.openKeyCursor(null, "next");
+                rcCpk.onsuccess = () => {
+                    const c = rcCpk.result;
+                    if (!c) { __r.cpkRows = cpkRows.join(","); return; }
+                    cpkRows.push(c.key + ":" + c.primaryKey);
+                    if (!jumped) {
+                        jumped = true;
+                        c.continuePrimaryKey("rust", 3);
+                    } else {
+                        c.continue();
+                    }
+                };
+
+                // Cursor advance(2) + update + delete on store cursor
+                const advKeys = [];
+                const rcAdv = st.openCursor(null, "prev");
+                rcAdv.onsuccess = () => {
+                    const c = rcAdv.result;
+                    if (!c) { __r.advKeys = advKeys.join(","); return; }
+                    advKeys.push(c.key);
+                    c.advance(2);
+                };
+
+                tx.oncomplete = () => {
+                    // Mutating cursor + range delete in a follow-up tx
+                    const tx2 = db.transaction("users", "readwrite");
+                    const st2 = tx2.objectStore("users");
+                    const rcMut = st2.openCursor();
+                    rcMut.onsuccess = () => {
+                        const c = rcMut.result;
+                        if (!c) return;
+                        if (c.key === 1) {
+                            const v = c.value;
+                            v.name = "Ada2";
+                            c.update(v);
+                        } else if (c.key === 2) {
+                            c.delete();
+                        }
+                        c.continue();
+                    };
+                    tx2.oncomplete = () => {
+                        const tx3 = db.transaction("users", "readwrite");
+                        const st3 = tx3.objectStore("users");
+                        const rAfter = st3.getAll();
+                        rAfter.onsuccess = () => {
+                            __r.afterMut = rAfter.result.map(u => u.id + ":" + u.name).join(",");
+                            const rDelRng = st3.delete(IDBKeyRange.bound(1, 3));
+                            rDelRng.onsuccess = () => {
+                                const rEndCnt = st3.count();
+                                rEndCnt.onsuccess = () => { __r.endCnt = rEndCnt.result; };
+                            };
+                        };
+                    };
+                };
+            };
+            "#,
+        )
+        .unwrap();
+        eng.drain_microtasks();
+
+        let summary = eng
+            .eval(
+                r#"[
+                    __r.order.join(">"),
+                    __r.idxNames,
+                    __r.uniqueErr,
+                    __r.byEmailName,
+                    __r.byGNKey,
+                    __r.rustKeys,
+                    __r.jsCnt,
+                    __r.limNames,
+                    __r.firstKeyGe2,
+                    __r.nextRows,
+                    __r.nextUniq,
+                    __r.prevUniq,
+                    __r.cpkRows,
+                    __r.advKeys,
+                    __r.afterMut,
+                    __r.endCnt
+                ].join("|")"#,
+            )
+            .unwrap()
+            .to_str_val();
+        assert_eq!(
+            summary,
+            "upg-start>seed1:1>seed2:2>seed3:3>upg-tx-complete>open-success|byEmail,byGroupName,byTag|ConstraintError|Bob|3|1,3|2|Ada,Bob|2|js:1,js:2,ops:3,rust:1,rust:3,sql:2|js:1,ops:3,rust:1,sql:2|sql:2,rust:1,ops:3,js:1|js:1,rust:3,sql:2|3,1|1:Ada2,3:Cyd|0"
+        );
+
+        // 3. Version 2 upgrade: deleteIndex
+        eng.eval(
+            r#"
+            globalThis.__v2 = "";
+            const req2 = indexedDB.open("shop", 2);
+            req2.onupgradeneeded = (e) => {
+                const st = e.target.transaction.objectStore("users");
+                st.deleteIndex("byTag");
+                __v2 = Array.from(st.indexNames).join(",");
+            };
+            "#,
+        )
+        .unwrap();
+        eng.drain_microtasks();
+        assert_eq!(eng.eval("__v2").unwrap().to_str_val(), "byEmail,byGroupName");
+    }
+
+    #[test]
+    fn phase9_fix_define_prop_non_enum_perf_timing_web_ctors_and_vm_closure_proto() {
+        let doc = Rc::new(RefCell::new(html::parse_html(
+            r#"<!doctype html><html><body><div id="box"></div><canvas id="cv" width="16" height="16"></canvas></body></html>"#,
+        )));
+        let mut eng = JsEngine::new(Some(doc), "https://p9.example/app", None, None);
+
+        // 1. ECMA-262 Object.defineProperty default enumerable: false on new props, preserve on existing
+        let r1 = eng
+            .eval(
+                r#"
+                const cc = { r: 1, g: 2 };
+                Object.defineProperty(cc, "channels", { value: 3 });
+                Object.defineProperty(cc, "labels", { get() { return "rgb"; } });
+                Object.defineProperty(cc, "r", { value: 10 });
+                Object.defineProperty(cc, "channels", { value: 4 });
+                Object.defineProperty(cc, "visible", { value: 9, enumerable: true });
+                Object.defineProperty(cc, "g", { enumerable: false });
+                const fi = [];
+                for (const k in cc) fi.push(k);
+                function fnT() {}
+                Object.defineProperty(fnT, "hiddenFnProp", { value: 7 });
+                const box = document.getElementById("box");
+                Object.defineProperty(box, "hiddenNodeProp", { value: 8 });
+                [
+                    Object.keys(cc).sort().join(","),
+                    fi.sort().join(","),
+                    cc.channels,
+                    cc.labels,
+                    Object.getOwnPropertyDescriptor(cc, "channels").enumerable,
+                    Object.getOwnPropertyDescriptor(cc, "labels").enumerable,
+                    Object.getOwnPropertyDescriptor(cc, "r").enumerable,
+                    Object.getOwnPropertyDescriptor(cc, "g").enumerable,
+                    Object.keys(fnT).includes("hiddenFnProp"),
+                    Object.keys(box).includes("hiddenNodeProp"),
+                ].join("|");
+                "#,
+            )
+            .unwrap()
+            .to_str_val();
+        assert_eq!(r1, "r,visible|r,visible|4|rgb|false|false|true|false|false|false");
+
+        // 2. W3C Navigation Timing performance.timeOrigin & performance.timing + readyState updates
+        eng.set_ready_state("loading");
+        eng.set_ready_state("interactive");
+        eng.set_ready_state("complete");
+        let r2 = eng
+            .eval(
+                r#"
+                const t = performance.timing;
+                const keys = [
+                    "navigationStart", "unloadEventStart", "unloadEventEnd",
+                    "redirectStart", "redirectEnd", "fetchStart",
+                    "domainLookupStart", "domainLookupEnd", "connectStart",
+                    "connectEnd", "secureConnectionStart", "requestStart",
+                    "responseStart", "responseEnd", "domLoading",
+                    "domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd",
+                    "domComplete", "loadEventStart", "loadEventEnd"
+                ];
+                const allNums = keys.every(k => typeof t[k] === "number" && Number.isFinite(t[k]));
+                [
+                    typeof performance.timeOrigin === "number" && performance.timeOrigin > 1e12,
+                    allNums,
+                    t.navigationStart > 1e12,
+                    t.responseStart >= t.navigationStart,
+                    t.domInteractive >= t.domLoading,
+                    t.domComplete >= t.domInteractive,
+                    t.unloadEventStart === 0 && t.redirectStart === 0,
+                    t.secureConnectionStart === t.connectStart,
+                ].join("|");
+                "#,
+            )
+            .unwrap()
+            .to_str_val();
+        assert_eq!(r2, "true|true|true|true|true|true|true|true");
+
+        // 3. Standard W3C Web API global constructors, .prototype chains, CustomElementRegistry interception, File
+        let r3 = eng
+            .eval(
+                r#"
+                const htmlCtors = [
+                    "HTMLCanvasElement", "HTMLInputElement", "HTMLOptionElement",
+                    "HTMLSelectElement", "HTMLTemplateElement", "HTMLTextAreaElement",
+                    "HTMLAnchorElement", "HTMLButtonElement", "HTMLDivElement",
+                    "HTMLFormElement", "HTMLIFrameElement", "HTMLImageElement",
+                    "HTMLMediaElement", "HTMLVideoElement", "HTMLAudioElement",
+                    "HTMLScriptElement", "HTMLStyleElement", "HTMLLinkElement",
+                    "HTMLSpanElement", "HTMLParagraphElement", "HTMLHeadElement",
+                    "HTMLBodyElement", "HTMLHtmlElement"
+                ];
+                const htmlOk = htmlCtors.every(n => {
+                    const C = window[n];
+                    return typeof C === "function"
+                        && C.prototype.constructor === C
+                        && (Object.getPrototypeOf(C.prototype) === HTMLElement.prototype
+                            || Object.getPrototypeOf(C.prototype) === HTMLMediaElement.prototype);
+                });
+                const domCtors = [
+                    "CustomElementRegistry", "NodeList", "HTMLCollection",
+                    "DOMTokenList", "CSSStyleDeclaration", "File",
+                    "CanvasRenderingContext2D", "WebGLRenderingContext", "WebGL2RenderingContext",
+                    "IDBObjectStore", "IDBDatabase", "IDBTransaction",
+                    "IDBRequest", "IDBOpenDBRequest", "IDBIndex",
+                    "IDBCursor", "IDBCursorWithValue", "IDBFactory"
+                ];
+                const domOk = domCtors.every(n => {
+                    const C = window[n];
+                    return typeof C === "function" && C.prototype.constructor === C;
+                });
+
+                let intercepted = "";
+                const origDefine = CustomElementRegistry.prototype.define;
+                Object.defineProperty(window.CustomElementRegistry.prototype, "define", {
+                    value(name, ctor, opts) {
+                        intercepted = name;
+                        return origDefine.call(this, name, ctor, opts);
+                    },
+                    configurable: true,
+                    writable: true,
+                });
+                class P9El extends HTMLElement {}
+                customElements.define("x-p9-el", P9El);
+                Object.defineProperty(window.CustomElementRegistry.prototype, "define", {
+                    value: origDefine,
+                    configurable: true,
+                    writable: true,
+                });
+
+                const f = new File(["hello-file"], "doc.txt", { type: "text/plain", lastModified: 42000 });
+                globalThis.__fileTxt = "";
+                f.text().then(s => { __fileTxt = s; });
+
+                const box3 = document.getElementById("box");
+                const cv = document.getElementById("cv");
+                const openReq = indexedDB.open("p9_ctor_db", 1);
+                [
+                    htmlOk,
+                    domOk,
+                    customElements instanceof CustomElementRegistry,
+                    Object.getPrototypeOf(customElements) === CustomElementRegistry.prototype,
+                    intercepted,
+                    customElements.get("x-p9-el") === P9El,
+                    customElements.getName(P9El),
+                    document.createElement("option") instanceof HTMLOptionElement,
+                    document.createElement("link") instanceof HTMLLinkElement,
+                    document.createElement("p") instanceof HTMLParagraphElement,
+                    new Option("A", "a") instanceof HTMLOptionElement,
+                    f instanceof File && f instanceof Blob && f.name === "doc.txt" && f.size === 10 && f.type === "text/plain" && f.lastModified === 42000,
+                    box3.classList instanceof DOMTokenList,
+                    box3.style instanceof CSSStyleDeclaration,
+                    getComputedStyle(box3) instanceof CSSStyleDeclaration,
+                    cv.getContext("2d") instanceof CanvasRenderingContext2D,
+                    indexedDB instanceof IDBFactory,
+                    openReq instanceof IDBOpenDBRequest && openReq instanceof IDBRequest,
+                ].join("|");
+                "#,
+            )
+            .unwrap()
+            .to_str_val();
+        eng.drain_microtasks();
+        assert_eq!(
+            r3,
+            "true|true|true|true|x-p9-el|true|x-p9-el|true|true|true|true|true|true|true|true|true|true|true"
+        );
+        assert_eq!(eng.eval("__fileTxt").unwrap().to_str_val(), "hello-file");
+
+        // 4. Unified GcClosure <-> Host JsFunc::Native (.prototype, props, construct, instanceof, extends)
+        //    + Fix #5a inherited global bindings inside VM without ReferenceError
+        let r4 = eng
+            .eval(
+                r#"
+                function makeBundle() {
+                    function Point(x, y) {
+                        this.x = x;
+                        this.y = y;
+                    }
+                    Point.prototype.sum = function() {
+                        return this.x + this.y;
+                    };
+                    Point.tag = "pt-v1";
+                    const addArrow = (a, b) => a + b;
+                    const checkInVm = function(inst) {
+                        const pVm = new Point(3, 4);
+                        const tsFn = toString;
+                        const hopFn = hasOwnProperty;
+                        const aelFn = addEventListener;
+                        const oStr = { toString() { return "hi"; } };
+                        const oNum = { valueOf() { return 21; } };
+                        const primStr = `${oStr}!`;
+                        const primNum = +oNum * 2;
+                        return [
+                            inst instanceof Point,
+                            pVm instanceof Point,
+                            pVm.sum(),
+                            typeof pVm.mul === "function" ? pVm.mul() : -1,
+                            typeof tsFn === "function",
+                            typeof hopFn === "function",
+                            typeof aelFn === "function",
+                            primStr,
+                            primNum,
+                        ].join(",");
+                    };
+                    return { Point, addArrow, checkInVm };
+                }
+                const bundle = makeBundle();
+                const Point = bundle.Point;
+                const pHost = new Point(10, 32);
+                Point.prototype.mul = function() { return this.x * this.y; };
+                class Point3D extends Point {
+                    constructor(x, y, z) {
+                        super(x, y);
+                        this.z = z;
+                    }
+                }
+                const p3 = new Point3D(2, 5, 9);
+                const vmCheck = bundle.checkInVm(pHost);
+                [
+                    typeof Point === "function",
+                    Point.name,
+                    Point.length,
+                    Point.tag,
+                    Point.prototype.constructor === Point,
+                    pHost.sum(),
+                    pHost.mul(),
+                    pHost instanceof Point,
+                    p3.sum(),
+                    p3.mul(),
+                    p3.z,
+                    p3 instanceof Point3D && p3 instanceof Point,
+                    Point3D.tag,
+                    bundle.addArrow.length,
+                    bundle.addArrow.prototype === undefined,
+                    vmCheck,
+                ].join("|");
+                "#,
+            )
+            .unwrap()
+            .to_str_val();
+        assert!(eng.ctx.vm_compiled_calls > 0);
+        assert_eq!(
+            r4,
+            "true|Point|2|pt-v1|true|42|320|true|7|10|9|true|pt-v1|2|true|true,true,7,12,true,true,true,hi!,42"
+        );
+
+        // 5b. ActiveFetchStream cancel rejects subsequent consume_response_body_async cleanly
+        eng.eval(
+            r#"
+            globalThis.__p9CancelErr = "";
+            fetch("https://p9.example/stream").then(async (resp) => {
+                const clone = resp.clone();
+                await resp.body.cancel("stop");
+                try {
+                    await clone.text();
+                    __p9CancelErr = "resolved";
+                } catch (e) {
+                    __p9CancelErr = e.name + ":" + e.message;
+                }
+            });
+            "#,
+        )
+        .unwrap();
+        let pf = std::mem::take(&mut eng.ctx.pending_fetches);
+        assert_eq!(pf.len(), 1);
+        eng.on_fetch_head(
+            pf[0].fetch_id,
+            HttpResponseHead {
+                status: 200,
+                status_text: "OK".into(),
+                final_url: "https://p9.example/stream".into(),
+                headers: vec![("content-type".into(), "text/plain".into())],
+                content_type: "text/plain".into(),
+                content_length: None,
+                redirected: false,
+                is_opaque: false,
+            },
+        );
+        eng.drain_microtasks();
+        assert_eq!(
+            eng.eval("__p9CancelErr").unwrap().to_str_val(),
+            "TypeError:Body stream was cancelled"
+        );
+    }
+
+    #[test]
+    fn phase9_g2_dom_ctors_get_elements_by_name_sparse_arrays_and_regexp_expando() {
+        let doc = Rc::new(RefCell::new(html::parse_html(
+            r#"<!doctype html><html><body><input id="a" name="foo"><div id="b" name="bar"><span id="c" name="foo"></span></div><input id="d"></body></html>"#,
+        )));
+        let mut eng = JsEngine::new(Some(doc), "https://p9.example/g2", None, None);
+
+        let r1 = eng
+            .eval(
+                r#"
+                const ctors = [
+                    "Window",
+                    "CharacterData",
+                    "Text",
+                    "Comment",
+                    "CDATASection",
+                    "ProcessingInstruction",
+                ];
+                const allCtorsOk = ctors.every(n => {
+                    const C = window[n];
+                    return typeof C === "function"
+                        && C.prototype.constructor === C
+                        && !C.prototype.propertyIsEnumerable("constructor");
+                });
+                const chainsOk = Object.getPrototypeOf(window) === Window.prototype
+                    && window instanceof Window
+                    && window instanceof EventTarget
+                    && Object.getPrototypeOf(Window.prototype) === EventTarget.prototype
+                    && Object.getPrototypeOf(CharacterData.prototype) === Node.prototype
+                    && Object.getPrototypeOf(Text.prototype) === CharacterData.prototype
+                    && Object.getPrototypeOf(Comment.prototype) === CharacterData.prototype
+                    && Object.getPrototypeOf(CDATASection.prototype) === Text.prototype
+                    && Object.getPrototypeOf(ProcessingInstruction.prototype) === CharacterData.prototype;
+
+                const subText = Object.create(window.Text.prototype);
+                const t = new Text("hello");
+                const c = new Comment("note");
+                t.appendData(" world");
+                const sub = t.substringData(0, 5);
+                t.replaceData(5, 1, "-");
+                const tail = t.splitText(6);
+                const ct = document.createTextNode("abc");
+                const cc = document.createComment("xyz");
+
+                const named = document.getElementsByName("foo");
+                const namedIds = named.map(el => el.id).join(",");
+                const none = document.getElementsByName("missing").length;
+
+                [
+                    allCtorsOk,
+                    chainsOk,
+                    subText instanceof Text && subText instanceof CharacterData && subText instanceof Node,
+                    t instanceof Text && t instanceof CharacterData && t instanceof Node,
+                    Object.getPrototypeOf(t) === Text.prototype,
+                    t.data,
+                    t.length,
+                    sub,
+                    tail.data,
+                    c instanceof Comment && c instanceof CharacterData && c.data === "note",
+                    Object.getPrototypeOf(c) === Comment.prototype,
+                    ct instanceof Text && Object.getPrototypeOf(ct) === Text.prototype,
+                    cc instanceof Comment && Object.getPrototypeOf(cc) === Comment.prototype,
+                    named.length,
+                    namedIds,
+                    none,
+                ].join("|");
+                "#,
+            )
+            .unwrap()
+            .to_str_val();
+        assert_eq!(
+            r1,
+            "true|true|true|true|true|hello-|6|hello|world|true|true|true|true|2|a,c|0"
+        );
+
+        let r2 = eng
+            .eval(
+                r#"
+                let calls = 0;
+                const mapped = Array(3).concat("aabbcc", "112233").map((s, idx) => {
+                    calls++;
+                    return s.length + idx * 0;
+                });
+                const sparse3 = Array(3);
+                const lit = [10, , 30];
+                const delArr = [1, 2, 3];
+                delete delArr[1];
+                let feSeen = [];
+                delArr.forEach((v, i) => feSeen.push(i + ":" + v));
+                const filtered = delArr.filter(() => true);
+                const sum = delArr.reduce((a, b) => a + b, 0);
+                const sumNoInit = [ , 4, , 6].reduce((a, b) => a + b);
+                const sumRight = [ , "a", , "b"].reduceRight((a, b) => a + b);
+                const sliced = delArr.slice();
+                const rev = [1, , 3].reverse();
+                let forInKeys = [];
+                for (const k in delArr) forInKeys.push(k);
+                const grow = [1];
+                grow.length = 3;
+                const idxSparse = [];
+                idxSparse[2] = "z";
+                const shifted = [, 10, , 20];
+                shifted.shift();
+                shifted.unshift("u");
+                const spliced = [1, , 3, , 5];
+                const rem = spliced.splice(1, 2, "x");
+                [
+                    calls,
+                    mapped.length,
+                    0 in mapped,
+                    2 in mapped,
+                    3 in mapped,
+                    mapped[3],
+                    mapped[4],
+                    0 in sparse3,
+                    Object.keys(sparse3).length,
+                    1 in lit,
+                    Object.keys(lit).join(","),
+                    1 in delArr,
+                    delArr.hasOwnProperty(1),
+                    Object.keys(delArr).join(","),
+                    feSeen.join(","),
+                    filtered.join(","),
+                    sum,
+                    sumNoInit,
+                    sumRight,
+                    1 in sliced,
+                    sliced[0] + "," + sliced[2],
+                    !(1 in rev) && rev[0] === 3 && rev[2] === 1,
+                    forInKeys.join(","),
+                    2 in grow,
+                    0 in idxSparse,
+                    2 in idxSparse,
+                    sparse3.indexOf(undefined),
+                    sparse3.lastIndexOf(undefined),
+                    sparse3.every(() => false),
+                    sparse3.some(() => true),
+                    !(2 in shifted) && 1 in shifted && 3 in shifted,
+                    !(0 in rem) && rem[1] === 3,
+                    !(2 in spliced) && spliced[1] === "x" && spliced[3] === 5,
+                ].join("|");
+                "#,
+            )
+            .unwrap()
+            .to_str_val();
+        assert_eq!(
+            r2,
+            "2|5|false|false|true|6|6|false|0|false|0,2|false|false|0,2|0:1,2:3|1,3|4|10|ba|false|1,3|true|0,2|false|false|true|-1|-1|true|false|true|true|true"
+        );
+
+        let r3 = eng
+            .eval(
+                r#"
+                const r = /abc/gu;
+                r.xregexp = { source: "abc" };
+                const xrSrc = r.xregexp.source;
+                Object.defineProperty(r, "tag", { value: 7 });
+                const keysBefore = Object.keys(r).join(",");
+                let forInRe = [];
+                for (const k in r) forInRe.push(k);
+                const descTag = Object.getOwnPropertyDescriptor(r, "tag");
+                const descLi = Object.getOwnPropertyDescriptor(r, "lastIndex");
+                const hadBefore = "xregexp" in r && r.hasOwnProperty("xregexp") && "tag" in r && r.hasOwnProperty("tag");
+                const matchOk = r.test("xxabc") && r.lastIndex === 5;
+                const delOk = delete r.xregexp;
+                const afterDel = !("xregexp" in r) && !r.hasOwnProperty("xregexp") && r.xregexp === undefined;
+                [
+                    r.source,
+                    r.global,
+                    r.unicode,
+                    xrSrc,
+                    keysBefore,
+                    forInRe.join(","),
+                    hadBefore,
+                    r.tag,
+                    descTag.value,
+                    descTag.enumerable,
+                    descLi.enumerable,
+                    matchOk,
+                    delOk,
+                    afterDel,
+                    Object.keys(r).length,
+                    r instanceof RegExp,
+                    Object.getPrototypeOf(r) === RegExp.prototype,
+                ].join("|");
+                "#,
+            )
+            .unwrap()
+            .to_str_val();
+        assert_eq!(
+            r3,
+            "abc|true|true|abc|xregexp|xregexp|true|7|7|false|false|true|true|true|0|true|true"
+        );
+    }
+
+    #[test]
+    fn phase9_h2_vm_bridge_sweep_reclaims_dead_closures_and_ce_native_ctor_proto() {
+        let doc = Rc::new(RefCell::new(html::parse_html(
+            r#"<!doctype html><html><body><x-vm-icon id="pre" icon="home"></x-vm-icon></body></html>"#,
+        )));
+        let mut eng = JsEngine::new(Some(doc), "https://p9.example/h2", None, None);
+        eng.set_exec_budget_ms(10_000);
+
+        // 1. VmBridge dead-slot, closure-cycle, and env_table reclamation while preserving live closures
+        let setup_res = eng
+            .eval(
+                r#"
+                function makeLiveSet() {
+                    let base = 40;
+                    function LiveCtor(x) {
+                        return base + (x || 2);
+                    }
+                    LiveCtor.prototype.kind = "alive";
+                    let secretMsg = "from-upvalue";
+                    function vmOnlyInner() { return secretMsg; }
+                    function vmHolder() { return vmOnlyInner; }
+                    return { LiveCtor, vmOnlyInner, vmHolder };
+                }
+                const liveSet = makeLiveSet();
+                globalThis.__liveCtor = liveSet.LiveCtor;
+                __liveCtor.tag = "keep-me";
+                globalThis.__vmHolder = liveSet.vmHolder;
+                liveSet.vmOnlyInner.secret = 777;
+                delete liveSet.vmOnlyInner;
+
+                function makeTemp(box, n) {
+                    function Temp() { return n + box.v; }
+                    Temp.prototype.tag = n;
+                    Temp.prototype.echo = function() { return n; };
+                    return { fn: Temp, extra: { a: n } };
+                }
+
+                let lastOut = 0;
+                for (let i = 0; i < 5500; i++) {
+                    const tmp = makeTemp({ v: 1 }, i);
+                    if (i === 5499) lastOut = tmp.fn();
+                }
+
+                for (let e = 0; e < 120; e++) {
+                    const captured = e + 10;
+                    function envStep(box) {
+                        function EnvFn() { return captured + box.k; }
+                        return EnvFn;
+                    }
+                    envStep({ k: 1 })();
+                }
+                lastOut;
+                "#,
+            )
+            .unwrap()
+            .to_str_val();
+        assert_eq!(setup_res, "5500");
+        assert!(eng.ctx.vm_compiled_calls >= 5600);
+
+        // Automatic sweep during the 5,500-iteration loop must already bound live bridge tables.
+        let auto_live_host = eng
+            .ctx
+            .vm_bridge
+            .host_vals
+            .iter()
+            .filter(|s| s.is_some())
+            .count();
+        assert!(
+            auto_live_host < 4200,
+            "expected automatic sweep to reclaim dead host_vals, got {auto_live_host}"
+        );
+        assert!(
+            eng.ctx.vm_bridge.rooted_closures.len() < 2500,
+            "expected automatic sweep to reclaim dead rooted_closures, got {}",
+            eng.ctx.vm_bridge.rooted_closures.len()
+        );
+
+        eng.trim_memory();
+        let trimmed_live_host = eng
+            .ctx
+            .vm_bridge
+            .host_vals
+            .iter()
+            .filter(|s| s.is_some())
+            .count();
+        let trimmed_rooted = eng.ctx.vm_bridge.rooted_closures.len();
+        let trimmed_wrappers = eng.ctx.vm_bridge.closure_wrappers.len();
+        let trimmed_backmap = eng.ctx.vm_bridge.closure_backmap.len();
+        let trimmed_envs = eng
+            .ctx
+            .vm_bridge
+            .env_table
+            .iter()
+            .filter(|e| e.is_some())
+            .count();
+        assert!(
+            trimmed_live_host < 100,
+            "expected >98% dead host_vals reclaimed, got {trimmed_live_host}"
+        );
+        assert!(
+            eng.ctx.vm_bridge.host_vals.len() < 100,
+            "expected trailing dead host_vals slots popped, got len {}",
+            eng.ctx.vm_bridge.host_vals.len()
+        );
+        assert!(
+            trimmed_rooted < 20,
+            "expected >99% dead rooted_closures reclaimed, got {trimmed_rooted}"
+        );
+        assert!(
+            trimmed_wrappers < 20 && trimmed_backmap < 20,
+            "expected closure maps reclaimed, got wrappers={trimmed_wrappers} backmap={trimmed_backmap}"
+        );
+        assert!(
+            trimmed_envs < 10,
+            "expected dead env_table entries reclaimed, got {trimmed_envs}"
+        );
+
+        let survive_res = eng
+            .eval(
+                r#"
+                const inst = new __liveCtor();
+                const recovered = __vmHolder();
+                [
+                    __liveCtor.tag,
+                    __liveCtor.prototype.kind,
+                    __liveCtor.prototype.constructor === __liveCtor,
+                    inst instanceof __liveCtor,
+                    __liveCtor(),
+                    recovered.secret,
+                    recovered(),
+                ].join("|");
+                "#,
+            )
+            .unwrap()
+            .to_str_val();
+        assert_eq!(survive_res, "keep-me|alive|true|true|42|777|from-upvalue");
+
+        // 2. W3C Custom Elements with VM-compiled closure constructors (JsFunc::Native)
+        let ce_res = eng
+            .eval(
+                r#"
+                function makeCustomIconCtor() {
+                    function VmIcon() {
+                        this._ctorRan = (this._ctorRan || 0) + 1;
+                    }
+                    VmIcon.observedAttributes = ["icon", "tone"];
+                    VmIcon.prototype = Object.create(HTMLElement.prototype);
+                    VmIcon.prototype.constructor = VmIcon;
+                    VmIcon.prototype.describe = function() {
+                        return "icon=" + this.getAttribute("icon") + ",ctor=" + this._ctorRan;
+                    };
+                    VmIcon.prototype.connectedCallback = function() {
+                        this._connectedCount = (this._connectedCount || 0) + 1;
+                    };
+                    VmIcon.prototype.attributeChangedCallback = function(name, oldVal, newVal) {
+                        if (!this._attrLog) this._attrLog = [];
+                        this._attrLog.push(name + ":" + oldVal + "->" + newVal);
+                    };
+                    Object.defineProperty(VmIcon.prototype, "label", {
+                        get: function() { return "lbl:" + (this.getAttribute("icon") || ""); },
+                        set: function(v) { this.setAttribute("icon", String(v)); },
+                        configurable: true,
+                    });
+                    return VmIcon;
+                }
+                function makeSimpleVmCtor() {
+                    function VmSimple() { this._ok = true; }
+                    VmSimple.prototype.ping = function() { return "pong:" + this._ok; };
+                    return VmSimple;
+                }
+
+                const VmIcon = makeCustomIconCtor();
+                const VmSimple = makeSimpleVmCtor();
+                customElements.define("x-vm-icon", VmIcon);
+                customElements.define("x-vm-simple", VmSimple);
+
+                const pre = document.getElementById("pre");
+                const preLabelBefore = pre.label;
+                pre.label = "star";
+
+                const created = document.createElement("x-vm-icon");
+                document.body.appendChild(created);
+                created.setAttribute("tone", "dark");
+
+                const built = new VmIcon();
+                const simple = document.createElement("x-vm-simple");
+
+                [
+                    pre instanceof VmIcon,
+                    pre instanceof HTMLElement,
+                    Object.getPrototypeOf(pre) === VmIcon.prototype,
+                    pre._ctorRan,
+                    pre._connectedCount,
+                    preLabelBefore,
+                    pre.describe(),
+                    "describe" in pre,
+                    pre._attrLog.join(","),
+                    created instanceof VmIcon,
+                    Object.getPrototypeOf(created) === VmIcon.prototype,
+                    created._ctorRan,
+                    created._connectedCount,
+                    created._attrLog.join(","),
+                    built instanceof VmIcon,
+                    Object.getPrototypeOf(built) === VmIcon.prototype,
+                    built.tagName,
+                    built._ctorRan,
+                    simple instanceof VmSimple,
+                    Object.getPrototypeOf(simple) === VmSimple.prototype,
+                    simple.ping(),
+                ].join("|");
+                "#,
+            )
+            .unwrap()
+            .to_str_val();
+        assert_eq!(
+            ce_res,
+            "true|true|true|1|1|lbl:home|icon=star,ctor=1|true|icon:null->home,icon:home->star|true|true|1|1|tone:null->dark|true|true|X-VM-ICON|1|true|true|pong:true"
+        );
+        assert!(matches!(
+            eng.ctx.custom_elements.get("x-vm-icon").map(|d| &d.ctor),
+            Some(JsVal::Func(f)) if matches!(f.as_ref(), JsFunc::Native(_))
+        ));
+        assert!(matches!(
+            eng.ctx.custom_elements.get("x-vm-simple").map(|d| &d.ctor),
+            Some(JsVal::Func(f)) if matches!(f.as_ref(), JsFunc::Native(_))
+        ));
     }
 }
